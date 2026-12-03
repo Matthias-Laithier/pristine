@@ -1,3 +1,11 @@
+from pristine.checks.boundaries.backend import (
+    cache_and_queues,
+    fastapi_lifecycle,
+    loop_queries,
+    pydantic_perf,
+    resource_lifecycle,
+    sqlalchemy_async,
+)
 from pristine.checks.boundaries.data_flow import (
     boundary_parsing,
     injection,
@@ -35,7 +43,7 @@ from pristine.checks.composition import (
     parameter_mutation,
     stateless_classes,
 )
-from pristine.checks.composition.architecture import coupling_budgets, facade_boundaries
+from pristine.checks.composition.architecture import coupling_budgets, facade_boundaries, singleton_resources
 from pristine.checks.core.placement import (
     asset_location,
     directory_grouping,
@@ -107,6 +115,12 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     hooks_rules.CHECK,
     vite_tailwind.CHECK,
     secret_logging.CHECK,
+    resource_lifecycle.CHECK,
+    cache_and_queues.CHECK,
+    fastapi_lifecycle.CHECK,
+    sqlalchemy_async.CHECK,
+    loop_queries.CHECK,
+    pydantic_perf.CHECK,
     private_access_in_tests.CHECK,
     nondeterministic_tests.CHECK,
     dependent_oracles.CHECK,
@@ -125,6 +139,7 @@ PATH_CHECKS: tuple[PathCheck, ...] = (
     contract_boundaries.CHECK,
     facade_boundaries.CHECK,
     coupling_budgets.CHECK,
+    singleton_resources.CHECK,
     edited_migrations.CHECK,
     location_of_tests.CHECK,
 )

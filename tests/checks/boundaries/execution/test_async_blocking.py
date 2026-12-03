@@ -50,3 +50,34 @@ def test_flags_sync_httpx_inside_async_def_and_allows_async_client(run_pristine:
     )
     _, report = run_pristine({"services/net.py": source})
     assert rule_findings(report, CHECK_ID) == [(3, "error")]
+
+
+def test_flags_sync_ai_db_redis_cloud_sdks_inside_async_def(run_pristine: RunPristine) -> None:
+    source = (
+        "import asyncio\n"
+        "import anthropic\n"
+        "import boto3\n"
+        "import openai\n"
+        "import pymongo\n"
+        "import qdrant_client\n"
+        "import redis\n"
+        "import sqlalchemy\n"
+        "import sqlite3\n"
+        "async def bad() -> None:\n"
+        "    openai.OpenAI(timeout=5)\n"
+        "    anthropic.Anthropic(timeout=5)\n"
+        "    boto3.client('s3')\n"
+        "    boto3.resource('dynamodb')\n"
+        "    redis.Redis(socket_timeout=5)\n"
+        "    redis.from_url('redis://localhost', socket_timeout=5)\n"
+        "    pymongo.MongoClient()\n"
+        "    sqlite3.connect(':memory:')\n"
+        "    sqlalchemy.create_engine('sqlite://')\n"
+        "    qdrant_client.QdrantClient()\n"
+        "async def good() -> None:\n"
+        "    openai.AsyncOpenAI(timeout=5)\n"
+        "    anthropic.AsyncAnthropic(timeout=5)\n"
+        "    await asyncio.to_thread(sqlite3.connect, ':memory:')\n"
+    )
+    _, report = run_pristine({"services/sdks.py": source})
+    assert rule_findings(report, CHECK_ID) == [(line, "error") for line in range(11, 21)]

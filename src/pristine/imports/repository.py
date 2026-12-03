@@ -3,7 +3,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
-from functools import cache
+from functools import lru_cache
 from pathlib import Path, PurePath
 
 from pristine.contract import ContractError, contract_relative, load_contract
@@ -69,7 +69,7 @@ def import_graph_session() -> Generator[None]:
         _GRAPH_SESSION.exit()
 
 
-@cache
+@lru_cache(maxsize=512)
 def repository_root(directory: Path) -> Path | None:
     if (directory / GIT_ENTRY).exists():
         return directory
@@ -80,7 +80,7 @@ def is_kept(name: str) -> bool:
     return not is_vendored(PurePath(name)) and not is_cache(PurePath(name))
 
 
-@cache
+@lru_cache(maxsize=64)
 def repository_files(root: Path, current: str) -> tuple[str, ...]:
     listed, resolved_root = root.as_posix(), root.resolve().as_posix()
     names = (name for name in ls_files(root, *UNIGNORED_FILES) or [] if os.path.isfile(f"{listed}/{name}"))

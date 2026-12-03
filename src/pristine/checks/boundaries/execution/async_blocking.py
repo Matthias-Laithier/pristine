@@ -31,7 +31,21 @@ SYNC_HTTPX_CALLS = frozenset(
         "httpx.Client",
     }
 )
-BLOCKING_CALLS = frozenset(EXTERNAL_CALLS) | SYNC_HTTPX_CALLS | {"time.sleep", "psycopg2.connect"}
+SYNC_SDK_CALLS = frozenset(
+    {
+        "openai.OpenAI",
+        "anthropic.Anthropic",
+        "boto3.client",
+        "boto3.resource",
+        "redis.Redis",
+        "redis.from_url",
+        "pymongo.MongoClient",
+        "sqlite3.connect",
+        "sqlalchemy.create_engine",
+        "qdrant_client.QdrantClient",
+    }
+)
+BLOCKING_CALLS = frozenset(EXTERNAL_CALLS) | SYNC_HTTPX_CALLS | SYNC_SDK_CALLS | {"time.sleep", "psycopg2.connect"}
 OFFLOAD_CALLS = frozenset({"asyncio.to_thread", "anyio.to_thread.run_sync"})
 EXECUTOR_METHOD = ".run_in_executor"
 FUNCTION_KIND = "function_definition"
@@ -128,8 +142,11 @@ CHECK = FileCheck(
     title="Blocking Async Calls",
     summary=(
         "Python blocking calls made directly in an async def: time.sleep, requests, synchronous httpx, urlopen, "
-        "subprocess, smtplib, socket.create_connection, and psycopg2.connect. Calls offloaded to a thread are exempt."
-        " JS/TS imported Node fs synchronous IO in async functions; nested synchronous callbacks are exempt."
+        "subprocess, smtplib, socket.create_connection, psycopg2.connect, and synchronous AI/DB/Redis/cloud SDK "
+        "constructors or calls (openai.OpenAI, anthropic.Anthropic, boto3.client/resource, redis.Redis/from_url, "
+        "pymongo.MongoClient, sqlite3.connect, sqlalchemy.create_engine, qdrant_client.QdrantClient). Calls offloaded "
+        "to a thread are exempt. JS/TS imported Node fs synchronous IO in async functions; nested synchronous "
+        "callbacks are exempt."
     ),
     run=requiring(mentions_any(dict.fromkeys(("python", *SCRIPT_LANGUAGES), (ASYNC_KEYWORD,))), check_async_blocking),
 )

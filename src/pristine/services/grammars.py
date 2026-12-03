@@ -1,4 +1,4 @@
-from functools import cache
+from functools import lru_cache
 from pathlib import Path
 
 lazy from tree_sitter import Parser
@@ -28,7 +28,7 @@ def language_for(path: Path) -> str | None:
     return LANGUAGE_BY_SUFFIX.get(path.suffix.lower())
 
 
-@cache
+@lru_cache(maxsize=32)
 def parser_for(language: str) -> Parser:
     if language not in SUPPORTED_LANGUAGES:
         raise GrammarError(f"unsupported source language: {language}")

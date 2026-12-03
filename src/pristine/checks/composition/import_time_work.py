@@ -12,6 +12,7 @@ from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
+from pristine.syntax.python_calls import import_bindings, qualified_callee
 
 CHECK_ID = "DEP-5"
 PREVIEW_LENGTH = 60
@@ -58,6 +59,7 @@ PROCESS = ExternalWork("thread or process start", Severity.ERROR)
 SIGNAL = ExternalWork("signal handler registration", Severity.ERROR)
 OUTPUT = ExternalWork("output or logging", Severity.WARNING)
 DOTENV = ExternalWork("dotenv loading", Severity.ERROR)
+ASYNC_PRIMITIVE = ExternalWork("asyncio primitive construction", Severity.ERROR)
 PYTHON_PATTERNS = (
     WorkPattern("attribute", r"os\.environ", ENVIRONMENT),
     WorkPattern("call", r"(os\.)?getenv", ENVIRONMENT),
@@ -75,6 +77,7 @@ PYTHON_PATTERNS = (
     WorkPattern("call", r"print|pprint|sys\.(stdout|stderr)\.write|logging\.(basicConfig|config\.\w+)", OUTPUT),
     WorkPattern("call", r"(logging|logger|log|LOGGER)\.(debug|info|warning|error|exception|critical)", OUTPUT),
     WorkPattern("call", r"(dotenv\.)?(load_dotenv|dotenv_values)", DOTENV),
+    WorkPattern("call", r"asyncio\.(Lock|Semaphore|BoundedSemaphore|Event|Queue|Condition)", ASYNC_PRIMITIVE),
 )
 SCRIPT_PATTERNS = (
     WorkPattern("member_expression", rf"process\.env\.{BUNDLER_INLINED_ENV}\w+", ENVIRONMENT),
@@ -136,10 +139,21 @@ def subject_of(node: Node) -> Node | None:
     return node if subject_field is None else node.child_by_field_name(subject_field)
 
 
-def work_of(node: Node, language_patterns: tuple[WorkPattern, ...]) -> ExternalWork | None:
+def work_of(node: Node, language_patterns: tuple[WorkPattern, ...], bindings: dict[str, str]) -> ExternalWork | None:
     candidates = [pattern for pattern in language_patterns if pattern.kind == node.type]
-    subject = compact_text(subject_of(node)) if candidates else ""
-    return next((candidate.work for candidate in candidates if re.fullmatch(candidate.pattern, subject)), None)
+    if not candidates:
+        return None
+    subject = compact_text(subject_of(node))
+    qualified = qualified_callee(subject, bindings) if bindings and node.type == "call" else None
+    targets = (subject, qualified) if qualified is not None and qualified != subject else (subject,)
+    return next(
+        (
+            candidate.work
+            for candidate in candidates
+            if any(re.fullmatch(candidate.pattern, target) for target in targets)
+        ),
+        None,
+    )
 
 
 def is_entrypoint_or_test(parsed: ParsedFile) -> bool:
@@ -157,9 +171,10 @@ def check_import_time_work(parsed: ParsedFile) -> list[Finding]:
     language_patterns = PATTERNS_BY_LANGUAGE.get(parsed.language)
     if language_patterns is None or is_entrypoint_or_test(parsed):
         return []
+    bindings = import_bindings(parsed) if parsed.language == "python" else {}
     findings: dict[int, Finding] = {}
     for node in import_time_nodes(parsed.root, parsed.language):
-        work = work_of(node, language_patterns)
+        work = work_of(node, language_patterns, bindings)
         if work is not None and line_of(node) not in findings:
             findings[line_of(node)] = work_finding(parsed, node, work)
     return list(findings.values())
@@ -169,8 +184,8 @@ CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Import-Time External Work",
     summary=(
-        "Known env, file, network, process, signal, dotenv, and output work in eager module expressions. "
-        "Python eager class expressions and JS/TS static fields, blocks and computed names are included. "
+        "Known env, file, network, process, signal, dotenv, asyncio primitive, and output work in eager module "
+        "expressions. Python eager class expressions and JS/TS static fields, blocks and computed names are included. "
         "Main guards, tests and recognized entrypoints are exempt."
     ),
     run=check_import_time_work,
