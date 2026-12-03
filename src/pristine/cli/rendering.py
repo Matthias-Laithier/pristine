@@ -82,13 +82,16 @@ def render_json(report: Report, limit: int | None, *, context: bool = False) -> 
 
 
 def json_summary(report: Report, omitted: int) -> dict[str, object]:
-    return {
+    data: dict[str, object] = {
         **summary(report),
         "unsupported_files": len(report.unsupported),
         "verification_failures": report.verification_failures,
         "by_check": report.by_check(),
         "omitted": omitted,
     }
+    if report.suppressed:
+        data["suppressed"] = report.suppressed
+    return data
 
 
 def render_text(report: Report, limit: int | None, *, context: bool = False) -> str:
@@ -115,6 +118,8 @@ def _render_summary(report: Report) -> list[str]:
     ]
     if report.findings:
         lines.append("by check: " + ", ".join(f"{check_id} {count}" for check_id, count in report.by_check().items()))
+    if report.suppressed:
+        lines.append(f"suppressed: {counted(report.suppressed, 'finding')}")
     lines.append(
         "verification: "
         + ("incomplete" if report.verification_failed else "complete")

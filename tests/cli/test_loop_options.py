@@ -122,3 +122,44 @@ def test_checks_command_supports_id_and_group_filters(capsys: pytest.CaptureFixt
 
     assert main(["checks", "UNKNOWN"]) == 2
     assert "unknown check selector" in capsys.readouterr().err
+
+
+def test_diff_lines_scopes_findings_to_added_and_modified_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    init_repo(tmp_path, {"legacy.py": "# pre-existing line 1\nvalue = 1\n"})
+    (tmp_path / "legacy.py").write_text("# pre-existing line 1\nvalue = 2\n# added line 3\n", encoding="utf-8")
+
+    assert main(["check", "--changed", "--diff-lines", "--json"]) == 1
+    document = json_object(json.loads(capsys.readouterr().out))
+    findings = document["findings"]
+    assert isinstance(findings, list)
+    assert [(json_object(entry)["path"], json_object(entry)["line"]) for entry in findings] == [("legacy.py", 3)]
+
+    assert main(["check", ".", "--diff-lines"]) == 2
+
+
+def test_suppressed_findings_are_counted_in_text_and_json_reports(
+    run_pristine: RunPristine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = "from typing import Any\nvalue: Any = 1  # pristine: ignore\n"
+    run_pristine({"suppressed.py": source})
+    assert main(["check", "suppressed.py", "--json"]) == 0
+    document = json_object(json.loads(capsys.readouterr().out))
+    assert json_object(document["summary"])["suppressed"] == 1
+
+    assert main(["check", "suppressed.py"]) == 0
+    assert "\nsuppressed: 1 finding\n" in capsys.readouterr().out
+
+
+def test_project_validates_pristine_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Makefile").write_text("dev:\n\ttrue\ncheck:\n\ttrue\ncheck-all: check\n", encoding="utf-8")
+    (tmp_path / "pristine.toml").write_text('bad_key = ["nope"]\n', encoding="utf-8")
+
+    assert main(["project", ".", "--json"]) == 3
+    document = json_object(json.loads(capsys.readouterr().out))
+    assert document["verification_status"] == "incomplete"

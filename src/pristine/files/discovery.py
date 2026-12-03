@@ -2,7 +2,7 @@ import os
 from pathlib import Path, PurePath
 
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, is_cache, is_vendored
-from pristine.services.git import UNIGNORED_FILES, changed_files, ls_files
+from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_ranges, ls_files
 
 
 def _listed_repository_files(directory: Path) -> list[Path] | None:
@@ -89,3 +89,12 @@ def discover_changed_files(paths: list[Path], excludes: list[str], base: str | N
     if paths:
         shown &= set(discover_files(paths, excludes))
     return sorted(shown)
+
+
+def discover_changed_lines(paths: list[Path], base: str | None) -> dict[str, set[int] | None] | None:
+    anchor = next((path if path.is_dir() else path.parent for path in paths if path.exists()), Path("."))
+    raw = changed_line_ranges(anchor, base)
+    if raw is None:
+        return None
+    files = list(raw)
+    return dict(zip(display_paths(files), raw.values(), strict=True))

@@ -8,17 +8,18 @@ from pathlib import Path
 
 from pristine.cli.arguments import parser
 lazy from pristine.audit.osv_json import parse_osv_json
-lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
+lazy from pristine.catalog.check_listing import render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
 lazy from pristine.checks.registry import path_checks
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
+lazy from pristine.cli.filters import filter_by_diff_lines, filter_by_selectors, validate_selectors
 lazy from pristine.cli.rendering import render_json, render_text
 lazy from pristine.contract import ContractError, load_contract
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
-lazy from pristine.files.discovery import discover_changed_files, discover_files, missing_paths
+lazy from pristine.files.discovery import discover_changed_files, discover_changed_lines, discover_files, missing_paths
 lazy from pristine.project.inspection import inspect_project
-lazy from pristine.reports.findings import FindingKind, Severity
+lazy from pristine.reports.findings import Severity
 lazy from pristine.reports.outcomes import Outcome
 lazy from pristine.reports.report import Report, build_report
 lazy from pristine.services import osv_scanner
@@ -35,7 +36,7 @@ type CommandHandler = Callable[[argparse.Namespace], int]
 
 
 def print_report(report: Report, arguments: argparse.Namespace) -> int:
-    filtered = filter_report(report, getattr(arguments, "only", []))
+    filtered = filter_by_selectors(report, getattr(arguments, "only", []))
     context = bool(getattr(arguments, "context", False))
     rendered = (
         render_json(filtered, arguments.max, context=context)
@@ -44,28 +45,6 @@ def print_report(report: Report, arguments: argparse.Namespace) -> int:
     )
     print(rendered)
     return report_exit_code(filtered, fail_on_warning=bool(getattr(arguments, "fail_on_warning", False)))
-
-
-def filter_report(report: Report, selectors: list[str]) -> Report:
-    if not selectors:
-        return report
-    kept = [
-        finding
-        for finding in report.findings
-        if finding.kind is FindingKind.VERIFICATION
-        or any(matches_selector(finding.check_id, selector) for selector in selectors)
-    ]
-    return replace(report, findings=kept)
-
-
-def validate_selectors(selectors: list[str]) -> bool:
-    if not selectors:
-        return True
-    _, unknown = select_entries(selectors)
-    if unknown:
-        print(f"pristine: unknown check selector: {', '.join(unknown)}", file=sys.stderr)
-        return False
-    return True
 
 
 def report_exit_code(report: Report, *, fail_on_warning: bool = False) -> int:
@@ -102,20 +81,27 @@ def contract_excludes(paths: list[Path]) -> tuple[list[str], Report | None]:
     return list(contract.exclude), None
 
 
-def run_check(arguments: argparse.Namespace) -> int:
+def _validate_check_args(arguments: argparse.Namespace) -> int | None:
+    if arguments.diff_lines and not arguments.changed and arguments.diff is None:
+        print("pristine: --diff-lines requires --changed or --diff REF", file=sys.stderr)
+        return EXIT_USAGE
     if not arguments.paths and not arguments.changed and arguments.diff is None:
         print("pristine: provide at least one path, or pass --changed or --diff REF", file=sys.stderr)
         return EXIT_USAGE
-    if not validate_selectors(arguments.only):
-        return EXIT_USAGE
+    return None if validate_selectors(arguments.only) else EXIT_USAGE
+
+
+def run_check(arguments: argparse.Namespace) -> int:
+    if (error_code := _validate_check_args(arguments)) is not None:
+        return error_code
     extra_excludes, contract_error = contract_excludes(arguments.paths)
     if contract_error is not None:
         return print_report(contract_error, arguments)
     files = target_files(arguments, [*extra_excludes, *arguments.exclude])
-    if files is None:
+    line_ranges = discover_changed_lines(arguments.paths, arguments.diff) if arguments.diff_lines else None
+    if files is None or (arguments.diff_lines and line_ranges is None):
         scope = f"--diff {arguments.diff}" if arguments.diff is not None else "--changed"
-        reason = f"could not resolve git changes for {scope}"
-        return print_report(Report([], {".": reason}, {}, 0, ()), arguments)
+        return print_report(Report([], {".": f"could not resolve git changes for {scope}"}, {}, 0, ()), arguments)
     jobs = arguments.jobs if arguments.jobs is not None else default_jobs()
     for notice in grammar_download_notices(files):
         print(notice, file=sys.stderr)
@@ -124,9 +110,8 @@ def run_check(arguments: argparse.Namespace) -> int:
         pending = [executor.submit(check.run, files) for check in checks]
         outcomes = file_outcomes(files, jobs, arguments)
         path_findings = [finding for future in pending for finding in future.result()]
-    missing = missing_paths(arguments.paths)
-    report = build_report(outcomes, path_findings, missing)
-    return print_report(report, arguments)
+    report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
+    return print_report(filter_by_diff_lines(report, line_ranges), arguments)
 
 
 def run_project(arguments: argparse.Namespace) -> int:

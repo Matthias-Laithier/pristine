@@ -18,14 +18,16 @@ def run_checks(shown_path: str, text: str, language: str) -> Outcome:
     if parsed.root.has_error:
         return Unchecked(f"could not parse as {language}: the parser recovered from a syntax error")
     with RECORDER.recording() as reads:
-        findings = apply_suppressions(parsed, [finding for check in file_checks() for finding in check.run(parsed)])
+        raw_findings = [finding for check in file_checks() for finding in check.run(parsed)]
+        findings = apply_suppressions(parsed, raw_findings)
+    suppressed = len(raw_findings) - len(findings)
     if RECORDER.untraceable:
-        return Checked(findings)
+        return Checked(findings, suppressed=suppressed)
     observed = {
         path: observed_read(path, listed=access.listed, signature=access.signature)
         for path, access in sorted(reads.items())
     }
-    return Checked(findings, observed)
+    return Checked(findings, observed, suppressed=suppressed)
 
 
 def inspect_file(shown_path: str) -> Outcome:

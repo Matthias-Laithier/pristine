@@ -67,6 +67,11 @@ def add_check_scope_options(check: argparse.ArgumentParser) -> None:
         help="check files changed relative to git REF (merge-base with HEAD to working tree) plus untracked files",
     )
     check.add_argument(
+        "--diff-lines",
+        action="store_true",
+        help="with --changed or --diff REF, report only findings on added or modified lines (and all lines of new files)",
+    )
+    check.add_argument(
         "--exclude",
         action="append",
         default=[],
