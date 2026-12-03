@@ -38,13 +38,13 @@ Before coding, run pristine guide. Run pristine check on touched directories and
 
 ## What it checks
 
-48 source checks cover file and function size, nesting, comments, placement, feature cohesion, unidirectional imports, architecture contracts, mutation, external calls, boundary parsing (Pydantic/Zod), HTTP response checks, retry loops (Tenacity), transport safety, injection patterns, async work, React/JSX rules (including banned `useEffect`, nested components, index keys and accessibility) and test quality. Four project check families inspect the Makefile, verification gates, static tools and reproducible dependencies. `pristine checks [ID|GROUP] [--json]` lists exact coverage from the implementations.
+53 source checks cover file and function size, nesting, comments, placement, feature cohesion, unidirectional imports, architecture contracts, mutation, external calls, boundary parsing (Pydantic/Zod), Pydantic v1 bans, HTTP response checks, retry loops and Tenacity bounds, transport safety, secret logging, injection patterns, async work, React/Vite/Tailwind rules (including banned `useEffect`/`useLayoutEffect`, Rules of Hooks, nested components, index keys, accessibility, client env secrets and dynamic Tailwind prefixes) and test quality. Four project check families inspect the Makefile, verification gates, static tools and reproducible dependencies. `pristine checks [ID|GROUP] [--json]` lists exact coverage from the implementations.
 
 Check IDs are grouped as `STR` (structure), `DEP` (dependencies), `SAFE` (safety), `TEST` (tests) and `PROJ` (project). JSON uses `check_id`, `by_check` and `distinct_checks`. Version 0.12.0 replaces the old IDs and JSON field names without compatibility aliases.
 
-Supported source: `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`. Other languages are reported as unsupported. Python and Prisma SQL migrations retain history checks.
+Supported source: `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`. Other languages are reported as unsupported. Python and Prisma SQL migrations retain history checks. Import-graph checks resolve both relative imports and TypeScript `tsconfig.json` `baseUrl`/`paths` aliases.
 
-Checks favor precision over recall. A clean scan establishes only the advertised patterns. Use Pristine alongside your formatter, linter, type checker and tests. Generic floating promises need type-aware ESLint; TypeScript path aliases, untyped JavaScript mutation and custom test frameworks remain outside the detected patterns.
+Checks favor precision over recall. A clean scan establishes only the advertised patterns. Use Pristine alongside your formatter, linter, type checker and tests. Generic floating promises need type-aware ESLint; untyped JavaScript mutation and custom test frameworks remain outside the detected patterns.
 
 ## Repository contract (optional)
 
@@ -69,7 +69,7 @@ allow_in = ["tests/**"]
 
 ## Reports
 
-Use `--changed` or `--diff <ref>` to scope checks to git-modified and untracked files, `--only <ID|GROUP>` to filter reported findings, `--context` to include offending source lines, `--fail-on-warning` to exit 1 on warnings, `--json` for structured results, `--max N` to limit displayed findings, and `--exclude <glob>` to skip paths. Totals retain every finding. Workers run in isolation, with half the CPU cores by default; `--jobs N` sets the limit. Grammars download on first use. Discovery respects git ignores and skips vendored and generated code.
+Use `--changed` or `--diff <ref>` (optionally with `--diff-lines` to report only touched lines) to scope checks to git-modified and untracked files, `--only <ID|GROUP>` to filter reported findings, `--context` to include offending source lines, `--fail-on-warning` to exit 1 on warnings, `--json` for structured results, `--max N` to limit displayed findings, and `--exclude <glob>` to skip paths. Totals retain every finding, and non-zero suppression counts are surfaced in the summary. Workers run in isolation, with half the CPU cores by default; `--jobs N` sets the limit. Grammars download on first use. Discovery respects git ignores and skips vendored and generated code.
 
 Results of unchanged files are reused from `.pristine_cache/` at the repository root, which ignores itself in git. A file is checked again when its content or path changes, when any other file or directory the checks read while inspecting it changes, or when pristine, the parser packages, the grammars or Python change. Pristine records those reads as the checks run, so no check needs to declare them. Crashes and timeouts are never reused. `--no-cache` checks every file and leaves the cache untouched; `PRISTINE_CACHE_DIR` moves it. Without a writable location, every file is checked.
 

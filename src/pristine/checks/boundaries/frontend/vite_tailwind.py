@@ -17,6 +17,87 @@ DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 SECRET_MARKERS = ("SECRET", "PRIVATE", "PASSWORD", "PASSWD", "API_KEY", "ACCESS_KEY", "TOKEN", "CREDENTIAL", "AUTH_KEY")
 PUBLIC_MARKERS = ("PUBLIC", "PUBLISHABLE")
 CLASS_HELPER_NAMES = frozenset({"cn", "clsx", "classNames", "classnames", "twMerge", "twJoin", "cva"})
+TAILWIND_PREFIXES = frozenset(
+    {
+        "bg",
+        "text",
+        "border",
+        "ring",
+        "outline",
+        "divide",
+        "from",
+        "via",
+        "to",
+        "fill",
+        "stroke",
+        "accent",
+        "caret",
+        "decoration",
+        "shadow",
+        "p",
+        "px",
+        "py",
+        "pt",
+        "pr",
+        "pb",
+        "pl",
+        "ps",
+        "pe",
+        "m",
+        "mx",
+        "my",
+        "mt",
+        "mr",
+        "mb",
+        "ml",
+        "ms",
+        "me",
+        "gap",
+        "gap-x",
+        "gap-y",
+        "space-x",
+        "space-y",
+        "w",
+        "h",
+        "size",
+        "min-w",
+        "max-w",
+        "min-h",
+        "max-h",
+        "top",
+        "right",
+        "bottom",
+        "left",
+        "inset",
+        "inset-x",
+        "inset-y",
+        "z",
+        "grid-cols",
+        "grid-rows",
+        "col-span",
+        "row-span",
+        "rounded",
+        "rounded-t",
+        "rounded-b",
+        "rounded-l",
+        "rounded-r",
+        "opacity",
+        "font",
+        "leading",
+        "tracking",
+        "duration",
+        "delay",
+        "scale",
+        "rotate",
+        "translate-x",
+        "translate-y",
+        "basis",
+        "order",
+        "columns",
+        "aspect",
+        "blur",
+    }
+)
 REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("VITE_", "`"))
 VITE_FIX = "remove secrets from VITE_* client env vars and keep them on the backend"
 TAILWIND_FIX = "map dynamic variants to complete static Tailwind class strings instead of interpolating prefixes"
@@ -54,16 +135,22 @@ def _in_class_context(node: Node) -> bool:
     return False
 
 
+def _is_tailwind_utility_prefix(fragment: str) -> bool:
+    if not fragment.endswith("-") or len(fragment) < MIN_PREFIX_LENGTH:
+        return False
+    parts = fragment.rsplit(maxsplit=1)
+    token = parts[-1] if parts else ""
+    utility = token.rsplit(":", 1)[-1].removeprefix("-").removesuffix("-")
+    return utility in TAILWIND_PREFIXES
+
+
 def _has_interpolated_utility_prefix(template: Node) -> bool:
     children = template.named_children
     for index, child in enumerate(children):
         if child.type != "template_substitution" or index == 0:
             continue
         previous = children[index - 1]
-        if previous.type != "string_fragment":
-            continue
-        fragment = node_text(previous) or ""
-        if fragment.endswith("-") and len(fragment) >= MIN_PREFIX_LENGTH and fragment[-2].isalnum():
+        if previous.type == "string_fragment" and _is_tailwind_utility_prefix(node_text(previous) or ""):
             return True
     return False
 
