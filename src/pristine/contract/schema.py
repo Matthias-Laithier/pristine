@@ -1,8 +1,22 @@
 from dataclasses import dataclass
 
-TOP_LEVEL_KEYS = frozenset({"exclude", "service_dirs", "layers", "isolated", "boundaries", "forbidden_imports"})
+TOP_LEVEL_KEYS = frozenset(
+    {
+        "exclude",
+        "service_dirs",
+        "layers",
+        "isolated",
+        "boundaries",
+        "forbidden_imports",
+        "path_files",
+        "entrypoints",
+        "shared_dirs",
+        "ownership",
+    }
+)
 BOUNDARY_KEYS = frozenset({"from", "forbid", "reason"})
 FORBIDDEN_IMPORT_KEYS = frozenset({"module", "reason", "allow_in"})
+OWNERSHIP_KEYS = frozenset({"only_in", "calls", "imports", "reason"})
 
 
 class ContractError(ValueError):
@@ -27,6 +41,14 @@ class ForbiddenImportRule:
 
 
 @dataclass(frozen=True)
+class OwnershipRule:
+    only_in: tuple[str, ...]
+    calls: tuple[str, ...] = ()
+    imports: tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class RepoContract:
     source_path: str | None = None
     root_dir: str | None = None
@@ -36,10 +58,14 @@ class RepoContract:
     isolated: tuple[str, ...] = ()
     boundaries: tuple[BoundaryRule, ...] = ()
     forbidden_imports: tuple[ForbiddenImportRule, ...] = ()
+    path_files: tuple[str, ...] = ()
+    entrypoints: tuple[str, ...] = ()
+    shared_dirs: tuple[str, ...] = ()
+    ownership: tuple[OwnershipRule, ...] = ()
 
     @property
     def has_architecture_rules(self) -> bool:
-        return bool(self.layers or self.isolated or self.boundaries or self.forbidden_imports)
+        return bool(self.layers or self.isolated or self.boundaries or self.forbidden_imports or self.ownership)
 
 
 def _check_keys(table: dict[str, object], allowed: frozenset[str], path: str, section: str) -> None:
@@ -106,6 +132,20 @@ def _parse_forbidden_import(entry: dict[str, object], path: str, index: int) -> 
     return ForbiddenImportRule(module=module, reason=reason, allow_in=allow_in)
 
 
+def _parse_ownership(entry: dict[str, object], path: str, index: int) -> OwnershipRule:
+    section = f"ownership[{index}]"
+    _check_keys(entry, OWNERSHIP_KEYS, path, section)
+    only_in = _string_list(entry, "only_in", path, section)
+    if not only_in:
+        raise ContractError(path, f"{section}.only_in must list at least one glob pattern")
+    calls = _string_list(entry, "calls", path, section)
+    imports = _string_list(entry, "imports", path, section)
+    if not calls and not imports:
+        raise ContractError(path, f"{section} must list at least one of calls or imports")
+    reason = _optional_string(entry, "reason", path, section)
+    return OwnershipRule(only_in=only_in, calls=calls, imports=imports, reason=reason)
+
+
 def parse_contract(raw: dict[str, object], path: str, root_dir: str | None = None) -> RepoContract:
     _check_keys(raw, TOP_LEVEL_KEYS, path, "pristine contract")
     boundaries = tuple(
@@ -114,6 +154,9 @@ def parse_contract(raw: dict[str, object], path: str, root_dir: str | None = Non
     forbidden = tuple(
         _parse_forbidden_import(entry, path, index)
         for index, entry in enumerate(_table_list(raw, "forbidden_imports", path))
+    )
+    ownership = tuple(
+        _parse_ownership(entry, path, index) for index, entry in enumerate(_table_list(raw, "ownership", path))
     )
     return RepoContract(
         source_path=path,
@@ -124,4 +167,8 @@ def parse_contract(raw: dict[str, object], path: str, root_dir: str | None = Non
         isolated=_string_list(raw, "isolated", path, "pristine contract"),
         boundaries=boundaries,
         forbidden_imports=forbidden,
+        path_files=_string_list(raw, "path_files", path, "pristine contract"),
+        entrypoints=_string_list(raw, "entrypoints", path, "pristine contract"),
+        shared_dirs=_string_list(raw, "shared_dirs", path, "pristine contract"),
+        ownership=ownership,
     )

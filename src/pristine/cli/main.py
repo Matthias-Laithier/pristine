@@ -11,6 +11,7 @@ lazy from pristine.audit.osv_json import parse_osv_json
 lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
 lazy from pristine.checks.registry import path_checks
+lazy from pristine.cli.architecture import run_impact, run_init, run_map
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
 lazy from pristine.cli.filters import contract_excludes, filter_by_diff_lines, filter_by_selectors, validate_selectors
@@ -174,6 +175,9 @@ def command_handlers() -> dict[str, CommandHandler]:
         "check": run_check,
         "project": run_project,
         "audit": run_audit,
+        "impact": run_impact,
+        "map": run_map,
+        "init": run_init,
         "guide": run_guide,
         "checks": run_checks,
     }

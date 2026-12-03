@@ -42,3 +42,50 @@ def test_allows_one_way_directory_dependencies(run_pristine: RunPristine) -> Non
     exit_code, report = run_pristine(files)
     assert exit_code == 0
     assert rule_findings(report, "DEP-6") == []
+
+
+def test_flags_bidirectional_parent_child_coupling_without_file_cycle(run_pristine: RunPristine) -> None:
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/app.py": "from pkg.sub.a import A\ndef run() -> int:\n    return A\n",
+        "pkg/sub/__init__.py": "",
+        "pkg/sub/a.py": "A = 1\n",
+        "pkg/sub/b.py": "from pkg.app import run\ndef call() -> int:\n    return run()\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "DEP-3") == []
+    assert len(rule_findings(report, "DEP-6")) == 1
+
+
+def test_flags_bidirectional_parent_child_coupling_through_parent_chain(run_pristine: RunPristine) -> None:
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/app.py": "from pkg.sub.a import A\ndef run() -> int:\n    return A\n",
+        "pkg/helper.py": "from pkg.app import run\ndef call() -> int:\n    return run()\n",
+        "pkg/sub/__init__.py": "",
+        "pkg/sub/a.py": "A = 1\n",
+        "pkg/sub/b.py": "from pkg.helper import call\ndef trigger() -> int:\n    return call()\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "DEP-3") == []
+    assert len(rule_findings(report, "DEP-6")) == 1
+
+
+def test_allows_one_way_parent_child_barrels_and_facade_diamonds(run_pristine: RunPristine) -> None:
+    files = {
+        "pkg/__init__.py": "from pkg.sub.worker import work\n__all__ = ['work']\n",
+        "pkg/types.py": "VALUE = 1\n",
+        "pkg/facade.py": (
+            "from pkg.sub.worker import work\n"
+            "from pkg.types import VALUE\n"
+            "def run() -> int:\n"
+            "    return work() + VALUE\n"
+        ),
+        "pkg/sub/__init__.py": "",
+        "pkg/sub/worker.py": "from pkg.types import VALUE\ndef work() -> int:\n    return VALUE\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 0
+    assert rule_findings(report, "DEP-6") == []

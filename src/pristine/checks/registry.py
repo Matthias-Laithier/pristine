@@ -35,11 +35,14 @@ from pristine.checks.composition import (
     parameter_mutation,
     stateless_classes,
 )
+from pristine.checks.composition.architecture import coupling_budgets, facade_boundaries
 from pristine.checks.core.placement import (
     asset_location,
     directory_grouping,
     feature_cohesion,
     global_placement,
+    module_gravity,
+    path_ownership,
     service_location,
 )
 from pristine.checks.core.readability import (
@@ -74,6 +77,7 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     dispatch_chains.CHECK,
     greppable_names.CHECK,
     nested_components.CHECK,
+    path_ownership.CHECK,
     concrete_inheritance.CHECK,
     stateless_classes.CHECK,
     export_contract.CHECK,
@@ -115,9 +119,12 @@ PATH_CHECKS: tuple[PathCheck, ...] = (
     directory_grouping.CHECK,
     function_clones.CHECK,
     feature_cohesion.CHECK,
+    module_gravity.CHECK,
     import_cycles.CHECK,
     directory_direction.CHECK,
     contract_boundaries.CHECK,
+    facade_boundaries.CHECK,
+    coupling_budgets.CHECK,
     edited_migrations.CHECK,
     location_of_tests.CHECK,
 )

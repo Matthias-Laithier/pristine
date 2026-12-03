@@ -1,4 +1,13 @@
-from pristine.contract.loading import contract_relative, load_contract
-from pristine.contract.schema import BoundaryRule, ContractError, ForbiddenImportRule, RepoContract
+from pristine.contract.loading import contract_relative, load_contract, matches_glob
+from pristine.contract.schema import BoundaryRule, ContractError, ForbiddenImportRule, OwnershipRule, RepoContract
 
-__all__ = ["BoundaryRule", "ContractError", "ForbiddenImportRule", "RepoContract", "contract_relative", "load_contract"]
+__all__ = [
+    "BoundaryRule",
+    "ContractError",
+    "ForbiddenImportRule",
+    "OwnershipRule",
+    "RepoContract",
+    "contract_relative",
+    "load_contract",
+    "matches_glob",
+]

@@ -3,6 +3,7 @@ from pathlib import PurePosixPath
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
+from pristine.imports.barrels import is_pure_barrel
 from pristine.imports.cycles import cyclic_components, shortest_cycle
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
@@ -38,6 +39,44 @@ def _directory_edges(edges: list[ImportEdge]) -> tuple[dict[str, list[str]], dic
     return {directory: sorted(children) for directory, children in targets.items()}, by_pair
 
 
+def _ancestor_edges(
+    edges: list[ImportEdge], barrels: set[str]
+) -> tuple[dict[tuple[str, str], list[ImportEdge]], dict[str, set[str]]]:
+    pairs: dict[tuple[str, str], list[ImportEdge]] = defaultdict(list)
+    same_dir: dict[str, set[str]] = defaultdict(set)
+    for edge in edges:
+        if edge.source in barrels or edge.target in barrels:
+            continue
+        if is_test_path(PurePosixPath(edge.source)) or is_test_path(PurePosixPath(edge.target)):
+            continue
+        source_dir = str(PurePosixPath(edge.source).parent)
+        target_dir = str(PurePosixPath(edge.target).parent)
+        if source_dir == target_dir:
+            same_dir[edge.source].add(edge.target)
+        elif is_ancestor(source_dir, target_dir) or is_ancestor(target_dir, source_dir):
+            pairs[source_dir, target_dir].append(edge)
+    return pairs, same_dir
+
+
+def _reaches_any(starts: set[str], goals: set[str], outgoing: dict[str, set[str]]) -> bool:
+    seen: set[str] = set()
+    pending = list(starts)
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        next_nodes = outgoing.get(current, set())
+        if not next_nodes.isdisjoint(goals):
+            return True
+        pending.extend(next_nodes - seen)
+    return False
+
+
+def _has_parent_child_cycle(parent_out: set[str], parent_in: set[str], same_dir: dict[str, set[str]]) -> bool:
+    return not parent_out.isdisjoint(parent_in) or _reaches_any(parent_in, parent_out, same_dir)
+
+
 def _representative_edge(edges: list[ImportEdge], checked: set[str]) -> ImportEdge:
     ordered = sorted(edges, key=lambda edge: (edge.source not in checked, edge.source, edge.line, edge.target))
     return ordered[0]
@@ -58,10 +97,47 @@ def _component_start(
     return direct[0] if direct else in_checked[0]
 
 
+def _ancestor_pair_finding(
+    parent_dir: str,
+    child_dir: str,
+    pairs: dict[tuple[str, str], list[ImportEdge]],
+    same_dir: dict[str, set[str]],
+    checked: set[str],
+) -> Finding | None:
+    down = pairs[parent_dir, child_dir]
+    up = pairs[child_dir, parent_dir]
+    if not _has_parent_child_cycle({edge.source for edge in down}, {edge.target for edge in up}, same_dir):
+        return None
+    edge = _representative_edge([*down, *up], checked)
+    message = (
+        f"bidirectional parent-child directory dependency {parent_dir} <-> {child_dir} "
+        f"({edge.source} imports {edge.target}); {DIRECTION_FIX}"
+    )
+    return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message)
+
+
+def _ancestor_findings(
+    edges: list[ImportEdge], barrels: set[str], checked: set[str], checked_dirs: set[str]
+) -> list[Finding]:
+    pairs, same_dir = _ancestor_edges(edges, barrels)
+    candidates = [
+        (parent_dir, child_dir)
+        for parent_dir, child_dir in sorted(pairs)
+        if is_ancestor(parent_dir, child_dir)
+        and (child_dir, parent_dir) in pairs
+        and (parent_dir in checked_dirs or child_dir in checked_dirs)
+    ]
+    findings = (
+        _ancestor_pair_finding(parent_dir, child_dir, pairs, same_dir, checked) for parent_dir, child_dir in candidates
+    )
+    return [finding for finding in findings if finding is not None]
+
+
 def check_directory_direction(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     checked_dirs = {str(PurePosixPath(path).parent) for path in paths if not is_test_path(PurePosixPath(path))}
-    _, edges = repository_import_graph(paths)
+    sources, edges = repository_import_graph(paths)
+    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
     graph, by_pair = _directory_edges(edges)
     findings: list[Finding] = []
     for component in sorted(cyclic_components(graph), key=min):
@@ -73,14 +149,15 @@ def check_directory_direction(paths: list[str]) -> list[Finding]:
         chain = " -> ".join(cycle)
         message = f"bidirectional directory dependency {chain} ({edge.source} imports {edge.target}); {DIRECTION_FIX}"
         findings.append(Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message))
-    return findings
+    return [*findings, *_ancestor_findings(edges, barrels, checked, checked_dirs)]
 
 
 CHECK = PathCheck(
     check_id=CHECK_ID,
     title="Unidirectional Directory Imports",
     summary=(
-        "Mutual or cyclic import dependencies between non-ancestor directories in Python, JS, and TS. "
+        "Mutual or cyclic import dependencies between non-ancestor directories and bidirectional parent-child "
+        "directory coupling in Python, JS, and TS (excluding pure barrels and acyclic top-down layered flows). "
         "Catches cross-directory back-imports even when no single-file cycle exists. Tests are exempt."
     ),
     run=check_directory_direction,

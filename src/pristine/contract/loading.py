@@ -1,6 +1,6 @@
 import os
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pristine.contract.schema import ContractError, RepoContract, parse_contract
 from pristine.files.discovery import relative_to
@@ -68,3 +68,9 @@ def contract_relative(path: str, root_dir: str | None) -> str:
         return path
     resolved = os.path.realpath(path)
     return relative_to(resolved, root_dir)
+
+
+def matches_glob(path: str, pattern: str) -> bool:
+    candidate = PurePosixPath(path)
+    cleaned = pattern.rstrip("/")
+    return bool(cleaned) and (candidate.full_match(cleaned) or candidate.full_match(f"{cleaned}/**"))

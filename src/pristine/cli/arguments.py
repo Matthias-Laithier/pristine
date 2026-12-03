@@ -24,6 +24,7 @@ def parser() -> argparse.ArgumentParser:
     add_filter_options(project)
     add_report_options(project)
     add_audit_command(commands)
+    add_architecture_commands(commands)
     commands.add_parser("guide", help="print the short implementation guide", description=GUIDE_DESCRIPTION)
     checks = commands.add_parser("checks", help="list executable checks", description=CHECKS_DESCRIPTION)
     checks.add_argument(
@@ -111,6 +112,26 @@ def add_audit_command(commands: argparse._SubParsersAction[argparse.ArgumentPars
         "path", type=Path, metavar="PATH", help="uv.lock or directory containing a root uv.lock; no recursion"
     )
     add_report_options(audit)
+
+
+def add_architecture_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    impact = commands.add_parser("impact", help="compute reverse blast radius and affected tests for changed files")
+    impact.add_argument("paths", nargs="*", type=Path, help="files or directories to trace")
+    scope = impact.add_mutually_exclusive_group()
+    scope.add_argument("--changed", action="store_true", help="trace git-modified and untracked files")
+    scope.add_argument("--diff", metavar="REF", help="trace files changed relative to git REF")
+    impact.add_argument("--tests-only", action="store_true", help="print only affected test file paths")
+    impact.add_argument("--max-blast-radius", type=int, default=None, metavar="PCT", help="exit 1 above PCT%%")
+    impact.add_argument("--json", action="store_true", help="print JSON output")
+
+    atlas = commands.add_parser("map", help="print a deterministic architectural atlas of the repository")
+    atlas.add_argument("path", nargs="?", default=Path("."), type=Path, help="repository root, default '.'")
+    atlas.add_argument("--json", action="store_true", help="print JSON output")
+
+    init = commands.add_parser("init", help="infer a starter pristine.toml contract from the repository")
+    init.add_argument("path", nargs="?", default=Path("."), type=Path, help="repository root, default '.'")
+    init.add_argument("--write", action="store_true", help="write pristine.toml to disk")
+    init.add_argument("--force", action="store_true", help="overwrite an existing pristine.toml")
 
 
 def add_report_options(command: argparse.ArgumentParser) -> None:

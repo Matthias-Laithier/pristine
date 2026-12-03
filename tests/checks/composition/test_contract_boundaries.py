@@ -140,3 +140,61 @@ def test_layers_exempt_tests_and_contract_enforces_from_subdirectory(
     assert "domain/order.ts" in dep7_paths
     assert not any("order.test.ts" in path for path in dep7_paths)
     assert not any(json_object(item)["check_id"] == "STR-6" for item in findings)
+
+
+def test_flags_transitive_layer_bypass_via_unclassified_module(run_pristine: RunPristine) -> None:
+    files = {
+        "pristine.toml": 'layers = ["api", "services", "domain"]\n',
+        "pkg/__init__.py": "",
+        "pkg/api/__init__.py": "",
+        "pkg/api/dto.py": "DTO = 1\n",
+        "pkg/utils/__init__.py": "",
+        "pkg/utils/bridge.py": "from pkg.api.dto import DTO\nBRIDGED = DTO\n",
+        "pkg/domain/__init__.py": "",
+        "pkg/domain/order.py": "from pkg.utils.bridge import BRIDGED\nVALUE = BRIDGED\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    dep7 = [finding for finding in report["findings"] if finding["check_id"] == "DEP-7"]
+    assert [(finding["path"], finding["line"], finding["severity"]) for finding in dep7] == [
+        ("pkg/domain/order.py", 1, "error")
+    ]
+    assert "pkg/domain/order.py -> pkg/utils/bridge.py -> pkg/api/dto.py" in dep7[0]["message"]
+
+
+def test_enforces_ownership_imports_and_calls_in_python_and_typescript(run_pristine: RunPristine) -> None:
+    files = {
+        "pristine.toml": (
+            "[[ownership]]\n"
+            'only_in = ["src/db/**"]\n'
+            'imports = ["sqlite3"]\n'
+            'calls = ["sqlite3.connect", "create_engine"]\n'
+            'reason = "database access belongs in src/db"\n'
+            "\n"
+            "[[ownership]]\n"
+            'only_in = ["src/http/**"]\n'
+            'calls = ["fetch"]\n'
+        ),
+        "src/db/repo.py": "import sqlite3\nCONN = sqlite3.connect(':memory:')\n",
+        "src/app.py": "import sqlite3 as sq\nCONN = sq.connect(':memory:')\n",
+        "src/http/client.ts": "export const run = () => fetch('/api');\n",
+        "src/ui/page.ts": "function fetch(url: string) { return url; }\nexport const load = () => fetch('/api');\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    dep7 = [finding for finding in report["findings"] if finding["check_id"] == "DEP-7"]
+    assert sorted((finding["path"], finding["line"], finding["severity"]) for finding in dep7) == [
+        ("src/app.py", 1, "error"),
+        ("src/app.py", 2, "error"),
+        ("src/ui/page.ts", 2, "error"),
+    ]
+
+
+def test_rejects_invalid_ownership_rule(run_pristine: RunPristine) -> None:
+    files = {
+        "pristine.toml": '[[ownership]]\nonly_in = ["src/db/**"]\n',
+        "src/app.py": "value = 1\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 3
+    assert report["verification_status"] == "incomplete"

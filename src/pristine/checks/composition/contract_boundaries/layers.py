@@ -1,0 +1,118 @@
+from collections import defaultdict, deque
+from pathlib import PurePosixPath
+
+from pristine.contract import contract_relative, matches_glob
+from pristine.files.path_roles import is_test_path
+from pristine.imports.edges import ImportEdge
+from pristine.reports.findings import Finding, Severity
+
+CHECK_ID = "DEP-7"
+
+
+def _matches_layer(path: str, layer: str, parts: tuple[str, ...]) -> bool:
+    if "/" in layer or "*" in layer:
+        return matches_glob(path, layer)
+    return layer in parts
+
+
+def layer_index(path: str, layers: tuple[str, ...]) -> int | None:
+    parts = PurePosixPath(path).parent.parts
+    return next((index for index, layer in enumerate(layers) if _matches_layer(path, layer, parts)), None)
+
+
+def _outgoing_non_test(edges: list[ImportEdge]) -> dict[str, list[str]]:
+    outgoing: dict[str, set[str]] = defaultdict(set)
+    for edge in edges:
+        if not is_test_path(PurePosixPath(edge.source)) and not is_test_path(PurePosixPath(edge.target)):
+            outgoing[edge.source].add(edge.target)
+    return {source: sorted(targets) for source, targets in outgoing.items()}
+
+
+def _step_layer_bfs(
+    current: str,
+    chain: list[str],
+    source_layer: int,
+    outgoing: dict[str, list[str]],
+    node_layers: dict[str, int | None],
+    queue: deque[tuple[str, list[str]]],
+    seen: set[str],
+) -> tuple[list[str], int] | None:
+    for nxt in outgoing.get(current, ()):
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        nxt_layer = node_layers.get(nxt)
+        if nxt_layer is not None and source_layer > nxt_layer:
+            return [*chain, nxt], nxt_layer
+        if nxt_layer is None:
+            queue.append((nxt, [*chain, nxt]))
+    return None
+
+
+def _transitive_violation(
+    start: str,
+    source_layer: int,
+    outgoing: dict[str, list[str]],
+    node_layers: dict[str, int | None],
+) -> tuple[list[str], int] | None:
+    queue: deque[tuple[str, list[str]]] = deque([(start, [start])])
+    seen = {start}
+    while queue:
+        current, chain = queue.popleft()
+        result = _step_layer_bfs(current, chain, source_layer, outgoing, node_layers, queue, seen)
+        if result is not None:
+            return result
+    return None
+
+
+def _direct_layer_finding(
+    edge: ImportEdge, layers: tuple[str, ...], source_layer: int, target_layer: int, flow: str
+) -> Finding | None:
+    if source_layer <= target_layer:
+        return None
+    message = (
+        f"layer '{layers[source_layer]}' imports broader layer '{layers[target_layer]}' ({edge.target}); "
+        f"keep imports flowing one way down ({flow})"
+    )
+    return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message)
+
+
+def _edge_layer_finding(
+    edge: ImportEdge,
+    layers: tuple[str, ...],
+    flow: str,
+    outgoing: dict[str, list[str]],
+    node_layers: dict[str, int | None],
+) -> Finding | None:
+    if is_test_path(PurePosixPath(edge.source)) or is_test_path(PurePosixPath(edge.target)):
+        return None
+    source_layer = node_layers.get(edge.source)
+    if source_layer is None:
+        return None
+    target_layer = node_layers.get(edge.target)
+    if target_layer is not None:
+        return _direct_layer_finding(edge, layers, source_layer, target_layer, flow)
+    hit = _transitive_violation(edge.target, source_layer, outgoing, node_layers)
+    if hit is None:
+        return None
+    chain, reached_layer = hit
+    chain_text = " -> ".join([edge.source, *chain])
+    message = (
+        f"layer '{layers[source_layer]}' transitively imports broader layer '{layers[reached_layer]}' ({chain_text}); "
+        f"keep imports flowing one way down ({flow})"
+    )
+    return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message)
+
+
+def layer_findings(
+    edges: list[ImportEdge], checked: set[str], layers: tuple[str, ...], root_dir: str | None
+) -> list[Finding]:
+    if not layers:
+        return []
+    nodes = {edge.source for edge in edges} | {edge.target for edge in edges}
+    node_layers = {node: layer_index(contract_relative(node, root_dir), layers) for node in nodes}
+    outgoing = _outgoing_non_test(edges)
+    flow = " -> ".join(layers)
+    checked_edges = [edge for edge in edges if edge.source in checked]
+    findings = (_edge_layer_finding(edge, layers, flow, outgoing, node_layers) for edge in checked_edges)
+    return [finding for finding in findings if finding is not None]

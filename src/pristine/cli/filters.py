@@ -9,7 +9,7 @@ from pristine.reports.report import Report
 from pristine.services.grammars import GrammarError, language_for
 from pristine.syntax.parsing import FunctionSpan, parse_file
 
-WHOLE_FILE_DIFF_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "DEP-6", "SAFE-12"})
+WHOLE_FILE_DIFF_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "STR-15", "DEP-6", "DEP-9", "SAFE-12"})
 FUNCTION_ANCHORED_CHECKS = frozenset({"STR-2", "STR-3", "TEST-7"})
 
 

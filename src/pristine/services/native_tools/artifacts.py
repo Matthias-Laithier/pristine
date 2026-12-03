@@ -15,6 +15,7 @@ from pristine.services.native_tools.downloader import (
     FAILURE_MESSAGES,
     NativeToolUnavailable,
 )
+from pristine.services.native_tools.paths import downloader_script_path
 from pristine.services.native_tools.processes import run_process
 
 __all__ = ["NativeToolUnavailable", "ReleaseArtifact", "cached_executable", "download_artifact"]
@@ -33,7 +34,7 @@ class ReleaseArtifact:
 
 
 def download_artifact(url: str) -> bytes:
-    helper = Path(__file__).with_name("downloader.py")
+    helper = downloader_script_path()
     result = run_process(
         [sys.executable, "-I", "-S", str(helper), url, str(SOCKET_TIMEOUT_IN_SECONDS)],
         helper.parent,
