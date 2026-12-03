@@ -38,15 +38,34 @@ def _unwrap(node: Node) -> Node:
     return node
 
 
-def _is_assertion_call(call: Node, bindings: dict[str, str]) -> bool:
+def _is_assertion_call(call: Node, bindings: dict[str, str], asserting_locals: set[str]) -> bool:
     callee = callee_of(call)
+    if callee in asserting_locals:
+        return True
     qualified = qualified_callee(callee, bindings) or callee
     if qualified in PYTEST_ASSERTION_CALLS:
         return True
     method = callee.rsplit(".", 1)[-1]
     if callee.startswith("self.") and (method.startswith("assert") or method == "fail"):
         return True
-    return method in MOCK_ASSERT_METHODS or method.startswith(HELPER_PREFIXES)
+    return method in MOCK_ASSERT_METHODS or method.lstrip("_").startswith(HELPER_PREFIXES)
+
+
+def _local_asserting_helpers(parsed: ParsedFile, bindings: dict[str, str]) -> set[str]:
+    helpers: set[str] = set()
+    for function in parsed.nodes_of("function_definition"):
+        if is_test_definition(function):
+            continue
+        name = node_text(function.child_by_field_name("name"))
+        if name is None:
+            continue
+        has_assert = any(
+            node.type == "assert_statement" or (node.type == "call" and _is_assertion_call(node, bindings, set()))
+            for node in all_nodes(function)
+        )
+        if has_assert:
+            helpers.add(name)
+    return helpers
 
 
 def _is_existence_only_assert(statement: Node) -> bool:
@@ -70,10 +89,14 @@ def _is_existence_only_assert(statement: Node) -> bool:
     )
 
 
-def _test_finding(parsed: ParsedFile, function: Node, bindings: dict[str, str]) -> Finding | None:
+def _test_finding(
+    parsed: ParsedFile, function: Node, bindings: dict[str, str], asserting_locals: set[str]
+) -> Finding | None:
     name = node_text(function.child_by_field_name("name")) or "<test>"
     asserts = [node for node in all_nodes(function) if node.type == "assert_statement"]
-    has_call_assertion = any(node.type == "call" and _is_assertion_call(node, bindings) for node in all_nodes(function))
+    has_call_assertion = any(
+        node.type == "call" and _is_assertion_call(node, bindings, asserting_locals) for node in all_nodes(function)
+    )
     if not asserts and not has_call_assertion:
         return Finding(
             parsed.path, line_of(function), CHECK_ID, Severity.ERROR, f"test '{name}' has no assertions; {EMPTY_FIX}"
@@ -93,9 +116,10 @@ def python_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
     if not is_python_test_module(parsed) or not _is_test_filename(parsed.path):
         return
     bindings = import_bindings(parsed)
+    asserting_locals = _local_asserting_helpers(parsed, bindings)
     for function in parsed.nodes_of("function_definition"):
         if not is_test_definition(function):
             continue
-        finding = _test_finding(parsed, function, bindings)
+        finding = _test_finding(parsed, function, bindings, asserting_locals)
         if finding is not None:
             yield finding

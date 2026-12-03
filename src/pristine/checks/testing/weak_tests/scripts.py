@@ -36,21 +36,45 @@ def _is_existence_matcher(chain: list[str]) -> bool:
     return matcher in NEGATED_EXISTENCE_MATCHERS and "not" in chain
 
 
-def _is_helper_assertion(callee: str) -> bool:
-    name = callee.rsplit(".", 1)[-1]
+def _is_helper_assertion(callee: str, asserting_locals: set[str]) -> bool:
+    if callee in asserting_locals:
+        return True
+    name = callee.rsplit(".", 1)[-1].lstrip("_")
     if name in {"assert", "expect"}:
         return False
     return any(name.startswith(prefix) and len(name) > len(prefix) for prefix in HELPER_PREFIXES)
 
 
-def _callback_finding(parsed: ParsedFile, callback: Node) -> Finding | None:
+def _body_asserts(node: Node) -> bool:
+    return any(
+        callee_of(call) in {"expect", "assert"} or callee_of(call).startswith("assert.") for call in owned_calls(node)
+    )
+
+
+def _local_asserting_helpers(parsed: ParsedFile) -> set[str]:
+    helpers: set[str] = set()
+    for node in parsed.nodes_of("function_declaration", "variable_declarator"):
+        name_node = node.child_by_field_name("name")
+        body_owner = node if node.type == "function_declaration" else node.child_by_field_name("value")
+        name = node_text(name_node) if name_node is not None and name_node.type == "identifier" else None
+        is_fn = body_owner is not None and body_owner.type in {
+            "function_declaration",
+            "arrow_function",
+            "function_expression",
+        }
+        if name is not None and is_fn and _body_asserts(body_owner):
+            helpers.add(name)
+    return helpers
+
+
+def _callback_finding(parsed: ParsedFile, callback: Node, asserting_locals: set[str]) -> Finding | None:
     expect_chains: list[list[str]] = []
     has_other_assertion = False
     for call in owned_calls(callback):
         callee = callee_of(call)
         if callee == "expect":
             expect_chains.append(_expect_matcher_chain(call))
-        elif callee == "assert" or callee.startswith("assert.") or _is_helper_assertion(callee):
+        elif callee == "assert" or callee.startswith("assert.") or _is_helper_assertion(callee, asserting_locals):
             has_other_assertion = True
     if not expect_chains and not has_other_assertion:
         return Finding(parsed.path, line_of(callback), CHECK_ID, Severity.ERROR, f"test has no assertions; {EMPTY_FIX}")
@@ -61,7 +85,8 @@ def _callback_finding(parsed: ParsedFile, callback: Node) -> Finding | None:
 
 
 def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
+    asserting_locals = _local_asserting_helpers(parsed)
     for callback in script_tests(parsed).callbacks:
-        finding = _callback_finding(parsed, callback)
+        finding = _callback_finding(parsed, callback, asserting_locals)
         if finding is not None:
             yield finding

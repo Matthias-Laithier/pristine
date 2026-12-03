@@ -85,7 +85,11 @@ def test_unimported_time_module_is_resolved_unless_shadowed(run_pristine: RunPri
 def test_implicit_modules_are_resolved_per_file(run_pristine: RunPristine) -> None:
     files = {"tests/test_mixed.py": MIXED_IMPLICIT_MODULES, "tests/test_retry.py": UNSHADOWED_TIME}
     _, report = run_pristine(files, "--jobs", "1")
-    findings = [(finding["path"], finding["line"], finding["severity"]) for finding in report["findings"]]
+    findings = [
+        (finding["path"], finding["line"], finding["severity"])
+        for finding in report["findings"]
+        if finding["check_id"] == CHECK_ID
+    ]
     assert findings == [
         ("tests/test_mixed.py", 3, "warning"),
         ("tests/test_mixed.py", 7, "warning"),
