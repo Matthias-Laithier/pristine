@@ -12,6 +12,8 @@ def test_flags_non_semantic_clickable_elements_missing_alt_and_placeholder_links
         "      <a onClick={onRun}>Click</a>\n"
         "      <button type='button' onClick={onRun}>Good</button>\n"
         "      <div role='button' onClick={onRun} onKeyDown={onRun}>Accessible</div>\n"
+        "      <div onClick={(event) => event.stopPropagation()}>Modal body</div>\n"
+        "      <div role='presentation' onClick={onRun}>Backdrop</div>\n"
         "      <img src='/b.png' alt='' />\n"
         "      <img src='/c.png' {...props} />\n"
         "      <a href='/docs'>Docs</a>\n"

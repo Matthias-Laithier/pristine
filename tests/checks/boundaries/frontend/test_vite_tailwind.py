@@ -25,3 +25,18 @@ def test_allows_non_tailwind_custom_css_class_interpolation(run_pristine: RunPri
     exit_code, report = run_pristine({"Slip.tsx": source})
     assert exit_code == 0
     assert rule_findings(report, "SAFE-26") == []
+
+
+def test_flags_destructured_subscript_aliased_vite_secrets_and_arbitrary_tailwind(run_pristine: RunPristine) -> None:
+    source = (
+        "export function SecretCard({ hex }: { hex: string }) {\n"
+        "  const { VITE_API_SECRET } = import.meta.env;\n"
+        "  const tok = import.meta.env['VITE_AUTH_TOKEN'];\n"
+        "  const env = import.meta.env;\n"
+        "  const key = env.VITE_ACCESS_KEY;\n"
+        "  return <div className={`bg-[${hex}]`}>{VITE_API_SECRET}{tok}{key}</div>;\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"SecretCard.tsx": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-26") == [(2, "error"), (3, "error"), (5, "error"), (6, "error")]

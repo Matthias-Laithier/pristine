@@ -27,8 +27,28 @@ def test_flags_typescript_skipped_and_todo_tests(run_pristine: RunPristine) -> N
         "test.skip('broken', () => { expect(1).toBe(2); });\n"
         "it.todo('later');\n"
         "describe.skip('suite', () => { it('inner', () => { expect(1).toBe(2); }); });\n"
-        "test('real', () => { expect(2 + 2).toBe(4); });\n"
+        "test.only('focused', () => { expect(2).toBe(2); });\n"
+        "test('conditional skip', () => {\n"
+        "  if (!process.env.CI) test.skip();\n"
+        "  expect(2 + 2).toBe(4);\n"
+        "});\n"
     )
     exit_code, report = run_pristine({"tests/sample.test.ts": source})
     assert exit_code == 1
-    assert rule_findings(report, "TEST-6") == [(2, "error"), (3, "error"), (4, "error")]
+    assert rule_findings(report, "TEST-6") == [(2, "error"), (3, "error"), (4, "error"), (5, "error")]
+
+
+def test_flags_pytestmark_skipif_true_and_fixture_skip(run_pristine: RunPristine) -> None:
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.skip(reason='all skipped')\n"
+        "@pytest.mark.skipif(True, reason='always')\n"
+        "def test_always() -> None:\n"
+        "    assert 1 == 1\n"
+        "@pytest.fixture\n"
+        "def client() -> None:\n"
+        "    pytest.skip('disabled fixture')\n"
+    )
+    exit_code, report = run_pristine({"tests/test_marks.py": source})
+    assert exit_code == 1
+    assert rule_findings(report, "TEST-6") == [(2, "error"), (3, "error"), (8, "error")]

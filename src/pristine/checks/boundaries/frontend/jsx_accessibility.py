@@ -11,6 +11,7 @@ from pristine.syntax.parsing import ParsedFile, line_of, node_text
 CHECK_ID = "SAFE-22"
 JSX_LANGUAGES = ("tsx", "javascript")
 NON_SEMANTIC_CLICK_TAGS = frozenset({"div", "span"})
+PRESENTATIONAL_ROLES = frozenset({"presentation", "none"})
 KEYBOARD_HANDLERS = frozenset({"onKeyDown", "onKeyUp", "onKeyPress"})
 PLACEHOLDER_HREFS = frozenset({"", "#"})
 REQUIRED_TEXT = dict.fromkeys(JSX_LANGUAGES, ("<",))
@@ -31,6 +32,27 @@ def _string_attribute_value(value: Node | None) -> str | None:
     return None
 
 
+def _is_stop_propagation_only(handler: Node | None) -> bool:
+    if handler is None or handler.type != "jsx_expression" or len(handler.named_children) != 1:
+        return False
+    inner = handler.named_children[0]
+    if inner.type not in {"arrow_function", "function_expression"}:
+        return False
+    body = inner.child_by_field_name("body")
+    if body is None:
+        return False
+    if body.type == "statement_block":
+        if len(body.named_children) != 1 or body.named_children[0].type != "expression_statement":
+            return False
+        expr = body.named_children[0].named_children[0] if body.named_children[0].named_children else None
+    else:
+        expr = body
+    if expr is None or expr.type != "call_expression":
+        return False
+    callee = node_text(expr.child_by_field_name("function")) or ""
+    return callee.endswith(".stopPropagation")
+
+
 def _is_placeholder_href(value: Node | None) -> bool:
     text = _string_attribute_value(value)
     if text is None:
@@ -39,13 +61,21 @@ def _is_placeholder_href(value: Node | None) -> bool:
     return stripped in PLACEHOLDER_HREFS or stripped.startswith("javascript:")
 
 
+def _is_non_semantic_clickable(tag: str, attrs: dict[str, Node | None]) -> bool:
+    if tag not in NON_SEMANTIC_CLICK_TAGS or "onClick" not in attrs:
+        return False
+    if _string_attribute_value(attrs.get("role")) in PRESENTATIONAL_ROLES:
+        return False
+    missing_semantics = "role" not in attrs or KEYBOARD_HANDLERS.isdisjoint(attrs)
+    return missing_semantics and not _is_stop_propagation_only(attrs["onClick"])
+
+
 def _element_finding(parsed: ParsedFile, element: Node) -> Finding | None:
     if has_spread_props(element):
         return None
     tag = tag_name(element)
     attrs = jsx_attributes(element)
-    missing_semantics = "role" not in attrs or KEYBOARD_HANDLERS.isdisjoint(attrs)
-    if tag in NON_SEMANTIC_CLICK_TAGS and "onClick" in attrs and missing_semantics:
+    if _is_non_semantic_clickable(tag, attrs):
         message = f"clickable '<{tag}>' lacks role and keyboard handler; {CLICK_FIX}"
         return Finding(parsed.path, line_of(element), CHECK_ID, Severity.ERROR, message)
     if tag == "img" and "alt" not in attrs:

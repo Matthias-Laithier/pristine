@@ -12,7 +12,7 @@ from pristine.syntax.python_tests import is_python_test_module, is_test_definiti
 CHECK_ID = "TEST-7"
 PAIR_SIZE = 2
 PYTEST_ASSERTION_CALLS = frozenset({"pytest.raises", "pytest.warns", "pytest.fail"})
-HELPER_PREFIXES = ("assert_", "expect_", "verify_", "check_")
+HELPER_PREFIXES = ("assert_", "expect_")
 MOCK_ASSERT_METHODS = frozenset(
     {
         "assert_called",

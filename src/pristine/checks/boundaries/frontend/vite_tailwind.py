@@ -3,6 +3,7 @@ from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
+from pristine.checks.boundaries.frontend.jsx_nodes import TAILWIND_PREFIXES
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
 from pristine.files.path_roles import is_test_path
@@ -17,87 +18,6 @@ DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 SECRET_MARKERS = ("SECRET", "PRIVATE", "PASSWORD", "PASSWD", "API_KEY", "ACCESS_KEY", "TOKEN", "CREDENTIAL", "AUTH_KEY")
 PUBLIC_MARKERS = ("PUBLIC", "PUBLISHABLE")
 CLASS_HELPER_NAMES = frozenset({"cn", "clsx", "classNames", "classnames", "twMerge", "twJoin", "cva"})
-TAILWIND_PREFIXES = frozenset(
-    {
-        "bg",
-        "text",
-        "border",
-        "ring",
-        "outline",
-        "divide",
-        "from",
-        "via",
-        "to",
-        "fill",
-        "stroke",
-        "accent",
-        "caret",
-        "decoration",
-        "shadow",
-        "p",
-        "px",
-        "py",
-        "pt",
-        "pr",
-        "pb",
-        "pl",
-        "ps",
-        "pe",
-        "m",
-        "mx",
-        "my",
-        "mt",
-        "mr",
-        "mb",
-        "ml",
-        "ms",
-        "me",
-        "gap",
-        "gap-x",
-        "gap-y",
-        "space-x",
-        "space-y",
-        "w",
-        "h",
-        "size",
-        "min-w",
-        "max-w",
-        "min-h",
-        "max-h",
-        "top",
-        "right",
-        "bottom",
-        "left",
-        "inset",
-        "inset-x",
-        "inset-y",
-        "z",
-        "grid-cols",
-        "grid-rows",
-        "col-span",
-        "row-span",
-        "rounded",
-        "rounded-t",
-        "rounded-b",
-        "rounded-l",
-        "rounded-r",
-        "opacity",
-        "font",
-        "leading",
-        "tracking",
-        "duration",
-        "delay",
-        "scale",
-        "rotate",
-        "translate-x",
-        "translate-y",
-        "basis",
-        "order",
-        "columns",
-        "aspect",
-        "blur",
-    }
-)
 REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("VITE_", "`"))
 VITE_FIX = "remove secrets from VITE_* client env vars and keep them on the backend"
 TAILWIND_FIX = "map dynamic variants to complete static Tailwind class strings instead of interpolating prefixes"
@@ -112,13 +32,52 @@ def _is_secret_vite_name(name: str) -> bool:
     return any(marker in upper for marker in SECRET_MARKERS)
 
 
+def _env_aliases(parsed: ParsedFile) -> set[str]:
+    aliases = {"import.meta.env"}
+    for decl in parsed.nodes_of("variable_declarator"):
+        name_node = decl.child_by_field_name("name")
+        value_node = decl.child_by_field_name("value")
+        is_alias = (
+            name_node is not None and name_node.type == "identifier" and node_text(value_node) == "import.meta.env"
+        )
+        if is_alias and (alias := node_text(name_node)) is not None:
+            aliases.add(alias)
+    return aliases
+
+
+def _pattern_secret_findings(parsed: ParsedFile, pattern: Node) -> Iterator[Finding]:
+    for child in pattern.named_children:
+        key_node = child.child_by_field_name("key") if child.type == "pair_pattern" else child
+        prop = node_text(key_node) or ""
+        if _is_secret_vite_name(prop):
+            message = f"exposes secret-like Vite client env '{prop}' to the browser bundle; {VITE_FIX}"
+            yield Finding(parsed.path, line_of(child), CHECK_ID, Severity.ERROR, message)
+
+
+def _destructured_vite_findings(parsed: ParsedFile, env_aliases: set[str]) -> Iterator[Finding]:
+    for decl in parsed.nodes_of("variable_declarator"):
+        pattern = decl.child_by_field_name("name")
+        value = decl.child_by_field_name("value")
+        if pattern is not None and pattern.type == "object_pattern" and (node_text(value) or "") in env_aliases:
+            yield from _pattern_secret_findings(parsed, pattern)
+
+
 def _vite_secret_findings(parsed: ParsedFile) -> Iterator[Finding]:
+    aliases = _env_aliases(parsed)
     for member in parsed.nodes_of("member_expression"):
         obj = node_text(member.child_by_field_name("object")) or ""
         prop = node_text(member.child_by_field_name("property")) or ""
-        if obj == "import.meta.env" and _is_secret_vite_name(prop):
+        if obj in aliases and _is_secret_vite_name(prop):
             message = f"exposes secret-like Vite client env '{prop}' to the browser bundle; {VITE_FIX}"
             yield Finding(parsed.path, line_of(member), CHECK_ID, Severity.ERROR, message)
+    for subscript in parsed.nodes_of("subscript_expression"):
+        obj = node_text(subscript.child_by_field_name("object")) or ""
+        index = subscript.child_by_field_name("index")
+        prop = (node_text(index) or "").strip("\"'`") if index is not None and index.type == "string" else ""
+        if obj in aliases and _is_secret_vite_name(prop):
+            message = f"exposes secret-like Vite client env '{prop}' to the browser bundle; {VITE_FIX}"
+            yield Finding(parsed.path, line_of(subscript), CHECK_ID, Severity.ERROR, message)
+    yield from _destructured_vite_findings(parsed, aliases)
 
 
 def _in_class_context(node: Node) -> bool:
@@ -136,11 +95,11 @@ def _in_class_context(node: Node) -> bool:
 
 
 def _is_tailwind_utility_prefix(fragment: str) -> bool:
-    if not fragment.endswith("-") or len(fragment) < MIN_PREFIX_LENGTH:
+    if not fragment.endswith(("-", "-[")) or len(fragment) < MIN_PREFIX_LENGTH:
         return False
     parts = fragment.rsplit(maxsplit=1)
     token = parts[-1] if parts else ""
-    utility = token.rsplit(":", 1)[-1].removeprefix("-").removesuffix("-")
+    utility = token.rsplit(":", 1)[-1].removeprefix("-").removesuffix("-[").removesuffix("-")
     return utility in TAILWIND_PREFIXES
 
 
@@ -176,9 +135,9 @@ CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Vite Client Secrets and Tailwind Dynamic Classes",
     summary=(
-        "Vite import.meta.env.VITE_* reads naming secrets/tokens/keys in client code, and template-interpolated "
-        "Tailwind utility prefixes (such as `bg-${color}-500`) inside className or cn/clsx/twMerge/cva calls. "
-        "Tests and declaration files are exempt."
+        "Vite import.meta.env.VITE_* reads (member, subscript, destructured, or aliased) naming secrets/tokens/keys "
+        "in client code, and template-interpolated Tailwind utility prefixes or arbitrary values (such as "
+        "`bg-${color}-500` or `bg-[${hex}]`) inside className or cn/clsx/twMerge/cva calls. Tests and .d.ts are exempt."
     ),
     run=requiring(mentions_any(REQUIRED_TEXT), check_vite_tailwind),
 )

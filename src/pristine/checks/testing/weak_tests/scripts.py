@@ -2,15 +2,16 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.checks.testing.script_scopes import owned_calls, script_tests
+from pristine.checks.testing.script_scopes import script_tests
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
 
 CHECK_ID = "TEST-7"
 EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
 NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined"})
-HELPER_PREFIXES = ("assert", "expect", "verify", "check")
+EXPECT_CALLEES = frozenset({"expect", "expect.soft", "expect.poll"})
+HELPER_PREFIXES = ("assert", "expect")
 EMPTY_FIX = "assert observable outputs, state transitions, or thrown errors"
 WEAK_FIX = "assert the expected value or contract invariant instead of bare existence or truthiness"
 
@@ -45,9 +46,16 @@ def _is_helper_assertion(callee: str, asserting_locals: set[str]) -> bool:
     return any(name.startswith(prefix) and len(name) > len(prefix) for prefix in HELPER_PREFIXES)
 
 
+def _all_calls(root: Node) -> Iterator[Node]:
+    for node in all_nodes(root):
+        if node.type == "call_expression":
+            yield node
+
+
 def _body_asserts(node: Node) -> bool:
     return any(
-        callee_of(call) in {"expect", "assert"} or callee_of(call).startswith("assert.") for call in owned_calls(node)
+        (callee := callee_of(call)) in EXPECT_CALLEES or callee == "assert" or callee.startswith("assert.")
+        for call in _all_calls(node)
     )
 
 
@@ -70,9 +78,9 @@ def _local_asserting_helpers(parsed: ParsedFile) -> set[str]:
 def _callback_finding(parsed: ParsedFile, callback: Node, asserting_locals: set[str]) -> Finding | None:
     expect_chains: list[list[str]] = []
     has_other_assertion = False
-    for call in owned_calls(callback):
+    for call in _all_calls(callback):
         callee = callee_of(call)
-        if callee == "expect":
+        if callee in EXPECT_CALLEES:
             expect_chains.append(_expect_matcher_chain(call))
         elif callee == "assert" or callee.startswith("assert.") or _is_helper_assertion(callee, asserting_locals):
             has_other_assertion = True

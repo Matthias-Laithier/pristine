@@ -54,10 +54,36 @@ def test_allows_same_module_and_private_assertion_helpers(run_pristine: RunPrist
         "function runCheck(value: number): void {\n"
         "  expect(value).toBe(2);\n"
         "}\n"
+        "async function waitFor(fn: () => void): Promise<void> { fn(); }\n"
         "test('delegates', () => {\n"
         "  runCheck(2);\n"
+        "});\n"
+        "test('waitFor and soft expect', async () => {\n"
+        "  await waitFor(() => {\n"
+        "    expect.soft(2).toBe(2);\n"
+        "  });\n"
         "});\n"
     )
     exit_code, report = run_pristine({"tests/test_helpers.py": python_source, "tests/helpers.test.ts": ts_source})
     assert exit_code == 0
     assert rule_findings(report, "TEST-7") == []
+
+
+def test_sut_verify_and_check_calls_do_not_bypass_missing_assertions(run_pristine: RunPristine) -> None:
+    python_source = (
+        "from app.auth import check_health, verify_token\n"
+        "def test_no_real_assert() -> None:\n"
+        "    verify_token('abc')\n"
+        "    check_health()\n"
+    )
+    ts_source = (
+        "import { test } from 'vitest';\n"
+        "import { checkHealth, verifyToken } from '../auth';\n"
+        "test('no real assert', () => {\n"
+        "  verifyToken('abc');\n"
+        "  checkHealth();\n"
+        "});\n"
+    )
+    exit_code, report = run_pristine({"tests/test_sut.py": python_source, "tests/sut.test.ts": ts_source})
+    assert exit_code == 1
+    assert len(rule_findings(report, "TEST-7")) == 2

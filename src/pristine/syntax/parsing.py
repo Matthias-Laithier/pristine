@@ -21,6 +21,8 @@ from pristine.syntax.nodes import (
 MODULE_WRAPPER_FIELDS = {"export_statement": "declaration", "decorated_definition": "definition"}
 MODULE_EXPRESSION_KIND = "expression_statement"
 ASYNC_KEYWORD = "async"
+HOC_WRAPPERS = frozenset({"memo", "React.memo", "forwardRef", "React.forwardRef"})
+JSX_KINDS = frozenset({"jsx_element", "jsx_self_closing_element", "jsx_fragment"})
 _LAZY_KEYWORD = "lazy"
 _LAZY_IMPORT_KEYWORDS = frozenset({("lazy", keyword) for keyword in ("import", "from")})
 _PYTHON = "python"
@@ -137,11 +139,47 @@ def parse_file(path: str, text: str, language: str) -> ParsedFile:
     return ParsedFile(path, language, text, tree, nodes, functions, sorted(comments, key=lambda comment: comment.line))
 
 
+def _hoc_call_parent(holder: Node) -> Node | None:
+    if holder.type != "arguments" or holder.parent is None or holder.parent.type != "call_expression":
+        return None
+    callee = node_text(holder.parent.child_by_field_name("function"))
+    return holder.parent.parent if callee in HOC_WRAPPERS else None
+
+
+def _unwrap_hoc_holder(node: Node) -> Node | None:
+    holder = node.parent
+    while holder is not None:
+        if holder.type == "parenthesized_expression":
+            holder = holder.parent
+        elif (wrapped := _hoc_call_parent(holder)) is not None:
+            holder = wrapped
+        else:
+            return holder
+    return None
+
+
 def script_function_name(node: Node) -> str | None:
-    if node.type == "function_declaration":
-        return node_text(node.child_by_field_name("name"))
-    parent = node.parent
-    if parent is not None and parent.type == "variable_declarator":
-        target = parent.child_by_field_name("name")
+    if node.type in {"function_declaration", "function_expression"}:
+        declared = node_text(node.child_by_field_name("name"))
+        if declared is not None:
+            return declared
+    holder = _unwrap_hoc_holder(node)
+    if holder is not None and holder.type == "variable_declarator":
+        target = holder.child_by_field_name("name")
         return node_text(target) if target is not None and target.type == "identifier" else None
     return None
+
+
+def returns_jsx(function: Node) -> bool:
+    body = function.child_by_field_name("body")
+    if body is None:
+        return False
+    pending = [body]
+    while pending:
+        current = pending.pop()
+        if current.type in JSX_KINDS:
+            return True
+        if current != body and current.type in FUNCTION_KINDS:
+            continue
+        pending.extend(current.named_children)
+    return False
