@@ -9,6 +9,7 @@ from pristine.checks.boundaries.execution import (
     unbounded_calls,
     unbounded_fan_out,
 )
+from pristine.checks.boundaries.frontend import banned_use_effect, index_keys, jsx_accessibility
 from pristine.checks.composition import (
     concrete_inheritance,
     contract_boundaries,
@@ -34,6 +35,7 @@ from pristine.checks.core.readability import (
     function_clones,
     function_size,
     greppable_names,
+    nested_components,
     nesting,
 )
 from pristine.checks.core.values import global_mutation, model_settings_literals, naive_datetimes, type_escapes
@@ -55,6 +57,7 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     service_location.CHECK,
     dispatch_chains.CHECK,
     greppable_names.CHECK,
+    nested_components.CHECK,
     concrete_inheritance.CHECK,
     stateless_classes.CHECK,
     export_contract.CHECK,
@@ -76,6 +79,9 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     http_responses.CHECK,
     manual_retries.CHECK,
     transport_safety.CHECK,
+    banned_use_effect.CHECK,
+    index_keys.CHECK,
+    jsx_accessibility.CHECK,
     private_access_in_tests.CHECK,
     nondeterministic_tests.CHECK,
     dependent_oracles.CHECK,
