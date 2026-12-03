@@ -1,8 +1,11 @@
-from pristine.checks.boundaries.data_flow import injection, interpolated_logs, scattered_settings
+from pristine.checks.boundaries.data_flow import boundary_parsing, injection, interpolated_logs, scattered_settings
 from pristine.checks.boundaries.execution import (
     async_blocking,
+    http_responses,
+    manual_retries,
     swallowed_failures,
     task_ownership,
+    transport_safety,
     unbounded_calls,
     unbounded_fan_out,
 )
@@ -69,6 +72,10 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     model_settings_literals.CHECK,
     type_escapes.CHECK,
     naive_datetimes.CHECK,
+    boundary_parsing.CHECK,
+    http_responses.CHECK,
+    manual_retries.CHECK,
+    transport_safety.CHECK,
     private_access_in_tests.CHECK,
     nondeterministic_tests.CHECK,
     dependent_oracles.CHECK,

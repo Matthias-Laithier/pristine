@@ -1,0 +1,41 @@
+from tests.conftest import RunPristine, rule_findings
+
+
+def test_flags_unchecked_fetch_responses_in_typescript(run_pristine: RunPristine) -> None:
+    source = (
+        "export async function loadBad(url: string): Promise<unknown> {\n"
+        "  const res = await fetch(url);\n"
+        "  return res.json();\n"
+        "}\n"
+        "export async function loadInline(url: string): Promise<unknown> {\n"
+        "  return (await fetch(url)).text();\n"
+        "}\n"
+        "export async function loadGood(url: string): Promise<unknown> {\n"
+        "  const res = await fetch(url);\n"
+        "  if (!res.ok) {\n"
+        "    throw new Error('request failed');\n"
+        "  }\n"
+        "  return res.json();\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"services/client.ts": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-17") == [(3, "error"), (6, "error")]
+
+
+def test_flags_unchecked_python_http_responses(run_pristine: RunPristine) -> None:
+    source = (
+        "import httpx\n"
+        "def bad_call(url: str) -> object:\n"
+        "    response = httpx.get(url, timeout=5)\n"
+        "    return response.json()\n"
+        "def bad_inline(url: str) -> str:\n"
+        "    return httpx.get(url, timeout=5).text\n"
+        "def good_call(url: str) -> object:\n"
+        "    response = httpx.get(url, timeout=5)\n"
+        "    response.raise_for_status()\n"
+        "    return response.json()\n"
+    )
+    exit_code, report = run_pristine({"services/client.py": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-17") == [(4, "error"), (6, "error")]
