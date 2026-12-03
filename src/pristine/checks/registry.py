@@ -46,6 +46,8 @@ from pristine.checks.testing import (
     model_clients_in_tests,
     nondeterministic_tests,
     private_access_in_tests,
+    skipped_tests,
+    weak_tests,
 )
 
 FILE_CHECKS: tuple[FileCheck, ...] = (
@@ -86,6 +88,8 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     nondeterministic_tests.CHECK,
     dependent_oracles.CHECK,
     model_clients_in_tests.CHECK,
+    skipped_tests.CHECK,
+    weak_tests.CHECK,
 )
 PATH_CHECKS: tuple[PathCheck, ...] = (
     asset_location.CHECK,

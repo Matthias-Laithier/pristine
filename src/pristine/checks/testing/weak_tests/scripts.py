@@ -1,0 +1,67 @@
+from collections.abc import Iterator
+
+lazy from tree_sitter import Node
+
+from pristine.checks.testing.script_scopes import owned_calls, script_tests
+from pristine.reports.findings import Finding, Severity
+from pristine.syntax.calls import callee_of
+from pristine.syntax.parsing import ParsedFile, line_of, node_text
+
+CHECK_ID = "TEST-7"
+EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
+NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined"})
+HELPER_PREFIXES = ("assert", "expect", "verify", "check")
+EMPTY_FIX = "assert observable outputs, state transitions, or thrown errors"
+WEAK_FIX = "assert the expected value or contract invariant instead of bare existence or truthiness"
+
+
+def _expect_matcher_chain(expect_call: Node) -> list[str]:
+    chain: list[str] = []
+    current = expect_call
+    while current.parent is not None and current.parent.type == "member_expression":
+        member = current.parent
+        prop = node_text(member.child_by_field_name("property"))
+        if prop is not None:
+            chain.append(prop)
+        current = member.parent if member.parent is not None and member.parent.type == "call_expression" else member
+    return chain
+
+
+def _is_existence_matcher(chain: list[str]) -> bool:
+    if not chain:
+        return False
+    matcher = chain[-1]
+    if matcher in EXISTENCE_MATCHERS and "not" not in chain:
+        return True
+    return matcher in NEGATED_EXISTENCE_MATCHERS and "not" in chain
+
+
+def _is_helper_assertion(callee: str) -> bool:
+    name = callee.rsplit(".", 1)[-1]
+    if name in {"assert", "expect"}:
+        return False
+    return any(name.startswith(prefix) and len(name) > len(prefix) for prefix in HELPER_PREFIXES)
+
+
+def _callback_finding(parsed: ParsedFile, callback: Node) -> Finding | None:
+    expect_chains: list[list[str]] = []
+    has_other_assertion = False
+    for call in owned_calls(callback):
+        callee = callee_of(call)
+        if callee == "expect":
+            expect_chains.append(_expect_matcher_chain(call))
+        elif callee == "assert" or callee.startswith("assert.") or _is_helper_assertion(callee):
+            has_other_assertion = True
+    if not expect_chains and not has_other_assertion:
+        return Finding(parsed.path, line_of(callback), CHECK_ID, Severity.ERROR, f"test has no assertions; {EMPTY_FIX}")
+    if expect_chains and not has_other_assertion and all(_is_existence_matcher(chain) for chain in expect_chains):
+        message = f"test only asserts existence or truthiness; {WEAK_FIX}"
+        return Finding(parsed.path, line_of(callback), CHECK_ID, Severity.WARNING, message)
+    return None
+
+
+def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
+    for callback in script_tests(parsed).callbacks:
+        finding = _callback_finding(parsed, callback)
+        if finding is not None:
+            yield finding
