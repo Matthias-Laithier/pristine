@@ -32,8 +32,7 @@ def _has_clause(node: Node, clause_type: str) -> bool:
 
 def _has_direct_loop_try_except(loop: Node) -> bool:
     return any(
-        node is not loop and node.type == "try_statement" and _has_clause(node, "except_clause")
-        for node in all_nodes(loop)
+        node != loop and node.type == "try_statement" and _has_clause(node, "except_clause") for node in all_nodes(loop)
     )
 
 
@@ -64,8 +63,7 @@ def _python_retries(parsed: ParsedFile) -> Iterator[Finding]:
 
 def _has_try_catch(loop: Node) -> bool:
     return any(
-        node is not loop and node.type == "try_statement" and _has_clause(node, "catch_clause")
-        for node in all_nodes(loop)
+        node != loop and node.type == "try_statement" and _has_clause(node, "catch_clause") for node in all_nodes(loop)
     )
 
 

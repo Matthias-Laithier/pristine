@@ -135,3 +135,13 @@ def parse_file(path: str, text: str, language: str) -> ParsedFile:
         comment_text(node) for node in nodes if node.type in COMMENT_KINDS or (has_docstrings and is_docstring(node))
     ]
     return ParsedFile(path, language, text, tree, nodes, functions, sorted(comments, key=lambda comment: comment.line))
+
+
+def script_function_name(node: Node) -> str | None:
+    if node.type == "function_declaration":
+        return node_text(node.child_by_field_name("name"))
+    parent = node.parent
+    if parent is not None and parent.type == "variable_declarator":
+        target = parent.child_by_field_name("name")
+        return node_text(target) if target is not None and target.type == "identifier" else None
+    return None

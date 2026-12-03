@@ -59,7 +59,7 @@ def _callback_jsx_elements(callback: Node) -> Iterator[Node]:
         current = pending.pop()
         if current.type in JSX_OPENING_KINDS:
             yield current
-        if current is not body and current.type in FUNCTION_KINDS:
+        if current != body and current.type in FUNCTION_KINDS:
             continue
         pending.extend(reversed(current.named_children))
 

@@ -12,7 +12,8 @@ from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
 CHECK_ID = "SAFE-20"
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 REACT_MODULES = frozenset({"react", "preact/hooks", "preact/compat"})
-REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("useEffect",))
+BANNED_EFFECTS = frozenset({"useEffect", "useLayoutEffect"})
+REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("useEffect", "useLayoutEffect"))
 USE_EFFECT_FIX = (
     "derive state during render, run side effects in event handlers, or use query/external-store primitives "
     "(useSyncExternalStore, TanStack Query, router loaders)"
@@ -20,7 +21,7 @@ USE_EFFECT_FIX = (
 
 
 def _react_effect_bindings(parsed: ParsedFile) -> tuple[set[str], set[str]]:
-    direct: set[str] = {"useEffect"}
+    direct = set(BANNED_EFFECTS)
     namespaces: set[str] = {"React"}
     for statement in parsed.nodes_of("import_statement"):
         source = (node_text(statement.child_by_field_name("source")) or "").strip("\"'")
@@ -41,7 +42,7 @@ def _use_effect_alias(node: Node) -> str | None:
     original = node_text(node.child_by_field_name("name"))
     return (
         node_text(node.child_by_field_name("alias") or node.child_by_field_name("name"))
-        if original == "useEffect"
+        if original in BANNED_EFFECTS
         else None
     )
 
@@ -56,7 +57,7 @@ def _collect_import_bindings(statement: Node, direct: set[str], namespaces: set[
 
 def _use_effect_calls(parsed: ParsedFile) -> Iterator[Finding]:
     direct, namespaces = _react_effect_bindings(parsed)
-    qualified_targets = {f"{namespace}.useEffect" for namespace in namespaces}
+    qualified_targets = {f"{namespace}.{effect}" for namespace in namespaces for effect in BANNED_EFFECTS}
     for call in parsed.nodes_of("call_expression"):
         callee = callee_of(call)
         if callee in direct or callee in qualified_targets:
@@ -72,10 +73,10 @@ def check_banned_use_effect(parsed: ParsedFile) -> list[Finding]:
 
 CHECK = FileCheck(
     check_id=CHECK_ID,
-    title="Banned useEffect",
+    title="Banned useEffect and useLayoutEffect",
     summary=(
-        "Calls to React useEffect (direct, aliased from react/preact, or via React.useEffect) in JS/TS/JSX/TSX. "
-        "Derive state during render, handle actions in event handlers, or use query/external-store primitives."
+        "Calls to React useEffect and useLayoutEffect (direct, aliased from react/preact, or via React.*) in "
+        "JS/TS/JSX/TSX. Derive state during render, handle actions in event handlers, or use query/external-store primitives."
     ),
     run=requiring(mentions_any(REQUIRED_TEXT), check_banned_use_effect),
 )

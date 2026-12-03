@@ -1,0 +1,27 @@
+from tests.conftest import RunPristine, rule_findings
+
+
+def test_flags_conditional_loop_and_post_return_react_hooks(run_pristine: RunPristine) -> None:
+    source = (
+        "import { useMemo, useState } from 'react';\n"
+        "export function Widget({ ready }: { ready: boolean }) {\n"
+        "  if (ready) {\n"
+        "    useState(0);\n"
+        "  }\n"
+        "  if (!ready) {\n"
+        "    return null;\n"
+        "  }\n"
+        "  const value = useMemo(() => 1, []);\n"
+        "  return <div>{value}</div>;\n"
+        "}\n"
+        "export function Clean({ ready }: { ready: boolean }) {\n"
+        "  const [count] = useState(0);\n"
+        "  if (!ready) {\n"
+        "    return null;\n"
+        "  }\n"
+        "  return <div>{count}</div>;\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"Widget.tsx": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-25") == [(4, "error"), (9, "error")]

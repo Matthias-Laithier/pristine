@@ -1,15 +1,29 @@
-from pristine.checks.boundaries.data_flow import boundary_parsing, injection, interpolated_logs, scattered_settings
+from pristine.checks.boundaries.data_flow import (
+    boundary_parsing,
+    injection,
+    interpolated_logs,
+    pydantic_v1,
+    scattered_settings,
+    secret_logging,
+)
 from pristine.checks.boundaries.execution import (
     async_blocking,
     http_responses,
     manual_retries,
     swallowed_failures,
     task_ownership,
+    tenacity_bounds,
     transport_safety,
     unbounded_calls,
     unbounded_fan_out,
 )
-from pristine.checks.boundaries.frontend import banned_use_effect, index_keys, jsx_accessibility
+from pristine.checks.boundaries.frontend import (
+    banned_use_effect,
+    hooks_rules,
+    index_keys,
+    jsx_accessibility,
+    vite_tailwind,
+)
 from pristine.checks.composition import (
     concrete_inheritance,
     contract_boundaries,
@@ -84,6 +98,11 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     banned_use_effect.CHECK,
     index_keys.CHECK,
     jsx_accessibility.CHECK,
+    tenacity_bounds.CHECK,
+    pydantic_v1.CHECK,
+    hooks_rules.CHECK,
+    vite_tailwind.CHECK,
+    secret_logging.CHECK,
     private_access_in_tests.CHECK,
     nondeterministic_tests.CHECK,
     dependent_oracles.CHECK,
