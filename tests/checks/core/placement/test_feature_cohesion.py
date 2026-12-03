@@ -1,0 +1,46 @@
+from tests.conftest import RunPristine, rule_findings
+
+
+def test_flags_two_disconnected_feature_clusters_as_warning(run_pristine: RunPristine) -> None:
+    files = {
+        "app/__init__.py": "from app.auth_routes import login\nfrom app.billing_routes import charge\n__all__ = ['login', 'charge']\n",
+        "app/auth_service.py": "def verify() -> bool:\n    return True\n",
+        "app/auth_routes.py": "from app.auth_service import verify\ndef login() -> bool:\n    return verify()\n",
+        "app/billing_service.py": "def debit() -> int:\n    return 1\n",
+        "app/billing_routes.py": "from app.billing_service import debit\ndef charge() -> int:\n    return debit()\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 0
+    assert rule_findings(report, "STR-12") == [(1, "warning")]
+
+
+def test_flags_three_disconnected_feature_clusters_as_error(run_pristine: RunPristine) -> None:
+    files = {
+        "src/authApi.ts": "export const auth = 1;\n",
+        "src/authView.ts": "import { auth } from './authApi';\nexport const viewA = auth;\n",
+        "src/billApi.ts": "export const bill = 2;\n",
+        "src/billView.ts": "import { bill } from './billApi';\nexport const viewB = bill;\n",
+        "src/cartApi.ts": "export const cart = 3;\n",
+        "src/cartView.ts": "import { cart } from './cartApi';\nexport const viewC = cart;\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "STR-12") == [(1, "error")]
+
+
+def test_allows_single_cohesive_feature_and_orchestrator_init(run_pristine: RunPristine) -> None:
+    files = {
+        "feature/__init__.py": (
+            "from feature.alpha import run_a\n"
+            "from feature.beta import run_b\n"
+            "def run_feature() -> int:\n"
+            "    return run_a() + run_b()\n"
+        ),
+        "feature/alpha.py": "from feature.alpha_helper import one\ndef run_a() -> int:\n    return one()\n",
+        "feature/alpha_helper.py": "def one() -> int:\n    return 1\n",
+        "feature/beta.py": "from feature.beta_helper import two\ndef run_b() -> int:\n    return two()\n",
+        "feature/beta_helper.py": "def two() -> int:\n    return 2\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 0
+    assert rule_findings(report, "STR-12") == []

@@ -1,9 +1,10 @@
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import heads, mentions_any, requiring
 from pristine.clients.libraries import PYTHON_CLIENTS, PYTHON_ENTRY_POINTS, SCRIPT_CLIENTS, SCRIPT_ENTRY_POINTS
 from pristine.clients.tables import client_table, library_names
+from pristine.contract import ContractError, load_contract
 from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
@@ -36,9 +37,17 @@ def is_composition_root(location: PurePath) -> bool:
     return location.name in COMPOSITION_ROOT_NAMES
 
 
+def allowed_service_dirs(path: str) -> frozenset[str]:
+    try:
+        contract = load_contract(Path(path))
+    except ContractError:
+        return frozenset({SERVICES_DIRECTORY})
+    return frozenset({SERVICES_DIRECTORY, *contract.service_dirs})
+
+
 def is_exempt(path: str) -> bool:
     location = PurePath(path)
-    in_services = SERVICES_DIRECTORY in location.parent.parts
+    in_services = not allowed_service_dirs(path).isdisjoint(location.parent.parts)
     is_development_only = location.name.endswith(TYPE_DECLARATION_SUFFIX) or STORYBOOK_MARKER in location.name
     return in_services or is_development_only or is_test_path(location) or is_composition_root(location)
 

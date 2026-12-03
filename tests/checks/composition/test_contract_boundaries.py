@@ -1,0 +1,74 @@
+from tests.conftest import RunPristine, rule_findings
+
+
+def test_enforces_top_down_layers_from_pristine_toml(run_pristine: RunPristine) -> None:
+    files = {
+        "pristine.toml": 'layers = ["api", "services", "domain"]\n',
+        "pkg/__init__.py": "",
+        "pkg/api/__init__.py": "",
+        "pkg/api/dto.py": "DTO = 1\n",
+        "pkg/domain/__init__.py": "",
+        "pkg/domain/order.py": "from pkg.api.dto import DTO\nVALUE = DTO\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "DEP-7") == [(1, "error")]
+
+
+def test_enforces_isolated_features_and_forbidden_imports(run_pristine: RunPristine) -> None:
+    files = {
+        "pristine.toml": (
+            'isolated = ["src/features/*"]\n'
+            'service_dirs = ["adapters"]\n'
+            'exclude = ["generated/**"]\n'
+            "\n"
+            "[[forbidden_imports]]\n"
+            'module = "requests"\n'
+            'reason = "use httpx instead"\n'
+            'allow_in = ["adapters/**"]\n'
+        ),
+        "src/features/auth/index.ts": "export const user = 1;\n",
+        "src/features/billing/pay.ts": "import { user } from '../auth/index';\nexport const bill = user;\n",
+        "app/client.py": "import requests\nCLIENT = requests\n",
+        "adapters/http_adapter.py": "import requests\nCLIENT = requests\n",
+        "generated/noise.py": "# ignored by contract exclude\nvalue = 1\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    dep7 = [finding for finding in report["findings"] if finding["check_id"] == "DEP-7"]
+    assert sorted((finding["path"], finding["line"]) for finding in dep7) == [
+        ("app/client.py", 1),
+        ("src/features/billing/pay.ts", 1),
+    ]
+    assert not any(
+        finding["path"] == "adapters/http_adapter.py" and finding["check_id"] == "STR-6"
+        for finding in report["findings"]
+    )
+    assert not any(finding["path"] == "generated/noise.py" for finding in report["findings"])
+
+
+def test_invalid_contract_reports_incomplete_verification(run_pristine: RunPristine) -> None:
+    files = {
+        "pristine.toml": 'unknown_option = ["oops"]\n',
+        "app.py": "value = 1\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 3
+    assert report["verification_status"] == "incomplete"
+
+
+def test_reads_pyproject_tool_pristine_boundaries(run_pristine: RunPristine) -> None:
+    files = {
+        "pyproject.toml": (
+            "[tool.pristine]\n"
+            "[[tool.pristine.boundaries]]\n"
+            'from = "src/domain/**"\n'
+            'forbid = ["src/web/**"]\n'
+            'reason = "keep domain pure"\n'
+        ),
+        "src/web/view.ts": "export const view = 1;\n",
+        "src/domain/model.ts": "import { view } from '../web/view';\nexport const model = view;\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "DEP-7") == [(1, "error")]

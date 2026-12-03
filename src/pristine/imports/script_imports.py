@@ -39,10 +39,12 @@ def is_member_access(text: str, position: int) -> bool:
     return previous.isalnum() or previous in MEMBER_ACCESS_CHARACTERS
 
 
-def module_specifier(token: re.Match[str]) -> str | None:
+def module_specifier(token: re.Match[str], *, relative_only: bool = True) -> str | None:
     specifier = group_text(token, "clause") or group_text(token, "bare") or group_text(token, "call")
     if specifier is None or TEMPLATE_INTERPOLATION in specifier or is_member_access(token.string, token.start()):
         return None
+    if not relative_only:
+        return specifier
     return specifier if RELATIVE_SPECIFIER.match(specifier) else None
 
 
@@ -55,6 +57,19 @@ def relative_specifiers(text: str) -> Iterator[tuple[str, int]]:
         specifier = module_specifier(token)
         if specifier is not None:
             yield specifier, line
+
+
+def script_external_imports(text: str) -> list[tuple[str, int]]:
+    line = 1
+    previous_start = 0
+    found: list[tuple[str, int]] = []
+    for token in SCRIPT_TOKENS.finditer(text):
+        line += text.count("\n", previous_start, token.start())
+        previous_start = token.start()
+        specifier = module_specifier(token, relative_only=False)
+        if specifier is not None and not RELATIVE_SPECIFIER.match(specifier):
+            found.append((specifier, line))
+    return found
 
 
 def candidate_paths(target: str) -> Iterator[str]:

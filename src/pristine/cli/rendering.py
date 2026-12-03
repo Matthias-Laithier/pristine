@@ -6,7 +6,7 @@ from pristine.reports.findings import Finding, FindingKind, Severity, finding_re
 from pristine.reports.report import Report
 from pristine.reports.triage import FileTriage, ranked_files
 
-_FILE_LEVEL_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "SAFE-12", "PROJ-1"})
+_FILE_LEVEL_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "SAFE-12", "PROJ-1"})
 _FILE_LEVEL_FIRST_LINE_CHECKS = frozenset({"PROJ-3", "PROJ-4"})
 NEXT_STEP = (
     "Resolve errors and verification gaps. Warnings need judgment. "

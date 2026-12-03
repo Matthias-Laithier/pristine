@@ -14,6 +14,7 @@ lazy from pristine.checks.registry import path_checks
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
 lazy from pristine.cli.rendering import render_json, render_text
+lazy from pristine.contract import ContractError, load_contract
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
 lazy from pristine.files.discovery import discover_changed_files, discover_files, missing_paths
 lazy from pristine.project.inspection import inspect_project
@@ -86,10 +87,19 @@ def file_outcomes(files: list[str], jobs: int, arguments: argparse.Namespace) ->
         return reused | dict(cache.recorded(completed))
 
 
-def target_files(arguments: argparse.Namespace) -> list[str] | None:
+def target_files(arguments: argparse.Namespace, excludes: list[str]) -> list[str] | None:
     if arguments.changed or arguments.diff is not None:
-        return discover_changed_files(arguments.paths, arguments.exclude, arguments.diff)
-    return discover_files(arguments.paths, arguments.exclude)
+        return discover_changed_files(arguments.paths, excludes, arguments.diff)
+    return discover_files(arguments.paths, excludes)
+
+
+def contract_excludes(paths: list[Path]) -> tuple[list[str], Report | None]:
+    anchor = next((path for path in paths if path.exists()), Path("."))
+    try:
+        contract = load_contract(anchor)
+    except ContractError as error:
+        return [], Report([], {error.path: error.message}, {}, 0, ())
+    return list(contract.exclude), None
 
 
 def run_check(arguments: argparse.Namespace) -> int:
@@ -98,7 +108,10 @@ def run_check(arguments: argparse.Namespace) -> int:
         return EXIT_USAGE
     if not validate_selectors(arguments.only):
         return EXIT_USAGE
-    files = target_files(arguments)
+    extra_excludes, contract_error = contract_excludes(arguments.paths)
+    if contract_error is not None:
+        return print_report(contract_error, arguments)
+    files = target_files(arguments, [*extra_excludes, *arguments.exclude])
     if files is None:
         scope = f"--diff {arguments.diff}" if arguments.diff is not None else "--changed"
         reason = f"could not resolve git changes for {scope}"

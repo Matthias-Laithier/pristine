@@ -8,6 +8,8 @@ from pristine.checks.boundaries.execution import (
 )
 from pristine.checks.composition import (
     concrete_inheritance,
+    contract_boundaries,
+    directory_direction,
     edited_migrations,
     export_contract,
     import_cycles,
@@ -15,7 +17,13 @@ from pristine.checks.composition import (
     parameter_mutation,
     stateless_classes,
 )
-from pristine.checks.core.placement import asset_location, directory_grouping, global_placement, service_location
+from pristine.checks.core.placement import (
+    asset_location,
+    directory_grouping,
+    feature_cohesion,
+    global_placement,
+    service_location,
+)
 from pristine.checks.core.readability import (
     comments,
     dispatch_chains,
@@ -70,7 +78,10 @@ PATH_CHECKS: tuple[PathCheck, ...] = (
     asset_location.CHECK,
     directory_grouping.CHECK,
     function_clones.CHECK,
+    feature_cohesion.CHECK,
     import_cycles.CHECK,
+    directory_direction.CHECK,
+    contract_boundaries.CHECK,
     edited_migrations.CHECK,
     location_of_tests.CHECK,
 )
