@@ -44,3 +44,16 @@ def test_allows_single_cohesive_feature_and_orchestrator_init(run_pristine: RunP
     exit_code, report = run_pristine(files)
     assert exit_code == 0
     assert rule_findings(report, "STR-12") == []
+
+
+def test_allows_root_files_connected_transitively_through_subdirectories(run_pristine: RunPristine) -> None:
+    files = {
+        "src/main.ts": "import { app } from './app';\nexport const start = app;\n",
+        "src/app.ts": "import { home } from './pages/home';\nexport const app = home;\n",
+        "src/pages/home.ts": "import { fetchData } from '../api';\nexport const home = fetchData;\n",
+        "src/api.ts": "import { parseItem } from './parser';\nexport const fetchData = parseItem;\n",
+        "src/parser.ts": "export const parseItem = 1;\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 0
+    assert rule_findings(report, "STR-12") == []

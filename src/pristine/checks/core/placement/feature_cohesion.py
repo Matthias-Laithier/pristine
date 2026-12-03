@@ -50,13 +50,50 @@ def is_pure_barrel(path: str, text: str) -> bool:
     return name == "__init__.py" and _is_python_barrel(text)
 
 
-def _intra_directory_neighbors(edges: list[ImportEdge], eligible: set[str]) -> dict[str, set[str]]:
-    neighbors: dict[str, set[str]] = defaultdict(set)
+def _in_subtree(path: str, directory: PurePosixPath) -> bool:
+    parent = PurePosixPath(path).parent
+    if directory == PurePosixPath("."):
+        return True
+    return parent == directory or directory in parent.parents
+
+
+def _directed_subtree_graph(
+    edges: list[ImportEdge], directory: PurePosixPath, barrels: set[str]
+) -> dict[str, set[str]]:
+    outgoing: dict[str, set[str]] = defaultdict(set)
     for edge in edges:
-        same_dir = PurePosixPath(edge.source).parent == PurePosixPath(edge.target).parent
-        if same_dir and edge.source in eligible and edge.target in eligible and edge.source != edge.target:
-            neighbors[edge.source].add(edge.target)
-            neighbors[edge.target].add(edge.source)
+        if edge.source == edge.target or edge.source in barrels or edge.target in barrels:
+            continue
+        if _in_subtree(edge.source, directory) and _in_subtree(edge.target, directory):
+            outgoing[edge.source].add(edge.target)
+    return outgoing
+
+
+def _reachable_direct(start: str, outgoing: dict[str, set[str]], direct: set[str]) -> set[str]:
+    seen = {start}
+    pending = list(outgoing[start])
+    reached: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current in direct:
+            reached.add(current)
+        pending.extend(outgoing[current] - seen)
+    return reached
+
+
+def _direct_neighbors(
+    files: list[str], edges: list[ImportEdge], directory: PurePosixPath, barrels: set[str]
+) -> dict[str, set[str]]:
+    direct = set(files)
+    outgoing = _directed_subtree_graph(edges, directory, barrels)
+    neighbors: dict[str, set[str]] = defaultdict(set)
+    for file in files:
+        for target in _reachable_direct(file, outgoing, direct):
+            neighbors[file].add(target)
+            neighbors[target].add(file)
     return neighbors
 
 
@@ -91,11 +128,11 @@ def _format_clusters(clusters: list[list[str]]) -> str:
 
 
 def _directory_finding(
-    directory: PurePosixPath, files: list[str], neighbors: dict[str, set[str]], checked: set[str]
+    directory: PurePosixPath, files: list[str], edges: list[ImportEdge], barrels: set[str], checked: set[str]
 ) -> Finding | None:
     if holds_generated_code([PurePosixPath(path) for path in files]):
         return None
-    clusters = _connected_clusters(files, neighbors)
+    clusters = _connected_clusters(files, _direct_neighbors(files, edges, directory, barrels))
     if len(clusters) < MIN_CLUSTERS:
         return None
     reported = min((path for path in files if path in checked), default=min(files))
@@ -111,14 +148,15 @@ def check_feature_cohesion(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     checked_dirs = {PurePosixPath(path).parent for path in paths}
     sources, edges = repository_import_graph(paths)
+    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
     by_dir: dict[PurePosixPath, list[str]] = defaultdict(list)
-    for path, source in sources.items():
+    for path in sources:
         pure = PurePosixPath(path)
-        if pure.parent in checked_dirs and is_grouped_code(pure) and not is_pure_barrel(path, source.text):
+        if pure.parent in checked_dirs and is_grouped_code(pure) and path not in barrels:
             by_dir[pure.parent].append(path)
-    eligible = {path for files in by_dir.values() for path in files}
-    neighbors = _intra_directory_neighbors(edges, eligible)
-    findings = (_directory_finding(directory, files, neighbors, checked) for directory, files in sorted(by_dir.items()))
+    findings = (
+        _directory_finding(directory, files, edges, barrels, checked) for directory, files in sorted(by_dir.items())
+    )
     return [finding for finding in findings if finding is not None]
 
 

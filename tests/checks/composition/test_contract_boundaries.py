@@ -72,3 +72,15 @@ def test_reads_pyproject_tool_pristine_boundaries(run_pristine: RunPristine) -> 
     exit_code, report = run_pristine(files)
     assert exit_code == 1
     assert rule_findings(report, "DEP-7") == [(1, "error")]
+
+
+def test_resolves_tsconfig_path_aliases_for_layers_and_cycles(run_pristine: RunPristine) -> None:
+    files = {
+        "tsconfig.json": '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}\n',
+        "pristine.toml": 'layers = ["api", "domain"]\n',
+        "src/api/dto.ts": "export const dto = 1;\n",
+        "src/domain/order.ts": "import { dto } from '@/api/dto';\nexport const order = dto;\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "DEP-7") == [(1, "error")]
