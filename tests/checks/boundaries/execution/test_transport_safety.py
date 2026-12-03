@@ -25,3 +25,23 @@ def test_flags_typescript_reject_unauthorized_false(run_pristine: RunPristine) -
     exit_code, report = run_pristine({"services/tls.ts": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-19") == [(1, "error")]
+
+
+def test_allows_non_http_ssl_flag_exit_stack_and_avoids_nested_duplicates(run_pristine: RunPristine) -> None:
+    source = (
+        "from contextlib import AsyncExitStack\n"
+        "import httpx\n"
+        "def make_db_config() -> object:\n"
+        "    return DatabaseConfig(host='localhost', ssl=False)\n"
+        "async def managed(stack: AsyncExitStack) -> object:\n"
+        "    client = await stack.enter_async_context(httpx.AsyncClient())\n"
+        "    return client\n"
+        "def outer() -> object:\n"
+        "    def inner() -> object:\n"
+        "        client = httpx.Client()\n"
+        "        return client.base_url\n"
+        "    return inner()\n"
+    )
+    exit_code, report = run_pristine({"services/managed.py": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-19") == [(10, "error")]

@@ -49,3 +49,19 @@ def test_allows_plain_sleep_loop_without_try_except(run_pristine: RunPristine) -
     exit_code, report = run_pristine({"poll.py": source})
     assert exit_code == 0
     assert rule_findings(report, "SAFE-18") == []
+
+
+def test_allows_daemon_worker_polling_loop_without_retry_sleep_in_except(run_pristine: RunPristine) -> None:
+    source = (
+        "import asyncio\n"
+        "async def worker_loop(shutdown, process_job, log_error) -> None:\n"
+        "    while not shutdown.is_set():\n"
+        "        try:\n"
+        "            await process_job()\n"
+        "        except RuntimeError as error:\n"
+        "            log_error(error)\n"
+        "        await asyncio.sleep(5)\n"
+    )
+    exit_code, report = run_pristine({"worker.py": source})
+    assert exit_code == 0
+    assert rule_findings(report, "SAFE-18") == []

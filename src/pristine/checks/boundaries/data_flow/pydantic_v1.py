@@ -22,13 +22,32 @@ V1_METHODS = {
     "update_forward_refs": "use 'model_rebuild()' in Pydantic v2",
 }
 MODEL_BASES = frozenset({"pydantic.BaseModel", "pydantic_settings.BaseSettings"})
-REQUIRED_TEXT = {"python": ("pydantic", "BaseModel", "BaseSettings")}
+REQUIRED_TEXT = {
+    "python": (
+        "pydantic",
+        "BaseModel",
+        "BaseSettings",
+        "parse_obj",
+        "parse_raw",
+        "parse_file",
+        "from_orm",
+        "update_forward_refs",
+    ),
+}
 
 
 def _imports_pydantic(bindings: dict[str, str]) -> bool:
     return any(
         target == "pydantic" or target.startswith(("pydantic.", "pydantic_settings.")) for target in bindings.values()
     )
+
+
+def _v1_import_findings(parsed: ParsedFile) -> Iterator[Finding]:
+    for node in parsed.nodes_of("import_from_statement", "import_statement"):
+        text = node_text(node) or ""
+        if "pydantic.v1" in text:
+            message = "imports deprecated 'pydantic.v1' compatibility layer; migrate directly to Pydantic v2"
+            yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
 
 
 def _decorator_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
@@ -83,21 +102,19 @@ def check_pydantic_v1(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python":
         return []
     bindings = import_bindings(parsed)
-    if not _imports_pydantic(bindings):
-        return []
-    return [
-        *_decorator_findings(parsed, bindings),
-        *_config_class_findings(parsed, bindings),
-        *_v1_method_findings(parsed),
-    ]
+    findings = [*_v1_import_findings(parsed), *_v1_method_findings(parsed)]
+    if _imports_pydantic(bindings):
+        findings.extend(_decorator_findings(parsed, bindings))
+        findings.extend(_config_class_findings(parsed, bindings))
+    return sorted(findings, key=lambda finding: finding.line)
 
 
 CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Deprecated Pydantic v1 APIs",
     summary=(
-        "Deprecated Pydantic v1 decorators (@validator, @root_validator), inner 'class Config' on BaseModel / "
-        "BaseSettings subclasses, and v1 methods (.parse_obj, .parse_raw, .parse_file, .from_orm, .update_forward_refs)."
+        "Deprecated Pydantic v1 imports (pydantic.v1), decorators (@validator, @root_validator), inner 'class Config' "
+        "on BaseModel/BaseSettings subclasses, and v1 methods (.parse_obj, .parse_raw, .parse_file, .from_orm, .update_forward_refs)."
     ),
     run=requiring(mentions_any(REQUIRED_TEXT), check_pydantic_v1),
 )

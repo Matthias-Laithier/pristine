@@ -170,6 +170,16 @@ def script_function_name(node: Node) -> str | None:
     return None
 
 
+def owned_nodes(scope: Node, stop_kinds: frozenset[str]) -> Iterator[Node]:
+    pending = list(reversed(scope.named_children))
+    while pending:
+        current = pending.pop()
+        if current.type in stop_kinds:
+            continue
+        yield current
+        pending.extend(reversed(current.named_children))
+
+
 def returns_jsx(function: Node) -> bool:
     body = function.child_by_field_name("body")
     if body is None:

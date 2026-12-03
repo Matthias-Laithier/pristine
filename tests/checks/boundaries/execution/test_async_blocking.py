@@ -37,3 +37,16 @@ def test_unimported_names_are_not_resolved(run_pristine: RunPristine) -> None:
     source = "async def refresh_rates(requests):\n    requests.get(url)\n    sleep(1)\n"
     _, report = run_pristine({"rates.py": source})
     assert rule_findings(report, CHECK_ID) == []
+
+
+def test_flags_sync_httpx_inside_async_def_and_allows_async_client(run_pristine: RunPristine) -> None:
+    source = (
+        "import httpx\n"
+        "async def bad(url: str) -> object:\n"
+        "    return httpx.get(url, timeout=5)\n"
+        "async def good(url: str) -> object:\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        return await client.get(url, timeout=5)\n"
+    )
+    _, report = run_pristine({"services/net.py": source})
+    assert rule_findings(report, CHECK_ID) == [(3, "error")]

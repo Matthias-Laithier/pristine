@@ -18,7 +18,20 @@ from pristine.syntax.parsing import ParsedFile, function_name, is_async, line_of
 from pristine.syntax.python_calls import EXTERNAL_CALLS, import_bindings, qualified_callee
 
 CHECK_ID = "SAFE-7"
-BLOCKING_CALLS = frozenset(EXTERNAL_CALLS) | {"time.sleep", "psycopg2.connect"}
+SYNC_HTTPX_CALLS = frozenset(
+    {
+        "httpx.get",
+        "httpx.post",
+        "httpx.put",
+        "httpx.patch",
+        "httpx.delete",
+        "httpx.head",
+        "httpx.options",
+        "httpx.request",
+        "httpx.Client",
+    }
+)
+BLOCKING_CALLS = frozenset(EXTERNAL_CALLS) | SYNC_HTTPX_CALLS | {"time.sleep", "psycopg2.connect"}
 OFFLOAD_CALLS = frozenset({"asyncio.to_thread", "anyio.to_thread.run_sync"})
 EXECUTOR_METHOD = ".run_in_executor"
 FUNCTION_KIND = "function_definition"
@@ -114,8 +127,8 @@ CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Blocking Async Calls",
     summary=(
-        "Python blocking calls made directly in an async def: time.sleep, requests, urlopen, subprocess, "
-        "smtplib, socket.create_connection, and psycopg2.connect. Calls offloaded to a thread are exempt."
+        "Python blocking calls made directly in an async def: time.sleep, requests, synchronous httpx, urlopen, "
+        "subprocess, smtplib, socket.create_connection, and psycopg2.connect. Calls offloaded to a thread are exempt."
         " JS/TS imported Node fs synchronous IO in async functions; nested synchronous callbacks are exempt."
     ),
     run=requiring(mentions_any(dict.fromkeys(("python", *SCRIPT_LANGUAGES), (ASYNC_KEYWORD,))), check_async_blocking),

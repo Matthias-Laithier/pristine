@@ -65,3 +65,31 @@ def test_flags_python_hand_parsed_json_dict_digging(run_pristine: RunPristine) -
     exit_code, report = run_pristine({"parser.py": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-16") == [(3, "error"), (7, "error")]
+
+
+def test_catches_wrapped_dict_routes_two_step_casts_zod_any_and_exempts_depends(run_pristine: RunPristine) -> None:
+    py_source = (
+        "from typing import Annotated\n"
+        "from fastapi import APIRouter, Body, Depends\n"
+        "router = APIRouter()\n"
+        "@router.post('/wrapped')\n"
+        "async def wrapped(\n"
+        "    body: dict[str, str] | None,\n"
+        "    extra: Annotated[dict[str, str], Body()],\n"
+        "    cfg: dict[str, str] = Depends(get_cfg),\n"
+        ") -> object:\n"
+        "    return body, extra, cfg\n"
+    )
+    ts_source = (
+        "import { z } from 'zod';\n"
+        "interface User { id: string }\n"
+        "export const Loose = z.any();\n"
+        "export async function twoStep(res: Response): Promise<User> {\n"
+        "  const raw = await res.json();\n"
+        "  const stored = window.localStorage.getItem('user') as User;\n"
+        "  return (raw as User) ?? stored;\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"wrapped.py": py_source, "two_step.ts": ts_source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-16") == [(3, "error"), (6, "error"), (7, "error"), (6, "error"), (7, "error")]

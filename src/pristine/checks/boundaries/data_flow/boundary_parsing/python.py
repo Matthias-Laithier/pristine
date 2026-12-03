@@ -3,17 +3,22 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
+from pristine.checks.boundaries.data_flow.boundary_parsing.python_types import (
+    contains_raw_dict,
+    is_dependency_param,
+    parameter_name_and_type,
+)
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes
 from pristine.syntax.python_calls import import_bindings, qualified_callee
 
 CHECK_ID = "SAFE-16"
 ROUTE_METHODS = frozenset({"get", "post", "put", "patch", "delete", "options", "head", "api_route"})
-RAW_DICT_TYPES = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
 PYDANTIC_VALIDATORS = frozenset(
     {"model_validate", "model_validate_json", "validate_python", "validate_json", "parse_obj"}
 )
+SCOPE_BREAK_KINDS = frozenset({"function_definition", "lambda"})
 MIN_HAND_PARSED_KEYS = 3
 ROUTE_DICT_FIX = "define a Pydantic BaseModel for the request body instead of accepting a raw dict"
 ROUTE_JSON_FIX = "declare a Pydantic BaseModel parameter or validate with model_validate instead of raw request.json()"
@@ -37,14 +42,21 @@ def _is_json_decode_call(node: Node | None, bindings: dict[str, str]) -> bool:
     return qualified in {"json.loads", "json.load", "orjson.loads", "ujson.loads"} or callee.endswith(".json")
 
 
-def _has_pydantic_validation(function: Node) -> bool:
-    for node in all_nodes(function):
-        if node.type != "call":
-            continue
-        method = callee_of(node).rsplit(".", 1)[-1]
-        if method in PYDANTIC_VALIDATORS:
-            return True
-    return False
+def _identifier_args(call: Node) -> Iterator[str]:
+    args = call.child_by_field_name("arguments")
+    for arg in [] if args is None else args.named_children:
+        if arg.type == "identifier" and (name := node_text(arg)) is not None:
+            yield name
+
+
+def _validated_var_names(function: Node) -> tuple[bool, set[str]]:
+    has_direct_validation = False
+    validated_vars: set[str] = set()
+    for node in owned_nodes(function, SCOPE_BREAK_KINDS):
+        if node.type == "call" and callee_of(node).rsplit(".", 1)[-1] in PYDANTIC_VALIDATORS:
+            has_direct_validation = True
+            validated_vars.update(_identifier_args(node))
+    return has_direct_validation, validated_vars
 
 
 def _is_route_decorated(function: Node) -> bool:
@@ -60,35 +72,17 @@ def _is_route_decorated(function: Node) -> bool:
     return False
 
 
-def _root_type_name(type_node: Node | None) -> str:
-    if type_node is None:
-        return ""
-    inner = type_node.named_children[0] if type_node.type == "type" and type_node.named_children else type_node
-    if inner.type == "generic_type" and inner.named_children:
-        inner = inner.named_children[0]
-    text = node_text(inner) or ""
-    return text.rsplit(".", 1)[-1]
-
-
-def _parameter_name_and_type(param: Node) -> tuple[str, Node | None]:
-    if param.type == "typed_parameter":
-        name_node = next((child for child in param.named_children if child.type == "identifier"), None)
-        return node_text(name_node) or "", param.child_by_field_name("type")
-    if param.type == "typed_default_parameter":
-        return node_text(param.child_by_field_name("name")) or "", param.child_by_field_name("type")
-    return "", None
-
-
 def _route_findings(parsed: ParsedFile, function: Node) -> Iterator[Finding]:
     params = function.child_by_field_name("parameters")
     for param in [] if params is None else params.named_children:
-        name, annotation = _parameter_name_and_type(param)
-        if name and _root_type_name(annotation) in RAW_DICT_TYPES:
+        name, annotation = parameter_name_and_type(param)
+        if name and not is_dependency_param(param, annotation) and contains_raw_dict(annotation):
             message = f"route parameter '{name}' accepts a raw dict; {ROUTE_DICT_FIX}"
             yield Finding(parsed.path, line_of(param), CHECK_ID, Severity.ERROR, message)
-    if _has_pydantic_validation(function):
+    has_validation, _ = _validated_var_names(function)
+    if has_validation:
         return
-    for node in all_nodes(function):
+    for node in owned_nodes(function, SCOPE_BREAK_KINDS):
         if node.type == "call" and callee_of(node).endswith(".json"):
             message = f"route reads '{callee_of(node)}()' without Pydantic validation; {ROUTE_JSON_FIX}"
             yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
@@ -115,8 +109,7 @@ def _chained_get_receiver(node: Node) -> str | None:
 
 
 def _get_call_target(node: Node) -> tuple[str, str] | None:
-    fn = node.child_by_field_name("function")
-    args = node.child_by_field_name("arguments")
+    fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
     if fn is None or fn.type != "attribute" or node_text(fn.child_by_field_name("attribute")) != "get":
         return None
     if args is None or not args.named_children or args.named_children[0].type != "string":
@@ -131,8 +124,7 @@ def _get_call_target(node: Node) -> tuple[str, str] | None:
 
 def _key_access_target(node: Node) -> tuple[str, str] | None:
     if node.type == "subscript":
-        obj = node.child_by_field_name("value")
-        key = node.child_by_field_name("subscript")
+        obj, key = node.child_by_field_name("value"), node.child_by_field_name("subscript")
         if obj is not None and obj.type == "identifier" and key is not None and key.type == "string":
             return node_text(obj) or "", node_text(key) or ""
     return _get_call_target(node) if node.type == "call" else None
@@ -140,11 +132,10 @@ def _key_access_target(node: Node) -> tuple[str, str] | None:
 
 def _decoded_vars(function: Node, bindings: dict[str, str]) -> dict[str, int]:
     decoded: dict[str, int] = {}
-    for node in all_nodes(function):
+    for node in owned_nodes(function, SCOPE_BREAK_KINDS):
         if node.type != "assignment":
             continue
-        left = node.child_by_field_name("left")
-        right = node.child_by_field_name("right")
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
         name = node_text(left) if left is not None and left.type == "identifier" else None
         if name is not None and _is_json_decode_call(right, bindings):
             decoded.setdefault(name, line_of(node))
@@ -152,31 +143,28 @@ def _decoded_vars(function: Node, bindings: dict[str, str]) -> dict[str, int]:
 
 
 def _hand_parse_findings(parsed: ParsedFile, function: Node, bindings: dict[str, str]) -> Iterator[Finding]:
-    if _has_pydantic_validation(function):
-        return
     decoded = _decoded_vars(function, bindings)
     if not decoded:
         return
+    _, validated_vars = _validated_var_names(function)
+    unvalidated = {name: line for name, line in decoded.items() if name not in validated_vars}
+    if not unvalidated:
+        return
     keys_by_var: dict[str, set[str]] = defaultdict(set)
     flagged: set[str] = set()
-    for node in all_nodes(function):
+    for node in owned_nodes(function, SCOPE_BREAK_KINDS):
         chained = _chained_get_receiver(node)
-        if chained in decoded and chained not in flagged:
+        if chained in unvalidated and chained not in flagged:
             flagged.add(chained)
-            yield Finding(
-                parsed.path,
-                line_of(node),
-                CHECK_ID,
-                Severity.ERROR,
-                f"chained '.get().get()' on decoded JSON '{chained}'; {HAND_PARSE_FIX}",
-            )
+            message = f"chained '.get().get()' on decoded JSON '{chained}'; {HAND_PARSE_FIX}"
+            yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
         access = _key_access_target(node)
-        if access is not None and access[0] in decoded:
+        if access is not None and access[0] in unvalidated:
             keys_by_var[access[0]].add(access[1])
     for name, keys in sorted(keys_by_var.items()):
         if name not in flagged and len(keys) >= MIN_HAND_PARSED_KEYS:
             message = f"extracts {len(keys)} keys manually from decoded JSON '{name}'; {HAND_PARSE_FIX}"
-            yield Finding(parsed.path, decoded[name], CHECK_ID, Severity.ERROR, message)
+            yield Finding(parsed.path, unvalidated[name], CHECK_ID, Severity.ERROR, message)
 
 
 def python_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:

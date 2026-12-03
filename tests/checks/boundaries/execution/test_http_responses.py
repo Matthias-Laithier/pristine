@@ -39,3 +39,32 @@ def test_flags_unchecked_python_http_responses(run_pristine: RunPristine) -> Non
     exit_code, report = run_pristine({"services/client.py": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-17") == [(4, "error"), (6, "error")]
+
+
+def test_flags_httpx_async_client_and_fetch_then_without_duplicates(run_pristine: RunPristine) -> None:
+    py_source = (
+        "import httpx\n"
+        "async def load_user(url: str) -> object:\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        resp = await client.get(url, timeout=5)\n"
+        "        return resp.json()\n"
+        "def outer(url: str) -> object:\n"
+        "    def inner() -> object:\n"
+        "        res = httpx.get(url, timeout=5)\n"
+        "        return res.json()\n"
+        "    return inner()\n"
+    )
+    ts_source = (
+        "export function queryUser(url: string): Promise<unknown> {\n"
+        "  return fetch(url).then((r) => r.json());\n"
+        "}\n"
+        "export function outer(url: string): () => Promise<unknown> {\n"
+        "  return async () => {\n"
+        "    const res = await fetch(url);\n"
+        "    return res.json();\n"
+        "  };\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"services/async_http.py": py_source, "services/query.ts": ts_source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-17") == [(5, "error"), (9, "error"), (2, "error"), (7, "error")]

@@ -12,7 +12,9 @@ from pristine.syntax.parsing import ParsedFile, line_of, node_text
 from pristine.syntax.python_calls import import_bindings, qualified_callee
 
 CHECK_ID = "SAFE-23"
-TENACITY_CALLS = frozenset({"tenacity.retry", "tenacity.Retrying", "tenacity.AsyncRetrying"})
+TENACITY_CALLS = frozenset(
+    {"tenacity.retry", "tenacity.Retrying", "tenacity.AsyncRetrying", "tenacity.asyncio.AsyncRetrying"}
+)
 REQUIRED_TEXT = {"python": ("tenacity",)}
 STOP_FIX = "pass an explicit stop= policy (such as stop_after_attempt(...) or stop_after_delay(...))"
 WAIT_FIX = "pass an explicit wait= backoff policy (such as wait_exponential_jitter(...))"
