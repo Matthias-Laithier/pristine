@@ -112,13 +112,28 @@ def _is_test_filename(path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
+def _is_fixture_decorated(function: Node, bindings: dict[str, str]) -> bool:
+    parent = function.parent
+    if parent is None or parent.type != "decorated_definition":
+        return False
+    for child in parent.named_children:
+        if child.type != "decorator" or not child.named_children:
+            continue
+        expr = child.named_children[0]
+        raw = callee_of(expr) if expr.type == "call" else (node_text(expr) or "")
+        qualified = qualified_callee(raw, bindings) or raw
+        if qualified in {"pytest.fixture", "pytest_asyncio.fixture"} or raw.rsplit(".", 1)[-1] == "fixture":
+            return True
+    return False
+
+
 def python_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
     if not is_python_test_module(parsed) or not _is_test_filename(parsed.path):
         return
     bindings = import_bindings(parsed)
     asserting_locals = _local_asserting_helpers(parsed, bindings)
     for function in parsed.nodes_of("function_definition"):
-        if not is_test_definition(function):
+        if not is_test_definition(function) or _is_fixture_decorated(function, bindings):
             continue
         finding = _test_finding(parsed, function, bindings, asserting_locals)
         if finding is not None:

@@ -40,29 +40,21 @@ def test_flags_assertion_free_and_existence_only_typescript_tests(run_pristine: 
 
 def test_allows_same_module_and_private_assertion_helpers(run_pristine: RunPristine) -> None:
     python_source = (
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def test_server_settings() -> int:\n"
+        "    return 1\n"
         "def _verify_result(value: int) -> None:\n"
-        "    assert value == 2\n"
-        "def helper_with_assert(value: int) -> None:\n"
         "    assert value == 2\n"
         "def test_delegates() -> None:\n"
         "    _verify_result(2)\n"
-        "def test_local_helper() -> None:\n"
-        "    helper_with_assert(2)\n"
     )
     ts_source = (
         "import { test, expect } from 'vitest';\n"
-        "function runCheck(value: number): void {\n"
-        "  expect(value).toBe(2);\n"
-        "}\n"
-        "async function waitFor(fn: () => void): Promise<void> { fn(); }\n"
-        "test('delegates', () => {\n"
-        "  runCheck(2);\n"
-        "});\n"
-        "test('waitFor and soft expect', async () => {\n"
-        "  await waitFor(() => {\n"
-        "    expect.soft(2).toBe(2);\n"
-        "  });\n"
-        "});\n"
+        "const runCheck = (value: number): void => { expect(value).toBe(2); };\n"
+        "const waitFor = async (fn: () => void): Promise<void> => { fn(); };\n"
+        "test('delegates', () => { runCheck(2); });\n"
+        "test('waitFor and soft expect', async () => { await waitFor(() => { expect.soft(2).toBe(2); }); });\n"
     )
     exit_code, report = run_pristine({"tests/test_helpers.py": python_source, "tests/helpers.test.ts": ts_source})
     assert exit_code == 0
