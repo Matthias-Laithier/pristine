@@ -13,7 +13,7 @@ def test_catalog_lists_every_executable_check(capsys: pytest.CaptureFixture[str]
     entries = json.loads(capsys.readouterr().out)
     ids = [entry["check_id"] for entry in entries]
     registered = {check.check_id for check in [*file_checks(), *path_checks()]}
-    assert len(ids) == len(set(ids)) == 68
+    assert len(ids) == len(set(ids)) == 76
     assert set(ids) == registered | {"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4"}
     assert all(entry["title"] and entry["summary"] for entry in entries)
     assert all(entry["checked_by"] in {"check", "project"} for entry in entries)
@@ -24,7 +24,7 @@ def test_catalog_lists_every_executable_check(capsys: pytest.CaptureFixture[str]
     assert "STR-1 File Size (check):" in text
     expected = [
         f"{group}-{number}"
-        for group, count in (("STR", 15), ("DEP", 10), ("SAFE", 33), ("TEST", 7), ("PROJ", 4))
+        for group, count in (("STR", 18), ("DEP", 11), ("SAFE", 36), ("TEST", 8), ("PROJ", 4))
         for number in range(1, count + 1)
         if f"{group}-{number}" not in RETIRED_IDS
     ]

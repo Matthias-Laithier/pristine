@@ -19,12 +19,23 @@ UNVALIDATED_CALLEES = frozenset(
         "sessionStorage.getItem",
         "window.sessionStorage.getItem",
         "globalThis.sessionStorage.getItem",
+        "searchParams.get",
+        "URLSearchParams.get",
+        "Object.fromEntries",
+        "useLoaderData",
+        "useRouteLoaderData",
     }
 )
+UNVALIDATED_PROPERTIES = frozenset({"history.state", "window.history.state", "globalThis.history.state"})
 UNVALIDATED_METHODS = frozenset({"json", "text", "formData"})
+ZOD_PARSE_METHODS = frozenset({"parse", "parseAsync"})
 SAFE_TARGETS = frozenset({"unknown", "any", "const"})
 ZOD_FIX = "parse external data through a Zod schema (Schema.parse(...)) instead of trusting its type"
 ZOD_ANY_FIX = "replace 'z.any()' with an explicit Zod schema or 'z.unknown()' and narrow it"
+ZOD_DISCARD_MESSAGE = (
+    "discards Zod '.parse()' return value (which strips unknown keys and applies defaults/transforms); "
+    "assign and use the parsed result"
+)
 
 
 def _unwrap(node: Node | None) -> Node | None:
@@ -34,16 +45,61 @@ def _unwrap(node: Node | None) -> Node | None:
 
 
 def _boundary_source(node: Node | None) -> str | None:
-    call = _unwrap(node)
-    if call is None or call.type != "call_expression":
+    expr = _unwrap(node)
+    if expr is None:
         return None
-    callee = callee_of(call)
-    if callee in UNVALIDATED_CALLEES:
+    if expr.type == "member_expression":
+        dotted = "".join((node_text(expr) or "").split())
+        return dotted if dotted in UNVALIDATED_PROPERTIES else None
+    if expr.type != "call_expression":
+        return None
+    callee = callee_of(expr)
+    if callee in UNVALIDATED_CALLEES or callee.endswith(".searchParams.get"):
         return callee
     method = callee.rsplit(".", 1)[-1]
-    if "." in callee and method in UNVALIDATED_METHODS:
-        return callee
+    return callee if "." in callee and method in UNVALIDATED_METHODS else None
+
+
+def _chain_step(node: Node) -> Node | None:
+    if node.type == "call_expression":
+        return _unwrap(node.child_by_field_name("function"))
+    if node.type == "member_expression":
+        return _unwrap(node.child_by_field_name("object"))
     return None
+
+
+def _is_zod_chain(node: Node | None, zod_vars: set[str]) -> bool:
+    current = _unwrap(node)
+    if current is None or current.type != "call_expression":
+        return False
+    while (nxt := _chain_step(current)) is not None:
+        name = node_text(nxt) or "" if nxt.type == "identifier" else ""
+        if current.type == "member_expression" and (name == "z" or name in zod_vars or name.endswith("Schema")):
+            return True
+        current = nxt
+    return False
+
+
+def _is_zod_schema(node: Node | None, zod_vars: set[str]) -> bool:
+    expr = _unwrap(node)
+    if expr is None:
+        return False
+    if expr.type == "identifier":
+        name = node_text(expr) or ""
+        return name in zod_vars or name.endswith("Schema")
+    return _is_zod_chain(expr, zod_vars)
+
+
+def _discarded_zod_parse_finding(parsed: ParsedFile, node: Node, zod_vars: set[str]) -> Finding | None:
+    call = _unwrap(node.named_children[0]) if node.named_children else None
+    callee_node = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
+    if callee_node is None or callee_node.type != "member_expression":
+        return None
+    if node_text(callee_node.child_by_field_name("property")) not in ZOD_PARSE_METHODS:
+        return None
+    if not _is_zod_schema(callee_node.child_by_field_name("object"), zod_vars):
+        return None
+    return Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, ZOD_DISCARD_MESSAGE)
 
 
 def _assertion_finding(parsed: ParsedFile, node: Node, raw_vars: dict[str, str]) -> Finding | None:
@@ -62,7 +118,8 @@ def _assertion_finding(parsed: ParsedFile, node: Node, raw_vars: dict[str, str])
         source = raw_vars.get(node_text(unwrapped) or "")
     if source is None:
         return None
-    message = f"asserts type '{target}' on unvalidated '{source}()'; {ZOD_FIX}"
+    label = source if source in UNVALIDATED_PROPERTIES else f"{source}()"
+    message = f"asserts type '{target}' on unvalidated '{label}'; {ZOD_FIX}"
     return Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
 
 
@@ -81,46 +138,52 @@ def _annotated_variable_finding(parsed: ParsedFile, node: Node) -> Finding | Non
     return Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
 
 
-def _raw_binding(node: Node) -> tuple[str, str] | None:
+def _track_declarator(node: Node, raw_vars: dict[str, str], zod_vars: set[str]) -> None:
     name_node, value_node = node.child_by_field_name("name"), node.child_by_field_name("value")
     if name_node is None or name_node.type != "identifier":
-        return None
-    name, src = node_text(name_node), _boundary_source(value_node)
-    return None if name is None or src is None else (name, src)
+        return
+    name = node_text(name_node)
+    if name is None:
+        return
+    if (src := _boundary_source(value_node)) is not None:
+        raw_vars[name] = src
+    if _is_zod_chain(value_node, zod_vars):
+        zod_vars.add(name)
+    else:
+        zod_vars.discard(name)
 
 
-def _scope_boundary_findings(parsed: ParsedFile, scope: Node) -> Iterator[Finding]:
+def _node_finding(parsed: ParsedFile, node: Node, raw_vars: dict[str, str], zod_vars: set[str]) -> Finding | None:
+    if node.type == "variable_declarator":
+        return _annotated_variable_finding(parsed, node)
+    if node.type in {"as_expression", "type_assertion"}:
+        return _assertion_finding(parsed, node, raw_vars)
+    if node.type == "expression_statement":
+        return _discarded_zod_parse_finding(parsed, node, zod_vars)
+    return None
+
+
+def _scope_boundary_findings(parsed: ParsedFile, scope: Node, zod_vars: set[str]) -> Iterator[Finding]:
     raw_vars: dict[str, str] = {}
     for node in owned_nodes(scope, FUNCTION_KINDS):
-        if node.type == "variable_declarator" and (binding := _raw_binding(node)) is not None:
-            raw_vars[binding[0]] = binding[1]
-        finding = (
-            _annotated_variable_finding(parsed, node)
-            if node.type == "variable_declarator"
-            else _assertion_finding(parsed, node, raw_vars)
-            if node.type in {"as_expression", "type_assertion"}
-            else None
-        )
-        if finding is not None:
+        if node.type == "variable_declarator":
+            _track_declarator(node, raw_vars, zod_vars)
+        if (finding := _node_finding(parsed, node, raw_vars, zod_vars)) is not None:
             yield finding
 
 
 def _zod_any_findings(parsed: ParsedFile) -> Iterator[Finding]:
+    message = f"bypasses Zod validation with 'z.any()'; {ZOD_ANY_FIX}"
     for call in parsed.nodes_of("call_expression"):
         if callee_of(call) == "z.any":
-            yield Finding(
-                parsed.path,
-                line_of(call),
-                CHECK_ID,
-                Severity.ERROR,
-                f"bypasses Zod validation with 'z.any()'; {ZOD_ANY_FIX}",
-            )
+            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
 
 
 def script_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
     if parsed.path.endswith(DECLARATION_SUFFIXES):
         return
     yield from _zod_any_findings(parsed)
-    yield from _scope_boundary_findings(parsed, parsed.tree.root_node)
+    module_zod: set[str] = set()
+    yield from _scope_boundary_findings(parsed, parsed.tree.root_node, module_zod)
     for scope in parsed.nodes_of(*FUNCTION_KINDS):
-        yield from _scope_boundary_findings(parsed, scope)
+        yield from _scope_boundary_findings(parsed, scope, set(module_zod))

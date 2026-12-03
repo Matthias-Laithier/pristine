@@ -16,10 +16,11 @@ def test_flags_conditional_loop_and_post_return_react_hooks(run_pristine: RunPri
         "}\n"
         "export function Clean({ ready }: { ready: boolean }) {\n"
         "  const [count] = useState(0);\n"
+        "  const theme = useTheme() ? 'dark' : 'light';\n"
         "  if (!ready) {\n"
         "    return null;\n"
         "  }\n"
-        "  return <div>{count}</div>;\n"
+        "  return <div>{count}{theme}</div>;\n"
         "}\n"
     )
     exit_code, report = run_pristine({"Widget.tsx": source})

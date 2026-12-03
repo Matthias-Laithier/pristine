@@ -93,3 +93,53 @@ def test_catches_wrapped_dict_routes_two_step_casts_zod_any_and_exempts_depends(
     exit_code, report = run_pristine({"wrapped.py": py_source, "two_step.ts": ts_source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-16") == [(3, "error"), (6, "error"), (7, "error"), (6, "error"), (7, "error")]
+
+
+def test_flags_discarded_zod_parse_and_allows_assigned_or_non_zod_parse(run_pristine: RunPristine) -> None:
+    source = (
+        "import { z } from 'zod';\n"
+        "const Account = z.object({ id: z.string() });\n"
+        "export async function validate(raw: unknown, other: { parse: (v: unknown) => void }) {\n"
+        "  Account.parse(raw);\n"
+        "  await UserSchema.parseAsync(raw);\n"
+        "  z.object({ ok: z.boolean() }).strict().parse(raw);\n"
+        "  const kept = Account.parse(raw);\n"
+        "  JSON.parse('{}');\n"
+        "  other.parse(raw);\n"
+        "  return kept;\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"zod_parse.ts": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-16") == [(4, "error"), (5, "error"), (6, "error")]
+
+
+def test_flags_router_search_params_form_entries_and_history_state_casts(run_pristine: RunPristine) -> None:
+    source = (
+        "interface Tab { name: string }\n"
+        "export function readSources(url: URL, searchParams: URLSearchParams, fd: FormData) {\n"
+        "  const a = searchParams.get('tab') as Tab;\n"
+        "  const b = url.searchParams.get('tab') as Tab;\n"
+        "  const c = URLSearchParams.get('tab') as Tab;\n"
+        "  const d = Object.fromEntries(fd) as Tab;\n"
+        "  const e = useLoaderData() as Tab;\n"
+        "  const f = useRouteLoaderData('root') as Tab;\n"
+        "  const g = history.state as Tab;\n"
+        "  const rawState = window.history.state;\n"
+        "  const h = rawState as Tab;\n"
+        "  const safe = history.state as unknown;\n"
+        "  return [a, b, c, d, e, f, g, h, safe];\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"router_sources.ts": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-16") == [
+        (3, "error"),
+        (4, "error"),
+        (5, "error"),
+        (6, "error"),
+        (7, "error"),
+        (8, "error"),
+        (9, "error"),
+        (11, "error"),
+    ]

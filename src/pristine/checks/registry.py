@@ -27,10 +27,16 @@ from pristine.checks.boundaries.execution import (
 )
 from pristine.checks.boundaries.frontend import (
     banned_use_effect,
+    component_complexity,
     hooks_rules,
     index_keys,
     jsx_accessibility,
+    query_safety,
+    render_safety,
+    router_and_ui,
+    tailwind_tokens,
     vite_tailwind,
+    zod_type_drift,
 )
 from pristine.checks.composition import (
     concrete_inheritance,
@@ -43,7 +49,12 @@ from pristine.checks.composition import (
     parameter_mutation,
     stateless_classes,
 )
-from pristine.checks.composition.architecture import coupling_budgets, facade_boundaries, singleton_resources
+from pristine.checks.composition.architecture import (
+    bundle_hygiene,
+    coupling_budgets,
+    facade_boundaries,
+    singleton_resources,
+)
 from pristine.checks.core.placement import (
     asset_location,
     directory_grouping,
@@ -71,6 +82,7 @@ from pristine.checks.testing import (
     model_clients_in_tests,
     nondeterministic_tests,
     private_access_in_tests,
+    rtl_craft,
     skipped_tests,
     weak_tests,
 )
@@ -86,10 +98,14 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     greppable_names.CHECK,
     nested_components.CHECK,
     path_ownership.CHECK,
+    zod_type_drift.CHECK,
+    tailwind_tokens.CHECK,
+    component_complexity.CHECK,
     concrete_inheritance.CHECK,
     stateless_classes.CHECK,
     export_contract.CHECK,
     import_time_work.CHECK,
+    bundle_hygiene.CHECK,
     scattered_settings.CHECK,
     unbounded_calls.CHECK,
     swallowed_failures.CHECK,
@@ -121,12 +137,16 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     sqlalchemy_async.CHECK,
     loop_queries.CHECK,
     pydantic_perf.CHECK,
+    render_safety.CHECK,
+    query_safety.CHECK,
+    router_and_ui.CHECK,
     private_access_in_tests.CHECK,
     nondeterministic_tests.CHECK,
     dependent_oracles.CHECK,
     model_clients_in_tests.CHECK,
     skipped_tests.CHECK,
     weak_tests.CHECK,
+    rtl_craft.CHECK,
 )
 PATH_CHECKS: tuple[PathCheck, ...] = (
     asset_location.CHECK,

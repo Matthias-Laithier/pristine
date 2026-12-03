@@ -98,10 +98,23 @@ def _is_short_circuit_rhs(holder: Node, call: Node) -> bool:
     return operator in SHORT_CIRCUIT_OPERATORS and right is not None and call.start_byte >= right.start_byte
 
 
+def _is_in_unconditional_head(holder: Node, call: Node) -> bool:
+    head = (
+        holder.child_by_field_name("condition")
+        if holder.type in {"ternary_expression", "if_statement"}
+        else holder.child_by_field_name("value")
+        if holder.type == "switch_statement"
+        else None
+    )
+    return head is not None and head.start_byte <= call.start_byte and call.end_byte <= head.end_byte
+
+
 def _is_inside_branch_or_loop(call: Node, root: Node) -> bool:
     holder = call.parent
     while holder is not None and holder != root:
-        if holder.type in BRANCH_OR_LOOP_KINDS or _is_short_circuit_rhs(holder, call):
+        if (
+            holder.type in BRANCH_OR_LOOP_KINDS and not _is_in_unconditional_head(holder, call)
+        ) or _is_short_circuit_rhs(holder, call):
             return True
         holder = holder.parent
     return False

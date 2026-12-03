@@ -18,7 +18,25 @@ DETECTORS: dict[str, Detector] = {
 }
 REQUIRED_TEXT = {
     "python": ("json", "loads", "dict", "Dict", "Mapping"),
-    **dict.fromkeys(SCRIPT_LANGUAGES, ("JSON.parse", ".json", ".text", ".formData", "Storage", "z.any")),
+    **dict.fromkeys(
+        SCRIPT_LANGUAGES,
+        (
+            "JSON.parse",
+            ".json",
+            ".text",
+            ".formData",
+            "Storage",
+            "z.any",
+            ".parse(",
+            ".parseAsync(",
+            "searchParams",
+            "URLSearchParams",
+            "Object.fromEntries",
+            "useLoaderData",
+            "useRouteLoaderData",
+            "history.state",
+        ),
+    ),
 }
 
 
@@ -34,10 +52,12 @@ CHECK = FileCheck(
     title="Unvalidated Boundary Parsing",
     summary=(
         "Unvalidated external data parsing: TypeScript type assertions (as T / <T>), direct typed assignments, "
-        "or two-step casts on JSON.parse, *.json(), *.text(), *.formData(), and web storage reads, plus z.any() "
-        "(use an explicit Zod schema); Python route handlers accepting raw dict bodies (including Optional/Union/"
-        "Annotated/list wrappers) or raw *.json() without Pydantic validation, and functions hand-parsing decoded "
-        "JSON via chained .get().get() or 3+ manual key lookups (use Pydantic BaseModel). Tests and .d.ts are exempt."
+        "or two-step casts on JSON.parse, *.json(), *.text(), *.formData(), web storage, searchParams, "
+        "Object.fromEntries, router loader data, and history.state reads, plus z.any() and discarded Zod "
+        ".parse()/.parseAsync() results (use an explicit Zod schema and assign its parsed output); Python route "
+        "handlers accepting raw dict bodies (including Optional/Union/Annotated/list wrappers) or raw *.json() "
+        "without Pydantic validation, and functions hand-parsing decoded JSON via chained .get().get() or 3+ "
+        "manual key lookups (use Pydantic BaseModel). Tests and .d.ts are exempt."
     ),
     run=requiring(mentions_any(REQUIRED_TEXT), check_boundary_parsing),
 )
