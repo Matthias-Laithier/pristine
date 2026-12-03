@@ -4,19 +4,20 @@ import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 
 from pristine.cli.arguments import parser
 lazy from pristine.audit.osv_json import parse_osv_json
-lazy from pristine.catalog.check_listing import render_checks_json, render_checks_text
+lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
 lazy from pristine.checks.registry import path_checks
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
 lazy from pristine.cli.rendering import render_json, render_text
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
-lazy from pristine.files.discovery import discover_files, missing_paths
+lazy from pristine.files.discovery import discover_changed_files, discover_files, missing_paths
 lazy from pristine.project.inspection import inspect_project
-lazy from pristine.reports.findings import Severity
+lazy from pristine.reports.findings import FindingKind, Severity
 lazy from pristine.reports.outcomes import Outcome
 lazy from pristine.reports.report import Report, build_report
 lazy from pristine.services import osv_scanner
@@ -33,20 +34,49 @@ type CommandHandler = Callable[[argparse.Namespace], int]
 
 
 def print_report(report: Report, arguments: argparse.Namespace) -> int:
-    print(render_json(report, arguments.max) if arguments.json else render_text(report, arguments.max))
-    return report_exit_code(report)
+    filtered = filter_report(report, getattr(arguments, "only", []))
+    context = bool(getattr(arguments, "context", False))
+    rendered = (
+        render_json(filtered, arguments.max, context=context)
+        if arguments.json
+        else render_text(filtered, arguments.max, context=context)
+    )
+    print(rendered)
+    return report_exit_code(filtered, fail_on_warning=bool(getattr(arguments, "fail_on_warning", False)))
 
 
-def report_exit_code(report: Report) -> int:
+def filter_report(report: Report, selectors: list[str]) -> Report:
+    if not selectors:
+        return report
+    kept = [
+        finding
+        for finding in report.findings
+        if finding.kind is FindingKind.VERIFICATION
+        or any(matches_selector(finding.check_id, selector) for selector in selectors)
+    ]
+    return replace(report, findings=kept)
+
+
+def validate_selectors(selectors: list[str]) -> bool:
+    if not selectors:
+        return True
+    _, unknown = select_entries(selectors)
+    if unknown:
+        print(f"pristine: unknown check selector: {', '.join(unknown)}", file=sys.stderr)
+        return False
+    return True
+
+
+def report_exit_code(report: Report, *, fail_on_warning: bool = False) -> int:
     if report.verification_failed:
         return EXIT_INCOMPLETE_VERIFICATION
-    return EXIT_ERRORS_FOUND if report.count(Severity.ERROR) else EXIT_CLEAN
+    has_failure = report.count(Severity.ERROR) or (fail_on_warning and report.count(Severity.WARNING))
+    return EXIT_ERRORS_FOUND if has_failure else EXIT_CLEAN
 
 
 def file_outcomes(files: list[str], jobs: int, arguments: argparse.Namespace) -> dict[str, Outcome]:
-    locations = (
-        None if arguments.no_cache else cache_locations(arguments.paths, os.environ.get(CACHE_DIRECTORY_SETTING))
-    )
+    roots = arguments.paths or [Path(".")]
+    locations = None if arguments.no_cache else cache_locations(roots, os.environ.get(CACHE_DIRECTORY_SETTING))
     cache = None if locations is None else open_outcome_cache(locations, WORKER_COMMAND)
     if cache is None:
         with worker_outcomes(files, jobs) as completed:
@@ -56,9 +86,24 @@ def file_outcomes(files: list[str], jobs: int, arguments: argparse.Namespace) ->
         return reused | dict(cache.recorded(completed))
 
 
+def target_files(arguments: argparse.Namespace) -> list[str] | None:
+    if arguments.changed or arguments.diff is not None:
+        return discover_changed_files(arguments.paths, arguments.exclude, arguments.diff)
+    return discover_files(arguments.paths, arguments.exclude)
+
+
 def run_check(arguments: argparse.Namespace) -> int:
+    if not arguments.paths and not arguments.changed and arguments.diff is None:
+        print("pristine: provide at least one path, or pass --changed or --diff REF", file=sys.stderr)
+        return EXIT_USAGE
+    if not validate_selectors(arguments.only):
+        return EXIT_USAGE
+    files = target_files(arguments)
+    if files is None:
+        scope = f"--diff {arguments.diff}" if arguments.diff is not None else "--changed"
+        reason = f"could not resolve git changes for {scope}"
+        return print_report(Report([], {".": reason}, {}, 0, ()), arguments)
     jobs = arguments.jobs if arguments.jobs is not None else default_jobs()
-    files = discover_files(arguments.paths, arguments.exclude)
     for notice in grammar_download_notices(files):
         print(notice, file=sys.stderr)
     checks = path_checks()
@@ -72,6 +117,8 @@ def run_check(arguments: argparse.Namespace) -> int:
 
 
 def run_project(arguments: argparse.Namespace) -> int:
+    if not validate_selectors(arguments.only):
+        return EXIT_USAGE
     if not arguments.path.is_dir():
         print(f"pristine: not a directory: {arguments.path}", file=sys.stderr)
         return EXIT_USAGE
@@ -108,7 +155,11 @@ def run_audit(arguments: argparse.Namespace) -> int:
 
 
 def run_checks(arguments: argparse.Namespace) -> int:
-    print(render_checks_json() if arguments.json else render_checks_text())
+    entries, unknown = select_entries(arguments.filters)
+    if unknown:
+        print(f"pristine: unknown check selector: {', '.join(unknown)}", file=sys.stderr)
+        return EXIT_USAGE
+    print(render_checks_json(entries) if arguments.json else render_checks_text(entries))
     return EXIT_CLEAN
 
 

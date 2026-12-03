@@ -18,6 +18,7 @@ EDITED_DIFF_OPTIONS = (
     "--ignore-blank-lines",
     "--diff-filter=M",
 )
+CHANGED_DIFF_OPTIONS = ("--name-only", "-z", "--diff-filter=ACMR")
 
 
 def git_output(directory: Path, *arguments: str) -> str | None:
@@ -83,3 +84,29 @@ def edited_since_default_branch(root: Path) -> frozenset[str] | None:
         return None
     entries = [entry for entry in output.split("\0") if entry]
     return frozenset(entry.split("\t", 2)[2] for entry in entries if content_edited(entry))
+
+
+def _diff_names(root: Path, base: str | None) -> list[str] | None:
+    if base is not None:
+        if not ref_exists(root, base):
+            return None
+        merged = git_output(root, "merge-base", "HEAD", base)
+        target = merged.strip() if merged is not None else base
+        output = git_output(root, "diff", *CHANGED_DIFF_OPTIONS, target, "--")
+    elif ref_exists(root, "HEAD"):
+        output = git_output(root, "diff", *CHANGED_DIFF_OPTIONS, "HEAD", "--")
+    else:
+        output = git_output(root, "diff", "--cached", *CHANGED_DIFF_OPTIONS, "--")
+    return None if output is None else [name for name in output.split("\0") if name]
+
+
+def changed_files(directory: Path, base: str | None = None) -> list[Path] | None:
+    root = repository_root(directory)
+    if root is None:
+        return None
+    diffed = _diff_names(root, base)
+    untracked = ls_files(root, "--others", "--exclude-standard")
+    if diffed is None or untracked is None:
+        return None
+    names = sorted(set(diffed) | set(untracked))
+    return [file for name in names if (file := root / name).is_file()]

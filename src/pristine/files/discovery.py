@@ -2,7 +2,7 @@ import os
 from pathlib import Path, PurePath
 
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, is_cache, is_vendored
-from pristine.services.git import UNIGNORED_FILES, ls_files
+from pristine.services.git import UNIGNORED_FILES, changed_files, ls_files
 
 
 def _listed_repository_files(directory: Path) -> list[Path] | None:
@@ -77,3 +77,15 @@ def missing_paths(paths: list[Path]) -> tuple[str, ...]:
 def discover_files(paths: list[Path], excludes: list[str]) -> list[str]:
     shown = set(display_paths([file for path in paths for file in expand(path)]))
     return sorted(path for path in shown if not is_excluded(path, excludes))
+
+
+def discover_changed_files(paths: list[Path], excludes: list[str], base: str | None) -> list[str] | None:
+    anchor = next((path if path.is_dir() else path.parent for path in paths if path.exists()), Path("."))
+    changed = changed_files(anchor, base)
+    if changed is None:
+        return None
+    kept = [file for file in changed if not is_vendored(file) and not is_cache(file)]
+    shown = {path for path in display_paths(kept) if not is_excluded(path, excludes)}
+    if paths:
+        shown &= set(discover_files(paths, excludes))
+    return sorted(shown)

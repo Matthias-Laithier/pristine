@@ -21,25 +21,22 @@ def parser() -> argparse.ArgumentParser:
         "project", help="check the repository tooling contract (PROJ-1 to PROJ-4)", description=PROJECT_DESCRIPTION
     )
     project.add_argument("path", nargs="?", default=Path("."), type=Path, help="repository root, default '.'")
+    add_filter_options(project)
     add_report_options(project)
     add_audit_command(commands)
     commands.add_parser("guide", help="print the short implementation guide", description=GUIDE_DESCRIPTION)
     checks = commands.add_parser("checks", help="list executable checks", description=CHECKS_DESCRIPTION)
+    checks.add_argument(
+        "filters", nargs="*", metavar="ID", help="optional check IDs (e.g. SAFE-8) or group prefixes (e.g. SAFE)"
+    )
     checks.add_argument("--json", action="store_true", help="print check metadata as JSON")
     return root
 
 
 def add_check_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     check = commands.add_parser("check", help="check files and directories", description=CHECK_DESCRIPTION)
-    check.add_argument("paths", nargs="+", type=Path, help="files or directories to check")
-    check.add_argument(
-        "--exclude",
-        action="append",
-        default=[],
-        metavar="GLOB",
-        help="skip paths matching this glob, relative to the working directory; '**' crosses directories, and a "
-        "directory pattern such as 'vendor' skips everything under it; repeat for several patterns",
-    )
+    check.add_argument("paths", nargs="*", type=Path, help="files or directories to check")
+    add_check_scope_options(check)
     check.add_argument(
         "--jobs",
         type=positive_count,
@@ -52,7 +49,46 @@ def add_check_command(commands: argparse._SubParsersAction[argparse.ArgumentPars
         action="store_true",
         help="check every file again instead of reusing results of unchanged files from .pristine_cache/",
     )
+    check.add_argument("--context", action="store_true", help="include the offending source line with each finding")
+    add_filter_options(check)
     add_report_options(check)
+
+
+def add_check_scope_options(check: argparse.ArgumentParser) -> None:
+    scope = check.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--changed",
+        action="store_true",
+        help="check files modified in the git working tree or index plus untracked files",
+    )
+    scope.add_argument(
+        "--diff",
+        metavar="REF",
+        help="check files changed relative to git REF (merge-base with HEAD to working tree) plus untracked files",
+    )
+    check.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="skip paths matching this glob, relative to the working directory; '**' crosses directories, and a "
+        "directory pattern such as 'vendor' skips everything under it; repeat for several patterns",
+    )
+
+
+def add_filter_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="report only findings matching this check ID or group prefix (e.g. SAFE-14 or TEST); repeat for several",
+    )
+    command.add_argument(
+        "--fail-on-warning",
+        action="store_true",
+        help="exit with code 1 when warnings are reported",
+    )
 
 
 def positive_count(text: str) -> int:
