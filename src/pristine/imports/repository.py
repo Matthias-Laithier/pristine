@@ -1,10 +1,14 @@
 import os
+import threading
 from collections import defaultdict
+from collections.abc import Generator
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path, PurePath
 
+from pristine.contract import ContractError, contract_relative, load_contract
 from pristine.files.classification import is_generated
-from pristine.files.discovery import relative_to
+from pristine.files.discovery import is_excluded, relative_to
 from pristine.files.path_roles import is_cache, is_vendored
 from pristine.imports.edges import ImportEdge, ImportReader, SourceFile
 from pristine.imports.python_imports import read_all_python_edges
@@ -23,6 +27,46 @@ FULL_GRAPH_READERS: dict[str, ImportReader] = {
     ".mts": read_script_edges,
     ".cts": read_script_edges,
 }
+
+type ImportGraph = tuple[dict[str, SourceFile], list[ImportEdge]]
+
+
+class _GraphSession:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = 0
+        self._cache: dict[tuple[str, tuple[str, ...]], ImportGraph] = {}
+
+    def enter(self) -> None:
+        with self._lock:
+            self._active += 1
+
+    def exit(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            if self._active == 0:
+                self._cache.clear()
+
+    def get_or_build(self, paths: list[str]) -> ImportGraph:
+        key = (os.path.realpath(os.getcwd()), tuple(paths))
+        with self._lock:
+            if not self._active:
+                return _build_import_graph(paths)
+            if key not in self._cache:
+                self._cache[key] = _build_import_graph(paths)
+            return self._cache[key]
+
+
+_GRAPH_SESSION = _GraphSession()
+
+
+@contextmanager
+def import_graph_session() -> Generator[None]:
+    _GRAPH_SESSION.enter()
+    try:
+        yield
+    finally:
+        _GRAPH_SESSION.exit()
 
 
 @cache
@@ -43,11 +87,23 @@ def repository_files(root: Path, current: str) -> tuple[str, ...]:
     return tuple(relative_to(f"{resolved_root}/{name}", current) for name in names if is_kept(name))
 
 
+def _contract_excludes(paths: list[str]) -> tuple[list[str], str | None]:
+    anchor = next((Path(path) for path in paths if Path(path).exists()), Path("."))
+    try:
+        contract = load_contract(anchor)
+    except ContractError:
+        return [], None
+    return list(contract.exclude), contract.root_dir
+
+
 def with_repository_files(paths: list[str]) -> list[str]:
-    current = os.getcwd()
+    current = os.path.realpath(os.getcwd())
     directories = {os.path.dirname(os.path.join(current, path)) for path in paths}
     roots = {repository_root(Path(directory)) for directory in directories}
     expanded = [file for root in roots if root is not None for file in repository_files(root, current)]
+    excludes, root_dir = _contract_excludes(paths)
+    if excludes:
+        expanded = [file for file in expanded if not is_excluded(contract_relative(file, root_dir), excludes)]
     return sorted({*paths, *expanded})
 
 
@@ -59,7 +115,7 @@ def _read_source(path: str) -> SourceFile | None:
     return None if is_generated(text) else SourceFile(path, text)
 
 
-def repository_import_graph(paths: list[str]) -> tuple[dict[str, SourceFile], list[ImportEdge]]:
+def _build_import_graph(paths: list[str]) -> ImportGraph:
     expanded = with_repository_files(paths)
     by_reader: dict[ImportReader, list[SourceFile]] = defaultdict(list)
     sources: dict[str, SourceFile] = {}
@@ -71,3 +127,7 @@ def repository_import_graph(paths: list[str]) -> tuple[dict[str, SourceFile], li
             sources[path] = source
     edges = [edge for reader, reader_sources in by_reader.items() for edge in reader(reader_sources)]
     return sources, edges
+
+
+def repository_import_graph(paths: list[str]) -> ImportGraph:
+    return _GRAPH_SESSION.get_or_build(paths)

@@ -52,7 +52,9 @@ def tracked_files(directory: Path) -> frozenset[str] | None:
 
 
 def repository_root(directory: Path) -> Path | None:
-    return next((folder for folder in (directory, *directory.parents) if (folder / GIT_ENTRY).exists()), None)
+    resolved = directory.resolve()
+    anchor = resolved if resolved.is_dir() else resolved.parent
+    return next((folder for folder in (anchor, *anchor.parents) if (folder / GIT_ENTRY).exists()), None)
 
 
 def ref_exists(root: Path, ref: str) -> bool:
@@ -136,7 +138,20 @@ def changed_line_ranges(directory: Path, base: str | None = None) -> dict[Path, 
     target = None if root is None else _resolve_diff_target(root, base)
     if root is None or target is None:
         return None
-    patch = git_output(root, "diff", "-U0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR", *target, "--")
+    patch = git_output(
+        root,
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--diff-filter=ACMR",
+        *target,
+        "--",
+    )
     untracked = ls_files(root, "--others", "--exclude-standard")
     if patch is None or untracked is None:
         return None

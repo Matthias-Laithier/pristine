@@ -1,3 +1,5 @@
+from collections import defaultdict
+from dataclasses import replace
 from pathlib import PurePosixPath
 
 from pristine.checks.core.placement.directory_grouping.buckets import vague_buckets
@@ -10,15 +12,28 @@ from pristine.checks.core.placement.directory_grouping.layout import (
 )
 from pristine.checks.core.placement.directory_grouping.single_file import single_file_folders
 from pristine.checks.definitions import PathCheck
+from pristine.imports.repository import with_repository_files
 from pristine.reports.findings import Finding
 
 
+def _anchor_finding(finding: Finding, checked_by_dir: dict[PurePosixPath, list[str]]) -> Finding:
+    parent = PurePosixPath(finding.path).parent
+    checked = checked_by_dir[parent]
+    return finding if finding.path in checked else replace(finding, path=min(checked))
+
+
 def check_directory_grouping(paths: list[str]) -> list[Finding]:
-    directories = code_files_by_directory(paths)
+    checked_by_dir: dict[PurePosixPath, list[str]] = defaultdict(list)
+    for path in paths:
+        checked_by_dir[PurePosixPath(path).parent].append(path)
+    directories = code_files_by_directory(with_repository_files(paths))
     grouped = grouped_directories(directories)
     findings = [*crowded_directories(directories), *single_file_folders(grouped), *vague_buckets(grouped)]
     return [
-        finding for finding in findings if not holds_generated_code(directories[PurePosixPath(finding.path).parent])
+        _anchor_finding(finding, checked_by_dir)
+        for finding in findings
+        if PurePosixPath(finding.path).parent in checked_by_dir
+        and not holds_generated_code(directories[PurePosixPath(finding.path).parent])
     ]
 
 

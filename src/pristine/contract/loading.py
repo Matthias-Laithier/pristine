@@ -10,16 +10,16 @@ CONTRACT_FILE = "pristine.toml"
 PYPROJECT_FILE = "pyproject.toml"
 
 
-def _anchor_root(start: Path) -> Path:
+def _search_directories(start: Path) -> list[Path]:
     resolved = start.resolve()
     directory = resolved if resolved.is_dir() else resolved.parent
     git_root = repository_root(directory)
-    if git_root is not None:
-        return git_root
+    directories: list[Path] = []
     for candidate in (directory, *directory.parents):
-        if (candidate / CONTRACT_FILE).is_file() or (candidate / PYPROJECT_FILE).is_file():
-            return candidate
-    return directory
+        directories.append(candidate)
+        if git_root is not None and candidate == git_root:
+            break
+    return directories
 
 
 def _read_toml(file: Path, shown: str) -> dict[str, object]:
@@ -34,22 +34,37 @@ def _read_toml(file: Path, shown: str) -> dict[str, object]:
     return dict[str, object](document)
 
 
-def load_contract(start: Path | None = None) -> RepoContract:
-    root = _anchor_root(Path(".") if start is None else start)
-    current = os.getcwd()
-    dedicated = root / CONTRACT_FILE
+def _contract_in_directory(directory: Path, current: str) -> RepoContract | None:
+    root_dir = directory.resolve().as_posix()
+    dedicated = directory / CONTRACT_FILE
     if dedicated.is_file():
         shown = relative_to(dedicated.resolve().as_posix(), current)
-        return parse_contract(_read_toml(dedicated, shown), shown)
-    pyproject = root / PYPROJECT_FILE
+        return parse_contract(_read_toml(dedicated, shown), shown, root_dir)
+    pyproject = directory / PYPROJECT_FILE
     if not pyproject.is_file():
-        return RepoContract()
+        return None
     shown = relative_to(pyproject.resolve().as_posix(), current)
     document = _read_toml(pyproject, shown)
     tool = document.get("tool")
     if not isinstance(tool, dict) or "pristine" not in tool:
-        return RepoContract()
+        return None
     section = tool["pristine"]
     if not isinstance(section, dict):
         raise ContractError(shown, "[tool.pristine] must be a TOML table")
-    return parse_contract(dict[str, object](section), shown)
+    return parse_contract(dict[str, object](section), shown, root_dir)
+
+
+def load_contract(start: Path | None = None) -> RepoContract:
+    current = os.getcwd()
+    for directory in _search_directories(Path(".") if start is None else start):
+        found = _contract_in_directory(directory, current)
+        if found is not None:
+            return found
+    return RepoContract()
+
+
+def contract_relative(path: str, root_dir: str | None) -> str:
+    if root_dir is None:
+        return path
+    resolved = os.path.realpath(path)
+    return relative_to(resolved, root_dir)

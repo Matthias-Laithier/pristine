@@ -1,4 +1,10 @@
-from tests.conftest import RunPristine, rule_findings
+import json
+from pathlib import Path
+
+import pytest
+
+from pristine.cli.main import main
+from tests.conftest import RunPristine, json_object, rule_findings, run_git
 
 
 def test_enforces_top_down_layers_from_pristine_toml(run_pristine: RunPristine) -> None:
@@ -84,3 +90,53 @@ def test_resolves_tsconfig_path_aliases_for_layers_and_cycles(run_pristine: RunP
     exit_code, report = run_pristine(files)
     assert exit_code == 1
     assert rule_findings(report, "DEP-7") == [(1, "error")]
+
+
+def test_resolves_vite_tsconfig_references_extends_and_config_dir(run_pristine: RunPristine) -> None:
+    files = {
+        "tsconfig.base.json": '{"compilerOptions": {"baseUrl": "${configDir}"}}\n',
+        "tsconfig.json": '{"compilerOptions": {"baseUrl": "."}, "references": [{"path": "./tsconfig.web.json"}]}\n',
+        "tsconfig.web.json": (
+            '{"extends": "./tsconfig.base.json", "compilerOptions": {"paths": {"@/*": ["${configDir}/src/*"]}}}\n'
+        ),
+        "pristine.toml": 'layers = ["api", "domain"]\n',
+        "src/api/dto.ts": "export const dto = 1;\n",
+        "src/domain/order.ts": "import { dto } from '@/api/dto';\nexport const order = dto;\n",
+    }
+    exit_code, report = run_pristine(files)
+    assert exit_code == 1
+    assert rule_findings(report, "DEP-7") == [(1, "error")]
+
+
+def _write_tree(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+def test_layers_exempt_tests_and_contract_enforces_from_subdirectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_tree(
+        tmp_path,
+        {
+            "pristine.toml": (
+                'layers = ["api", "domain"]\nservice_dirs = ["src/adapters"]\n'
+                '[[boundaries]]\nfrom = "src/domain/**"\nforbid = ["src/api/**"]\n'
+            ),
+            "src/api/dto.ts": "export const dto = 1;\n",
+            "src/domain/order.ts": "import { dto } from '../api/dto';\nexport const order = dto;\n",
+            "tests/domain/order.test.ts": "import { dto } from '../../src/api/dto';\nexpect(dto).toBe(1);\n",
+            "src/adapters/client.py": "import httpx\nCLIENT = httpx\n",
+        },
+    )
+    run_git(tmp_path, "init")
+    monkeypatch.chdir(tmp_path / "src")
+    assert main(["check", "domain/order.ts", "adapters/client.py", "../tests/domain/order.test.ts", "--json"]) == 1
+    findings = json_object(json.loads(capsys.readouterr().out))["findings"]
+    assert isinstance(findings, list)
+    dep7_paths = [str(json_object(item)["path"]) for item in findings if json_object(item)["check_id"] == "DEP-7"]
+    assert "domain/order.ts" in dep7_paths
+    assert not any("order.test.ts" in path for path in dep7_paths)
+    assert not any(json_object(item)["check_id"] == "STR-6" for item in findings)

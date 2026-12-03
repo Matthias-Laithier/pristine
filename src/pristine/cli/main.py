@@ -8,18 +8,18 @@ from pathlib import Path
 
 from pristine.cli.arguments import parser
 lazy from pristine.audit.osv_json import parse_osv_json
-lazy from pristine.catalog.check_listing import render_checks_json, render_checks_text, select_entries
+lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
 lazy from pristine.checks.registry import path_checks
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
-lazy from pristine.cli.filters import filter_by_diff_lines, filter_by_selectors, validate_selectors
+lazy from pristine.cli.filters import contract_excludes, filter_by_diff_lines, filter_by_selectors, validate_selectors
 lazy from pristine.cli.rendering import render_json, render_text
-lazy from pristine.contract import ContractError, load_contract
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
 lazy from pristine.files.discovery import discover_changed_files, discover_changed_lines, discover_files, missing_paths
+lazy from pristine.imports.repository import import_graph_session
 lazy from pristine.project.inspection import inspect_project
-lazy from pristine.reports.findings import Severity
+lazy from pristine.reports.findings import Finding, Severity
 lazy from pristine.reports.outcomes import Outcome
 lazy from pristine.reports.report import Report, build_report
 lazy from pristine.services import osv_scanner
@@ -72,15 +72,6 @@ def target_files(arguments: argparse.Namespace, excludes: list[str]) -> list[str
     return discover_files(arguments.paths, excludes)
 
 
-def contract_excludes(paths: list[Path]) -> tuple[list[str], Report | None]:
-    anchor = next((path for path in paths if path.exists()), Path("."))
-    try:
-        contract = load_contract(anchor)
-    except ContractError as error:
-        return [], Report([], {error.path: error.message}, {}, 0, ())
-    return list(contract.exclude), None
-
-
 def _validate_check_args(arguments: argparse.Namespace) -> int | None:
     if arguments.diff_lines and not arguments.changed and arguments.diff is None:
         print("pristine: --diff-lines requires --changed or --diff REF", file=sys.stderr)
@@ -89,6 +80,22 @@ def _validate_check_args(arguments: argparse.Namespace) -> int | None:
         print("pristine: provide at least one path, or pass --changed or --diff REF", file=sys.stderr)
         return EXIT_USAGE
     return None if validate_selectors(arguments.only) else EXIT_USAGE
+
+
+def _run_path_and_file_checks(
+    files: list[str], jobs: int, arguments: argparse.Namespace
+) -> tuple[dict[str, Outcome], list[Finding]]:
+    checks = [
+        check
+        for check in path_checks()
+        if not arguments.only or any(matches_selector(check.check_id, selector) for selector in arguments.only)
+    ]
+    if not checks:
+        return file_outcomes(files, jobs, arguments), []
+    with import_graph_session(), ThreadPoolExecutor(max_workers=len(checks)) as executor:
+        pending = [executor.submit(check.run, files) for check in checks]
+        outcomes = file_outcomes(files, jobs, arguments)
+        return outcomes, [finding for future in pending for finding in future.result()]
 
 
 def run_check(arguments: argparse.Namespace) -> int:
@@ -105,11 +112,7 @@ def run_check(arguments: argparse.Namespace) -> int:
     jobs = arguments.jobs if arguments.jobs is not None else default_jobs()
     for notice in grammar_download_notices(files):
         print(notice, file=sys.stderr)
-    checks = path_checks()
-    with ThreadPoolExecutor(max_workers=len(checks)) as executor:
-        pending = [executor.submit(check.run, files) for check in checks]
-        outcomes = file_outcomes(files, jobs, arguments)
-        path_findings = [finding for future in pending for finding in future.result()]
+    outcomes, path_findings = _run_path_and_file_checks(files, jobs, arguments)
     report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
     return print_report(filter_by_diff_lines(report, line_ranges), arguments)
 

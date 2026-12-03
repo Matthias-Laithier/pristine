@@ -29,6 +29,7 @@ class ForbiddenImportRule:
 @dataclass(frozen=True)
 class RepoContract:
     source_path: str | None = None
+    root_dir: str | None = None
     exclude: tuple[str, ...] = ()
     service_dirs: tuple[str, ...] = ()
     layers: tuple[str, ...] = ()
@@ -105,7 +106,7 @@ def _parse_forbidden_import(entry: dict[str, object], path: str, index: int) -> 
     return ForbiddenImportRule(module=module, reason=reason, allow_in=allow_in)
 
 
-def parse_contract(raw: dict[str, object], path: str) -> RepoContract:
+def parse_contract(raw: dict[str, object], path: str, root_dir: str | None = None) -> RepoContract:
     _check_keys(raw, TOP_LEVEL_KEYS, path, "pristine contract")
     boundaries = tuple(
         _parse_boundary(entry, path, index) for index, entry in enumerate(_table_list(raw, "boundaries", path))
@@ -116,6 +117,7 @@ def parse_contract(raw: dict[str, object], path: str) -> RepoContract:
     )
     return RepoContract(
         source_path=path,
+        root_dir=root_dir,
         exclude=_string_list(raw, "exclude", path, "pristine contract"),
         service_dirs=_string_list(raw, "service_dirs", path, "pristine contract"),
         layers=_string_list(raw, "layers", path, "pristine contract"),

@@ -1,7 +1,15 @@
 from pathlib import Path, PurePath, PurePosixPath
 
 from pristine.checks.definitions import PathCheck
-from pristine.contract import BoundaryRule, ContractError, ForbiddenImportRule, RepoContract, load_contract
+from pristine.contract import (
+    BoundaryRule,
+    ContractError,
+    ForbiddenImportRule,
+    RepoContract,
+    contract_relative,
+    load_contract,
+)
+from pristine.files.path_roles import is_test_path
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.python_imports import python_external_imports
 from pristine.imports.repository import repository_import_graph
@@ -37,16 +45,18 @@ def isolated_group(path: str, pattern: str) -> str | None:
     return str(prefix) if prefix.full_match(pattern.rstrip("/")) else None
 
 
-def _layer_findings(edges: list[ImportEdge], checked: set[str], layers: tuple[str, ...]) -> list[Finding]:
+def _layer_findings(
+    edges: list[ImportEdge], checked: set[str], layers: tuple[str, ...], root_dir: str | None
+) -> list[Finding]:
     if not layers:
         return []
     findings: list[Finding] = []
     flow = " -> ".join(layers)
     for edge in edges:
-        if edge.source not in checked:
+        if edge.source not in checked or is_test_path(PurePosixPath(edge.source)):
             continue
-        source_layer = layer_index(edge.source, layers)
-        target_layer = layer_index(edge.target, layers)
+        source_layer = layer_index(contract_relative(edge.source, root_dir), layers)
+        target_layer = layer_index(contract_relative(edge.target, root_dir), layers)
         if source_layer is not None and target_layer is not None and source_layer > target_layer:
             message = (
                 f"layer '{layers[source_layer]}' imports broader layer '{layers[target_layer]}' ({edge.target}); "
@@ -56,29 +66,31 @@ def _layer_findings(edges: list[ImportEdge], checked: set[str], layers: tuple[st
     return findings
 
 
-def _edge_boundary_finding(edge: ImportEdge, rule: BoundaryRule) -> Finding | None:
-    if not matches_glob(edge.source, rule.source):
+def _edge_boundary_finding(edge: ImportEdge, rule: BoundaryRule, root_dir: str | None) -> Finding | None:
+    if not matches_glob(contract_relative(edge.source, root_dir), rule.source):
         return None
-    if not any(matches_glob(edge.target, item) for item in rule.forbid):
+    if not any(matches_glob(contract_relative(edge.target, root_dir), item) for item in rule.forbid):
         return None
     suffix = f"; {rule.reason}" if rule.reason else ""
     message = f"forbidden cross-boundary import of '{edge.target}'{suffix}"
     return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message)
 
 
-def _boundary_findings(edges: list[ImportEdge], checked: set[str], rules: tuple[BoundaryRule, ...]) -> list[Finding]:
+def _boundary_findings(
+    edges: list[ImportEdge], checked: set[str], rules: tuple[BoundaryRule, ...], root_dir: str | None
+) -> list[Finding]:
     checked_edges = [edge for edge in edges if edge.source in checked]
     return [
         finding
         for edge in checked_edges
         for rule in rules
-        if (finding := _edge_boundary_finding(edge, rule)) is not None
+        if (finding := _edge_boundary_finding(edge, rule, root_dir)) is not None
     ]
 
 
-def _edge_isolated_finding(edge: ImportEdge, pattern: str) -> Finding | None:
-    source_feature = isolated_group(edge.source, pattern)
-    target_feature = isolated_group(edge.target, pattern)
+def _edge_isolated_finding(edge: ImportEdge, pattern: str, root_dir: str | None) -> Finding | None:
+    source_feature = isolated_group(contract_relative(edge.source, root_dir), pattern)
+    target_feature = isolated_group(contract_relative(edge.target, root_dir), pattern)
     if source_feature is None or target_feature is None or source_feature == target_feature:
         return None
     message = (
@@ -88,13 +100,15 @@ def _edge_isolated_finding(edge: ImportEdge, pattern: str) -> Finding | None:
     return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message)
 
 
-def _isolated_findings(edges: list[ImportEdge], checked: set[str], patterns: tuple[str, ...]) -> list[Finding]:
+def _isolated_findings(
+    edges: list[ImportEdge], checked: set[str], patterns: tuple[str, ...], root_dir: str | None
+) -> list[Finding]:
     checked_edges = [edge for edge in edges if edge.source in checked]
     return [
         finding
         for edge in checked_edges
         for pattern in patterns
-        if (finding := _edge_isolated_finding(edge, pattern)) is not None
+        if (finding := _edge_isolated_finding(edge, pattern, root_dir)) is not None
     ]
 
 
@@ -115,8 +129,11 @@ def _import_rule_finding(path: str, imported: str, line: int, rule: ForbiddenImp
     return Finding(path, line, CHECK_ID, Severity.ERROR, f"forbidden import '{imported}'{suffix}")
 
 
-def _file_forbidden_findings(source: SourceFile, rules: tuple[ForbiddenImportRule, ...]) -> list[Finding]:
-    active = [rule for rule in rules if not any(matches_glob(source.path, pattern) for pattern in rule.allow_in)]
+def _file_forbidden_findings(
+    source: SourceFile, rules: tuple[ForbiddenImportRule, ...], root_dir: str | None
+) -> list[Finding]:
+    rel = contract_relative(source.path, root_dir)
+    active = [rule for rule in rules if not any(matches_glob(rel, pattern) for pattern in rule.allow_in)]
     if not active:
         return []
     return [
@@ -128,7 +145,7 @@ def _file_forbidden_findings(source: SourceFile, rules: tuple[ForbiddenImportRul
 
 
 def _forbidden_import_findings(
-    sources: dict[str, SourceFile], checked: set[str], rules: tuple[ForbiddenImportRule, ...]
+    sources: dict[str, SourceFile], checked: set[str], rules: tuple[ForbiddenImportRule, ...], root_dir: str | None
 ) -> list[Finding]:
     if not rules:
         return []
@@ -136,7 +153,7 @@ def _forbidden_import_findings(
         finding
         for path in sorted(checked)
         if (source := sources.get(path)) is not None
-        for finding in _file_forbidden_findings(source, rules)
+        for finding in _file_forbidden_findings(source, rules, root_dir)
     ]
 
 
@@ -157,10 +174,10 @@ def check_contract_boundaries(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
     return [
-        *_layer_findings(edges, checked, contract.layers),
-        *_boundary_findings(edges, checked, contract.boundaries),
-        *_isolated_findings(edges, checked, contract.isolated),
-        *_forbidden_import_findings(sources, checked, contract.forbidden_imports),
+        *_layer_findings(edges, checked, contract.layers, contract.root_dir),
+        *_boundary_findings(edges, checked, contract.boundaries, contract.root_dir),
+        *_isolated_findings(edges, checked, contract.isolated, contract.root_dir),
+        *_forbidden_import_findings(sources, checked, contract.forbidden_imports, contract.root_dir),
     ]
 
 

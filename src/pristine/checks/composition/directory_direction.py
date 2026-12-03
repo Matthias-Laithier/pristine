@@ -43,6 +43,21 @@ def _representative_edge(edges: list[ImportEdge], checked: set[str]) -> ImportEd
     return ordered[0]
 
 
+def _component_start(
+    component: set[str],
+    checked_dirs: set[str],
+    by_pair: dict[tuple[str, str], list[ImportEdge]],
+    checked: set[str],
+) -> str:
+    in_checked = sorted(component & checked_dirs)
+    direct = [
+        directory
+        for directory in in_checked
+        if any(edge.source in checked for target in component for edge in by_pair.get((directory, target), ()))
+    ]
+    return direct[0] if direct else in_checked[0]
+
+
 def check_directory_direction(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     checked_dirs = {str(PurePosixPath(path).parent) for path in paths if not is_test_path(PurePosixPath(path))}
@@ -52,7 +67,7 @@ def check_directory_direction(paths: list[str]) -> list[Finding]:
     for component in sorted(cyclic_components(graph), key=min):
         if not component & checked_dirs:
             continue
-        start = min(component & checked_dirs)
+        start = _component_start(component, checked_dirs, by_pair, checked)
         cycle = shortest_cycle(graph, component, start)
         edge = _representative_edge(by_pair[cycle[0], cycle[1]], checked)
         chain = " -> ".join(cycle)

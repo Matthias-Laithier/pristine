@@ -1,9 +1,36 @@
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 from pristine.catalog.check_listing import matches_selector, select_entries
+from pristine.contract import ContractError, load_contract
 from pristine.reports.findings import Finding, FindingKind
 from pristine.reports.report import Report
+from pristine.services.grammars import GrammarError, language_for
+from pristine.syntax.parsing import FunctionSpan, parse_file
+
+WHOLE_FILE_DIFF_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "DEP-6", "SAFE-12"})
+FUNCTION_ANCHORED_CHECKS = frozenset({"STR-2", "STR-3", "TEST-7"})
+
+
+def _cwd_excludes(patterns: tuple[str, ...], root_dir: str | None) -> list[str]:
+    if root_dir is None or not patterns:
+        return list(patterns)
+    cwd = Path.cwd().resolve().as_posix()
+    prefix = "" if cwd == root_dir or not cwd.startswith(f"{root_dir}/") else cwd.removeprefix(f"{root_dir}/") + "/"
+    if not prefix:
+        return list(patterns)
+    adjusted = [pattern.removeprefix(prefix) for pattern in patterns if pattern.startswith(prefix)]
+    return [*patterns, *adjusted]
+
+
+def contract_excludes(paths: list[Path]) -> tuple[list[str], Report | None]:
+    anchor = next((path for path in paths if path.exists()), Path("."))
+    try:
+        contract = load_contract(anchor)
+    except ContractError as error:
+        return [], Report([], {error.path: error.message}, {}, 0, ())
+    return _cwd_excludes(contract.exclude, contract.root_dir), None
 
 
 def validate_selectors(selectors: list[str]) -> bool:
@@ -28,16 +55,41 @@ def filter_by_selectors(report: Report, selectors: list[str]) -> Report:
     return replace(report, findings=kept)
 
 
-def _in_changed_lines(finding: Finding, line_ranges: dict[str, set[int] | None]) -> bool:
+def _function_spans(path: str) -> list[FunctionSpan]:
+    file = Path(path)
+    language = language_for(file)
+    if language is None:
+        return []
+    try:
+        return parse_file(path, file.read_text(errors="replace"), language).functions
+    except OSError, GrammarError:
+        return []
+
+
+def _touches_function(finding: Finding, allowed: set[int], spans: list[FunctionSpan]) -> bool:
+    matched = next((span for span in spans if span.start_line == finding.line), None)
+    return matched is not None and any(matched.start_line <= line <= matched.end_line for line in allowed)
+
+
+def _in_changed_lines(
+    finding: Finding, line_ranges: dict[str, set[int] | None], span_cache: dict[str, list[FunctionSpan]]
+) -> bool:
     if finding.kind is FindingKind.VERIFICATION:
         return True
     if finding.path not in line_ranges:
         return False
     allowed = line_ranges[finding.path]
-    return allowed is None or finding.line in allowed
+    if allowed is None or finding.line in allowed or finding.check_id in WHOLE_FILE_DIFF_CHECKS:
+        return True
+    if finding.check_id in FUNCTION_ANCHORED_CHECKS:
+        return _touches_function(finding, allowed, span_cache.get(finding.path, []))
+    return False
 
 
 def filter_by_diff_lines(report: Report, line_ranges: dict[str, set[int] | None] | None) -> Report:
     if line_ranges is None:
         return report
-    return replace(report, findings=[finding for finding in report.findings if _in_changed_lines(finding, line_ranges)])
+    needed = {finding.path for finding in report.findings if finding.check_id in FUNCTION_ANCHORED_CHECKS}
+    span_cache = {path: _function_spans(path) for path in needed}
+    kept = [finding for finding in report.findings if _in_changed_lines(finding, line_ranges, span_cache)]
+    return replace(report, findings=kept)

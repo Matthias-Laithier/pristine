@@ -4,7 +4,7 @@ from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import heads, mentions_any, requiring
 from pristine.clients.libraries import PYTHON_CLIENTS, PYTHON_ENTRY_POINTS, SCRIPT_CLIENTS, SCRIPT_ENTRY_POINTS
 from pristine.clients.tables import client_table, library_names
-from pristine.contract import ContractError, load_contract
+from pristine.contract import ContractError, contract_relative, load_contract
 from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
@@ -37,19 +37,30 @@ def is_composition_root(location: PurePath) -> bool:
     return location.name in COMPOSITION_ROOT_NAMES
 
 
-def allowed_service_dirs(path: str) -> frozenset[str]:
+def _matches_service_dir(path: str, entry: str, root_dir: str | None) -> bool:
+    cleaned = entry.strip().strip("/")
+    if not cleaned:
+        return False
+    if "/" not in cleaned and "*" not in cleaned:
+        return cleaned in PurePath(path).parent.parts
+    rel = PurePath(contract_relative(path, root_dir))
+    return rel.full_match(cleaned) or rel.full_match(f"{cleaned}/**")
+
+
+def is_in_service_dir(path: str) -> bool:
+    if SERVICES_DIRECTORY in PurePath(path).parent.parts:
+        return True
     try:
         contract = load_contract(Path(path))
     except ContractError:
-        return frozenset({SERVICES_DIRECTORY})
-    return frozenset({SERVICES_DIRECTORY, *contract.service_dirs})
+        return False
+    return any(_matches_service_dir(path, entry, contract.root_dir) for entry in contract.service_dirs)
 
 
 def is_exempt(path: str) -> bool:
     location = PurePath(path)
-    in_services = not allowed_service_dirs(path).isdisjoint(location.parent.parts)
     is_development_only = location.name.endswith(TYPE_DECLARATION_SUFFIX) or STORYBOOK_MARKER in location.name
-    return in_services or is_development_only or is_test_path(location) or is_composition_root(location)
+    return is_in_service_dir(path) or is_development_only or is_test_path(location) or is_composition_root(location)
 
 
 def check_service_location(parsed: ParsedFile) -> list[Finding]:
