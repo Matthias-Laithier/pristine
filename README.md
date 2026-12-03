@@ -26,6 +26,7 @@ uv tool install --python 3.15 git+https://github.com/Matthias-Laithier/pristine
 pristine guide
 pristine checks
 pristine check src tests
+pristine check --changed --context
 pristine project .
 ```
 
@@ -37,7 +38,7 @@ Before coding, run pristine guide. Run pristine check on touched directories and
 
 ## What it checks
 
-35 source checks cover file and function size, nesting, comments, placement, imports, mutation, external calls, injection patterns, async work and tests. Four project check families inspect the Makefile, verification gates, static tools and reproducible dependencies. `pristine checks --json` lists exact coverage from the implementations.
+48 source checks cover file and function size, nesting, comments, placement, feature cohesion, unidirectional imports, architecture contracts, mutation, external calls, boundary parsing (Pydantic/Zod), HTTP response checks, retry loops (Tenacity), transport safety, injection patterns, async work, React/JSX rules (including banned `useEffect`, nested components, index keys and accessibility) and test quality. Four project check families inspect the Makefile, verification gates, static tools and reproducible dependencies. `pristine checks [ID|GROUP] [--json]` lists exact coverage from the implementations.
 
 Check IDs are grouped as `STR` (structure), `DEP` (dependencies), `SAFE` (safety), `TEST` (tests) and `PROJ` (project). JSON uses `check_id`, `by_check` and `distinct_checks`. Version 0.12.0 replaces the old IDs and JSON field names without compatibility aliases.
 
@@ -45,13 +46,34 @@ Supported source: `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `
 
 Checks favor precision over recall. A clean scan establishes only the advertised patterns. Use Pristine alongside your formatter, linter, type checker and tests. Generic floating promises need type-aware ESLint; TypeScript path aliases, untyped JavaScript mutation and custom test frameworks remain outside the detected patterns.
 
+## Repository contract (optional)
+
+Add a `pristine.toml` at the repository root (or `[tool.pristine]` in `pyproject.toml`) to declare project exclusions, service directories, top-down layers, isolated sibling features, cross-boundary restrictions and forbidden imports:
+
+```toml
+exclude = ["generated/**"]
+service_dirs = ["services", "adapters"]
+layers = ["api", "services", "domain"]
+isolated = ["src/features/*"]
+
+[[boundaries]]
+from = "src/domain/**"
+forbid = ["src/api/**"]
+reason = "keep domain independent of transport"
+
+[[forbidden_imports]]
+module = "requests"
+reason = "use httpx instead"
+allow_in = ["tests/**"]
+```
+
 ## Reports
 
-Use `--json` for structured results, `--max N` to limit displayed findings, and `--exclude <glob>` to skip paths. Totals retain every finding. Workers run in isolation, with half the CPU cores by default; `--jobs N` sets the limit. Grammars download on first use. Discovery respects git ignores and skips vendored and generated code.
+Use `--changed` or `--diff <ref>` to scope checks to git-modified and untracked files, `--only <ID|GROUP>` to filter reported findings, `--context` to include offending source lines, `--fail-on-warning` to exit 1 on warnings, `--json` for structured results, `--max N` to limit displayed findings, and `--exclude <glob>` to skip paths. Totals retain every finding. Workers run in isolation, with half the CPU cores by default; `--jobs N` sets the limit. Grammars download on first use. Discovery respects git ignores and skips vendored and generated code.
 
 Results of unchanged files are reused from `.pristine_cache/` at the repository root, which ignores itself in git. A file is checked again when its content or path changes, when any other file or directory the checks read while inspecting it changes, or when pristine, the parser packages, the grammars or Python change. Pristine records those reads as the checks run, so no check needs to declare them. Crashes and timeouts are never reused. `--no-cache` checks every file and leaves the cache untouched; `PRISTINE_CACHE_DIR` moves it. Without a writable location, every file is checked.
 
-Exit codes: **0** completed without errors, **1** error findings, **2** invalid usage, **3** incomplete verification. Warnings alone return 0. Scanner failures take priority over findings and never produce a clean verdict.
+Exit codes: **0** completed without errors, **1** error findings (or warnings with `--fail-on-warning`), **2** invalid usage, **3** incomplete verification. Warnings alone return 0 by default. Scanner failures take priority over findings and never produce a clean verdict.
 
 ## Suppressions
 
