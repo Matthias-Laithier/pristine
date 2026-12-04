@@ -4,7 +4,7 @@ from pathlib import PurePosixPath
 
 from pristine.checks.core.placement.directory_grouping import holds_generated_code, is_grouped_code
 from pristine.checks.definitions import PathCheck
-from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel
+from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel, pure_barrels
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
@@ -100,7 +100,7 @@ def _directory_finding(
 def check_feature_cohesion(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
-    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
+    barrels = pure_barrels(sources)
     checked_dirs = {
         os.path.dirname(path) or "."
         for path in checked

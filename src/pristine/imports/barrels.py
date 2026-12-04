@@ -1,6 +1,7 @@
 import ast
 import posixpath
 
+from pristine.imports.edges import SourceFile
 from pristine.imports.repository import parsed_ast
 
 SCRIPT_INDEX_NAMES = frozenset(
@@ -40,3 +41,14 @@ def is_pure_barrel(path: str, text: str) -> bool:
     if name in SCRIPT_INDEX_NAMES:
         return True
     return name == "__init__.py" and _is_python_barrel(path, text)
+
+
+def is_pure_barrel_source(source: SourceFile) -> bool:
+    name = posixpath.basename(source.path)
+    if name in SCRIPT_INDEX_NAMES:
+        return True
+    return name == "__init__.py" and _is_python_barrel(source.path, source.text)
+
+
+def pure_barrels(sources: dict[str, SourceFile]) -> set[str]:
+    return {path for path, source in sources.items() if is_pure_barrel_source(source)}

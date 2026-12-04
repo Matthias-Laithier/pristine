@@ -6,10 +6,10 @@ from pathlib import PurePosixPath
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import is_pure_barrel
+from pristine.imports.barrels import pure_barrels
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.python_statements import PythonImport, python_imports
-from pristine.imports.repository import parsed_ast, repository_import_graph
+from pristine.imports.repository import parsed_ast, repository_import_graph, session_python_imports
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.match_groups import group_text
 
@@ -53,7 +53,7 @@ def _link_all(neighbors: Graph, node: str, targets: set[str]) -> None:
 
 
 def _python_symbol_graph(path: str, text: str) -> tuple[set[str], Graph]:
-    if (module := parsed_ast(path, text)) is None:
+    if text.count("def ") + text.count("class ") < MIN_PUBLIC_SYMBOLS or (module := parsed_ast(path, text)) is None:
         return set(), {}
     public = {s.name for s in module.body if isinstance(s, DEF_NODES) and not s.name.startswith("_")}
     if len(public) < MIN_PUBLIC_SYMBOLS:
@@ -114,7 +114,7 @@ def _edge_symbols(edge: ImportEdge, public: set[str], stem: str, sources: Source
         return {name for found in specs if found is not None and (name := group_text(found, 1)) is not None} & public
     if edge.source not in imp_cache:
         grouped: dict[int, list[PythonImport]] = defaultdict(list)
-        for stmt in python_imports(sources[edge.source].text):
+        for stmt in session_python_imports(edge.source) or python_imports(sources[edge.source].text):
             grouped[stmt.line].append(stmt)
         imp_cache[edge.source] = grouped
     imported: set[str] = set()
@@ -183,7 +183,7 @@ def _module_finding(path: str, sources: Sources, incoming: Edges, cache: EdgeCac
 
 def check_module_cohesion(paths: list[str]) -> list[Finding]:
     sources, edges = repository_import_graph(paths)
-    excluded = {p for p, s in sources.items() if is_pure_barrel(p, s.text) or is_test_path(PurePosixPath(p))}
+    excluded = pure_barrels(sources) | {p for p in sources if is_test_path(PurePosixPath(p))}
     incoming: dict[str, Edges] = defaultdict(list)
     for e in edges:
         if e.source != e.target and e.source not in excluded:

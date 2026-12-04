@@ -4,7 +4,7 @@ from pathlib import PurePosixPath
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import is_pure_barrel
+from pristine.imports.barrels import pure_barrels
 from pristine.imports.cycles import cyclic_components, shortest_cycle, trace_back
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
@@ -159,7 +159,7 @@ def check_directory_direction(paths: list[str]) -> list[Finding]:
         return []
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
-    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
+    barrels = pure_barrels(sources)
     graph, by_pair, ancestor_pairs, same_dir = _partition_edges(edges, barrels)
     findings = [
         finding

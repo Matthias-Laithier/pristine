@@ -6,7 +6,13 @@ from pristine.imports.repository.graph import (
     with_repository_files,
 )
 from pristine.imports.repository.roots import nearest_manifest_root, project_scope_root, repository_root
-from pristine.imports.repository.session import ImportGraph, import_graph_session, parsed_ast, session_read_source
+from pristine.imports.repository.session import (
+    ImportGraph,
+    import_graph_session,
+    parsed_ast,
+    session_python_imports,
+    session_read_source,
+)
 
 __all__ = [
     "FULL_GRAPH_READERS",
@@ -19,6 +25,7 @@ __all__ = [
     "repository_files",
     "repository_import_graph",
     "repository_root",
+    "session_python_imports",
     "session_read_source",
     "with_repository_files",
 ]

@@ -8,7 +8,7 @@ from pristine.checks.composition.architecture.dead_modules.entrypoint_roots impo
 )
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import is_pure_barrel
+from pristine.imports.barrels import is_pure_barrel_source
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
@@ -80,7 +80,7 @@ def check_dead_modules(paths: list[str]) -> list[Finding]:
         for p in candidates
         if p in sources
         and p not in reachable
-        and not is_pure_barrel(p, sources[p].text)
+        and not is_pure_barrel_source(sources[p])
         and (f := _unreachable_finding(p, importers.get(p, set())))
     ]
 

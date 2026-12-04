@@ -6,7 +6,7 @@ from pristine.checks.composition.directory_direction import is_ancestor
 from pristine.checks.definitions import PathCheck
 from pristine.contract import ContractError, RepoContract, contract_relative, load_contract, matches_glob
 from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel
+from pristine.imports.barrels import SCRIPT_INDEX_NAMES, pure_barrels
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
@@ -122,7 +122,7 @@ def check_module_gravity(paths: list[str]) -> list[Finding]:
     sources, edges = repository_import_graph(paths)
     if not edges:
         return []
-    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
+    barrels = pure_barrels(sources)
     test_paths = {path for path in sources if is_test_path(PurePosixPath(path))}
     incoming, outgoing = _build_adjacency(edges, test_paths)
     contract = _load_optional_contract(paths)

@@ -94,6 +94,7 @@ def _load_cached_python(path: str, cache: ImportCache) -> tuple[SourceFile, list
             return None
         source = GRAPH_SESSION.existing_source(path) or _lazy_python_source(path, hit[1], sig)
         GRAPH_SESSION.remember_source(path, source)
+        GRAPH_SESSION.remember_python_imports(path, hit[1])
         return source, hit[1]
     if (loaded := read_with_stat(path)) is None:
         GRAPH_SESSION.remember_source(path, None)
@@ -108,6 +109,7 @@ def _load_cached_python(path: str, cache: ImportCache) -> tuple[SourceFile, list
     cache.record(path, sig, sig_read, generated=False, encoded=encoded)
     source = SourceFile(path, text)
     GRAPH_SESSION.remember_source(path, source)
+    GRAPH_SESSION.remember_python_imports(path, imports)
     return source, imports
 
 

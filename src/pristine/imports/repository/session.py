@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pristine.files.classification import is_generated
 from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.python_statements import enter_import_cache, exit_import_cache, parse_python_ast
+from pristine.imports.python_statements import PythonImport, enter_import_cache, exit_import_cache, parse_python_ast
 from pristine.imports.script_imports import enter_tsconfig_cache, exit_tsconfig_cache
 
 type ImportGraph = tuple[dict[str, SourceFile], list[ImportEdge]]
@@ -30,6 +30,7 @@ class GraphSession:
         self._files: dict[tuple[Path, str], tuple[str, ...]] = {}
         self._asts: dict[tuple[str, int, int], ast.Module | None] = {}
         self._sources: dict[str, SourceFile | None] = {}
+        self._py_imports: dict[str, list[PythonImport]] = {}
 
     def enter(self) -> None:
         with self._lock:
@@ -47,6 +48,7 @@ class GraphSession:
                 self._files.clear()
                 self._asts.clear()
                 self._sources.clear()
+                self._py_imports.clear()
 
     def _cached[K, V](self, store: dict[K, V], key: K, compute: Callable[[], V], *, hold_lock: bool = False) -> V:
         with self._lock:
@@ -82,6 +84,15 @@ class GraphSession:
             if self._active:
                 self._sources[path] = source
 
+    def remember_python_imports(self, path: str, imports: list[PythonImport]) -> None:
+        with self._lock:
+            if self._active:
+                self._py_imports[path] = imports
+
+    def cached_python_imports(self, path: str) -> list[PythonImport] | None:
+        with self._lock:
+            return self._py_imports.get(path) if self._active else None
+
     def cached_graph(self, paths: list[str], compute: Callable[[], ImportGraph]) -> ImportGraph:
         key = (os.path.realpath(os.getcwd()), tuple(paths))
         return self._cached(self._cache, key, compute, hold_lock=True)
@@ -105,3 +116,7 @@ def parsed_ast(path: str, text: str) -> ast.Module | None:
 
 def session_read_source(path: str) -> SourceFile | None:
     return GRAPH_SESSION.read_source(path)
+
+
+def session_python_imports(path: str) -> list[PythonImport] | None:
+    return GRAPH_SESSION.cached_python_imports(path)

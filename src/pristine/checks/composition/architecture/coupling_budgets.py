@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 from pristine.checks.composition.directory_direction import is_ancestor
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import is_pure_barrel
+from pristine.imports.barrels import pure_barrels
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
@@ -93,7 +93,7 @@ def check_coupling_budgets(paths: list[str]) -> list[Finding]:
     if not candidates:
         return []
     sources, edges = repository_import_graph(paths)
-    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
+    barrels = pure_barrels(sources)
     efferent, afferent = _coupling_sets(edges, barrels)
     return [
         finding

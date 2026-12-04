@@ -3,21 +3,22 @@ import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from pristine.checks.composition.architecture.fullstack_parity.python_facts import PyFacts, analyze_python
+from pristine.checks.composition.architecture.fullstack_parity.python_facts import (
+    PyFacts,
+    analyze_python,
+    file_router_prefix,
+    has_py_signal,
+    norm_route,
+)
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
 from pristine.imports.barrels import is_pure_barrel
-from pristine.imports.edges import ImportEdge
+from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.repository import nearest_manifest_root, parsed_ast, repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-14"
 SCRIPT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
-DIRECT_PY_PREFILTER = ("APIRouter", "include_router", "BaseSettings")
-ROUTE_PY_PREFILTER = (".get(", ".post(", ".put(", ".patch(", ".delete(", ".api_route(")
-PARAM_RE = re.compile(r"(?:\$\{[^}]+\}|\{[^}]+\}|\[[^\]]+\])")
-FILE_ROUTER_MARKER = "/routers/api/"
-FILE_ROUTER_NAMES = frozenset({"route.py"})
 JS_NOISE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`|(//[^\n]*|/\*[\s\S]*?\*/)')
 FETCH_API_RE = re.compile(
     r"""\bfetch\s*\(\s*(?:(['"])(?P<lit>/api/[^'"?\s]+)(?:\?[^'"]*)?\1|"""
@@ -29,18 +30,12 @@ DUP_SETTINGS_MSG = "BaseSettings field '{}' is also declared in {}; consolidate 
 SUMMARY = "Unregistered APIRouters, duplicate FastAPI routes, mismatched /api/ fetches, and duplicate BaseSettings."
 
 
-def _norm_route(*parts: str) -> str:
-    joined = "/".join(p.split("?", 1)[0].strip("/") for p in parts if p)
-    return re.sub(r"/+", "/", f"/{PARAM_RE.sub('{}', joined)}").rstrip("/") or "/"
-
-
-def _has_py_signal(text: str) -> bool:
-    return any(t in text for t in DIRECT_PY_PREFILTER) or ("@" in text and any(t in text for t in ROUTE_PY_PREFILTER))
+def _is_script(path: str) -> bool:
+    return not path.endswith(".d.ts") and os.path.splitext(path)[1].lower() in SCRIPT_SUFFIXES
 
 
 def _is_eligible_target(path: str) -> bool:
-    is_script = not path.endswith(".d.ts") and os.path.splitext(path)[1].lower() in SCRIPT_SUFFIXES
-    return (path.endswith(".py") or is_script) and not is_test_path(PurePosixPath(path))
+    return (path.endswith(".py") or _is_script(path)) and not is_test_path(PurePosixPath(path))
 
 
 def _mount_prefixes(
@@ -68,21 +63,11 @@ def _mount_prefixes(
     return mounted
 
 
-def _file_router_prefix(path: str) -> str | None:
-    normalized, pure = f"/{path.lstrip('/')}", PurePosixPath(path)
-    if FILE_ROUTER_MARKER in normalized:
-        parts = list(PurePosixPath(normalized.split(FILE_ROUTER_MARKER, 1)[1]).with_suffix("").parts)
-        return _norm_route("api", *(parts[:-1] if parts and parts[-1] == "route" else parts))
-    if pure.name in FILE_ROUTER_NAMES or any(part.startswith("[") and part.endswith("]") for part in pure.parts):
-        return _norm_route(*pure.with_suffix("").parts)
-    return None
-
-
 def _route_findings(
     facts: dict[str, PyFacts], mounted: dict[tuple[str, str], set[str]], roots: dict[str, str], checked: set[str]
 ) -> tuple[list[Finding], set[str]]:
     sites: dict[tuple[str, str, str], list[tuple[str, int]]] = defaultdict(list)
-    file_prefixes = {p: _file_router_prefix(p) for p, info in facts.items() if info.routes}
+    file_prefixes = {p: file_router_prefix(p) for p, info in facts.items() if info.routes}
     for path, info, (recv, method, raw, line) in ((p, i, r) for p, i in sorted(facts.items()) for r in i.routes):
         r_pfx = info.routers[recv][1] if recv in info.routers else ""
         file_pfx = file_prefixes[path]
@@ -95,7 +80,7 @@ def _route_findings(
             if raw.startswith("/") or r_pfx.startswith("/") or p.startswith("/") or file_pfx is not None
         )
         for m_pfx in valid:
-            sites[(roots[path], method, _norm_route(m_pfx, r_pfx, raw))].append((path, line))
+            sites[(roots[path], method, norm_route(m_pfx, r_pfx, raw))].append((path, line))
     findings = [
         Finding(p, ln, CHECK_ID, Severity.ERROR, DUP_ROUTE_MSG.format(m, rt, others))
         for (_, m, rt), es in sorted(sites.items())
@@ -129,7 +114,7 @@ def _file_fetch_mismatches(path: str, text: str, backend_paths: set[str]) -> lis
     return [
         Finding(path, cleaned.count("\n", 0, pos) + 1, CHECK_ID, Severity.WARNING, msg.format(norm))
         for pos, raw in hits
-        if isinstance(raw, str) and not _matches_backend(norm := _norm_route(raw), backend_paths)
+        if isinstance(raw, str) and not _matches_backend(norm := norm_route(raw), backend_paths)
     ]
 
 
@@ -147,7 +132,7 @@ def _unregistered_routers(
         and not i.has_include
         and p not in reg
         and roots[p] in static_apps
-        and _file_router_prefix(p) is None
+        and file_router_prefix(p) is None
         for v, (ln, _) in sorted(i.routers.items())
         if any(r[0] == v for r in i.routes)
     ]
@@ -166,17 +151,30 @@ def _duplicate_settings(facts: dict[str, PyFacts], roots: dict[str, str], checke
     ]
 
 
+def _has_checked_signal(checked: set[str], sources: dict[str, SourceFile]) -> bool:
+    for p in checked:
+        if (src := sources.get(p)) is None or is_test_path(PurePosixPath(p)):
+            continue
+        if (p.endswith(".py") and has_py_signal(src.text)) or (
+            _is_script(p) and "fetch" in src.text and "/api/" in src.text
+        ):
+            return True
+    return False
+
+
 def check_fullstack_parity(paths: list[str]) -> list[Finding]:
     if not any(_is_eligible_target(p) for p in paths):
         return []
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
+    if not _has_checked_signal(checked, sources):
+        return []
     facts = {
         p: f
         for p, src in sources.items()
         if p.endswith(".py")
-        and _has_py_signal(src.text)
         and not is_test_path(PurePosixPath(p))
+        and has_py_signal(src.text)
         and (f := analyze_python(src.text, tree=parsed_ast(p, src.text))) is not None
     }
     if not facts:
@@ -190,9 +188,8 @@ def check_fullstack_parity(paths: list[str]) -> list[Finding]:
         *dup_routes,
     ]
     if backend_paths:
-        scripts = (p for p in sorted(checked) if p in sources and os.path.splitext(p)[1].lower() in SCRIPT_SUFFIXES)
-        live = (p for p in scripts if not p.endswith(".d.ts") and not is_test_path(PurePosixPath(p)))
-        findings.extend(f for p in live for f in _file_fetch_mismatches(p, sources[p].text, backend_paths))
+        scripts = (p for p in sorted(checked) if p in sources and _is_script(p) and not is_test_path(PurePosixPath(p)))
+        findings.extend(f for p in scripts for f in _file_fetch_mismatches(p, sources[p].text, backend_paths))
     return sorted(findings, key=lambda f: (f.path, f.line, f.check_id, f.message))
 
 
