@@ -1,5 +1,4 @@
 import argparse
-import json
 import os
 import sys
 from collections.abc import Callable, Sequence
@@ -17,9 +16,7 @@ lazy from pristine.cli.architecture import run_impact, run_init, run_map
 lazy from pristine.cli.audit import audit_evidence_problems
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
-lazy from pristine.cli.baseline import build_baseline, write_baseline
 lazy from pristine.cli.filters import (
-    apply_baseline_file,
     contract_excludes,
     filter_by_diff_lines,
     filter_by_selectors,
@@ -29,7 +26,7 @@ lazy from pristine.cli.filters import (
 )
 lazy from pristine.cli.rendering import render_json, render_text
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
-lazy from pristine.files.discovery import discover_changed_lines, discover_files, missing_paths
+lazy from pristine.files.discovery import discover_changed_lines, missing_paths
 lazy from pristine.imports.repository import import_graph_session, repository_import_graph
 lazy from pristine.project.inspection import inspect_project
 lazy from pristine.reports.findings import Finding, Severity
@@ -122,24 +119,7 @@ def run_check(arguments: argparse.Namespace) -> int:
         print(notice, file=sys.stderr)
     outcomes, path_findings, edges = _execute_checks(files, jobs, arguments)
     report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
-    final = apply_baseline_file(
-        filter_by_diff_lines(report, line_ranges), arguments.baseline, prune=arguments.prune_baseline
-    )
-    return print_report(final, arguments, edges=edges)
-
-
-def run_baseline(arguments: argparse.Namespace) -> int:
-    extra_excludes, contract_error = contract_excludes(arguments.paths)
-    if contract_error is not None:
-        print(next(iter(contract_error.unchecked.values())), file=sys.stderr)
-        return EXIT_INCOMPLETE_VERIFICATION
-    files = discover_files(arguments.paths, [*extra_excludes, *arguments.exclude])
-    outcomes, path_findings, _ = _execute_checks(files, arguments.jobs or default_jobs(), arguments)
-    report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
-    write_baseline(report, arguments.write) if arguments.write is not None else print(
-        json.dumps(build_baseline(report), indent=2)
-    )
-    return EXIT_CLEAN
+    return print_report(filter_by_diff_lines(report, line_ranges), arguments, edges=edges)
 
 
 def run_project(arguments: argparse.Namespace) -> int:
@@ -183,7 +163,6 @@ def command_handlers() -> dict[str, CommandHandler]:
         "impact": run_impact,
         "map": run_map,
         "init": run_init,
-        "baseline": run_baseline,
         "guide": run_guide,
         "checks": run_checks,
     }

@@ -51,30 +51,14 @@ def add_check_command(commands: argparse._SubParsersAction[argparse.ArgumentPars
         help="check every file again instead of reusing results of unchanged files from .pristine_cache/",
     )
     check.add_argument("--context", action="store_true", help="include the offending source line with each finding")
-    add_baseline_and_triage_options(check)
-    add_filter_options(check)
-    add_report_options(check)
-
-
-def add_baseline_and_triage_options(check: argparse.ArgumentParser) -> None:
-    check.add_argument(
-        "--baseline",
-        type=Path,
-        default=None,
-        metavar="FILE",
-        help="suppress findings already recorded in a ratchet baseline JSON file and fail on new findings or suppression creep",
-    )
-    check.add_argument(
-        "--prune-baseline",
-        action="store_true",
-        help="with --baseline FILE, monotonically remove resolved entries and lower max_suppressions",
-    )
     check.add_argument(
         "--triage",
         choices=("density", "topo"),
         default="density",
         help="triage ordering: 'density' (distinct checks, then path) or 'topo' (dependency foundations first)",
     )
+    add_filter_options(check)
+    add_report_options(check)
 
 
 def add_check_scope_options(check: argparse.ArgumentParser) -> None:
@@ -154,15 +138,6 @@ def add_architecture_commands(commands: argparse._SubParsersAction[argparse.Argu
     init.add_argument("path", nargs="?", default=Path("."), type=Path, help="repository root, default '.'")
     init.add_argument("--write", action="store_true", help="write pristine.toml to disk")
     init.add_argument("--force", action="store_true", help="overwrite an existing pristine.toml")
-
-    baseline = commands.add_parser(
-        "baseline", help="capture current findings and suppression count into a monotonic ratchet baseline"
-    )
-    baseline.add_argument("paths", nargs="*", default=[Path(".")], type=Path, help="files or directories, default '.'")
-    baseline.add_argument("--write", type=Path, default=None, metavar="FILE", help="write baseline JSON to FILE")
-    baseline.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="skip paths matching GLOB")
-    baseline.add_argument("--jobs", type=positive_count, default=None, metavar="N", help="worker process limit")
-    baseline.add_argument("--no-cache", action="store_true", help="bypass .pristine_cache/")
 
 
 def add_report_options(command: argparse.ArgumentParser) -> None:
