@@ -1,21 +1,78 @@
 import ast
+import threading
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 DYNAMIC_IMPORT_FUNCTIONS = frozenset({"import_module", "__import__"})
 IDENTIFIER_NORMALIZATION = "NFKC"
-STATEMENT_BLOCKS = ("body", "orelse", "finalbody", "handlers", "cases")
 UNPARSABLE_SOURCE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
 WILDCARD = "*"
+_BODY_ONLY_NODES = (
+    ast.Module,
+    ast.Interactive,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.With,
+    ast.AsyncWith,
+    ast.ExceptHandler,
+    ast.match_case,
+)
+_BODY_ORELSE_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While)
+_TRY_NODES = (ast.Try, ast.TryStar)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PythonImport:
     line: int
     level: int
     module: str
     names: tuple[str, ...]
+
+
+class _ImportSessionCache:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._active = 0
+        self._cache: dict[str, tuple[PythonImport, ...]] = {}
+
+    def enter(self) -> None:
+        with self._lock:
+            self._active += 1
+
+    def exit(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            if self._active == 0:
+                self._cache.clear()
+
+    def get(self, text: str) -> tuple[PythonImport, ...] | None:
+        with self._lock:
+            return self._cache.get(text) if self._active else None
+
+    def put(self, text: str, imports: tuple[PythonImport, ...]) -> None:
+        with self._lock:
+            if self._active:
+                self._cache[text] = imports
+
+
+_IMPORT_CACHE = _ImportSessionCache()
+
+
+def enter_import_cache() -> None:
+    _IMPORT_CACHE.enter()
+
+
+def exit_import_cache() -> None:
+    _IMPORT_CACHE.exit()
+
+
+def parse_python_ast(text: str) -> ast.Module | None:
+    try:
+        return ast.parse(text)
+    except UNPARSABLE_SOURCE_ERRORS:
+        return None
 
 
 def read_import(node: ast.Import) -> Iterator[PythonImport]:
@@ -54,18 +111,33 @@ def statement_imports(node: ast.AST) -> Iterator[PythonImport]:
     return read_dynamic_import(node) if isinstance(node, ast.Call) else iter(())
 
 
-def nested_statements(node: ast.AST) -> Iterator[ast.AST]:
-    blocks = (getattr(node, block, None) for block in STATEMENT_BLOCKS)
-    children = (child for block in blocks if isinstance(block, list) for child in block)
-    return (child for child in children if isinstance(child, ast.AST))
+def _push_nested(node: ast.AST, pending: list[ast.AST]) -> None:
+    if isinstance(node, _BODY_ONLY_NODES):
+        pending.extend(node.body)
+    elif isinstance(node, _BODY_ORELSE_NODES):
+        pending.extend(node.body)
+        pending.extend(node.orelse)
+    elif isinstance(node, _TRY_NODES):
+        pending.extend(node.body)
+        pending.extend(node.orelse)
+        pending.extend(node.finalbody)
+        pending.extend(node.handlers)
+    elif isinstance(node, ast.Match):
+        pending.extend(node.cases)
 
 
-def statement_nodes(tree: ast.AST) -> Iterator[ast.AST]:
-    pending = [tree]
+def _extract_statement_imports(tree: ast.AST) -> list[PythonImport]:
+    found: list[PythonImport] = []
+    pending: list[ast.AST] = [tree]
     while pending:
         node = pending.pop()
-        yield node
-        pending.extend(nested_statements(node))
+        if isinstance(node, ast.Import):
+            found.extend(read_import(node))
+        elif isinstance(node, ast.ImportFrom):
+            found.extend(read_import_from(node))
+        else:
+            _push_nested(node, pending)
+    return found
 
 
 def may_import_dynamically(text: str) -> bool:
@@ -73,10 +145,23 @@ def may_import_dynamically(text: str) -> bool:
     return any(function in identifiers for function in DYNAMIC_IMPORT_FUNCTIONS)
 
 
-def python_imports(text: str) -> list[PythonImport]:
-    try:
-        tree = ast.parse(text)
-    except UNPARSABLE_SOURCE_ERRORS:
+def may_have_imports(text: str) -> bool:
+    return "import" in text or (not text.isascii() and may_import_dynamically(text))
+
+
+def python_imports(text: str, tree: ast.Module | None = None) -> list[PythonImport]:
+    if not may_have_imports(text):
         return []
-    nodes = ast.walk(tree) if may_import_dynamically(text) else statement_nodes(tree)
-    return [found for node in nodes for found in statement_imports(node)]
+    cached = _IMPORT_CACHE.get(text)
+    if cached is not None:
+        return list(cached)
+    parsed = parse_python_ast(text) if tree is None else tree
+    if parsed is None:
+        _IMPORT_CACHE.put(text, ())
+        return []
+    if may_import_dynamically(text):
+        found = [item for node in ast.walk(parsed) for item in statement_imports(node)]
+    else:
+        found = _extract_statement_imports(parsed)
+    _IMPORT_CACHE.put(text, tuple(found))
+    return found

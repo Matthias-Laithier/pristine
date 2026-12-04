@@ -1,6 +1,6 @@
 import posixpath
-from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 
 from pristine.imports.python_statements import PythonImport
 
@@ -9,29 +9,45 @@ PYTHON_SUFFIX = ".py"
 PARENT_DIRECTORY = ".."
 MAX_NAMESPACE_DEPTH = 3
 TEST_ROOT_NAMES = frozenset({"tests", "test"})
+EMPTY_ROOTS: frozenset[str] = frozenset[str]()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PythonModule:
     path: str
     name: str
     root: str
+    directory: str = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "directory", posixpath.dirname(self.path))
 
 
 def dotted_prefixes(imports: list[PythonImport]) -> set[str]:
-    absolute = [statement for statement in imports if statement.level == 0]
-    names = {statement.module for statement in absolute}
-    names.update(f"{statement.module}.{name}" for statement in absolute for name in statement.names)
-    split_names = [name.split(".") for name in names]
-    return {".".join(parts[:end]) for parts in split_names for end in range(1, len(parts) + 1)}
+    prefixes: set[str] = set()
+    for statement in imports:
+        if statement.level != 0:
+            continue
+        module = statement.module
+        if not module:
+            continue
+        for name in statement.names:
+            prefixes.add(f"{module}.{name}")
+        current = module
+        while current and current not in prefixes:
+            prefixes.add(current)
+            dot = current.rfind(".")
+            current = current[:dot] if dot > 0 else ""
+    return prefixes
 
 
 def package_chain(path: str, package_directories: set[str]) -> tuple[str, list[str]]:
-    directory = posixpath.dirname(path)
-    parts = [] if posixpath.basename(path) == PACKAGE_INIT else [posixpath.basename(path)[: -len(PYTHON_SUFFIX)]]
+    directory, base = posixpath.split(path)
+    parts = [] if base == PACKAGE_INIT else [base[: -len(PYTHON_SUFFIX)]]
     while directory and directory in package_directories:
-        parts.insert(0, posixpath.basename(directory))
-        directory = posixpath.dirname(directory)
+        directory, name = posixpath.split(directory)
+        parts.append(name)
+    parts.reverse()
     return directory, parts
 
 
@@ -40,10 +56,10 @@ def enclosing_namespaces(root: str, top_level: str, imported_prefixes: set[str])
     namespaces: list[str] = []
     directory = root
     for _ in range(MAX_NAMESPACE_DEPTH):
-        if not posixpath.basename(directory):
+        directory, name = posixpath.split(directory)
+        if not name:
             break
-        names.insert(0, posixpath.basename(directory))
-        directory = posixpath.dirname(directory)
+        names.insert(0, name)
         if ".".join([*names, top_level]) in imported_prefixes:
             namespaces = list(names)
     return namespaces
@@ -60,8 +76,9 @@ def python_module(path: str, package_directories: set[str], imported_prefixes: s
 
 
 def module_location(path: str) -> str:
-    if posixpath.basename(path) == PACKAGE_INIT:
-        return posixpath.normpath(posixpath.dirname(path))
+    directory, base = posixpath.split(path)
+    if base == PACKAGE_INIT:
+        return posixpath.normpath(directory)
     return path[: -len(PYTHON_SUFFIX)]
 
 
@@ -74,38 +91,40 @@ def shared_depth(first: str, second: str) -> int:
     return depth
 
 
-def _sibling_source_roots(root: str) -> set[str]:
+@lru_cache(maxsize=256)
+def _sibling_source_roots(root: str) -> frozenset[str]:
     leading = "/" if root.startswith("/") else ""
     parts = [part for part in root.split("/") if part and part != "."]
     for index in range(len(parts) - 1, -1, -1):
         if parts[index].lower() in TEST_ROOT_NAMES:
             prefix = f"{leading}{'/'.join(parts[:index])}"
-            return {posixpath.join(prefix, "src") if prefix else "src", prefix}
-    return set()
+            return frozenset({posixpath.join(prefix, "src") if prefix else "src", prefix})
+    return EMPTY_ROOTS
 
 
 class ModuleIndex:
     def __init__(self, modules: list[PythonModule]) -> None:
-        self.by_name: dict[str, list[PythonModule]] = defaultdict(list)
+        self.by_name: dict[str, list[PythonModule]] = {}
         for module in modules:
-            self.by_name[module.name].append(module)
+            self.by_name.setdefault(module.name, []).append(module)
             if module.name.startswith("src."):
                 src_root = posixpath.join(module.root, "src") if module.root else "src"
-                self.by_name[module.name.removeprefix("src.")].append(
-                    PythonModule(module.path, module.name.removeprefix("src."), src_root)
-                )
+                stripped = module.name.removeprefix("src.")
+                self.by_name.setdefault(stripped, []).append(PythonModule(module.path, stripped, src_root))
         self.by_location = {module_location(module.path): module.path for module in modules}
 
     def absolute(self, importer: PythonModule, name: str) -> str | None:
-        candidates = self.by_name.get(name, [])
-        importer_roots = {importer.root}
-        if importer.name.startswith("src."):
-            importer_roots.add(posixpath.join(importer.root, "src") if importer.root else "src")
-        own_root = [candidate.path for candidate in candidates if candidate.root in importer_roots]
-        if own_root:
-            return own_root[0]
-        if not candidates:
+        candidates = self.by_name.get(name)
+        if candidates is None:
             return None
+        alt_root = (
+            (posixpath.join(importer.root, "src") if importer.root else "src")
+            if importer.name.startswith("src.")
+            else None
+        )
+        for candidate in candidates:
+            if candidate.root in (importer.root, alt_root):
+                return candidate.path
         if sibling_roots := _sibling_source_roots(importer.root):
             sibling_hits = [candidate.path for candidate in candidates if candidate.root in sibling_roots]
             if len(sibling_hits) == 1:
@@ -118,8 +137,11 @@ class ModuleIndex:
         return closest_path if is_unique else None
 
     def relative(self, importer: PythonModule, level: int, name: str) -> str | None:
-        package = posixpath.join(posixpath.dirname(importer.path), *[PARENT_DIRECTORY] * (level - 1))
-        return self.by_location.get(posixpath.normpath(posixpath.join(package, *name.split("."))))
+        package = (
+            importer.directory if level == 1 else posixpath.join(importer.directory, *[PARENT_DIRECTORY] * (level - 1))
+        )
+        joined = posixpath.join(package, name.replace(".", "/")) if name else package
+        return self.by_location.get(posixpath.normpath(joined))
 
     def resolve(self, importer: PythonModule, level: int, name: str) -> str | None:
         if level == 0:
@@ -128,10 +150,22 @@ class ModuleIndex:
 
     def targets(self, importer: PythonModule, statement: PythonImport) -> list[str]:
         module = statement.module
+        level = statement.level
         if not statement.names:
-            target = self.resolve(importer, statement.level, module)
+            target = self.resolve(importer, level, module)
             return [] if target is None else [target]
-        fallback = self.resolve(importer, statement.level, module)
-        submodules = [".".join(part for part in (module, name) if part) for name in statement.names]
-        resolved = [self.resolve(importer, statement.level, sub) or fallback for sub in submodules]
-        return list(dict.fromkeys(target for target in resolved if target is not None))
+        fallback = self.resolve(importer, level, module)
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for name in statement.names:
+            sub = f"{module}.{name}" if module else name
+            hit = (
+                (self.absolute(importer, sub) if sub in self.by_name else None)
+                if level == 0
+                else self.relative(importer, level, sub)
+            )
+            target = hit or fallback
+            if target is not None and target not in seen:
+                seen.add(target)
+                resolved.append(target)
+        return resolved

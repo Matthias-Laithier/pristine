@@ -20,17 +20,11 @@ class WorkerSendError(Exception):
 
 
 class WorkerOutputError(Exception):
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+    pass
 
 
 class WorkerProcess:
-    def __init__(
-        self,
-        process: subprocess.Popen[bytes],
-        clock: Callable[[], float] = monotonic,
-    ) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], clock: Callable[[], float] = monotonic) -> None:
         self.process = process
         self.active_path: str | None = None
         self.buffer = bytearray()
@@ -54,14 +48,17 @@ class WorkerProcess:
         self.deadline = deadline
 
     def read_outcome(self, read_deadline: float) -> tuple[str, Outcome] | None:
+        stdout = self.process.stdout
+        if stdout is None:
+            raise WorkerOutputError(f"{LOST_FILE_REASON}: the worker stdout pipe was not opened")
+        fd = stdout.fileno()
         while True:
-            newline = self.buffer.find(b"\n")
-            if newline >= 0:
+            if (newline := self.buffer.find(b"\n")) >= 0:
                 return self.outcome_at(newline)
             if self.reached_eof:
                 return None
             try:
-                chunk = os.read(self.output_fd(), READ_CHUNK_BYTES)
+                chunk = os.read(fd, READ_CHUNK_BYTES)
             except BlockingIOError:
                 return None
             except OSError as error:
@@ -70,10 +67,7 @@ class WorkerProcess:
                 self.reached_eof = True
                 return None
             self.buffer.extend(chunk)
-            newline = self.buffer.find(b"\n")
-            if newline >= 0:
-                return self.outcome_at(newline)
-            if self.clock() >= read_deadline:
+            if self.clock() >= read_deadline and b"\n" not in self.buffer:
                 return None
 
     def take_active_path(self) -> str | None:
@@ -99,12 +93,6 @@ class WorkerProcess:
         self.buffer.clear()
         return active_path, outcome
 
-    def output_fd(self) -> int:
-        stdout = self.process.stdout
-        if stdout is None:
-            raise WorkerOutputError(f"{LOST_FILE_REASON}: the worker stdout pipe was not opened")
-        return stdout.fileno()
-
     def exit_failure_reason(self) -> str:
         try:
             return_code = self.process.wait(timeout=EXIT_STATUS_WAIT_SECONDS)
@@ -115,6 +103,11 @@ class WorkerProcess:
         if return_code is None:
             return f"{LOST_FILE_REASON}: the worker closed stdout without exiting"
         return f"{LOST_FILE_REASON}: worker exit status {return_code}"
+
+    def close_input(self) -> None:
+        if self.process.stdin is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
 
     def close(self) -> None:
         for stream in (self.process.stdin, self.process.stdout):

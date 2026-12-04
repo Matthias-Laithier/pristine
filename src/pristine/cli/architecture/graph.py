@@ -2,12 +2,12 @@ import os
 from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 
-from pristine.contract import ContractError, RepoContract, cwd_exclude_patterns, load_contract
-from pristine.files.discovery import discover_files, relative_to
-from pristine.files.path_roles import is_test_path
-from pristine.imports.cycles import cyclic_components
-from pristine.imports.edges import ImportEdge
-from pristine.imports.repository import repository_import_graph
+lazy from pristine.contract import ContractError, RepoContract, cwd_exclude_patterns, load_contract
+lazy from pristine.files.discovery import discover_files, relative_to
+lazy from pristine.files.path_roles import is_test_path
+lazy from pristine.imports.cycles import cyclic_components
+lazy from pristine.imports.edges import ImportEdge
+lazy from pristine.imports.repository import repository_import_graph
 
 EXIT_CLEAN = 0
 EXIT_THRESHOLD_EXCEEDED = 1
@@ -41,15 +41,17 @@ def is_ancestor_dir(first: str, second: str) -> bool:
 
 
 def directory_graph(prod_files: list[str], prod_edges: list[ImportEdge]) -> dict[str, list[str]]:
-    targets: dict[str, set[str]] = {str(PurePosixPath(path).parent): set() for path in prod_files}
+    parent_of = {path: str(PurePosixPath(path).parent) for path in prod_files}
+    targets: dict[str, set[str]] = {directory: set() for directory in parent_of.values()}
+    seen_pairs: set[tuple[str, str]] = set()
     for edge in prod_edges:
-        source_dir = str(PurePosixPath(edge.source).parent)
-        target_dir = str(PurePosixPath(edge.target).parent)
-        if (
-            source_dir == target_dir
-            or is_ancestor_dir(source_dir, target_dir)
-            or is_ancestor_dir(target_dir, source_dir)
-        ):
+        source_dir = parent_of.get(edge.source) or str(PurePosixPath(edge.source).parent)
+        target_dir = parent_of.get(edge.target) or str(PurePosixPath(edge.target).parent)
+        pair = (source_dir, target_dir)
+        if source_dir == target_dir or pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        if is_ancestor_dir(source_dir, target_dir) or is_ancestor_dir(target_dir, source_dir):
             continue
         targets.setdefault(source_dir, set()).add(target_dir)
         targets.setdefault(target_dir, set())
@@ -143,16 +145,20 @@ def scoped_graph(target: Path, excludes: list[str]) -> tuple[list[str], list[str
     scope = set(discovered)
     target_root = os.path.realpath(target)
     rel_map = {path: scope_relative(path, target_root) for path in sources if path in scope}
-    prod_files = sorted(rel for rel in rel_map.values() if not is_test_path(PurePosixPath(rel)))
-    test_files = sorted(rel for rel in rel_map.values() if is_test_path(PurePosixPath(rel)))
+    prod_files: list[str] = []
+    test_files: list[str] = []
+    for rel in rel_map.values():
+        (test_files if is_test_path(PurePosixPath(rel)) else prod_files).append(rel)
+    prod_files.sort()
+    test_files.sort()
     prod_set = set(prod_files)
     prod_edges = [
-        ImportEdge(rel_map[edge.source], rel_map[edge.target], edge.line)
+        ImportEdge(source_rel, target_rel, edge.line)
         for edge in edges
-        if edge.source in rel_map
-        and edge.target in rel_map
-        and rel_map[edge.source] in prod_set
-        and rel_map[edge.target] in prod_set
-        and rel_map[edge.source] != rel_map[edge.target]
+        if (source_rel := rel_map.get(edge.source)) is not None
+        and (target_rel := rel_map.get(edge.target)) is not None
+        and source_rel != target_rel
+        and source_rel in prod_set
+        and target_rel in prod_set
     ]
     return prod_files, test_files, prod_edges

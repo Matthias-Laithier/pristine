@@ -1,8 +1,8 @@
 import io
 import re
-import tokenize
 from collections.abc import Iterator
-from itertools import pairwise
+from itertools import accumulate, pairwise
+lazy import tokenize
 
 lazy from tree_sitter import Node
 
@@ -11,12 +11,12 @@ from pristine.syntax.nodes import (
     ASYNC_KINDS,
     COMMENT_KINDS,
     DOCSTRING_CONTAINERS,
-    DOCSTRING_LANGUAGES,
     DOCUMENTATION_PREFIXES,
     FUNCTION_KINDS,
     CommentText,
     FunctionSpan,
     ParsedFile,
+    is_first_docstring,
 )
 
 MODULE_WRAPPER_FIELDS = {"export_statement": "declaration", "decorated_definition": "definition"}
@@ -27,7 +27,6 @@ JSX_KINDS = frozenset({"jsx_element", "jsx_self_closing_element", "jsx_fragment"
 _LAZY_KEYWORD = "lazy"
 _LAZY_IMPORT_KEYWORDS = frozenset({("lazy", keyword) for keyword in ("import", "from")})
 _LAZY_IMPORT_PATTERN = re.compile(r"\blazy\s+(?:import|from)\b")
-_STATEMENT_START_TOKENS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT})
 _PYTHON = "python"
 
 
@@ -40,9 +39,7 @@ def root_of(source: Node | ParsedFile) -> Node:
 
 
 def all_nodes(source: Node | ParsedFile) -> Iterator[Node]:
-    if isinstance(source, ParsedFile):
-        return iter(source.nodes)
-    return subtree_nodes(source)
+    return iter(source.nodes) if isinstance(source, ParsedFile) else subtree_nodes(source)
 
 
 def typed_nodes(source: Node | ParsedFile, *kinds: str) -> Iterator[Node]:
@@ -53,10 +50,17 @@ def typed_nodes(source: Node | ParsedFile, *kinds: str) -> Iterator[Node]:
 
 def subtree_nodes(source: Node) -> Iterator[Node]:
     pending = [source]
+    pop, append, extend = pending.pop, pending.append, pending.extend
     while pending:
-        node = pending.pop()
+        node = pop()
         yield node
-        pending.extend(reversed(node.named_children))
+        count = node.named_child_count
+        if count == 1 and (child := node.named_child(0)) is not None:
+            append(child)
+        elif count > 1:
+            children = node.named_children
+            children.reverse()
+            extend(children)
 
 
 def unwrapped(node: Node) -> Node:
@@ -70,16 +74,19 @@ def module_statements(root: Node) -> Iterator[Node]:
 
 
 def node_text(node: Node | None) -> str | None:
-    if node is None or node.text is None:
-        return None
-    return node.text.decode(errors="replace")
+    raw = None if node is None else node.text
+    return None if raw is None else raw.decode(errors="replace")
+
+
+def compact_text(node: Node | None) -> str:
+    text = node_text(node) or ""
+    return "".join(text.split()) if (" " in text or "\n" in text or "\t" in text or "\r" in text) else text
 
 
 def function_name(node: Node) -> str:
-    holder = node.parent
-    own_name = node_text(node.child_by_field_name("name"))
-    holder_name = None if holder is None else node_text(holder.child_by_field_name("name"))
-    return own_name or holder_name or "<anonymous>"
+    own = node_text(node.child_by_field_name("name"))
+    holder = None if node.parent is None else node_text(node.parent.child_by_field_name("name"))
+    return own or holder or "<anonymous>"
 
 
 def is_async(node: Node) -> bool:
@@ -87,40 +94,43 @@ def is_async(node: Node) -> bool:
 
 
 def is_docstring(node: Node) -> bool:
-    parent = node.parent
-    if parent is None or parent.type not in DOCSTRING_CONTAINERS or parent.named_child(0) != node:
-        return False
-    if node.type == "string":
-        return True
-    return node.type == "expression_statement" and [child.type for child in node.named_children] == ["string"]
+    parent = node.parent if is_first_docstring(node) else None
+    return parent is not None and parent.type in DOCSTRING_CONTAINERS and parent.named_child(0) == node
 
 
 def _lazy_keyword_positions(text: str) -> list[int]:
-    starts = [0, *(index + 1 for index, character in enumerate(text) if character == "\n")]
+    statement_starts = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT})
     with io.StringIO(text) as source:
         tokens = list(tokenize.generate_tokens(source.readline))
-    return [
-        starts[token.start[0] - 1] + token.start[1]
+    matches = [
+        token.start
         for index, (token, following) in enumerate(pairwise(tokens))
         if token.type == following.type == tokenize.NAME
         and (token.string, following.string) in _LAZY_IMPORT_KEYWORDS
-        and (index == 0 or tokens[index - 1].type in _STATEMENT_START_TOKENS or tokens[index - 1].string == ";")
+        and (index == 0 or tokens[index - 1].type in statement_starts or tokens[index - 1].string == ";")
     ]
+    starts = [0, *accumulate(len(line) for line in text.splitlines(keepends=True))] if matches else []
+    return [starts[row - 1] + col for row, col in matches]
 
 
-def _parser_text(text: str, language: str) -> str:
+def _parser_bytes(text: str, language: str, source_bytes: bytes | None) -> bytes:
     if language != _PYTHON or _LAZY_IMPORT_PATTERN.search(text) is None:
-        return text
+        return source_bytes if source_bytes is not None else text.encode()
     try:
         positions = _lazy_keyword_positions(text)
     except tokenize.TokenError, IndentationError:
-        return text
+        positions = []
     if not positions:
-        return text
-    characters = list(text)
+        return source_bytes if source_bytes is not None else text.encode()
+    width, blank, cursor, parts = len(_LAZY_KEYWORD), " " * len(_LAZY_KEYWORD), 0, []
     for position in positions:
-        characters[position : position + len(_LAZY_KEYWORD)] = " " * len(_LAZY_KEYWORD)
-    return "".join(characters)
+        parts.extend((text[cursor:position], blank))
+        cursor = position + width
+    return "".join((*parts, text[cursor:])).encode()
+
+
+def function_span(node: Node) -> FunctionSpan:
+    return FunctionSpan(function_name(node), line_of(node), node.end_point.row + 1)
 
 
 def comment_text(node: Node) -> CommentText:
@@ -129,19 +139,12 @@ def comment_text(node: Node) -> CommentText:
     return CommentText(line_of(node), text, is_documentation)
 
 
-def parse_file(path: str, text: str, language: str) -> ParsedFile:
-    tree = parser_for(language).parse(_parser_text(text, language).encode())
-    nodes = tuple(all_nodes(tree.root_node))
-    functions = [
-        FunctionSpan(function_name(node), line_of(node), node.end_point.row + 1)
-        for node in nodes
-        if node.type in FUNCTION_KINDS
-    ]
-    has_docstrings = language in DOCSTRING_LANGUAGES
-    comments = [
-        comment_text(node) for node in nodes if node.type in COMMENT_KINDS or (has_docstrings and is_docstring(node))
-    ]
-    return ParsedFile(path, language, text, tree, nodes, functions, sorted(comments, key=lambda comment: comment.line))
+def parse_file(path: str, text: str, language: str, source_bytes: bytes | None = None) -> ParsedFile:
+    tree = parser_for(language).parse(_parser_bytes(text, language, source_bytes))
+    parsed = ParsedFile(path, language, text, tree)
+    if not tree.root_node.has_error:
+        _ = parsed.nodes_by_type
+    return parsed
 
 
 def _hoc_call_parent(holder: Node) -> Node | None:
@@ -154,47 +157,42 @@ def _hoc_call_parent(holder: Node) -> Node | None:
 def _unwrap_hoc_holder(node: Node) -> Node | None:
     holder = node.parent
     while holder is not None:
-        if holder.type == "parenthesized_expression":
-            holder = holder.parent
-        elif (wrapped := _hoc_call_parent(holder)) is not None:
-            holder = wrapped
-        else:
+        wrapped = holder.parent if holder.type == "parenthesized_expression" else _hoc_call_parent(holder)
+        if wrapped is None:
             return holder
+        holder = wrapped
     return None
 
 
 def script_function_name(node: Node) -> str | None:
-    if node.type in {"function_declaration", "function_expression"}:
-        declared = node_text(node.child_by_field_name("name"))
-        if declared is not None:
-            return declared
+    if (
+        node.type in {"function_declaration", "function_expression"}
+        and (declared := node_text(node.child_by_field_name("name"))) is not None
+    ):
+        return declared
     holder = _unwrap_hoc_holder(node)
-    if holder is not None and holder.type == "variable_declarator":
-        target = holder.child_by_field_name("name")
-        return node_text(target) if target is not None and target.type == "identifier" else None
-    return None
+    target = holder.child_by_field_name("name") if holder is not None and holder.type == "variable_declarator" else None
+    return node_text(target) if target is not None and target.type == "identifier" else None
 
 
 def owned_nodes(scope: Node, stop_kinds: frozenset[str]) -> Iterator[Node]:
-    pending = list(reversed(scope.named_children))
+    pending = list(reversed(scope.named_children)) if scope.named_child_count else []
     while pending:
         current = pending.pop()
         if current.type in stop_kinds:
             continue
         yield current
-        pending.extend(reversed(current.named_children))
+        if current.named_child_count:
+            pending.extend(reversed(current.named_children))
 
 
 def returns_jsx(function: Node) -> bool:
     body = function.child_by_field_name("body")
-    if body is None:
-        return False
-    pending = [body]
+    pending = [] if body is None else [body]
     while pending:
         current = pending.pop()
         if current.type in JSX_KINDS:
             return True
-        if current != body and current.type in FUNCTION_KINDS:
-            continue
-        pending.extend(current.named_children)
+        if (current == body or current.type not in FUNCTION_KINDS) and current.named_child_count:
+            pending.extend(current.named_children)
     return False

@@ -3,7 +3,7 @@ import re
 lazy from tree_sitter import Node
 
 from pristine.reports.findings import Severity
-from pristine.syntax.calls import BoundedCall, has_unknown_argument
+from pristine.syntax.calls import UNKNOWN_ARGUMENT_KINDS, BoundedCall
 from pristine.syntax.parsing import ParsedFile, node_text, typed_nodes
 
 DOTTED_CALLEE = re.compile(r"[A-Za-z_][\w.]*(\(\)\.\w+)?")
@@ -48,10 +48,16 @@ def import_binding(name: Node, prefix: str) -> tuple[str, str]:
     return local, prefix + (imported if prefix or alias is not None else local)
 
 
-def imported_names(source: Node | ParsedFile) -> frozenset[str]:
+def _compute_imported_names(source: Node | ParsedFile) -> frozenset[str]:
     imports = typed_nodes(source, *IMPORT_KINDS)
     names = (name for node in imports for name in node.children_by_field_name("name"))
     return frozenset(local_name(name) for name in names)
+
+
+def imported_names(source: Node | ParsedFile) -> frozenset[str]:
+    if isinstance(source, ParsedFile):
+        return source.shared(frozenset, _compute_imported_names)
+    return _compute_imported_names(source)
 
 
 def local_name(name: Node) -> str:
@@ -62,9 +68,10 @@ def local_name(name: Node) -> str:
 
 def qualified_callee(callee: str, bindings: dict[str, str]) -> str | None:
     head, dot, rest = callee.partition(".")
-    if not DOTTED_CALLEE.fullmatch(callee) or head not in bindings:
+    base = bindings.get(head)
+    if base is None or not DOTTED_CALLEE.fullmatch(callee):
         return None
-    return bindings[head] + dot + rest
+    return base + dot + rest
 
 
 def positional_arguments(arguments: list[Node]) -> list[Node]:
@@ -80,8 +87,15 @@ def keyword_values(arguments: list[Node]) -> dict[str, Node]:
 
 
 def has_bound(arguments: list[Node], call: BoundedCall) -> bool:
-    bound = keyword_values(arguments).get(call.bound)
-    if bound is not None:
-        return node_text(bound) != "None"
-    has_positional_bound = call.position is not None and len(positional_arguments(arguments)) > call.position
-    return has_positional_bound or has_unknown_argument(arguments)
+    positional = 0
+    unknown = False
+    for argument in arguments:
+        kind = argument.type
+        if kind != KEYWORD_ARGUMENT_KIND:
+            positional += 1
+            unknown = unknown or kind in UNKNOWN_ARGUMENT_KINDS
+            continue
+        if node_text(argument.child_by_field_name("name")) == call.bound:
+            value = argument.child_by_field_name("value") or argument
+            return node_text(value) != "None"
+    return (call.position is not None and positional > call.position) or unknown

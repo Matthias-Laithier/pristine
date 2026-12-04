@@ -39,18 +39,35 @@ def enclosing_scope(node: Node) -> Node:
 
 
 def own_nodes(scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS) -> Iterator[Node]:
-    pending = list(reversed(scope.named_children))
+    if not scope.named_child_count:
+        return
+    pending = scope.named_children
+    pending.reverse()
+    pop, append, extend = pending.pop, pending.append, pending.extend
     while pending:
-        node = pending.pop()
+        node = pop()
         yield node
-        if node.type not in boundaries:
-            pending.extend(reversed(node.named_children))
+        if node.type in boundaries:
+            continue
+        count = node.named_child_count
+        if count == 1 and (child := node.named_child(0)) is not None:
+            append(child)
+        elif count > 1:
+            children = node.named_children
+            children.reverse()
+            extend(children)
+
+
+def _first_identifier(group: Node) -> Node | None:
+    if group.type == "identifier":
+        return group
+    return next((node for node in all_nodes(group) if node.type == "identifier"), None)
 
 
 def parameters(function: Node) -> dict[str, Node]:
     declared = function.child_by_field_name("parameters") if function.type == FUNCTION_KIND else None
     groups = [] if declared is None else declared.named_children
-    names = ((next((node for node in all_nodes(group) if node.type == "identifier"), None), group) for group in groups)
+    names = ((_first_identifier(group), group) for group in groups)
     return {node_text(name) or "": group for name, group in names if name is not None}
 
 
@@ -77,8 +94,15 @@ def is_method(function: Node) -> bool:
 
 
 def receiver_name(function: Node) -> str | None:
-    names = parameter_names(function)
-    return names[0] if names and is_method(function) else None
+    if function.type != FUNCTION_KIND or not is_method(function):
+        return None
+    declared = function.child_by_field_name("parameters")
+    if declared is None:
+        return None
+    for group in declared.named_children:
+        if not is_variadic(group) and (name := _first_identifier(group)) is not None:
+            return node_text(name) or ""
+    return None
 
 
 def assigned_values(scope: Node, target: str) -> list[Node]:

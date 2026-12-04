@@ -2,10 +2,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcomes import Checked, Outcome, Skipped, Unchecked, Unsupported
+from pristine.reports.outcomes import Checked, Outcome, Unchecked, Unsupported
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Report:
     findings: list[Finding]
     unchecked: dict[str, str]
@@ -33,19 +33,28 @@ class Report:
         return bool(self.verification_failures)
 
     def __post_init__(self) -> None:
-        if not self.unsupported.items() <= self.unchecked.items():
+        if self.unsupported and not self.unsupported.items() <= self.unchecked.items():
             raise ValueError("every unsupported path must also be unchecked")
 
 
 def build_report(outcomes: dict[str, Outcome], path_findings: list[Finding], missing: tuple[str, ...] = ()) -> Report:
-    ordered = sorted(outcomes.items())
-    file_findings = [finding for _, outcome in ordered if isinstance(outcome, Checked) for finding in outcome.findings]
-    findings = sorted(
-        [*file_findings, *path_findings], key=lambda finding: (finding.path, finding.line, finding.check_id)
-    )
-    unchecked = {path: outcome.reason for path, outcome in ordered if isinstance(outcome, Unchecked | Unsupported)}
-    unsupported = {path: outcome.reason for path, outcome in ordered if isinstance(outcome, Unsupported)}
-    skipped = {path: outcome.reason for path, outcome in ordered if isinstance(outcome, Skipped)}
+    findings: list[Finding] = []
+    unchecked: dict[str, str] = {}
+    unsupported: dict[str, str] = {}
+    skipped: dict[str, str] = {}
+    suppressed = 0
+    for path, outcome in sorted(outcomes.items()):
+        if isinstance(outcome, Checked):
+            findings.extend(outcome.findings)
+            suppressed += outcome.suppressed
+        elif isinstance(outcome, Unsupported):
+            unchecked[path] = outcome.reason
+            unsupported[path] = outcome.reason
+        elif isinstance(outcome, Unchecked):
+            unchecked[path] = outcome.reason
+        else:
+            skipped[path] = outcome.reason
+    findings.extend(path_findings)
+    findings.sort(key=lambda finding: (finding.path, finding.line, finding.check_id))
     checked_files = len(outcomes) - len(unchecked) - len(skipped)
-    suppressed = sum(outcome.suppressed for _, outcome in ordered if isinstance(outcome, Checked))
     return Report(findings, unchecked, skipped, checked_files, missing, unsupported, suppressed)

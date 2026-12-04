@@ -1,6 +1,9 @@
 import argparse
-from importlib.metadata import version
+import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import override
+lazy from importlib.metadata import version
 
 from pristine.cli.help import (
     AUDIT_DESCRIPTION,
@@ -12,9 +15,26 @@ from pristine.cli.help import (
 )
 
 
+class _VersionAction(argparse.Action):
+    def __init__(self, option_strings: list[str], dest: str = argparse.SUPPRESS, help: str = "") -> None:
+        super().__init__(option_strings=option_strings, dest=dest, default=argparse.SUPPRESS, nargs=0, help=help)
+
+    @override
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[object] | None,
+        option_string: str | None = None,
+    ) -> None:
+        del namespace, values, option_string
+        sys.stdout.write(f"{parser.prog} {version('pristine')}\n")
+        parser.exit()
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="pristine", description=DESCRIPTION)
-    root.add_argument("--version", action="version", version=f"%(prog)s {version('pristine')}")
+    root.add_argument("--version", action=_VersionAction, help="show program's version number and exit")
     commands = root.add_subparsers(dest="command", required=True)
     add_check_command(commands)
     project = commands.add_parser(

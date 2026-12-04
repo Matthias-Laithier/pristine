@@ -4,9 +4,8 @@ import re
 from pristine.project.repository.loading import Project
 from pristine.project.repository.manifests import table
 from pristine.project.repository.tools import Ecosystem
-from pristine.project.strictness.annotations.options import code_overrides, codes, has_option
-from pristine.project.strictness.annotations.scope import verify_source_scope
-from pristine.project.strictness.python_strictness import mypy_configuration
+from pristine.project.strictness.annotations.scope import code_overrides, codes, has_option, verify_source_scope
+from pristine.project.strictness.python_strictness import mypy_configuration, parse_mypy_ini
 from pristine.project.strictness.strictness import UnverifiedConfigError
 
 ERROR_CODE = "no-untyped-def"
@@ -15,29 +14,7 @@ NON_GATING = frozenset({"--help", "-h", "--version", "-V"})
 ERROR_CODE_PATTERN = re.compile(r"[a-z]+(?:-[a-z]+)*")
 
 
-def ini_settings(project: Project, path: str) -> tuple[dict[str, object], list[dict[str, object]]]:
-    text = project.reader.text(path)
-    if text is None:
-        raise UnverifiedConfigError(path, f"{path} is unreadable")
-    parser = configparser.ConfigParser(interpolation=None)
-    try:
-        parser.read_string(text)
-    except configparser.Error as error:
-        raise UnverifiedConfigError(path, f"{path} cannot be parsed ({error})") from error
-    settings = dict[str, object](parser["mypy"]) if parser.has_section("mypy") else {}
-    overrides = [dict[str, object](parser[name]) for name in parser.sections() if name.startswith("mypy-")]
-    return settings, overrides
-
-
-def configuration(project: Project) -> tuple[str, dict[str, object], list[dict[str, object]]]:
-    path, _ = mypy_configuration(project)
-    if path.endswith(".toml"):
-        return toml_configuration(project, path)
-    settings, overrides = ini_settings(project, path)
-    return path, settings, overrides
-
-
-def toml_configuration(project: Project, path: str) -> tuple[str, dict[str, object], list[dict[str, object]]]:
+def _toml_configuration(project: Project, path: str) -> tuple[str, dict[str, object], list[dict[str, object]]]:
     manifest = project.root_manifest(Ecosystem.PYTHON)
     settings = table(manifest.settings, "mypy") if manifest else {}
     overrides = settings.get("overrides", [])
@@ -46,17 +23,24 @@ def toml_configuration(project: Project, path: str) -> tuple[str, dict[str, obje
     return path, settings, [dict[str, object](override) for override in overrides if isinstance(override, dict)]
 
 
+def configuration(project: Project) -> tuple[str, dict[str, object], list[dict[str, object]]]:
+    path, _ = mypy_configuration(project)
+    if path.endswith(".toml"):
+        return _toml_configuration(project, path)
+    parser = parse_mypy_ini(project, path)
+    settings = dict[str, object](parser["mypy"]) if parser.has_section("mypy") else {}
+    overrides = [dict[str, object](parser[name]) for name in parser.sections() if name.startswith("mypy-")]
+    return path, settings, overrides
+
+
 def boolean(value: object) -> bool | None:
     if isinstance(value, bool):
         return value
-    if isinstance(value, str):
-        return configparser.ConfigParser.BOOLEAN_STATES.get(value.lower())
-    return None
+    return configparser.ConfigParser.BOOLEAN_STATES.get(value.lower()) if isinstance(value, str) else None
 
 
 def disabled(settings: dict[str, object]) -> bool:
-    ignored = codes(settings.get("disable_error_code"))
-    enabled = codes(settings.get("enable_error_code"))
+    ignored, enabled = codes(settings.get("disable_error_code")), codes(settings.get("enable_error_code"))
     return (
         boolean(settings.get("disallow_untyped_defs")) is False
         or boolean(settings.get("ignore_errors")) is True
@@ -80,14 +64,11 @@ def mypy_annotations(project: Project, arguments: list[str]) -> str | None:
     if settings.get("exclude") or boolean(settings.get("exclude_gitignore")) is True:
         raise UnverifiedConfigError(path, "mypy file exclusions need review")
     effective = dict(settings)
-    if "--strict" in arguments:
-        effective["disallow_untyped_defs"] = True
-    if "--disallow-untyped-defs" in arguments:
+    if "--strict" in arguments or "--disallow-untyped-defs" in arguments:
         effective["disallow_untyped_defs"] = True
     if "--allow-untyped-defs" in arguments:
         effective["disallow_untyped_defs"] = False
-    overrides_by_code = code_overrides(arguments, ("disable-error-code", "enable-error-code"))
-    for name, value in overrides_by_code.items():
+    for name, value in code_overrides(arguments, ("disable-error-code", "enable-error-code")).items():
         key = name.replace("-", "_")
         effective[key] = codes(settings.get(key)) + codes(value)
     strict = "--strict" in arguments or boolean(settings.get("strict")) is True

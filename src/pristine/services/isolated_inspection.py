@@ -2,11 +2,14 @@ import os
 import sys
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from math import ceil
 
 from pristine.reports.outcomes import Outcome
 from pristine.services.worker_pool import WorkerPool
 
 WORKER_COMMAND = (sys.executable, "-m", "pristine.engine.worker")
+FILES_PER_WORKER = 150
+BYTES_PER_WORKER = 550_000
 
 
 def default_jobs() -> int:
@@ -20,8 +23,11 @@ def file_size(path: str) -> int:
         return 0
 
 
-def largest_first(paths: list[str]) -> list[str]:
-    return sorted(paths, key=file_size, reverse=True)
+def worker_budget(file_count: int, total_bytes: int, jobs: int, command: tuple[str, ...]) -> int:
+    if command != WORKER_COMMAND:
+        return jobs
+    needed = max(ceil(file_count / FILES_PER_WORKER), ceil(total_bytes / BYTES_PER_WORKER))
+    return max(1, min(jobs, needed))
 
 
 def inspect_in_workers(paths: list[str], jobs: int, command: tuple[str, ...] = WORKER_COMMAND) -> dict[str, Outcome]:
@@ -35,8 +41,11 @@ def inspect_in_workers(paths: list[str], jobs: int, command: tuple[str, ...] = W
 def worker_outcomes(
     paths: list[str], jobs: int, command: tuple[str, ...] = WORKER_COMMAND
 ) -> Generator[Iterator[tuple[str, Outcome]]]:
-    pool = WorkerPool(largest_first(paths), jobs, command)
-
+    sized = [(file_size(path), path) for path in paths]
+    sized.sort(key=lambda item: item[0], reverse=True)
+    ordered = [path for _, path in sized]
+    effective_jobs = worker_budget(len(ordered), sum(size for size, _ in sized), jobs, command)
+    pool = WorkerPool(ordered, effective_jobs, command)
     try:
         yield pool.outcomes()
     finally:

@@ -2,6 +2,9 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 30
@@ -10,43 +13,57 @@ UNIGNORED_FILES = ("--cached", "--others", "--exclude-standard")
 DEFAULT_BRANCH_HEAD = "refs/remotes/origin/HEAD"
 DEFAULT_BRANCH_FALLBACKS = ("refs/remotes/origin/main", "refs/remotes/origin/master")
 UNCHANGED_LINE_COUNTS = ("0", "0")
-EDITED_DIFF_OPTIONS = (
-    "--numstat",
-    "-z",
-    "--no-renames",
-    "--no-textconv",
+EDITED_DIFF_OPTIONS = ("--numstat", "-z", "--no-renames", "--no-textconv") + (
     "--ignore-all-space",
     "--ignore-blank-lines",
     "--diff-filter=M",
 )
 CHANGED_DIFF_OPTIONS = ("--name-only", "-z", "--diff-filter=ACMR")
+LINE_DIFF_OPTIONS = ("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff") + (
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--diff-filter=ACMR",
+)
 HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(?P<old>\d+))? \+(?P<start>\d+)(?:,(?P<new>\d+))? @@")
 OCTAL_BASE = 8
 _GIT_ESCAPES = {bytes([k]): bytes([v]) for k, v in zip(b'abfnrtv\\"', b'\a\b\f\n\r\t\v\\"', strict=True)}
 _GIT_ESCAPE_RE = re.compile(rb'\\([0-7]{3}|[abfnrtv\\"])')
 
+type _LsFilesCache = dict[tuple[Path, tuple[str, ...], tuple[str, ...]], list[str] | None]
+_LS_FILES_CACHE: ContextVar[_LsFilesCache | None] = ContextVar("_LS_FILES_CACHE", default=None)
+
+
+@contextmanager
+def cache_ls_files() -> Generator[None]:
+    token = _LS_FILES_CACHE.set({})
+    try:
+        yield
+    finally:
+        _LS_FILES_CACHE.reset(token)
+
 
 def git_output(directory: Path, *arguments: str) -> str | None:
-    git = shutil.which("git")
-    if git is None:
+    if (git := shutil.which("git")) is None:
         return None
     try:
-        result = subprocess.run(
-            [git, "-C", str(directory), *arguments],
-            capture_output=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
+        args = [git, "-C", str(directory), *arguments]
+        result = subprocess.run(args, capture_output=True, timeout=GIT_TIMEOUT_SECONDS, check=False)
     except OSError, subprocess.SubprocessError:
         return None
-    if result.returncode != 0:
-        return None
-    return os.fsdecode(result.stdout)
+    return os.fsdecode(result.stdout) if result.returncode == 0 else None
 
 
-def ls_files(directory: Path, *options: str) -> list[str] | None:
-    output = git_output(directory, "ls-files", *options, "-z")
-    return None if output is None else [name for name in output.split("\0") if name]
+def ls_files(directory: Path, *options: str, paths: Sequence[str] = ()) -> list[str] | None:
+    cache = _LS_FILES_CACHE.get()
+    key = (directory.resolve(), options, tuple(paths)) if cache is not None else None
+    if cache is not None and key is not None and key in cache:
+        return cache[key]
+    extra = ("--", *paths) if paths else ()
+    output = git_output(directory, "ls-files", *options, "-z", *extra)
+    result = None if output is None else [name for name in output.split("\0") if name]
+    if cache is not None and key is not None:
+        cache[key] = result
+    return result
 
 
 def tracked_files(directory: Path) -> frozenset[str] | None:
@@ -65,8 +82,13 @@ def ref_exists(root: Path, ref: str) -> bool:
 
 
 def default_branch(root: Path) -> str | None:
-    head = git_output(root, "symbolic-ref", "--quiet", DEFAULT_BRANCH_HEAD)
-    if head is not None:
+    content = ""
+    if (root / GIT_ENTRY).is_dir():
+        with suppress(OSError):
+            content = (root / GIT_ENTRY / DEFAULT_BRANCH_HEAD).read_text(encoding="utf-8").strip()
+    if content.startswith("ref: "):
+        return content.removeprefix("ref: ").strip()
+    if (head := git_output(root, "symbolic-ref", "--quiet", DEFAULT_BRANCH_HEAD)) is not None:
         return head.strip()
     return next((ref for ref in DEFAULT_BRANCH_FALLBACKS if ref_exists(root, ref)), None)
 
@@ -77,20 +99,21 @@ def content_edited(entry: str) -> bool:
 
 
 def is_complete_history(root: Path) -> bool:
+    git_dir = root / GIT_ENTRY
+    if git_dir.is_dir() and not (git_dir / "shallow").exists():
+        return True
     output = git_output(root, "rev-parse", "--is-shallow-repository")
     return output is not None and output.strip() == "false"
 
 
-def edited_since_default_branch(root: Path) -> frozenset[str] | None:
+def edited_since_default_branch(root: Path, paths: Sequence[str] = ()) -> frozenset[str] | None:
     branch = default_branch(root) if is_complete_history(root) else None
-    base = None if branch is None else git_output(root, "merge-base", "HEAD", branch)
-    if base is None:
-        return None
-    output = git_output(root, "diff", *EDITED_DIFF_OPTIONS, base.strip(), "--")
+    output = (
+        None if branch is None else git_output(root, "diff", "--merge-base", branch, *EDITED_DIFF_OPTIONS, "--", *paths)
+    )
     if output is None:
         return None
-    entries = [entry for entry in output.split("\0") if entry]
-    return frozenset(entry.split("\t", 2)[2] for entry in entries if content_edited(entry))
+    return frozenset(entry.split("\t", 2)[2] for entry in output.split("\0") if entry and content_edited(entry))
 
 
 def _resolve_diff_target(root: Path, base: str | None) -> tuple[str, ...] | None:
@@ -104,28 +127,22 @@ def _resolve_diff_target(root: Path, base: str | None) -> tuple[str, ...] | None
 
 def _diff_names(root: Path, base: str | None) -> list[str] | None:
     target = _resolve_diff_target(root, base)
-    if target is None:
-        return None
-    output = git_output(root, "diff", *CHANGED_DIFF_OPTIONS, *target, "--")
+    output = None if target is None else git_output(root, "diff", *CHANGED_DIFF_OPTIONS, *target, "--")
     return None if output is None else [name for name in output.split("\0") if name]
 
 
 def changed_files(directory: Path, base: str | None = None) -> list[Path] | None:
-    root = repository_root(directory)
-    if root is None:
+    if (root := repository_root(directory)) is None:
         return None
-    diffed = _diff_names(root, base)
-    untracked = ls_files(root, "--others", "--exclude-standard")
+    diffed, untracked = _diff_names(root, base), ls_files(root, "--others", "--exclude-standard")
     if diffed is None or untracked is None:
         return None
-    names = sorted(set(diffed) | set(untracked))
-    return [file for name in names if (file := root / name).is_file()]
+    return [file for name in sorted(set(diffed) | set(untracked)) if (file := root / name).is_file()]
 
 
 def _unescape_git_path(quoted: str) -> str:
     def replace(match: re.Match[bytes]) -> bytes:
-        token = match.group(1)
-        return _GIT_ESCAPES[token] if token in _GIT_ESCAPES else bytes([int(token, OCTAL_BASE)])
+        return _GIT_ESCAPES.get(token := match.group(1)) or bytes([int(token, OCTAL_BASE)])
 
     return os.fsdecode(_GIT_ESCAPE_RE.sub(replace, os.fsencode(quoted)))
 
@@ -173,25 +190,10 @@ def changed_line_ranges(directory: Path, base: str | None = None) -> dict[Path, 
     target = None if root is None else _resolve_diff_target(root, base)
     if root is None or target is None:
         return None
-    patch = git_output(
-        root,
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "-U0",
-        "--no-color",
-        "--no-ext-diff",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--diff-filter=ACMR",
-        *target,
-        "--",
-    )
+    patch = git_output(root, *LINE_DIFF_OPTIONS, *target, "--")
     untracked = ls_files(root, "--others", "--exclude-standard")
     if patch is None or untracked is None:
         return None
     ranges: dict[Path, set[int] | None] = dict(_parse_unified_hunks(root, patch))
-    for name in untracked:
-        if (file := root / name).is_file():
-            ranges[file] = None
+    ranges.update({file: None for name in untracked if (file := root / name).is_file()})
     return ranges

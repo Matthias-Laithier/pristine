@@ -1,8 +1,8 @@
 import argparse
-import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+lazy import json
 
 from pristine.cli.architecture.graph import (
     EXIT_CLEAN,
@@ -14,10 +14,10 @@ from pristine.cli.architecture.graph import (
     reverse_adjacency,
     reverse_closure,
 )
-from pristine.files.discovery import discover_changed_files, discover_files
 from pristine.files.path_roles import is_test_path
-from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.repository import repository_import_graph, repository_root
+lazy from pristine.files.discovery import discover_changed_files, discover_files
+lazy from pristine.imports.edges import ImportEdge, SourceFile
+lazy from pristine.imports.repository import repository_import_graph, repository_root
 
 GLOBAL_CONFIG_NAMES = frozenset({"pyproject.toml", "package.json", "pristine.toml", "conftest.py", "Makefile"})
 MIGRATION_DIRS = frozenset({"migrations", "alembic"})
@@ -55,12 +55,13 @@ def compute_impact(touched: list[str], sources: dict[str, SourceFile], edges: li
     visited = reverse_closure(touched_sorted, reverse)
     closure = visited - touched_set
     direct_raw = {importer for path in touched_sorted for importer in reverse.get(path, ())} - touched_set
-    direct = tuple(sorted(path for path in direct_raw if not is_test_path(PurePosixPath(path))))
-    transitive = tuple(sorted(path for path in closure if not is_test_path(PurePosixPath(path))))
-    total_prod = sum(1 for path in sources if not is_test_path(PurePosixPath(path)))
+    test_flags = {path: is_test_path(PurePosixPath(path)) for path in (*sources, *visited)}
+    direct = tuple(sorted(path for path in direct_raw if not test_flags[path]))
+    transitive = tuple(sorted(path for path in closure if not test_flags[path]))
+    total_prod = sum(1 for path in sources if not test_flags[path])
     blast_pct = round(len(transitive) * 100.0 / total_prod, 1) if total_prod else 0.0
     features = tuple(sorted({str(PurePosixPath(path).parent) for path in (*touched_sorted, *transitive)}))
-    tests = tuple(sorted(path for path in visited if is_test_path(PurePosixPath(path))))
+    tests = tuple(sorted(path for path in visited if test_flags[path]))
     global_impact = any(is_global_impact_path(path) for path in touched_sorted)
     return ImpactReport(touched_sorted, direct, transitive, total_prod, blast_pct, features, tests, global_impact)
 

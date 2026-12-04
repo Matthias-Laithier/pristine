@@ -6,12 +6,9 @@ from dataclasses import dataclass
 
 from pristine.project.repository.tools import Ecosystem
 
-PYPROJECT = "pyproject.toml"
-PACKAGE_JSON = "package.json"
 REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 PYTHON_NAME_SEPARATORS = re.compile(r"[-_.]+")
 JAVASCRIPT_RUNTIMES = frozenset({"node", "bun"})
-BUN_PACKAGE_MANAGER = "bun@"
 PACKAGE_DEPENDENCY_TABLES = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 
 
@@ -39,7 +36,7 @@ def python_name(name: str) -> str:
 
 
 def requirement_names(requirements: Iterable[object]) -> set[str]:
-    matches = (REQUIREMENT_NAME.match(requirement) for requirement in requirements if isinstance(requirement, str))
+    matches = (REQUIREMENT_NAME.match(req) for req in requirements if isinstance(req, str))
     return {python_name(match[1]) for match in matches if match}
 
 
@@ -49,8 +46,8 @@ def pyproject_dependencies(document: dict[str, object]) -> frozenset[str]:
     requirement_lists = [
         array(project, "dependencies"),
         array(table(tool, "uv"), "dev-dependencies"),
-        *(value for value in table(project, "optional-dependencies").values() if isinstance(value, list)),
-        *(value for value in table(document, "dependency-groups").values() if isinstance(value, list)),
+        *(v for v in table(project, "optional-dependencies").values() if isinstance(v, list)),
+        *(v for v in table(document, "dependency-groups").values() if isinstance(v, list)),
     ]
     poetry_tables = [
         table(poetry, "dependencies"),
@@ -61,21 +58,13 @@ def pyproject_dependencies(document: dict[str, object]) -> frozenset[str]:
     return frozenset(names | {python_name(name) for dependencies in poetry_tables for name in dependencies})
 
 
-def pins_python_runtime(document: dict[str, object]) -> bool:
-    poetry_dependencies = table(table(table(document, "tool"), "poetry"), "dependencies")
-    return "requires-python" in table(document, "project") or "python" in poetry_dependencies
-
-
 def read_pyproject(path: str, text: str) -> Manifest:
     document = tomllib.loads(text)
     tool = table(document, "tool")
-    return Manifest(path, pyproject_dependencies(document), tool, {}, pins_python_runtime(document))
-
-
-def pins_javascript_runtime(document: dict[str, object]) -> bool:
-    package_manager = document.get("packageManager")
-    runs_on_bun = isinstance(package_manager, str) and package_manager.startswith(BUN_PACKAGE_MANAGER)
-    return runs_on_bun or not table(document, "engines").keys().isdisjoint(JAVASCRIPT_RUNTIMES)
+    pins_runtime = "requires-python" in table(document, "project") or "python" in table(
+        table(tool, "poetry"), "dependencies"
+    )
+    return Manifest(path, pyproject_dependencies(document), tool, {}, pins_runtime)
 
 
 def read_package_json(path: str, text: str) -> Manifest:
@@ -84,10 +73,14 @@ def read_package_json(path: str, text: str) -> Manifest:
         raise TypeError("the top level is not a JSON object")
     dependencies = frozenset(name for key in PACKAGE_DEPENDENCY_TABLES for name in table(document, key))
     scripts = {name: body for name, body in table(document, "scripts").items() if isinstance(body, str)}
-    return Manifest(path, dependencies, document, scripts, pins_javascript_runtime(document))
+    package_manager = document.get("packageManager")
+    pins_runtime = (isinstance(package_manager, str) and package_manager.startswith("bun@")) or not table(
+        document, "engines"
+    ).keys().isdisjoint(JAVASCRIPT_RUNTIMES)
+    return Manifest(path, dependencies, document, scripts, pins_runtime)
 
 
 MANIFEST_READERS: dict[Ecosystem, tuple[str, Callable[[str, str], Manifest]]] = {
-    Ecosystem.PYTHON: (PYPROJECT, read_pyproject),
-    Ecosystem.JAVASCRIPT: (PACKAGE_JSON, read_package_json),
+    Ecosystem.PYTHON: ("pyproject.toml", read_pyproject),
+    Ecosystem.JAVASCRIPT: ("package.json", read_package_json),
 }

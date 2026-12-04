@@ -23,7 +23,8 @@ UNLAUNCHABLE_WORKER_REASON = "the worker could not start"
 class WorkerPool:
     def __init__(self, paths: list[str], jobs: int, command: tuple[str, ...]) -> None:
         self.pending = deque(paths)
-        self.workers: dict[int, WorkerProcess] = {}
+        self.workers: set[WorkerProcess] = set()
+        self.closing: list[WorkerProcess] = []
         self.selector = selectors.DefaultSelector()
         self.command = command
         self.worker_count = max(1, min(jobs, len(paths)))
@@ -53,7 +54,7 @@ class WorkerPool:
             if not self.add_worker():
                 self.worker_count = max(1, len(self.workers))
                 break
-        for worker in list(self.workers.values()):
+        for worker in list(self.workers):
             if not self.pending:
                 break
             if worker.active_path is not None:
@@ -87,17 +88,17 @@ class WorkerPool:
             self.launch_error = error
             worker.close()
             return False
-        self.workers[worker.process.stdout.fileno()] = worker
+        self.workers.add(worker)
         return True
 
     def retire_expired_workers(self) -> Iterator[tuple[str, Outcome]]:
         now = monotonic()
-        for worker in list(self.workers.values()):
+        for worker in list(self.workers):
             if worker.active_path is None or now < worker.deadline:
                 continue
             yield from self.read_worker(worker, now + READ_DRAIN_SECONDS)
             path = worker.take_active_path()
-            if path is None or worker not in self.workers.values():
+            if path is None or worker not in self.workers:
                 continue
             self.retire_worker(worker)
             yield path, Unchecked(LOST_FILE_REASON)
@@ -113,7 +114,7 @@ class WorkerPool:
         except WorkerOutputError as error:
             self.retire_worker(worker)
             if path is not None:
-                yield path, Unchecked(error.reason)
+                yield path, Unchecked(str(error))
             return
         if outcome is not None:
             yield outcome
@@ -124,26 +125,33 @@ class WorkerPool:
             if path is not None:
                 yield path, Unchecked(reason)
 
+    def _unregister(self, worker: WorkerProcess) -> None:
+        stdout = worker.process.stdout
+        if stdout is not None:
+            with suppress(KeyError, OSError, ValueError):
+                self.selector.unregister(stdout)
+        self.workers.discard(worker)
+
     def retire_idle_workers(self) -> None:
         if self.pending:
             return
-        for worker in list(self.workers.values()):
+        for worker in list(self.workers):
             if worker.active_path is None:
-                self.retire_worker(worker)
+                self._unregister(worker)
+                worker.close_input()
+                self.closing.append(worker)
 
     def assignment_deadline(self) -> float:
         return monotonic() + WORKER_STARTUP_SECONDS + SECONDS_PER_FILE * ceil(len(self.pending) / self.worker_count)
 
     def retire_worker(self, worker: WorkerProcess) -> None:
-        stdout = worker.process.stdout
-        if stdout is not None:
-            with suppress(KeyError, OSError, ValueError):
-                self.selector.unregister(stdout)
-            self.workers.pop(stdout.fileno(), None)
+        self._unregister(worker)
         self.launch_error = None
         worker.close()
 
     def close(self) -> None:
-        while self.workers:
-            self.workers.pop(next(iter(self.workers))).close()
+        for worker in (*self.workers, *self.closing):
+            worker.close()
+        self.workers.clear()
+        self.closing.clear()
         self.selector.close()

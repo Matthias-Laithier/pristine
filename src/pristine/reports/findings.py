@@ -12,7 +12,7 @@ class FindingKind(StrEnum):
     VERIFICATION = "verification"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Finding:
     path: str
     line: int
@@ -35,7 +35,7 @@ def finding_record(finding: Finding) -> dict[str, object]:
     return record
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Limit:
     target: int
     hard: int

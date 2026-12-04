@@ -4,7 +4,7 @@ from dataclasses import dataclass
 lazy from tree_sitter import Node
 
 from pristine.reports.findings import Severity
-from pristine.syntax.parsing import ParsedFile, node_text, typed_nodes
+from pristine.syntax.parsing import ParsedFile, compact_text, typed_nodes
 
 UNKNOWN_ARGUMENT_KINDS = frozenset({"list_splat", "dictionary_splat", "spread_element"})
 
@@ -18,7 +18,7 @@ class BoundedCall:
 
 
 def callee_of(call: Node) -> str:
-    return "".join((node_text(call.child_by_field_name("function")) or "").split())
+    return compact_text(call.child_by_field_name("function"))
 
 
 def calls_of(source: Node | ParsedFile, call_kind: str) -> Iterator[tuple[Node, str, list[Node]]]:

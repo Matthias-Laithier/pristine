@@ -1,5 +1,7 @@
 import ast
-from pathlib import PurePosixPath
+import posixpath
+
+from pristine.imports.repository import parsed_ast
 
 SCRIPT_INDEX_NAMES = frozenset(
     {"index.ts", "index.tsx", "index.js", "index.jsx", "index.mts", "index.cts", "index.mjs", "index.cjs"}
@@ -21,12 +23,11 @@ def _is_docstring(statement: ast.stmt) -> bool:
     )
 
 
-def _is_python_barrel(text: str) -> bool:
+def _is_python_barrel(path: str, text: str) -> bool:
     if not text.strip():
         return True
-    try:
-        module = ast.parse(text)
-    except SyntaxError, ValueError, RecursionError, MemoryError:
+    module = parsed_ast(path, text)
+    if module is None:
         return False
     return all(
         isinstance(statement, (ast.Import, ast.ImportFrom)) or _is_all_assignment(statement) or _is_docstring(statement)
@@ -35,7 +36,7 @@ def _is_python_barrel(text: str) -> bool:
 
 
 def is_pure_barrel(path: str, text: str) -> bool:
-    name = PurePosixPath(path).name
+    name = posixpath.basename(path)
     if name in SCRIPT_INDEX_NAMES:
         return True
-    return name == "__init__.py" and _is_python_barrel(text)
+    return name == "__init__.py" and _is_python_barrel(path, text)
