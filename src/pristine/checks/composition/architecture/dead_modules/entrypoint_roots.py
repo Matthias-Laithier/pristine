@@ -110,7 +110,9 @@ def _is_static_root(path: str, source: SourceFile, sources: dict[str, SourceFile
         return not any(holds_test_material(part) for part in pure.parts[:-1])
     if is_test_path(pure):
         return False
-    if pure.name in ROOT_FILE_NAMES or any(part.lower() in ROOT_DIRS for part in pure.parts[:-1]):
+    if pure.name in ROOT_FILE_NAMES or ".config." in pure.name.lower():
+        return True
+    if any(part.lower() in ROOT_DIRS for part in pure.parts[:-1]):
         return True
     if pure.suffix == ".py" and (source.text.startswith("#!") or MAIN_GUARD.search(source.text) is not None):
         return True

@@ -27,7 +27,6 @@ def test_flags_python_hardcoded_paths_and_file_anchor() -> None:
     findings = _scan("src/app.py", code)
     assert [(f.line, f.check_id, f.severity) for f in findings] == [
         (3, "STR-14", Severity.ERROR),
-        (4, "STR-14", Severity.ERROR),
         (5, "STR-14", Severity.ERROR),
         (6, "STR-14", Severity.ERROR),
         (7, "STR-14", Severity.ERROR),

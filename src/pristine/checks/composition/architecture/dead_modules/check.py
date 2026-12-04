@@ -13,6 +13,7 @@ from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-12"
+DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 ZERO_MSG = "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
 TEST_MSG = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
 
@@ -50,7 +51,14 @@ def check_dead_modules(paths: list[str]) -> list[Finding]:
     if not (roots := discover_entrypoint_roots(paths, sources, has_edges=bool(edges))):
         return []
     reachable, importers = _reachability(roots, sources, edges)
-    live = (p for p in sorted(set(paths)) if p in sources and p not in reachable and not is_test_path(PurePosixPath(p)))
+    live = (
+        p
+        for p in sorted(set(paths))
+        if p in sources
+        and p not in reachable
+        and not p.lower().endswith(DECLARATION_SUFFIXES)
+        and not is_test_path(PurePosixPath(p))
+    )
     return [
         f
         for p in live

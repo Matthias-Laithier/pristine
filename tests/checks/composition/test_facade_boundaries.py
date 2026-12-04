@@ -112,3 +112,11 @@ def test_flags_internal_folder_imports_across_boundaries_but_allows_owner_and_te
         ("src/app_feature/bad_root.ts", Severity.ERROR),
         ("src/orders/bad.ts", Severity.ERROR),
     ]
+
+
+def test_allows_tanstack_router_root_route_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "src/routes/__root.tsx": "export const Route = {};\n",
+        "src/router.tsx": "import { Route } from './routes/__root';\nexport const root = Route;\n",
+    }
+    assert _write_and_check_facades(tmp_path, monkeypatch, files) == []

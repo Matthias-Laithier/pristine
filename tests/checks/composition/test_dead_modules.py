@@ -105,3 +105,14 @@ def test_subset_scan_in_git_repo_reports_only_checked_files(tmp_path: Path, monk
     findings = _run_on_tree(repo, monkeypatch, files, subset=["pkg/dead_one.py"])
     assert [f.path for f in findings] == ["pkg/dead_one.py"]
     assert _run_on_tree(repo, monkeypatch, files, subset=["pkg/used.py"]) == []
+
+
+def test_exempts_tool_configs_declarations_and_web_worker_urls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "index.html": '<script type="module" src="/src/main.ts"></script>\n',
+        "vite.config.ts": "export default {};\n",
+        "src/types.d.ts": "export type Id = string;\n",
+        "src/main.ts": "export const w = new Worker(new URL('./worker.ts', import.meta.url));\n",
+        "src/worker.ts": "self.onmessage = () => {};\n",
+    }
+    assert _run_on_tree(tmp_path, monkeypatch, files) == []

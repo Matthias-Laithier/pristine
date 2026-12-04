@@ -2,7 +2,7 @@ import re
 from pathlib import PurePath
 
 VENDORED_DIRECTORIES = frozenset(
-    {"node_modules", "bower_components", "vendor", "third_party", ".venv", "venv", "site-packages"}
+    {"node_modules", "bower_components", "vendor", "third_party", ".venv", "venv", "site-packages", ".mistral"}
 )
 CACHE_DIRECTORIES = frozenset({"__pycache__"})
 RESULT_CACHE_DIRECTORY = ".pristine_cache"

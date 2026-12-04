@@ -123,3 +123,13 @@ def test_reports_only_checked_files_when_scanning_subset_of_git_repo(
     findings = _check_tree(repo, monkeypatch, tree, only=["app/a.py"])
     assert [(finding.path, finding.line) for finding in findings] == [("app/a.py", 3)]
     assert "app/b.py" in findings[0].message
+
+
+def test_scopes_singletons_per_monorepo_app_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tree = {
+        "apps/api/pyproject.toml": '[project]\nname = "api"\n',
+        "apps/api/main.py": "import httpx\ndef client() -> object:\n    return httpx.AsyncClient()\n",
+        "apps/worker/pyproject.toml": '[project]\nname = "worker"\n',
+        "apps/worker/main.py": "import httpx\ndef client() -> object:\n    return httpx.AsyncClient()\n",
+    }
+    assert _check_tree(tmp_path, monkeypatch, tree) == []

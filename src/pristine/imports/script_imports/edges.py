@@ -13,11 +13,13 @@ RELATIVE_SPECIFIER = re.compile(r"\.\.?(/|$)")
 COMPILED_TO_SOURCE_SUFFIXES = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
 MEMBER_ACCESS_CHARACTERS = frozenset("_$.")
 SPECIFIER = r"(?P<{name}_quote>['\"`])(?P<{name}>[^'\"`\n]+)(?P={name}_quote)"
+TYPE_ONLY_IMPORT = re.compile(r"^(?:import|export)\s+type\b")
 SCRIPT_TOKENS = re.compile(
     "|".join(
         [
             r"//[^\n]*",
             r"/\*.*?\*/",
+            r"new\s+URL\s*\(\s*" + SPECIFIER.format(name="url") + r"\s*,\s*import\.meta\.url\s*\)",
             r"(?:import|export|require)(?:"
             + r"\s+[\w$*{}\s,]*?\bfrom\s*"
             + SPECIFIER.format(name="clause")
@@ -41,7 +43,12 @@ def is_member_access(text: str, position: int) -> bool:
 
 
 def module_specifier(token: re.Match[str], *, relative_only: bool = True) -> str | None:
-    specifier = group_text(token, "clause") or group_text(token, "bare") or group_text(token, "call")
+    specifier = (
+        group_text(token, "clause")
+        or group_text(token, "bare")
+        or group_text(token, "call")
+        or group_text(token, "url")
+    )
     if specifier is None or TEMPLATE_INTERPOLATION in specifier or is_member_access(token.string, token.start()):
         return None
     if not relative_only:
@@ -49,12 +56,14 @@ def module_specifier(token: re.Match[str], *, relative_only: bool = True) -> str
     return specifier if RELATIVE_SPECIFIER.match(specifier) else None
 
 
-def _all_specifiers(text: str) -> Iterator[tuple[str, int]]:
+def _all_specifiers(text: str, *, runtime_only: bool = False) -> Iterator[tuple[str, int]]:
     line = 1
     previous_start = 0
     for token in SCRIPT_TOKENS.finditer(text):
         line += text.count("\n", previous_start, token.start())
         previous_start = token.start()
+        if runtime_only and TYPE_ONLY_IMPORT.match(token.group(0)):
+            continue
         specifier = module_specifier(token, relative_only=False)
         if specifier is not None:
             yield specifier, line
@@ -66,8 +75,12 @@ def relative_specifiers(text: str) -> Iterator[tuple[str, int]]:
             yield specifier, line
 
 
-def script_external_imports(text: str) -> list[tuple[str, int]]:
-    return [(specifier, line) for specifier, line in _all_specifiers(text) if not RELATIVE_SPECIFIER.match(specifier)]
+def script_external_imports(text: str, *, runtime_only: bool = False) -> list[tuple[str, int]]:
+    return [
+        (specifier, line)
+        for specifier, line in _all_specifiers(text, runtime_only=runtime_only)
+        if not RELATIVE_SPECIFIER.match(specifier)
+    ]
 
 
 def _norm(base_dir: str, relative: str) -> str:

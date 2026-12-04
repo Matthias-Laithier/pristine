@@ -26,10 +26,7 @@ MIGRATION_FOLDER_MARKER = "migration"
 MIGRATION_FOLDER_NAMES = frozenset({"alembic", "migrate"})
 TRIVIAL_LITERALS = frozenset({"", ".", ".."})
 PYTHON_PATH_ANCHOR = "__file__"
-PYTHON_PATH_CALLS = frozenset(
-    {"pathlib.Path", "pathlib.PurePath", "pathlib.PurePosixPath", "pathlib.PureWindowsPath"}
-    | {"os.path.join", "os.path.abspath", "os.path.expanduser"}
-)
+PYTHON_PATH_CALLS = frozenset({"pathlib.Path", "os.path.join", "os.path.abspath", "os.path.expanduser"})
 PYTHON_OPEN_CALLEES = frozenset({"open", "builtins.open"})
 PATH_MODULES = frozenset({"path", "node:path", "path/posix", "node:path/posix", "path/win32", "node:path/win32"})
 SCRIPT_PATH_METHODS = frozenset({"join", "resolve"})
@@ -50,6 +47,7 @@ def _is_statically_exempt(path: str) -> bool:
         location.stem == PATHS_NAME
         or PATHS_NAME in parents
         or location.name.endswith(TYPE_DECLARATION_SUFFIX)
+        or ".config." in location.name.lower()
         or is_test_path(location)
         or is_migration
     )

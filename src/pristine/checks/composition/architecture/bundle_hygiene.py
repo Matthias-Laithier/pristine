@@ -21,8 +21,9 @@ MEGA_BARREL_PREFIXES = ("react-icons/", "@heroicons/")
 CJS_MONOLITH_PACKAGES = frozenset({"lodash", "moment"})
 BARREL_SELF_SOURCES = frozenset({".", "./", "./index", "./index.ts", "./index.tsx", "./index.js", "./index.jsx"})
 ROUTER_EXPORTS = frozenset(
-    {"loader", "action", "clientLoader", "clientAction", "handle", "meta", "links"}
-    | {"headers", "shouldRevalidate", "ErrorBoundary", "HydrateFallback"}
+    {"loader", "action", "clientLoader", "clientAction", "handle", "meta", "links", "headers", "shouldRevalidate"}
+    | {"ErrorBoundary", "HydrateFallback", "Route", "metadata", "viewport", "generateMetadata", "generateViewport"}
+    | {"generateStaticParams", "dynamic", "revalidate", "runtime"}
 )
 COMPONENT_HOCS = frozenset({"memo", "forwardRef", "lazy", "observer", "styled"})
 DEFAULT_HOC_WRAPPERS = frozenset({"memo", "React.memo", "forwardRef", "React.forwardRef"})
@@ -165,25 +166,23 @@ def _classify_export(stmt: Node, bindings: dict[str, bool]) -> list[tuple[Node, 
 def _fast_refresh_findings(parsed: ParsedFile) -> Iterator[Finding]:
     if PurePath(parsed.path).suffix.lower() not in JSX_SUFFIXES:
         return
-    bindings = _collect_local_bindings(parsed.root)
-    components, non_components = [], []
-    for stmt in parsed.root.named_children:
-        if stmt.type != "export_statement":
-            continue
+    bindings, components, non_components = _collect_local_bindings(parsed.root), [], []
+    for stmt in (s for s in parsed.root.named_children if s.type == "export_statement"):
         if (anon := _anonymous_default_finding(parsed.path, stmt)) is not None:
             yield anon
         for node, name, is_comp in _classify_export(stmt, bindings):
             (components if is_comp else non_components).append((node, name))
     if components and non_components:
-        sample = ", ".join(name for _, name in non_components[:MAX_REPORTED_EXPORTS])
-        msg = f"exports non-component value(s) ({sample}) alongside React components, breaking Vite Fast Refresh"
+        names = ", ".join(name for _, name in non_components[:MAX_REPORTED_EXPORTS])
+        msg = f"exports non-component value(s) ({names}) alongside React components, breaking Vite Fast Refresh"
         yield _finding(parsed.path, non_components[0][0], Severity.WARNING, msg)
 
 
 def check_bundle_hygiene(parsed: ParsedFile) -> list[Finding]:
     pure = PurePath(parsed.path)
-    exempt = parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES)
-    if exempt or ".stories." in pure.name.lower() or is_test_path(pure):
+    if parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES):
+        return []
+    if ".stories." in pure.name.lower() or is_test_path(pure):
         return []
     return [*_import_findings(parsed), *_fast_refresh_findings(parsed)]
 
@@ -192,9 +191,8 @@ CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Vite Fast Refresh and Bundle Tree-Shaking",
     summary=(
-        "Mega-barrel namespace imports, root CJS monolith imports (lodash, moment), intra-directory barrel self-imports, "
-        "and JSX/TSX anonymous default components or mixed component + non-component runtime exports breaking Vite "
-        "Fast Refresh. Type-only imports/exports, React Router exports, tests, stories, and .d.ts files are exempt."
+        "Mega-barrel namespace imports, root CJS monolith imports, barrel self-imports, and JSX/TSX Fast Refresh "
+        "hazards (anonymous default components or mixed exports). Framework route exports, tests, stories, and .d.ts are exempt."
     ),
     run=check_bundle_hygiene,
 )

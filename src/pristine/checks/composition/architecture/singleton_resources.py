@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 from pristine.checks.definitions import PathCheck
 from pristine.files.classification import is_generated
 from pristine.files.path_roles import is_test_path
-from pristine.imports.repository import with_repository_files
+from pristine.imports.repository import nearest_manifest_root, with_repository_files
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-10"
@@ -144,15 +144,16 @@ def _resource_key(
 
 def _record_sites(
     path: str,
+    app_root: str,
     module: _ModuleData,
     settings_classes: frozenset[str],
     non_settings: set[str],
-    sites: dict[_SiteKey, dict[str, int]],
+    sites: dict[tuple[str, _SiteKey], dict[str, int]],
 ) -> None:
     for call in sorted((n for n in ast.walk(module[0]) if isinstance(n, ast.Call)), key=lambda n: n.lineno):
         key = _resource_key(call, module, settings_classes, non_settings)
-        if key is not None and path not in sites[key]:
-            sites[key][path] = call.lineno
+        if key is not None and path not in sites[(app_root, key)]:
+            sites[(app_root, key)][path] = call.lineno
 
 
 def _duplicate_finding(path: str, line: int, key: _SiteKey, by_mod: dict[str, int]) -> Finding:
@@ -171,12 +172,12 @@ def check_singleton_resources(paths: list[str]) -> list[Finding]:
         if _is_eligible_python_file(path) and (parsed := _parse_module(path)) is not None
     }
     settings_classes, non_settings = _settings_classes(modules)
-    sites: dict[_SiteKey, dict[str, int]] = defaultdict(dict)
+    sites: dict[tuple[str, _SiteKey], dict[str, int]] = defaultdict(dict)
     for path, module in modules.items():
-        _record_sites(path, module, settings_classes, non_settings.get(path, set()), sites)
+        _record_sites(path, nearest_manifest_root(path), module, settings_classes, non_settings.get(path, set()), sites)
     findings = [
         _duplicate_finding(path, line, key, by_mod)
-        for key, by_mod in sorted(sites.items())
+        for (_, key), by_mod in sorted(sites.items())
         if len(by_mod) > 1
         for path, line in sorted(by_mod.items())
         if path in checked

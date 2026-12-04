@@ -134,3 +134,29 @@ def test_rule_d_flags_duplicate_base_settings_fields_across_files(
     ]
     assert "app/config_b.py" in findings[0].message
     assert "app/config_a.py" in findings[1].message
+
+
+def test_monorepo_scoping_proxy_api_prefix_and_file_based_routers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "apps/a/pyproject.toml": '[project]\nname = "a"\n',
+        "apps/a/src/settings.py": "from pydantic_settings import BaseSettings\nclass S(BaseSettings):\n    port: int = 8000\n",
+        "apps/a/src/routers/api/v1/items/route.py": (
+            'from fastapi import APIRouter\nrouter = APIRouter()\n@router.get("/{item_id}")\n'
+            "def get_item(item_id: str) -> dict[str, str]:\n    return {}\n"
+        ),
+        "apps/a/src/routers/api/v1/orders/route.py": (
+            'from fastapi import APIRouter\nrouter = APIRouter()\n@router.get("/{order_id}")\n'
+            "def get_order(order_id: str) -> dict[str, str]:\n    return {}\n"
+        ),
+        "apps/b/pyproject.toml": '[project]\nname = "b"\n',
+        "apps/b/src/settings.py": "from pydantic_settings import BaseSettings\nclass S(BaseSettings):\n    port: int = 8001\n",
+        "apps/b/src/main.py": (
+            "from fastapi import APIRouter, FastAPI\napp = FastAPI()\nrouter = APIRouter(prefix='/v1')\n"
+            '@router.post("/skills/match")\ndef match() -> dict[str, str]:\n    return {}\n'
+            "app.include_router(router)\n"
+        ),
+        "apps/web/src/client.ts": "export const run = () => fetch('/api/skills/match');\n",
+    }
+    assert _check_tree(tmp_path, monkeypatch, files) == []

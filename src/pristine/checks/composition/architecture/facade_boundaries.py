@@ -85,7 +85,13 @@ def _is_within(directory: str, candidate_dir: str) -> bool:
 
 
 def _private_owner(target: PurePosixPath) -> str | None:
-    if target.stem.startswith("_") and target.name not in {PYTHON_INIT, PYTHON_MAIN}:
+    is_dunder = target.stem.startswith("__") and target.stem.endswith("__")
+    if (
+        target.stem.startswith("_")
+        and not is_dunder
+        and target.stem != "__root"
+        and target.name not in {PYTHON_INIT, PYTHON_MAIN}
+    ):
         return str(target.parent)
     parts = target.parent.parts
     indices = [index for index, part in enumerate(parts) if part in INTERNAL_FOLDER_NAMES]

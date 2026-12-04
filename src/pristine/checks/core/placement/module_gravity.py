@@ -12,7 +12,7 @@ from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "STR-15"
 SERVICES_DIRECTORY = "services"
-SHARED_FOLDER_NAMES = frozenset({"shared", "common", "core", "lib", "types", "schemas", "hooks", "components"})
+SHARED_FOLDER_NAMES = frozenset({"shared", "common", "core", "lib", "types", "schemas", "hooks"})
 ROOT_DIRS = frozenset({".", "src", "app", "packages", "apps"})
 ENTRYPOINT_DIR_NAMES = frozenset({"cli", "cmd", "bin", "entrypoints"})
 COMPOSITION_ROOT_NAMES = frozenset(

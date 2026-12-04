@@ -37,14 +37,12 @@ def test_flags_dev_dependency_as_error_and_undeclared_as_warning(
     findings = _check_tree(tmp_path, monkeypatch, {"package.json": pkg, "src/app.tsx": app_tsx})
     assert [(f.path, f.line, f.check_id, f.severity) for f in findings] == [
         ("src/app.tsx", 5, CHECK_ID, Severity.ERROR),
-        ("src/app.tsx", 6, CHECK_ID, Severity.ERROR),
         ("src/app.tsx", 7, CHECK_ID, Severity.WARNING),
         ("src/app.tsx", 8, CHECK_ID, Severity.WARNING),
     ]
     assert "devDependency 'vitest'" in findings[0].message
-    assert "devDependency '@types/node'" in findings[1].message
-    assert "undeclared package 'axios'" in findings[2].message
-    assert "undeclared package '@scope/missing'" in findings[3].message
+    assert "undeclared package 'axios'" in findings[1].message
+    assert "undeclared package '@scope/missing'" in findings[2].message
 
 
 def test_skips_protocols_builtins_urls_asset_queries_and_tsconfig_aliases(

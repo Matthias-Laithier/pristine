@@ -103,6 +103,20 @@ def test_flags_global_cache_nuke_invalidate_queries() -> None:
     assert _lines(findings) == [(2, Severity.ERROR), (3, Severity.ERROR), (4, Severity.ERROR)]
 
 
+def test_ignores_method_call_receivers_in_query_fn_but_flags_missing_args() -> None:
+    source = (
+        "import { useQuery } from '@tanstack/react-query';\n"
+        "export function useCases(api: { list: (id: string) => Promise<unknown> }, caseId: string) {\n"
+        "  const ok = useQuery({ queryKey: ['cases', caseId], queryFn: () => api.list(caseId) });\n"
+        "  const bad = useQuery({ queryKey: ['cases'], queryFn: () => api.list(caseId) });\n"
+        "  return [ok, bad];\n"
+        "}\n"
+    )
+    findings = _run(source, path="src/useCases.ts", language="typescript")
+    assert _lines(findings) == [(4, Severity.ERROR)]
+    assert "caseId" in findings[0].message and "api" not in findings[0].message
+
+
 def test_flags_uncancelled_fetch_in_query_fn_and_exempts_tests_and_dts() -> None:
     source = (
         "import { queryOptions, useInfiniteQuery } from '@tanstack/react-query';\n"

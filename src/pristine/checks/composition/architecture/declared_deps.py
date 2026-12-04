@@ -44,7 +44,7 @@ def _is_eligible(path: str) -> bool:
         return False
     if is_test_path(pure) or ".config." in lower_name or ".stories." in lower_name:
         return False
-    return all(part.lower() != "scripts" for part in pure.parts[:-1])
+    return all(part.lower() not in {"scripts", "vite-plugins"} for part in pure.parts[:-1])
 
 
 def _dep_keys(data: dict[object, object], key: str) -> set[str]:
@@ -71,16 +71,21 @@ def _load_package_json(path: Path) -> _PackageDeps | None:
 def _find_package_deps(directory: Path, cache: dict[Path, _PackageDeps | None]) -> _PackageDeps | None:
     if directory in cache:
         return cache[directory]
+    found: list[_PackageDeps] = []
     for candidate in (directory, *directory.parents):
         manifest = candidate / PACKAGE_JSON
-        if manifest.is_file():
-            deps = _load_package_json(manifest)
-            cache[directory] = deps
-            return deps
+        if manifest.is_file() and (loaded := _load_package_json(manifest)) is not None:
+            found.append(loaded)
         if (candidate / GIT_ENTRY).exists():
             break
-    cache[directory] = None
-    return None
+    if not found:
+        cache[directory] = None
+        return None
+    dev = found[0].dev - found[0].runtime
+    runtime = frozenset[str]().union(*(item.runtime for item in found)) - dev
+    deps = _PackageDeps(found[0].name, runtime, dev)
+    cache[directory] = deps
+    return deps
 
 
 def _matches_ts_rule(specifier: str, rule: TsPathRule) -> bool:
@@ -126,7 +131,7 @@ def _file_findings(path: str, deps: _PackageDeps, ts_config: TsPathConfig | None
         return []
     seen: set[str] = set()
     findings: list[Finding] = []
-    for specifier, line in script_external_imports(text):
+    for specifier, line in script_external_imports(text, runtime_only=True):
         if _is_ts_alias(specifier, ts_config):
             continue
         pkg = _package_name(specifier)
