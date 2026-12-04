@@ -1,6 +1,7 @@
 from pristine.imports.script_imports.edges import (
     SCRIPT_SUFFIXES,
     candidate_paths,
+    raw_script_specifiers,
     read_script_edges,
     relative_specifiers,
     resolve_specifier,
@@ -22,6 +23,7 @@ __all__ = [
     "enter_tsconfig_cache",
     "exit_tsconfig_cache",
     "find_ts_config",
+    "raw_script_specifiers",
     "read_script_edges",
     "relative_specifiers",
     "resolve_specifier",

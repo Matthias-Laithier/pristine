@@ -80,8 +80,20 @@ def _file_imports(path: str, text: str, parse: AstParser | None) -> list[PythonI
     return [] if tree is None else python_imports(text, tree=tree)
 
 
-def read_all_python_edges(files: list[SourceFile], *, parse: AstParser | None = None) -> list[ImportEdge]:
-    parsed = {file.path: _file_imports(file.path, file.text, parse) for file in files}
+def read_all_python_edges(
+    files: list[SourceFile],
+    *,
+    parse: AstParser | None = None,
+    pre_parsed: dict[str, list[PythonImport]] | None = None,
+) -> list[ImportEdge]:
+    parsed = {
+        file.path: (
+            pre_parsed[file.path]
+            if pre_parsed is not None and file.path in pre_parsed
+            else _file_imports(file.path, file.text, parse)
+        )
+        for file in files
+    }
     modules = python_modules(list(parsed), [statement for statements in parsed.values() for statement in statements])
     index = ModuleIndex(modules)
     return module_edges(index, {module: parsed[module.path] for module in modules})

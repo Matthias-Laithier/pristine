@@ -36,6 +36,7 @@ EXIT_CLEAN = 0
 EXIT_ERRORS_FOUND = 1
 EXIT_USAGE = 2
 EXIT_INCOMPLETE_VERIFICATION = 3
+MAX_PATH_CHECK_WORKERS = 4
 
 type CommandHandler = Callable[[argparse.Namespace], int]
 
@@ -65,25 +66,6 @@ def _cache_session(arguments: argparse.Namespace) -> outcome_cache.CacheSession 
     return None if locations is None else outcome_cache.open_cache_session(locations, grammar_dir)
 
 
-def file_outcomes(files: list[str], jobs: int, session: outcome_cache.CacheSession | None) -> dict[str, Outcome]:
-    cache = None if session is None else session.open_store(WORKER_COMMAND)
-    if cache is None:
-        if not files:
-            return {}
-        with worker_outcomes(files, jobs) as completed:
-            return dict(completed)
-    reused, unchecked = cache.lookup(files)
-    if not unchecked:
-        return reused | dict(cache.recorded(iter(())))
-    with worker_outcomes(unchecked, jobs) as completed:
-        return reused | dict(cache.recorded(completed))
-
-
-def _context_runner(check: Callable[[list[str]], list[Finding]], files: list[str]) -> Callable[[], list[Finding]]:
-    context = copy_context()
-    return lambda: context.run(check, files)
-
-
 def _collect_path_findings(pending: list[tuple[PathCheck, Future[list[Finding]]]]) -> list[Finding]:
     findings: list[Finding] = []
     for check, future in pending:
@@ -98,15 +80,31 @@ def _collect_path_findings(pending: list[tuple[PathCheck, Future[list[Finding]]]
     return findings
 
 
+def _run_with_path_checks(
+    checks: Sequence[PathCheck], files: list[str], work: Callable[[], dict[str, Outcome]]
+) -> tuple[dict[str, Outcome], list[Finding]]:
+    if not checks:
+        return work(), []
+    tasks = [(check, copy_context()) for check in checks]
+    runners = [(check, lambda fn=check.run, ctx=ctx: ctx.run(fn, files)) for check, ctx in tasks]
+    with ThreadPoolExecutor(max_workers=min(len(checks), MAX_PATH_CHECK_WORKERS)) as executor:
+        pending = [(check, executor.submit(runner)) for check, runner in runners]
+        return work(), _collect_path_findings(pending)
+
+
 def _run_workers(
     files: list[str], jobs: int, session: outcome_cache.CacheSession | None, checks: Sequence[PathCheck]
 ) -> tuple[dict[str, Outcome], list[Finding]]:
-    if not checks:
-        return file_outcomes(files, jobs, session), []
-    with ThreadPoolExecutor(max_workers=len(checks)) as executor:
-        pending = [(check, executor.submit(_context_runner(check.run, files))) for check in checks]
-        outcomes = file_outcomes(files, jobs, session)
-        return outcomes, _collect_path_findings(pending)
+    cache = None if session is None else session.open_store(WORKER_COMMAND)
+    reused, unchecked = (dict[str, Outcome](), files) if cache is None else cache.lookup(files)
+    if not unchecked:
+        return _run_with_path_checks(
+            checks, files, lambda: reused if cache is None else reused | dict(cache.recorded(iter(())))
+        )
+    with worker_outcomes(unchecked, jobs) as completed:
+        return _run_with_path_checks(
+            checks, files, lambda: reused | dict(completed if cache is None else cache.recorded(completed))
+        )
 
 
 def _execute_checks(

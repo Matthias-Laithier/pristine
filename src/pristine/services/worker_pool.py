@@ -29,9 +29,16 @@ class WorkerPool:
         self.command = command
         self.worker_count = max(1, min(jobs, len(paths)))
         self.launch_error: OSError | None = None
+        self.early_outcomes: list[tuple[str, Outcome]] = []
+        try:
+            self.early_outcomes.extend(self.fill())
+        except BaseException:
+            self.close()
+            raise
 
     def outcomes(self) -> Iterator[tuple[str, Outcome]]:
-        yield from self.fill()
+        yield from self.early_outcomes
+        self.early_outcomes.clear()
         while self.pending or self.workers:
             yield from self.retire_expired_workers()
             yield from self.fill()

@@ -41,26 +41,19 @@ SCRIPT_TOKENS = re.compile(
 
 
 def is_member_access(text: str, position: int) -> bool:
-    if position <= 0:
-        return False
-    previous = text[position - 1]
-    return previous.isalnum() or previous in MEMBER_ACCESS_CHARACTERS
+    return position > 0 and ((prev := text[position - 1]).isalnum() or prev in MEMBER_ACCESS_CHARACTERS)
 
 
 def module_specifier(token: re.Match[str], *, relative_only: bool = True) -> str | None:
     group = token.lastgroup
-    if group not in _SPECIFIER_GROUPS:
-        return None
-    specifier = token.group(group)
+    specifier = token.group(group) if group in _SPECIFIER_GROUPS else None
     if (
         not isinstance(specifier, str)
         or TEMPLATE_INTERPOLATION in specifier
         or is_member_access(token.string, token.start())
     ):
         return None
-    if not relative_only:
-        return specifier
-    return specifier if RELATIVE_SPECIFIER.match(specifier) else None
+    return specifier if not relative_only or RELATIVE_SPECIFIER.match(specifier) else None
 
 
 def _is_type_only_statement(statement: str) -> bool:
@@ -88,12 +81,15 @@ def _specifier_positions(text: str, *, runtime_only: bool = False) -> Iterator[t
 
 
 def _all_specifiers(text: str, *, runtime_only: bool = False) -> Iterator[tuple[str, int]]:
-    line = 1
-    previous_start = 0
+    line, previous_start = 1, 0
     for specifier, start in _specifier_positions(text, runtime_only=runtime_only):
         line += text.count("\n", previous_start, start)
         previous_start = start
         yield specifier, line
+
+
+def raw_script_specifiers(text: str) -> list[tuple[str, int]]:
+    return list(_all_specifiers(text))
 
 
 def relative_specifiers(text: str) -> Iterator[tuple[str, int]]:
@@ -174,21 +170,28 @@ class _EdgeResolver:
         return self.aliases[alias_key]
 
 
-def _file_edges(file: SourceFile, resolver: _EdgeResolver) -> Iterator[ImportEdge]:
-    if not _has_script_import_keyword(file.text):
+def _resolved_edges(path: str, specifiers: list[tuple[str, int]], resolver: _EdgeResolver) -> Iterator[ImportEdge]:
+    if not specifiers:
         return
-    directory = posixpath.dirname(file.path)
+    directory = posixpath.dirname(path)
     config = resolver.config_for(directory)
-    line, previous_start = 1, 0
-    for specifier, start in _specifier_positions(file.text):
-        target = resolver.resolve(directory, specifier, config)
-        if target is None:
-            continue
-        line += file.text.count("\n", previous_start, start)
-        previous_start = start
-        yield ImportEdge(file.path, target, line)
+    for specifier, line in specifiers:
+        if (target := resolver.resolve(directory, specifier, config)) is not None:
+            yield ImportEdge(path, target, line)
 
 
-def read_script_edges(files: list[SourceFile]) -> list[ImportEdge]:
+def read_script_edges(
+    files: list[SourceFile], *, pre_extracted: dict[str, list[tuple[str, int]]] | None = None
+) -> list[ImportEdge]:
     resolver = _EdgeResolver({file.path for file in files}, os.path.realpath(os.getcwd()))
-    return [edge for file in files for edge in _file_edges(file, resolver)]
+    return [
+        edge
+        for file in files
+        for edge in _resolved_edges(
+            file.path,
+            pre_extracted[file.path]
+            if pre_extracted is not None and file.path in pre_extracted
+            else raw_script_specifiers(file.text),
+            resolver,
+        )
+    ]

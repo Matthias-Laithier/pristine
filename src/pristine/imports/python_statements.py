@@ -68,6 +68,10 @@ def exit_import_cache() -> None:
     _IMPORT_CACHE.exit()
 
 
+def seed_import_cache(text: str, imports: tuple[PythonImport, ...]) -> None:
+    _IMPORT_CACHE.put(text, imports)
+
+
 def parse_python_ast(text: str) -> ast.Module | None:
     try:
         return ast.parse(text)

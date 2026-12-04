@@ -1,6 +1,7 @@
 from pathlib import Path
 
-from pristine.checks.registry import file_checks
+from pristine.checks.registry import file_checks as _default_file_checks
+from pristine.checks.registry import file_checks_for
 from pristine.engine.file_reads import RECORDER
 from pristine.engine.read_digests import observed_read
 from pristine.engine.suppressions import apply_suppressions
@@ -8,6 +9,8 @@ from pristine.files.classification import BINARY_SNIFF_BYTES, is_generated, is_m
 from pristine.reports.outcomes import Checked, Outcome, Skipped, Unchecked, Unsupported
 from pristine.services.grammars import GrammarError, language_for
 from pristine.syntax.parsing import parse_file
+
+file_checks = _default_file_checks
 
 
 def run_checks(shown_path: str, text: str, language: str, source_bytes: bytes | None = None) -> Outcome:
@@ -17,8 +20,9 @@ def run_checks(shown_path: str, text: str, language: str, source_bytes: bytes | 
         return Unchecked(f"could not parse as {language}: {error}")
     if parsed.root.has_error:
         return Unchecked(f"could not parse as {language}: the parser recovered from a syntax error")
+    checks = file_checks_for(language) if file_checks is _default_file_checks else file_checks()
     with RECORDER.recording() as reads:
-        raw_findings = [finding for check in file_checks() for finding in check.run(parsed)]
+        raw_findings = [finding for check in checks for finding in check.run(parsed)]
         findings = apply_suppressions(parsed, raw_findings)
     suppressed = len(raw_findings) - len(findings)
     if RECORDER.untraceable:

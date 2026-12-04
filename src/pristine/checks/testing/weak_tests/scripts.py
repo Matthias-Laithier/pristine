@@ -6,9 +6,7 @@ lazy from tree_sitter import Node
 
 from pristine.checks.testing.script_scopes import script_tests
 from pristine.reports.findings import Finding, Severity
-from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, line_of, node_text
-from pristine.syntax.python_scopes import ancestors
+from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "TEST-7"
 EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
@@ -28,12 +26,17 @@ class _ScriptEvidence:
     cb_local_calls: dict[int, set[str]] = field(default_factory=lambda: defaultdict(set))
 
 
-def _expect_matcher_chain(expect_call: Node) -> list[str]:
+def _fast_callee(parsed: ParsedFile, call: Node) -> str:
+    text = parsed.text_of(call.child_by_field_name("function")) or ""
+    return "".join(text.split()) if (" " in text or "\n" in text or "\t" in text or "\r" in text) else text
+
+
+def _expect_matcher_chain(parsed: ParsedFile, expect_call: Node) -> list[str]:
     chain: list[str] = []
     current = expect_call
     while current.parent is not None and current.parent.type == "member_expression":
         member = current.parent
-        prop = node_text(member.child_by_field_name("property"))
+        prop = parsed.text_of(member.child_by_field_name("property"))
         if prop is not None:
             chain.append(prop)
         current = member.parent if member.parent is not None and member.parent.type == "call_expression" else member
@@ -73,6 +76,7 @@ def _candidate_helpers(parsed: ParsedFile) -> dict[int, str]:
 
 
 def _record_call(
+    parsed: ParsedFile,
     call: Node,
     callee: str,
     helper_bodies: dict[int, str],
@@ -81,13 +85,15 @@ def _record_call(
     *,
     kind: str,
 ) -> None:
-    chain = _expect_matcher_chain(call) if kind == "expect" else None
+    chain = _expect_matcher_chain(parsed, call) if kind == "expect" else None
     marks_helper = kind in {"expect", "assert"}
-    for ancestor in ancestors(call):
+    ancestor = call.parent
+    while ancestor is not None:
         aid = ancestor.id
         if marks_helper and aid in helper_bodies:
             evidence.asserting_locals.add(helper_bodies[aid])
         if aid not in callback_ids:
+            ancestor = ancestor.parent
             continue
         if chain is not None:
             evidence.cb_expects[aid].append(chain)
@@ -95,9 +101,12 @@ def _record_call(
             evidence.cb_has_other.add(aid)
         else:
             evidence.cb_local_calls[aid].add(callee)
+        ancestor = ancestor.parent
 
 
 def _call_kind(callee: str, helper_names: set[str]) -> str | None:
+    if "expect" not in callee and "assert" not in callee:
+        return "local" if callee in helper_names else None
     if callee in EXPECT_CALLEES:
         return "expect"
     if callee == "assert" or callee.startswith("assert."):
@@ -130,9 +139,9 @@ def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
     helper_names = set(helper_bodies.values())
     evidence = _ScriptEvidence()
     for call in parsed.nodes_of("call_expression"):
-        callee = callee_of(call)
+        callee = _fast_callee(parsed, call)
         if (kind := _call_kind(callee, helper_names)) is not None:
-            _record_call(call, callee, helper_bodies, callback_ids, evidence, kind=kind)
+            _record_call(parsed, call, callee, helper_bodies, callback_ids, evidence, kind=kind)
     for cb in callbacks:
         if (finding := _callback_finding(parsed.path, cb, evidence)) is not None:
             yield finding

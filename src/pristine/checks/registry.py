@@ -1,6 +1,7 @@
-from functools import cache
+from functools import cache, lru_cache
 
 from pristine.checks.definitions import FileCheck, PathCheck
+from pristine.services.grammars import SCRIPT_LANGUAGES
 lazy from pristine.checks.boundaries.backend import (
     cache_and_queues,
     fastapi_lifecycle,
@@ -95,6 +96,46 @@ lazy from pristine.checks.testing import (
     skipped_tests,
     weak_tests,
 )
+
+
+@cache
+def _shared_file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
+        *(m.CHECK for m in (dispatch_chains, greppable_names, path_ownership, concrete_inheritance, stateless_classes)),
+        *(m.CHECK for m in (export_contract, import_time_work, scattered_settings, unbounded_calls)),
+        *(m.CHECK for m in (swallowed_failures, task_ownership, injection, async_blocking, unbounded_fan_out)),
+        *(m.CHECK for m in (interpolated_logs, global_mutation, parameter_mutation, model_settings_literals)),
+        *(m.CHECK for m in (type_escapes, boundary_parsing, http_responses, manual_retries, transport_safety)),
+        *(m.CHECK for m in (secret_logging, private_access_in_tests, nondeterministic_tests, dependent_oracles)),
+        *(m.CHECK for m in (model_clients_in_tests, skipped_tests, weak_tests)),
+    )
+
+
+@cache
+def _python_only_file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (init_files, naive_datetimes, tenacity_bounds, pydantic_v1, resource_lifecycle)),
+        *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, loop_queries, pydantic_perf)),
+    )
+
+
+@cache
+def _script_only_file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (nested_components, zod_type_drift, tailwind_tokens, component_complexity, bundle_hygiene)),
+        *(m.CHECK for m in (banned_use_effect, index_keys, jsx_accessibility, hooks_rules, vite_tailwind)),
+        *(m.CHECK for m in (render_safety, query_safety, router_and_ui, rtl_craft)),
+    )
+
+
+@lru_cache(maxsize=16)
+def file_checks_for(language: str) -> tuple[FileCheck, ...]:
+    if language == "python":
+        return (*_shared_file_checks(), *_python_only_file_checks())
+    if language in SCRIPT_LANGUAGES:
+        return (*_shared_file_checks(), *_script_only_file_checks())
+    return _shared_file_checks()
 
 
 @cache
