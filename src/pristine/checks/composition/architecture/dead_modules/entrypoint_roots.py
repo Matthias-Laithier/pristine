@@ -4,33 +4,36 @@ import os
 import posixpath
 import re
 import tomllib
-from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 
-from pristine.checks.definitions import PathCheck
 from pristine.contract import ContractError, contract_relative, load_contract, matches_glob
 from pristine.files.discovery import relative_to
 from pristine.files.path_roles import holds_test_material, is_test_path
-from pristine.imports.barrels import is_pure_barrel
-from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.repository import repository_import_graph, repository_root
+from pristine.imports.edges import SourceFile
+from pristine.imports.repository import repository_root
 from pristine.imports.script_imports import candidate_paths
-from pristine.reports.findings import Finding, Severity
 
-CHECK_ID = "DEP-12"
 PYTHON_INIT = "__init__.py"
-CONFTEST = "conftest.py"
 ROOT_FILE_NAMES = frozenset(
-    {CONFTEST, "__main__.py", "main.py", "app.py", "cli.py", "wsgi.py", "asgi.py", "index.tsx", "main.tsx"}
-    | {"main.ts", "App.tsx"}
+    {
+        "conftest.py",
+        "__main__.py",
+        "main.py",
+        "app.py",
+        "cli.py",
+        "wsgi.py",
+        "asgi.py",
+        "index.tsx",
+        "main.tsx",
+        "main.ts",
+        "App.tsx",
+    }
 )
 ROOT_DIRS = frozenset({"pages", "routes", "migrations", "alembic", "scripts"})
 BUILD_PREFIXES = ("dist/", "build/")
 EXTERNAL_PREFIXES = ("http://", "https://", "//", "data:")
 MAIN_GUARD = re.compile(r"^if\s+__name__\s*==\s*['\"]__main__['\"]\s*:", re.MULTILINE)
 HTML_SCRIPT_SRC = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
-ZERO_MSG = "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
-TEST_MSG = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
 
 
 def _table(value: object, key: str) -> dict[object, object]:
@@ -103,7 +106,7 @@ def _defines_dunder_all(text: str) -> bool:
 
 def _is_static_root(path: str, source: SourceFile, sources: dict[str, SourceFile]) -> bool:
     pure = PurePosixPath(path)
-    if pure.name == CONFTEST:
+    if pure.name == "conftest.py":
         return not any(holds_test_material(part) for part in pure.parts[:-1])
     if is_test_path(pure):
         return False
@@ -134,67 +137,14 @@ def _matches_py(path: str, suffixes: list[tuple[str, ...]]) -> bool:
     return path.endswith(".py") and any(clean[-len(s) :] == s for s in suffixes)
 
 
-def _discover_roots(paths: list[str], sources: dict[str, SourceFile]) -> set[str]:
-    known = set(sources)
-    roots = {p for p, src in sources.items() if _is_static_root(p, src, sources)} | _contract_roots(paths, sources)
-    py_modules: set[str] = set()
-    script_targets: list[str] = []
+def discover_entrypoint_roots(paths: list[str], sources: dict[str, SourceFile], *, has_edges: bool) -> set[str]:
+    known, py_mods, js_targets = set(sources), set[str](), list[str]()
     for directory, rel_dir in _manifest_dirs(paths, sources):
-        py_modules.update(_pyproject_modules(directory))
-        script_targets.extend(_script_targets_in(directory, rel_dir))
-    suffixes = [tuple(dotted.split(".")) for dotted in py_modules]
-    roots.update(p for p in sources if _matches_py(p, suffixes))
-    roots.update(res for t in script_targets if (res := _resolve_script(t, known)) is not None)
-    return roots
-
-
-def _reachability(
-    roots: set[str], sources: dict[str, SourceFile], edges: list[ImportEdge]
-) -> tuple[set[str], dict[str, set[str]]]:
-    outgoing, importers = defaultdict[str, set[str]](set), defaultdict[str, set[str]](set)
-    for edge in edges:
-        if edge.source != edge.target:
-            outgoing[edge.source].add(edge.target)
-            importers[edge.target].add(edge.source)
-    reachable, queue = set(roots), deque(roots)
-    while queue:
-        cur = queue.popleft()
-        parents = PurePosixPath(cur).parents if cur.endswith(".py") else ()
-        unseen = (outgoing.get(cur, set()) | {i for p in parents if (i := str(p / PYTHON_INIT)) in sources}) - reachable
-        reachable.update(unseen)
-        queue.extend(unseen)
-    return reachable, importers
-
-
-def _unreachable_finding(path: str, incoming: set[str]) -> Finding | None:
-    if not incoming:
-        return Finding(path, 1, CHECK_ID, Severity.WARNING, ZERO_MSG)
-    is_test_only = all(is_test_path(PurePosixPath(imp)) for imp in incoming)
-    return Finding(path, 1, CHECK_ID, Severity.WARNING, TEST_MSG) if is_test_only else None
-
-
-def check_dead_modules(paths: list[str]) -> list[Finding]:
-    sources, edges = repository_import_graph(paths)
-    if not (roots := _discover_roots(paths, sources)):
-        return []
-    reachable, importers = _reachability(roots, sources, edges)
-    live = (p for p in sorted(set(paths)) if p in sources and p not in reachable and not is_test_path(PurePosixPath(p)))
-    return [
-        f
-        for p in live
-        if not is_pure_barrel(p, sources[p].text)
-        and (f := _unreachable_finding(p, importers.get(p, set()))) is not None
-    ]
-
-
-CHECK = PathCheck(
-    check_id=CHECK_ID,
-    title="Unreachable Production Modules",
-    summary=(
-        "Production modules unreachable from discovered entrypoints (pyproject scripts/entry-points, "
-        "package.json main/module/bin/exports, index.html scripts, standard entrypoint filenames/folders, "
-        "__main__ guards, package root __init__.py with __all__, or contract.entrypoints) with zero importers "
-        "or only test importers. Skips tests, pure barrels, and repositories with no discovered entrypoints."
-    ),
-    run=check_dead_modules,
-)
+        py_mods.update(_pyproject_modules(directory))
+        js_targets.extend(_script_targets_in(directory, rel_dir))
+    suffixes = [tuple(d.split(".")) for d in py_mods]
+    manifest = _contract_roots(paths, sources) | {p for p in sources if _matches_py(p, suffixes)}
+    manifest.update(res for t in js_targets if (res := _resolve_script(t, known)) is not None)
+    if not has_edges and not manifest:
+        return set()
+    return manifest | {p for p, src in sources.items() if _is_static_root(p, src, sources)}

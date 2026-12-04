@@ -30,7 +30,7 @@ def test_flags_three_disconnected_feature_clusters_as_error(run_pristine: RunPri
 
 def test_allows_single_cohesive_feature_and_orchestrator_init(run_pristine: RunPristine) -> None:
     files = {
-        "feature/__init__.py": (
+        "feature/orchestrator.py": (
             "from feature.alpha import run_a\n"
             "from feature.beta import run_b\n"
             "def run_feature() -> int:\n"

@@ -34,8 +34,9 @@ def test_flags_fastapi_raw_dict_and_unvalidated_request_json(run_pristine: RunPr
 
 def test_allows_fastapi_route_with_pydantic_validation(run_pristine: RunPristine) -> None:
     source = (
-        "from fastapi import APIRouter, Request\n"
+        "from fastapi import APIRouter, FastAPI, Request\n"
         "from pydantic import BaseModel\n"
+        "app = FastAPI()\n"
         "router = APIRouter()\n"
         "class Item(BaseModel):\n"
         "    name: str\n"
@@ -46,6 +47,7 @@ def test_allows_fastapi_route_with_pydantic_validation(run_pristine: RunPristine
         "async def update_item(request: Request) -> Item:\n"
         "    raw = await request.json()\n"
         "    return Item.model_validate(raw)\n"
+        "app.include_router(router)\n"
     )
     exit_code, report = run_pristine({"routes.py": source})
     assert exit_code == 0
