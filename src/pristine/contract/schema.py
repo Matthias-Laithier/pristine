@@ -12,6 +12,7 @@ TOP_LEVEL_KEYS = frozenset(
         "entrypoints",
         "shared_dirs",
         "ownership",
+        "empty_init_files",
     }
 )
 BOUNDARY_KEYS = frozenset({"from", "forbid", "reason"})
@@ -62,6 +63,7 @@ class RepoContract:
     entrypoints: tuple[str, ...] = ()
     shared_dirs: tuple[str, ...] = ()
     ownership: tuple[OwnershipRule, ...] = ()
+    empty_init_files: bool = False
 
     @property
     def has_architecture_rules(self) -> bool:
@@ -102,6 +104,15 @@ def _optional_string(table: dict[str, object], key: str, path: str, section: str
     if not isinstance(value, str):
         raise ContractError(path, f"{section}.{key} must be a string")
     return value.strip()
+
+
+def _optional_bool(table: dict[str, object], key: str, path: str, section: str) -> bool:
+    value = table.get(key)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ContractError(path, f"{section}.{key} must be a boolean")
+    return value
 
 
 def _table_list(table: dict[str, object], key: str, path: str) -> list[dict[str, object]]:
@@ -171,4 +182,5 @@ def parse_contract(raw: dict[str, object], path: str, root_dir: str | None = Non
         entrypoints=_string_list(raw, "entrypoints", path, "pristine contract"),
         shared_dirs=_string_list(raw, "shared_dirs", path, "pristine contract"),
         ownership=ownership,
+        empty_init_files=_optional_bool(raw, "empty_init_files", path, "pristine contract"),
     )

@@ -4,11 +4,13 @@ from pristine.project.repository.manifests import array, table
 from pristine.project.repository.tools import TOOLS_BY_NAME
 from pristine.project.strictness.linting.eslint_configurations import (
     PACKAGE_CONFIG,
+    SUPPORTED_FLAT_CONFIGS,
     config_path,
     package_config,
     read_config,
     unsupported_config,
 )
+from pristine.project.strictness.linting.eslint_flat_config import parse_flat_config
 from pristine.project.strictness.strictness import UnverifiedConfigError
 from pristine.reports.findings import Finding, FindingKind, Severity
 
@@ -94,6 +96,14 @@ def lint_finding(project: Project, path: str, message: str, severity: Severity, 
     return Finding(project.shown(path), FIRST_LINE, CHECK_ID, severity, message, kind)
 
 
+def load_eslint_document(project: Project, path: str) -> dict[str, object]:
+    if path == PACKAGE_CONFIG:
+        return package_config(project.root_manifest(ESLINT.ecosystem))
+    if path in SUPPORTED_FLAT_CONFIGS:
+        return parse_flat_config(project, path)
+    return read_config(project, path)
+
+
 def eslint_shortfall(project: Project) -> list[Finding]:
     if not eslint_configured(project):
         return []
@@ -104,11 +114,7 @@ def eslint_shortfall(project: Project) -> list[Finding]:
         return [lint_finding(project, path, message, Severity.WARNING, FindingKind.VERIFICATION)]
     path = config_path(project)
     try:
-        document = (
-            package_config(project.root_manifest(ESLINT.ecosystem))
-            if path == PACKAGE_CONFIG
-            else read_config(project, path)
-        )
+        document = load_eslint_document(project, path)
         missing, reason = base_shortfall(document)
         if not reason:
             missing.extend(react_shortfall(project, document))

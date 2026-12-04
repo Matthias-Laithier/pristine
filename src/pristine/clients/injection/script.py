@@ -2,7 +2,7 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.clients.injection import RECEIVER, InjectedClient, called_injections, dotted_path
+from pristine.clients.injection.matching import RECEIVER, InjectedClient, called_injections, dotted_path
 from pristine.clients.libraries import SCRIPT_ENTRY_POINTS
 from pristine.clients.literals import string_content
 from pristine.clients.script_imports import bound_name, import_bindings

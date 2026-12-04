@@ -38,21 +38,25 @@ Before coding, run pristine guide. Run pristine check on touched directories and
 
 ## What it checks
 
-53 source checks cover file and function size, nesting, comments, placement, feature cohesion, unidirectional imports, architecture contracts, mutation, external calls, boundary parsing (Pydantic/Zod), Pydantic v1 bans, HTTP response checks, retry loops and Tenacity bounds, transport safety, secret logging, injection patterns, async work, React/Vite/Tailwind rules (including banned `useEffect`/`useLayoutEffect`, Rules of Hooks, nested components, index keys, accessibility, client env secrets and dynamic Tailwind prefixes) and test quality. Four project check families inspect the Makefile, verification gates, static tools and reproducible dependencies. `pristine checks [ID|GROUP] [--json]` lists exact coverage from the implementations.
+79 source checks cover file and function size, nesting, comments, placement, canonical filesystem paths (`paths.py`/`paths.ts`), `__init__.py` hygiene, feature & module cohesion, module gravity, unidirectional imports, public facades, fan-out & unstable hubs, dead modules, scattered contract strings, full-stack FastAPI/React parity, declared package deps, architecture & ownership contracts, singleton resource discipline, FastAPI/SQLAlchemy/Pydantic v2/Tenacity runtime safety, loop N+1 queries, cache & queue bounds, boundary parsing (Pydantic/Zod), HTTP response checks, transport safety, secret logging, injection patterns, async work, React/TanStack Query/Vite/Tailwind rules (including banned `useEffect`/`useLayoutEffect`/`useInsertionEffect`, Rules of Hooks, render purity & Context stability, nested components, index keys, accessibility, Zod/TS drift, Tailwind token discipline, client env secrets and HMR/tree-shaking hygiene) and test quality (including RTL craft and static test reachability). Four project check families inspect the Makefile, anti-hang verification gates, static tools (including ESLint v9 flat config and Biome) and reproducible/non-conflicting lockfiles. `pristine checks [ID|GROUP] [--json]` lists exact coverage from the implementations.
 
 Check IDs are grouped as `STR` (structure), `DEP` (dependencies), `SAFE` (safety), `TEST` (tests) and `PROJ` (project). JSON uses `check_id`, `by_check` and `distinct_checks`. Version 0.12.0 replaces the old IDs and JSON field names without compatibility aliases.
 
-Supported source: `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`. Other languages are reported as unsupported. Python and Prisma SQL migrations retain history checks. Import-graph checks resolve both relative imports and TypeScript `tsconfig.json` `baseUrl`/`paths` aliases.
+Supported source: `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`. Other languages are reported as unsupported. Python and Prisma SQL migrations retain history checks. Import-graph checks resolve both relative imports and TypeScript `tsconfig.json` `baseUrl`/`paths`/`extends`/`references`/`${configDir}` aliases.
 
 Checks favor precision over recall. A clean scan establishes only the advertised patterns. Use Pristine alongside your formatter, linter, type checker and tests. Generic floating promises need type-aware ESLint; untyped JavaScript mutation and custom test frameworks remain outside the detected patterns.
 
 ## Repository contract (optional)
 
-Add a `pristine.toml` at the repository root (or `[tool.pristine]` in `pyproject.toml`) to declare project exclusions, service directories, top-down layers, isolated sibling features, cross-boundary restrictions and forbidden imports:
+Add a `pristine.toml` at the repository root (or `[tool.pristine]` in `pyproject.toml`) to declare project exclusions, canonical path/service/shared directories, entrypoints, top-down layers (enforced transitively), isolated sibling features, cross-boundary restrictions, forbidden imports, single-home `[[ownership]]` rules, and `empty_init_files`:
 
 ```toml
 exclude = ["generated/**"]
-service_dirs = ["services", "adapters"]
+service_dirs = ["services", "src/adapters"]
+path_files = ["src/paths.py"]
+entrypoints = ["src/app/main.py"]
+shared_dirs = ["src/contracts"]
+empty_init_files = false
 layers = ["api", "services", "domain"]
 isolated = ["src/features/*"]
 
@@ -65,11 +69,18 @@ reason = "keep domain independent of transport"
 module = "requests"
 reason = "use httpx instead"
 allow_in = ["tests/**"]
+
+[[ownership]]
+only_in = ["src/paths.py"]
+calls = ["pathlib.Path", "os.path.join"]
+reason = "centralize filesystem paths in paths.py"
 ```
+
+Run `pristine init` to infer a starter contract from the repository graph, `pristine map` for a deterministic architectural atlas, and `pristine impact --changed --tests-only` for reverse blast radius and minimal affected tests.
 
 ## Reports
 
-Use `--changed` or `--diff <ref>` (optionally with `--diff-lines` to report only touched lines) to scope checks to git-modified and untracked files, `--only <ID|GROUP>` to filter reported findings, `--context` to include offending source lines, `--fail-on-warning` to exit 1 on warnings, `--json` for structured results, `--max N` to limit displayed findings, and `--exclude <glob>` to skip paths. Totals retain every finding, and non-zero suppression counts are surfaced in the summary. Workers run in isolation, with half the CPU cores by default; `--jobs N` sets the limit. Grammars download on first use. Discovery respects git ignores and skips vendored and generated code.
+Use `--changed` or `--diff <ref>` (optionally with `--diff-lines` to report only touched lines) to scope checks to git-modified and untracked files, `--only <ID|GROUP>` to filter reported findings, `--context` to include offending source lines, `--triage topo` to order fixes from upstream foundations to leaf consumers, `--baseline <file>` (with `pristine baseline --write <file>` and `--prune-baseline`) for a monotonic ratchet that also blocks suppression creep, `--fail-on-warning` to exit 1 on warnings, `--json` for structured results, `--max N` to limit displayed findings, and `--exclude <glob>` to skip paths. Totals retain every finding, and non-zero suppression counts are surfaced in the summary. Workers run in isolation, with half the CPU cores by default; `--jobs N` sets the limit. Grammars download on first use. Discovery respects git ignores and skips vendored and generated code.
 
 Results of unchanged files are reused from `.pristine_cache/` at the repository root, which ignores itself in git. A file is checked again when its content or path changes, when any other file or directory the checks read while inspecting it changes, or when pristine, the parser packages, the grammars or Python change. Pristine records those reads as the checks run, so no check needs to declare them. Crashes and timeouts are never reused. `--no-cache` checks every file and leaves the cache untouched; `PRISTINE_CACHE_DIR` moves it. Without a writable location, every file is checked.
 

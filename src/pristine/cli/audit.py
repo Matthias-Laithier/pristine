@@ -4,8 +4,9 @@ from dataclasses import asdict
 
 from pristine.audit.models import AuditReport, DependencyFinding
 from pristine.cli.rendering import counted
+from pristine.services.osv_scanner import ScannerResult
 
-__all__ = ["render_json", "render_text"]
+__all__ = ["audit_evidence_problems", "render_json", "render_text"]
 
 SCOPE = (
     "Native-extracted PyPI package/version known-advisory matches only; no installed-dependency, package-origin, "
@@ -15,6 +16,23 @@ TEXT_SCOPE = (
     "Scope: known-advisory matches in native uv.lock/PyPI records; no installed/origin/project/exploitability assurance.\n"
     "Fixed releases are advisory context, not upgrade recommendations."
 )
+
+
+def audit_evidence_problems(result: ScannerResult, report: AuditReport) -> tuple[str, ...]:
+    problems = list(report.problems)
+    target_matches = (
+        result.target_path is not None
+        and len(report.sources) == 1
+        and report.sources[0].path == result.target_path
+        and report.sources[0].source_type == "lockfile"
+    )
+    if not target_matches and (result.target_path is not None or result.problem is None):
+        problems.append("native source evidence does not match the requested lockfile")
+    if result.problem is None and result.extracted_packages != report.counts["packages"]:
+        problems.append("native extraction count contradicts its package evidence")
+    if (result.returncode == 0 and report.findings) or (result.returncode == 1 and not report.findings):
+        problems.append("OSV-Scanner exit status contradicts its advisory findings")
+    return tuple(problems)
 
 
 def render_json(report: AuditReport, limit: int | None) -> str:

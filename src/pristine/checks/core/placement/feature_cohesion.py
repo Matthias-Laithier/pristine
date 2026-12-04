@@ -1,7 +1,7 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from pristine.checks.core.placement.directory_grouping.layout import holds_generated_code, is_grouped_code
+from pristine.checks.core.placement.directory_grouping import holds_generated_code, is_grouped_code
 from pristine.checks.definitions import PathCheck
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel
 

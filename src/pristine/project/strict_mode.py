@@ -16,7 +16,7 @@ from pristine.project.strictness.annotations import python_annotations
 from pristine.project.strictness.linting import LINT_CHECKS
 from pristine.project.strictness.python_strictness import PYTHON_PROBES
 from pristine.project.strictness.strictness import Arguments, UnverifiedConfigError
-from pristine.project.strictness.typescript_strictness import TYPESCRIPT_PROBES
+from pristine.project.strictness.typescript_strictness import TYPESCRIPT_PROBES, typescript_advisories
 from pristine.reports.findings import Finding, FindingKind, Severity
 
 FIRST_LINE = 1
@@ -82,4 +82,14 @@ def strict_type_checking(project: Project) -> list[Finding]:
     return list(dict.fromkeys(finding for finding in findings if finding))
 
 
-CHECKS = (strict_type_checking, *LINT_CHECKS, python_annotations)
+def typescript_strict_advisories(project: Project) -> list[Finding]:
+    manifest = project.root_manifest(Ecosystem.JAVASCRIPT)
+    if manifest is None or not is_typescript(project, project.manifests[Ecosystem.JAVASCRIPT]):
+        return []
+    return [
+        Finding(project.shown(path), FIRST_LINE, CHECK_ID, Severity.WARNING, message)
+        for path, message in typescript_advisories(project)
+    ]
+
+
+CHECKS = (strict_type_checking, typescript_strict_advisories, *LINT_CHECKS, python_annotations)

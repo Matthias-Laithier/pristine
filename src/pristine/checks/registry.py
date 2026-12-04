@@ -51,8 +51,12 @@ from pristine.checks.composition import (
 )
 from pristine.checks.composition.architecture import (
     bundle_hygiene,
+    contract_strings,
     coupling_budgets,
+    dead_modules,
+    declared_deps,
     facade_boundaries,
+    fullstack_parity,
     singleton_resources,
 )
 from pristine.checks.core.placement import (
@@ -60,6 +64,8 @@ from pristine.checks.core.placement import (
     directory_grouping,
     feature_cohesion,
     global_placement,
+    init_files,
+    module_cohesion,
     module_gravity,
     path_ownership,
     service_location,
@@ -82,6 +88,7 @@ from pristine.checks.testing import (
     model_clients_in_tests,
     nondeterministic_tests,
     private_access_in_tests,
+    reachability_of_tests,
     rtl_craft,
     skipped_tests,
     weak_tests,
@@ -101,6 +108,7 @@ FILE_CHECKS: tuple[FileCheck, ...] = (
     zod_type_drift.CHECK,
     tailwind_tokens.CHECK,
     component_complexity.CHECK,
+    init_files.CHECK,
     concrete_inheritance.CHECK,
     stateless_classes.CHECK,
     export_contract.CHECK,
@@ -154,14 +162,20 @@ PATH_CHECKS: tuple[PathCheck, ...] = (
     function_clones.CHECK,
     feature_cohesion.CHECK,
     module_gravity.CHECK,
+    module_cohesion.CHECK,
     import_cycles.CHECK,
     directory_direction.CHECK,
     contract_boundaries.CHECK,
     facade_boundaries.CHECK,
     coupling_budgets.CHECK,
     singleton_resources.CHECK,
+    dead_modules.CHECK,
+    contract_strings.CHECK,
+    fullstack_parity.CHECK,
+    declared_deps.CHECK,
     edited_migrations.CHECK,
     location_of_tests.CHECK,
+    reachability_of_tests.CHECK,
 )
 
 

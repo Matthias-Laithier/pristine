@@ -3,8 +3,7 @@ from dataclasses import dataclass
 
 lazy from tree_sitter import Node
 
-from pristine.clients.injection.python import python_injected_clients
-from pristine.clients.injection.script import script_injected_clients
+from pristine.clients.injection import python_injected_clients, script_injected_clients
 from pristine.clients.libraries import (
     PYTHON_CLIENTS,
     PYTHON_MODEL_CLIENTS,

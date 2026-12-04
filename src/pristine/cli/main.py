@@ -1,7 +1,8 @@
 import argparse
+import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -10,19 +11,31 @@ from pristine.cli.arguments import parser
 lazy from pristine.audit.osv_json import parse_osv_json
 lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
+lazy from pristine.checks.definitions import PathCheck
 lazy from pristine.checks.registry import path_checks
 lazy from pristine.cli.architecture import run_impact, run_init, run_map
+lazy from pristine.cli.audit import audit_evidence_problems
 lazy from pristine.cli.audit import render_json as render_audit_json
 lazy from pristine.cli.audit import render_text as render_audit_text
-lazy from pristine.cli.filters import contract_excludes, filter_by_diff_lines, filter_by_selectors, validate_selectors
+lazy from pristine.cli.baseline import build_baseline, write_baseline
+lazy from pristine.cli.filters import (
+    apply_baseline_file,
+    contract_excludes,
+    filter_by_diff_lines,
+    filter_by_selectors,
+    target_files,
+    validate_check_args,
+    validate_selectors,
+)
 lazy from pristine.cli.rendering import render_json, render_text
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
-lazy from pristine.files.discovery import discover_changed_files, discover_changed_lines, discover_files, missing_paths
-lazy from pristine.imports.repository import import_graph_session
+lazy from pristine.files.discovery import discover_changed_lines, discover_files, missing_paths
+lazy from pristine.imports.repository import import_graph_session, repository_import_graph
 lazy from pristine.project.inspection import inspect_project
 lazy from pristine.reports.findings import Finding, Severity
 lazy from pristine.reports.outcomes import Outcome
 lazy from pristine.reports.report import Report, build_report
+lazy from pristine.reports.triage import DependencyEdge
 lazy from pristine.services import osv_scanner
 lazy from pristine.services.isolated_inspection import WORKER_COMMAND, default_jobs, worker_outcomes
 lazy from pristine.services.outcome_cache import cache_locations, open_outcome_cache
@@ -36,13 +49,16 @@ EXIT_INCOMPLETE_VERIFICATION = 3
 type CommandHandler = Callable[[argparse.Namespace], int]
 
 
-def print_report(report: Report, arguments: argparse.Namespace) -> int:
+def print_report(
+    report: Report, arguments: argparse.Namespace, *, edges: Sequence[DependencyEdge] | None = None
+) -> int:
     filtered = filter_by_selectors(report, getattr(arguments, "only", []))
     context = bool(getattr(arguments, "context", False))
+    triage = str(getattr(arguments, "triage", "density"))
     rendered = (
-        render_json(filtered, arguments.max, context=context)
+        render_json(filtered, arguments.max, context=context, triage_order=triage, edges=edges)
         if arguments.json
-        else render_text(filtered, arguments.max, context=context)
+        else render_text(filtered, arguments.max, context=context, triage_order=triage, edges=edges)
     )
     print(rendered)
     return report_exit_code(filtered, fail_on_warning=bool(getattr(arguments, "fail_on_warning", False)))
@@ -67,40 +83,31 @@ def file_outcomes(files: list[str], jobs: int, arguments: argparse.Namespace) ->
         return reused | dict(cache.recorded(completed))
 
 
-def target_files(arguments: argparse.Namespace, excludes: list[str]) -> list[str] | None:
-    if arguments.changed or arguments.diff is not None:
-        return discover_changed_files(arguments.paths, excludes, arguments.diff)
-    return discover_files(arguments.paths, excludes)
-
-
-def _validate_check_args(arguments: argparse.Namespace) -> int | None:
-    if arguments.diff_lines and not arguments.changed and arguments.diff is None:
-        print("pristine: --diff-lines requires --changed or --diff REF", file=sys.stderr)
-        return EXIT_USAGE
-    if not arguments.paths and not arguments.changed and arguments.diff is None:
-        print("pristine: provide at least one path, or pass --changed or --diff REF", file=sys.stderr)
-        return EXIT_USAGE
-    return None if validate_selectors(arguments.only) else EXIT_USAGE
-
-
-def _run_path_and_file_checks(
+def _execute_checks(
     files: list[str], jobs: int, arguments: argparse.Namespace
+) -> tuple[dict[str, Outcome], list[Finding], Sequence[DependencyEdge] | None]:
+    only = getattr(arguments, "only", [])
+    checks = [check for check in path_checks() if not only or any(matches_selector(check.check_id, s) for s in only)]
+    need_edges = getattr(arguments, "triage", "density") == "topo"
+    with import_graph_session():
+        outcomes, path_findings = _run_workers(files, jobs, arguments, checks)
+        edges = repository_import_graph(files)[1] if need_edges else None
+    return outcomes, path_findings, edges
+
+
+def _run_workers(
+    files: list[str], jobs: int, arguments: argparse.Namespace, checks: list[PathCheck]
 ) -> tuple[dict[str, Outcome], list[Finding]]:
-    checks = [
-        check
-        for check in path_checks()
-        if not arguments.only or any(matches_selector(check.check_id, selector) for selector in arguments.only)
-    ]
     if not checks:
         return file_outcomes(files, jobs, arguments), []
-    with import_graph_session(), ThreadPoolExecutor(max_workers=len(checks)) as executor:
+    with ThreadPoolExecutor(max_workers=len(checks)) as executor:
         pending = [executor.submit(check.run, files) for check in checks]
         outcomes = file_outcomes(files, jobs, arguments)
         return outcomes, [finding for future in pending for finding in future.result()]
 
 
 def run_check(arguments: argparse.Namespace) -> int:
-    if (error_code := _validate_check_args(arguments)) is not None:
+    if (error_code := validate_check_args(arguments)) is not None:
         return error_code
     extra_excludes, contract_error = contract_excludes(arguments.paths)
     if contract_error is not None:
@@ -113,9 +120,26 @@ def run_check(arguments: argparse.Namespace) -> int:
     jobs = arguments.jobs if arguments.jobs is not None else default_jobs()
     for notice in grammar_download_notices(files):
         print(notice, file=sys.stderr)
-    outcomes, path_findings = _run_path_and_file_checks(files, jobs, arguments)
+    outcomes, path_findings, edges = _execute_checks(files, jobs, arguments)
     report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
-    return print_report(filter_by_diff_lines(report, line_ranges), arguments)
+    final = apply_baseline_file(
+        filter_by_diff_lines(report, line_ranges), arguments.baseline, prune=arguments.prune_baseline
+    )
+    return print_report(final, arguments, edges=edges)
+
+
+def run_baseline(arguments: argparse.Namespace) -> int:
+    extra_excludes, contract_error = contract_excludes(arguments.paths)
+    if contract_error is not None:
+        print(next(iter(contract_error.unchecked.values())), file=sys.stderr)
+        return EXIT_INCOMPLETE_VERIFICATION
+    files = discover_files(arguments.paths, [*extra_excludes, *arguments.exclude])
+    outcomes, path_findings, _ = _execute_checks(files, arguments.jobs or default_jobs(), arguments)
+    report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
+    write_baseline(report, arguments.write) if arguments.write is not None else print(
+        json.dumps(build_baseline(report), indent=2)
+    )
+    return EXIT_CLEAN
 
 
 def run_project(arguments: argparse.Namespace) -> int:
@@ -130,26 +154,7 @@ def run_project(arguments: argparse.Namespace) -> int:
 def run_audit(arguments: argparse.Namespace) -> int:
     result = osv_scanner.scan_lockfile(arguments.path)
     report = parse_osv_json(result.stdout, (result.problem,) if result.problem is not None else ())
-    target_matches = (
-        result.target_path is not None
-        and len(report.sources) == 1
-        and report.sources[0].path == result.target_path
-        and report.sources[0].source_type == "lockfile"
-    )
-    if not target_matches and (result.target_path is not None or result.problem is None):
-        report = replace(
-            report, problems=(*report.problems, "native source evidence does not match the requested lockfile")
-        )
-    if result.problem is None and result.extracted_packages != report.counts["packages"]:
-        report = replace(
-            report, problems=(*report.problems, "native extraction count contradicts its package evidence")
-        )
-    if (result.returncode == EXIT_CLEAN and report.findings) or (
-        result.returncode == EXIT_ERRORS_FOUND and not report.findings
-    ):
-        report = replace(
-            report, problems=(*report.problems, "OSV-Scanner exit status contradicts its advisory findings")
-        )
+    report = replace(report, problems=audit_evidence_problems(result, report))
     print(render_audit_json(report, arguments.max) if arguments.json else render_audit_text(report, arguments.max))
     if report.verification_failed:
         return EXIT_INCOMPLETE_VERIFICATION
@@ -178,6 +183,7 @@ def command_handlers() -> dict[str, CommandHandler]:
         "impact": run_impact,
         "map": run_map,
         "init": run_init,
+        "baseline": run_baseline,
         "guide": run_guide,
         "checks": run_checks,
     }

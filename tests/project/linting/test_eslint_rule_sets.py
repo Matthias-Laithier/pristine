@@ -125,8 +125,21 @@ def test_eslint_flat_config_is_explicitly_unverifiable(run_project: RunProject) 
             },
             [
                 (
-                    "cannot verify that the ESLint rule sets are configured: eslint.config.js uses a configuration mode "
-                    "pristine does not statically support"
+                    "ESLint does not enable the required rule sets (@typescript-eslint/strict-type-checked, "
+                    "react-hooks, jsx-a11y); enable @typescript-eslint/strict-type-checked, no-floating-promises, "
+                    "and no-explicit-any (plus react-hooks and jsx-a11y in React projects)"
+                )
+            ],
+        ),
+        (
+            {
+                **with_typescript_config(eslint_config([STRICT_PRESET, *REACT_PRESETS])),
+                "eslint.config.js": "import { createConfig } from './helper.js';\nexport default createConfig();\n",
+            },
+            [
+                (
+                    "cannot verify that the ESLint rule sets are configured: eslint.config.js uses dynamic flat "
+                    "configuration that pristine cannot statically verify"
                 )
             ],
         ),

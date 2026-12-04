@@ -8,7 +8,7 @@ from pristine.project.strictness.annotations.options import (
     option_values,
 )
 from pristine.project.strictness.annotations.scope import excluded_python_sources, verify_source_scope
-from pristine.project.strictness.linting.ruff import config_path, lint_settings
+from pristine.project.strictness.linting import config_path, lint_settings
 from pristine.project.strictness.strictness import UnverifiedConfigError
 
 ANNOTATION_RULES = ("ANN001", "ANN002", "ANN003", "ANN201", "ANN202", "ANN204", "ANN205", "ANN206")

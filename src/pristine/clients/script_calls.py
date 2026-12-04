@@ -1,6 +1,6 @@
 lazy from tree_sitter import Node
 
-from pristine.clients.injection.script import binding_targets
+from pristine.clients.injection import binding_targets
 from pristine.clients.literals import string_content
 from pristine.clients.script_imports import import_bindings, is_type_only_import
 from pristine.syntax.nodes import FUNCTION_KINDS
