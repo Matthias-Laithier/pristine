@@ -23,6 +23,7 @@ class FileInputs:
         self.cwd = cwd
         self.sources: dict[str, Signature | None] = {}
         self.reads: dict[str, Signature | None] = {}
+        self.verified_reads: dict[str, Signature | None] = {}
         self.real_directories: dict[str, str] = {}
         self.digests: dict[tuple[str, bool], str] = {}
         self.inputs_of: dict[str, tuple[str, ...]] = {}
@@ -47,6 +48,7 @@ class FileInputs:
     def current(self, path: str, read: FileRead) -> bool:
         digest = self.digests.get((path, read.listed))
         if digest is None:
+            self.verified_reads.setdefault(path, link_signature(path))
             digest = self.digests[path, read.listed] = read_digest(path, listed=read.listed)
         return digest == read.digest
 
@@ -55,14 +57,17 @@ class FileInputs:
             return True
         return outcome.reads is not None and all(self.current(path, read) for path, read in outcome.reads.items())
 
-    def observed(self, path: str, outcome: Outcome) -> bool:
+    def observed(self, path: str, outcome: Outcome, *, use_verified: bool = False) -> bool:
         if not isinstance(outcome, Checked):
             return True
         if outcome.reads is None:
             return False
         self.inputs_of[path] = (*self.inputs_of.get(path, ()), *outcome.reads)
         for read_path, read in outcome.reads.items():
-            self.reads.setdefault(read_path, read.signature)
+            signature = (
+                self.verified_reads.get(read_path, link_signature(read_path)) if use_verified else read.signature
+            )
+            self.reads.setdefault(read_path, signature)
         return True
 
     def exists(self, path: str) -> bool:

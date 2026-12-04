@@ -2,7 +2,7 @@ from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
-from pristine.checks.composition.concrete_inheritance.classes import (
+from pristine.checks.composition.concrete_inheritance import (
     SCRIPT_LANGUAGES,
     base_name,
     members,

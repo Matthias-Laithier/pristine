@@ -33,7 +33,11 @@ def lint_settings(project: Project, path: str, visited: frozenset[str]) -> dict[
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise UnverifiedConfigError(path, f"{path} is not valid TOML ({error})") from error
-    settings = table(table(document, "tool"), "ruff") if path == "pyproject.toml" else dict[str, object](document)
+    settings = (
+        table(table(document, "tool"), "ruff")
+        if posixpath.basename(path) == "pyproject.toml"
+        else dict[str, object](document)
+    )
     extended = settings.get("extend")
     if extended is not None and not isinstance(extended, str):
         raise UnverifiedConfigError(path, f"the extend setting of {path} is not a path")
@@ -48,7 +52,7 @@ def lint_settings(project: Project, path: str, visited: frozenset[str]) -> dict[
 
 def merged_settings(base: dict[str, object], settings: dict[str, object]) -> dict[str, object]:
     if "lint" not in settings:
-        return base
+        return {**base, **settings}
     child = table(settings, "lint")
     parent = table(base, "lint")
     reset_by_child_select = ("ignore", "extend-select", "extend-ignore")

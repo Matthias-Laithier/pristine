@@ -57,6 +57,31 @@ BROWSER_MARKERS = [
     'import { ref } from "vue";\n',
     "const orderBadge = <span>{order.number}</span>;\n",
 ]
+SDK_CLIENTS_SOURCE = """import aiohttp
+import anthropic
+import asyncpg
+import mistralai
+import openai
+import redis
+import redis.asyncio
+aiohttp.ClientSession()
+aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+openai.OpenAI()
+openai.AsyncOpenAI(timeout=30)
+anthropic.Anthropic()
+anthropic.AsyncAnthropic(**opts)
+mistralai.Mistral(api_key='k')
+mistralai.Mistral(api_key='k', timeout=30)
+redis.Redis(host='localhost')
+redis.from_url(url, socket_timeout=5)
+redis.asyncio.Redis(host='localhost')
+redis.asyncio.from_url(url)
+redis.asyncio.from_url(url, **opts)
+asyncpg.create_pool(dsn)
+asyncpg.create_pool(dsn, command_timeout=10)
+asyncpg.connect(dsn)
+asyncpg.connect(dsn, timeout=5)
+"""
 
 
 def test_python_calls_without_timeout_are_errors(run_pristine: RunPristine) -> None:
@@ -112,3 +137,35 @@ def test_interactive_launch_on_the_terminal_is_exempt(run_pristine: RunPristine)
     )
     _, report = run_pristine({"editing.py": source})
     assert rule_findings(report, CHECK_ID) == [(5, "error")]
+
+
+def test_httpx_and_client_explicit_none_timeout_flagged_while_defaults_allowed(run_pristine: RunPristine) -> None:
+    source = (
+        "import httpx\n"
+        "httpx.get(url)\n"
+        "httpx.Client()\n"
+        "httpx.AsyncClient()\n"
+        "httpx.get(url, timeout=None)\n"
+        "httpx.Client(timeout=None)\n"
+        "httpx.AsyncClient(timeout=None)\n"
+        "client.post(url, timeout=None)\n"
+        "client.post(url, timeout=5)\n"
+        "client.get(url)\n"
+    )
+    _, report = run_pristine({"http_clients.py": source})
+    assert rule_findings(report, CHECK_ID) == [(5, "error"), (6, "error"), (7, "error"), (8, "error")]
+
+
+def test_sdk_clients_redis_and_asyncpg_require_timeouts_unless_splatted(run_pristine: RunPristine) -> None:
+    _, report = run_pristine({"clients.py": SDK_CLIENTS_SOURCE})
+    assert rule_findings(report, CHECK_ID) == [
+        (8, "error"),
+        (10, "error"),
+        (12, "error"),
+        (14, "error"),
+        (16, "error"),
+        (18, "error"),
+        (19, "error"),
+        (21, "error"),
+        (23, "error"),
+    ]

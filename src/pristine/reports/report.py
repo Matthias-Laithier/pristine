@@ -13,6 +13,7 @@ class Report:
     checked_files: int
     missing: tuple[str, ...]
     unsupported: dict[str, str] = field(default_factory=dict)
+    suppressed: int = 0
 
     def count(self, severity: Severity) -> int:
         return sum(1 for finding in self.findings if finding.severity is severity)
@@ -46,4 +47,5 @@ def build_report(outcomes: dict[str, Outcome], path_findings: list[Finding], mis
     unsupported = {path: outcome.reason for path, outcome in ordered if isinstance(outcome, Unsupported)}
     skipped = {path: outcome.reason for path, outcome in ordered if isinstance(outcome, Skipped)}
     checked_files = len(outcomes) - len(unchecked) - len(skipped)
-    return Report(findings, unchecked, skipped, checked_files, missing, unsupported)
+    suppressed = sum(outcome.suppressed for _, outcome in ordered if isinstance(outcome, Checked))
+    return Report(findings, unchecked, skipped, checked_files, missing, unsupported, suppressed)

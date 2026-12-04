@@ -24,7 +24,11 @@ def audit_recording(name: str) -> str:
 def run_git(directory: Path, *arguments: str) -> None:
     git = shutil.which("git")
     assert git is not None
-    subprocess.run([git, "-C", str(directory), *arguments], check=True, timeout=EXTERNAL_CALL_TIMEOUT_SECONDS)
+    subprocess.run(
+        [git, "-C", str(directory), "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *arguments],
+        check=True,
+        timeout=EXTERNAL_CALL_TIMEOUT_SECONDS,
+    )
 
 
 def run_python(program: str, *arguments: str) -> tuple[int, str, str]:

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from pristine.project import automation
+from pristine.project.commands.runners import hanging_reason, test_runner_calls
 from pristine.project.repository.loading import Project
 from pristine.project.repository.makefile import COMPLETE_GATE, FAST_GATE, reach
 from pristine.project.repository.tools import Ecosystem
@@ -84,4 +85,14 @@ def omitted_checks(project: Project) -> list[Finding]:
     return findings
 
 
-CHECKS = (complete_gate_runs_fast_gate, omitted_checks)
+def interactive_test_runners(project: Project) -> list[Finding]:
+    makefile = project.makefile
+    if makefile is None or FAST_GATE not in makefile.rules:
+        return []
+    rule = makefile.rules[FAST_GATE]
+    calls = test_runner_calls(reach(makefile, FAST_GATE).commands, package_scripts(project))
+    reasons = dict.fromkeys(reason for call in calls if (reason := hanging_reason(call)) is not None)
+    return [Finding(project.shown(rule.path), rule.line, CHECK_ID, Severity.ERROR, reason) for reason in reasons]
+
+
+CHECKS = (complete_gate_runs_fast_gate, omitted_checks, interactive_test_runners)

@@ -32,3 +32,19 @@ def read_python_edges(files: list[SourceFile]) -> list[ImportEdge]:
     suspects = set().union(*cyclic_components(dependency_graph(possible_edges)))
     exact = {module: python_imports(texts[module.path]) for module in modules if module.path in suspects}
     return module_edges(index, exact)
+
+
+def read_all_python_edges(files: list[SourceFile]) -> list[ImportEdge]:
+    texts = {file.path: file.text for file in files}
+    parsed = {path: python_imports(text) for path, text in texts.items()}
+    modules = python_modules(list(texts), [statement for statements in parsed.values() for statement in statements])
+    index = ModuleIndex(modules)
+    return module_edges(index, {module: parsed[module.path] for module in modules})
+
+
+def python_external_imports(text: str) -> list[tuple[str, int]]:
+    return [
+        (statement.module, statement.line)
+        for statement in python_imports(text)
+        if statement.level == 0 and statement.module
+    ]

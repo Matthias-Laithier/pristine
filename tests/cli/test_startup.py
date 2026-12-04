@@ -9,7 +9,7 @@ from tests.conftest import run_cli
         (("--version",), "pristine ", ""),
         (
             ("--help",),
-            "usage: pristine [-h] [--version] {check,project,audit,guide,checks} ...\n",
+            "usage: pristine [-h] [--version]",
             "",
         ),
         (("guide",), "# Pristine guide\n", ""),

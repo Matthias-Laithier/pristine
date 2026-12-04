@@ -123,3 +123,17 @@ def test_ruff_dynamic_config_is_explicitly_unverifiable(run_project: RunProject)
 )
 def test_ruff_rule_proofs(run_project: RunProject, files: dict[str, str], expected: list[str]) -> None:
     assert lint_messages(files, run_project) == expected
+
+
+def test_ruff_extends_nested_pyproject_and_preserves_child_top_level_settings(run_project: RunProject) -> None:
+    files = {
+        **with_python_lint_config(
+            '[tool.ruff]\nextend = "config/pyproject.toml"\nexclude = ["generated"]\n',
+            {
+                "config/pyproject.toml": (
+                    '[tool.ruff.lint]\nselect = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\n'
+                )
+            },
+        )
+    }
+    assert lint_messages(files, run_project) == []

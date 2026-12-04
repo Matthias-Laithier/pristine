@@ -52,7 +52,11 @@ def is_browser_node(node: Node) -> bool:
 
 def has_client_directive(root: Node) -> bool:
     first = next((child for child in root.named_children if child.type != COMMENT), None)
-    directive = None if first is None or first.type != "expression_statement" else first.named_children[0]
+    directive = (
+        first.named_children[0]
+        if first is not None and first.type == "expression_statement" and first.named_children
+        else None
+    )
     return string_value(directive) == CLIENT_DIRECTIVE
 
 
@@ -71,7 +75,9 @@ def script_call(callee: str, arguments: list[Node]) -> BoundedCall | None:
 
 def object_keys(config: Node) -> set[str]:
     return {
-        (node_text(child.child_by_field_name("key") or child) or "").strip(QUOTES) for child in config.named_children
+        (node_text(child.child_by_field_name("key") or child) or "").strip(QUOTES)
+        for child in config.named_children
+        if child.type != COMMENT
     }
 
 
@@ -92,9 +98,13 @@ def is_unknown_or_relative(arguments: list[Node]) -> bool:
 
 
 def scan_script(parsed: ParsedFile) -> Iterator[Violation]:
-    if is_browser_code(parsed) or AXIOS_DEFAULT_TIMEOUT in parsed.text:
+    if is_browser_code(parsed):
         return
-    for node, callee, arguments in calls_of(parsed, "call_expression"):
+    has_axios_default = AXIOS_DEFAULT_TIMEOUT in parsed.text
+    for node, callee, raw_arguments in calls_of(parsed, "call_expression"):
+        if has_axios_default and (callee == AXIOS or callee.startswith(f"{AXIOS}.")):
+            continue
+        arguments = [arg for arg in raw_arguments if arg.type != COMMENT]
         call = None if is_unknown_or_relative(arguments) else script_call(callee, arguments)
         if call is not None and lacks_bound(arguments, call):
             yield Violation(node, callee, call)

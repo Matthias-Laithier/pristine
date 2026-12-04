@@ -1,6 +1,4 @@
-from pristine.project.strictness.linting.ruff import ruff_shortfall
-from pristine.project.strictness.linting.typescript import eslint_shortfall
+from pristine.project.strictness.linting.checks import LINT_CHECKS
+from pristine.project.strictness.linting.ruff import config_path, lint_settings
 
-LINT_CHECKS = (ruff_shortfall, eslint_shortfall)
-
-__all__ = ("LINT_CHECKS",)
+__all__ = ("LINT_CHECKS", "config_path", "lint_settings")

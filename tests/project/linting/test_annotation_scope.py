@@ -89,3 +89,17 @@ def test_tracked_gitignored_python_is_not_certified(run_project: RunProject, tmp
     run_project(files)
     track_all(tmp_path)
     assert annotation_findings({".gitignore": "src/storage.py\n"}, run_project) == [("warning", "verification")]
+
+
+def test_gitignore_ignores_slash_only_lines_and_preserves_anchored_dirs(
+    run_project: RunProject, tmp_path: Path
+) -> None:
+    files = {
+        "src/build/mod.py": SOURCE,
+        "pyproject.toml": PYTHON_PROJECT + ANNOTATIONS,
+        "Makefile": ANNOTATIONS_MAKEFILE,
+        ".gitignore": "/\n/build/\n",
+    }
+    run_project(files)
+    track_all(tmp_path)
+    assert annotation_findings({}, run_project) == []

@@ -8,6 +8,7 @@ PACKAGE_INIT = "__init__.py"
 PYTHON_SUFFIX = ".py"
 PARENT_DIRECTORY = ".."
 MAX_NAMESPACE_DEPTH = 3
+TEST_ROOT_NAMES = frozenset({"tests", "test"})
 
 
 @dataclass(frozen=True)
@@ -73,19 +74,43 @@ def shared_depth(first: str, second: str) -> int:
     return depth
 
 
+def _sibling_source_roots(root: str) -> set[str]:
+    leading = "/" if root.startswith("/") else ""
+    parts = [part for part in root.split("/") if part and part != "."]
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index].lower() in TEST_ROOT_NAMES:
+            prefix = f"{leading}{'/'.join(parts[:index])}"
+            return {posixpath.join(prefix, "src") if prefix else "src", prefix}
+    return set()
+
+
 class ModuleIndex:
     def __init__(self, modules: list[PythonModule]) -> None:
         self.by_name: dict[str, list[PythonModule]] = defaultdict(list)
         for module in modules:
             self.by_name[module.name].append(module)
+            if module.name.startswith("src."):
+                src_root = posixpath.join(module.root, "src") if module.root else "src"
+                self.by_name[module.name.removeprefix("src.")].append(
+                    PythonModule(module.path, module.name.removeprefix("src."), src_root)
+                )
         self.by_location = {module_location(module.path): module.path for module in modules}
 
     def absolute(self, importer: PythonModule, name: str) -> str | None:
         candidates = self.by_name.get(name, [])
-        own_root = [candidate.path for candidate in candidates if candidate.root == importer.root]
+        importer_roots = {importer.root}
+        if importer.name.startswith("src."):
+            importer_roots.add(posixpath.join(importer.root, "src") if importer.root else "src")
+        own_root = [candidate.path for candidate in candidates if candidate.root in importer_roots]
         if own_root:
             return own_root[0]
-        if "." not in name or not candidates:
+        if not candidates:
+            return None
+        if sibling_roots := _sibling_source_roots(importer.root):
+            sibling_hits = [candidate.path for candidate in candidates if candidate.root in sibling_roots]
+            if len(sibling_hits) == 1:
+                return sibling_hits[0]
+        if "." not in name:
             return None
         depths = sorted((shared_depth(importer.path, candidate.path), candidate.path) for candidate in candidates)
         closest_depth, closest_path = depths[-1]
@@ -104,10 +129,9 @@ class ModuleIndex:
     def targets(self, importer: PythonModule, statement: PythonImport) -> list[str]:
         module = statement.module
         if not statement.names:
-            return [target for target in [self.resolve(importer, statement.level, module)] if target is not None]
+            target = self.resolve(importer, statement.level, module)
+            return [] if target is None else [target]
+        fallback = self.resolve(importer, statement.level, module)
         submodules = [".".join(part for part in (module, name) if part) for name in statement.names]
-        resolved = [
-            self.resolve(importer, statement.level, submodule) or self.resolve(importer, statement.level, module)
-            for submodule in submodules
-        ]
-        return [target for target in resolved if target is not None]
+        resolved = [self.resolve(importer, statement.level, sub) or fallback for sub in submodules]
+        return list(dict.fromkeys(target for target in resolved if target is not None))

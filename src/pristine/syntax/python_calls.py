@@ -24,8 +24,8 @@ EXTERNAL_CALLS = {
 }
 
 
-def import_bindings(source: Node | ParsedFile) -> dict[str, str]:
-    bindings = {}
+def _compute_import_bindings(source: Node | ParsedFile) -> dict[str, str]:
+    bindings: dict[str, str] = {}
     for node in typed_nodes(source, *IMPORT_KINDS):
         module = node.child_by_field_name("module_name")
         is_absolute_from = node.type == "import_from_statement" and module is not None and module.type == "dotted_name"
@@ -33,6 +33,12 @@ def import_bindings(source: Node | ParsedFile) -> dict[str, str]:
         names = node.children_by_field_name("name") if node.type == "import_statement" or is_absolute_from else []
         bindings.update(import_binding(name, prefix) for name in names)
     return bindings
+
+
+def import_bindings(source: Node | ParsedFile) -> dict[str, str]:
+    if isinstance(source, ParsedFile):
+        return dict(source.shared(dict, _compute_import_bindings))
+    return _compute_import_bindings(source)
 
 
 def import_binding(name: Node, prefix: str) -> tuple[str, str]:

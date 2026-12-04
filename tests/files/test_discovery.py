@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pristine.files.discovery import discover_files
+from pristine.files.discovery import discover_changed_files, discover_files, is_excluded
 from tests.conftest import RunPristine, run_git
 
 
@@ -128,3 +128,26 @@ def test_fallback_does_not_scan_hidden_vendored_or_cache_directories(
     excluded = [Path("src/.hidden").resolve(), Path("src/vendor").resolve(), Path("src/__pycache__").resolve()]
     assert scanned
     assert not any(path.is_relative_to(directory) for path in scanned for directory in excluded)
+
+
+def test_is_excluded_ignores_empty_and_strips_trailing_slash() -> None:
+    assert is_excluded("src/app.py", ["", "/"]) is False
+    assert is_excluded("dist/bundle.js", ["dist/"]) is True
+
+
+def test_discover_changed_files_ignores_vendored_ancestor_outside_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "vendor" / "myrepo"
+    repo.mkdir(parents=True)
+    run_git(repo, "init", "--quiet")
+    run_git(repo, "config", "user.email", "test@example.com")
+    run_git(repo, "config", "user.name", "Test")
+    (repo / "app.py").write_text("value = 1\n", encoding="utf-8")
+    run_git(repo, "add", "app.py")
+    run_git(repo, "commit", "-m", "init")
+    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "lib.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    assert discover_changed_files([], [], None) == ["app.py"]

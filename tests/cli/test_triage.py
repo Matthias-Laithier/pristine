@@ -14,20 +14,20 @@ TRIAGE_FILES = {
     "b.py": LONG_FILE + "# first\n",
     "c.py": "def calculate_invoice():\n" + "    value = 1\n" * 30 + "# first\n# second\n",
 }
-CANONICAL_LOCATIONS = [
-    ("a.py", 1),
-    ("a.py", 2),
-    ("a.py", 3),
+RANKED_LOCATIONS = [
     ("b.py", 1),
     ("b.py", 202),
     ("c.py", 1),
     ("c.py", 32),
     ("c.py", 33),
+    ("a.py", 1),
+    ("a.py", 2),
+    ("a.py", 3),
 ]
 
 
 @pytest.mark.parametrize("limit", ["1", "8"])
-def test_json_triage_uses_all_findings_without_reordering_records(
+def test_json_triage_matches_ranked_findings_order(
     run_pristine: RunPristine, capsys: pytest.CaptureFixture[str], limit: str
 ) -> None:
     run_pristine(TRIAGE_FILES)
@@ -48,7 +48,7 @@ def test_json_triage_uses_all_findings_without_reordering_records(
     findings = document["findings"]
     assert isinstance(findings, list)
     assert [(json_object(entry)["path"], json_object(entry)["line"]) for entry in findings] == (
-        CANONICAL_LOCATIONS[: int(limit)]
+        RANKED_LOCATIONS[: int(limit)]
     )
 
 

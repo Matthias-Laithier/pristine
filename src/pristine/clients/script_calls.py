@@ -1,6 +1,6 @@
 lazy from tree_sitter import Node
 
-from pristine.clients.injection.script import binding_targets
+from pristine.clients.injection import binding_targets
 from pristine.clients.literals import string_content
 from pristine.clients.script_imports import import_bindings, is_type_only_import
 from pristine.syntax.nodes import FUNCTION_KINDS
@@ -17,9 +17,9 @@ BINDING_FIELDS = {
     "object_assignment_pattern": "left",
 }
 DECLARING_SCOPES = FUNCTION_KINDS | LEXICAL_SCOPES
-LOCAL_BOUNDARIES = FUNCTION_KINDS | {"class_declaration", "class"}
+LOCAL_BOUNDARIES = FUNCTION_KINDS | {"class_declaration", "abstract_class_declaration", "class"}
 PATTERN_CONTAINERS = frozenset({"object_pattern", "array_pattern", "rest_pattern", "formal_parameters"})
-BOUND_IDENTIFIERS = frozenset({"identifier", "shorthand_property_identifier_pattern"})
+BOUND_IDENTIFIERS = frozenset({"identifier", "shorthand_property_identifier_pattern", "type_identifier"})
 
 
 def runtime_binding_targets(binding: Node, source: str) -> dict[str, str]:
@@ -35,7 +35,7 @@ def runtime_binding_targets(binding: Node, source: str) -> dict[str, str]:
     return targets
 
 
-def script_bindings(parsed: ParsedFile) -> dict[str, str]:
+def _compute_script_bindings(parsed: ParsedFile) -> dict[str, str]:
     targets = {}
     for statement in typed_nodes(parsed, "import_statement"):
         source = string_content(statement.child_by_field_name("source"))
@@ -46,6 +46,10 @@ def script_bindings(parsed: ParsedFile) -> dict[str, str]:
     return targets
 
 
+def script_bindings(parsed: ParsedFile) -> dict[str, str]:
+    return parsed.shared(dict, _compute_script_bindings)
+
+
 def enclosing_function(node: Node) -> Node | None:
     scope = node.parent
     while scope is not None and scope.type not in FUNCTION_KINDS:
@@ -54,15 +58,18 @@ def enclosing_function(node: Node) -> Node | None:
 
 
 def bound_names(pattern: Node | None) -> set[str]:
-    if pattern is None:
-        return set()
-    if pattern.type in BOUND_IDENTIFIERS:
-        return {node_text(pattern) or ""}
-    if pattern.type in BINDING_FIELDS:
-        return bound_names(pattern.child_by_field_name(BINDING_FIELDS[pattern.type]))
-    if pattern.type not in PATTERN_CONTAINERS:
-        return set()
-    return {name for child in pattern.named_children for name in bound_names(child)}
+    names: set[str] = set()
+    pending = [] if pattern is None else [pattern]
+    while pending:
+        current = pending.pop()
+        if current.type in BOUND_IDENTIFIERS:
+            names.add(node_text(current) or "")
+        elif (field := BINDING_FIELDS.get(current.type)) is not None:
+            child = current.child_by_field_name(field)
+            pending.extend([] if child is None else [child])
+        elif current.type in PATTERN_CONTAINERS:
+            pending.extend(reversed(current.named_children))
+    return names
 
 
 def local_nodes(scope: Node, *, include_blocks: bool = False) -> list[Node]:
@@ -89,6 +96,7 @@ def declaration_names(node: Node, *, include_imports: bool) -> set[str]:
         "assignment_expression": "left",
         "function_declaration": "name",
         "class_declaration": "name",
+        "abstract_class_declaration": "name",
     }
     if node.type == "import_statement":
         return imported_names(node) if include_imports else set()

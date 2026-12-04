@@ -1,9 +1,24 @@
+from collections import defaultdict
+from pathlib import PurePosixPath
+
+from pristine.files.path_roles import is_test_path
 from pristine.project.repository.loading import Project
 from pristine.reports.findings import Finding, FindingKind, Severity
 from pristine.services.git import tracked_files
 
 CHECK_ID = "PROJ-4"
 FIRST_LINE = 1
+MIN_CONFLICTING_LOCKFILES = 2
+JS_CONFLICTING_LOCKFILES = frozenset(
+    {
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+    }
+)
 LOCKFILES = {
     "pyproject.toml": ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml"),
     "package.json": (
@@ -53,4 +68,33 @@ def uncommitted_lockfiles(project: Project) -> list[Finding]:
     return findings
 
 
-CHECKS = (uncommitted_lockfiles,)
+def js_lockfiles_by_directory(project: Project) -> dict[str, list[str]]:
+    discovered = {
+        path
+        for path in project.files
+        if (pure := PurePosixPath(path)).name in JS_CONFLICTING_LOCKFILES and not is_test_path(pure)
+    }
+    root_entries = {
+        entry for entry in project.entries if entry in JS_CONFLICTING_LOCKFILES and project.reader.is_local_file(entry)
+    }
+    by_directory: dict[str, list[str]] = defaultdict(list)
+    for path in sorted(discovered | root_entries):
+        by_directory[PurePosixPath(path).parent.as_posix()].append(path)
+    return by_directory
+
+
+def conflicting_lockfiles(project: Project) -> list[Finding]:
+    return [
+        Finding(
+            project.shown(paths[0]),
+            FIRST_LINE,
+            CHECK_ID,
+            Severity.ERROR,
+            f"conflicting JavaScript lockfiles ({', '.join(paths)}); keep a single package manager lockfile",
+        )
+        for _, paths in sorted(js_lockfiles_by_directory(project).items())
+        if len(paths) >= MIN_CONFLICTING_LOCKFILES
+    ]
+
+
+CHECKS = (uncommitted_lockfiles, conflicting_lockfiles)

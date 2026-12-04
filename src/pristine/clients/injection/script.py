@@ -2,18 +2,19 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.clients.injection import RECEIVER, InjectedClient, called_injections, dotted_path
+from pristine.clients.injection.matching import RECEIVER, InjectedClient, called_injections, dotted_path
 from pristine.clients.libraries import SCRIPT_ENTRY_POINTS
 from pristine.clients.literals import string_content
 from pristine.clients.script_imports import bound_name, import_bindings
-from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text, typed_nodes
+from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes, typed_nodes
 from pristine.syntax.python_scopes import ancestors
 
 PARAMETER_KINDS = frozenset({"required_parameter", "optional_parameter"})
 PROPERTY_MODIFIERS = frozenset({"accessibility_modifier", "readonly", "override_modifier"})
 CLASS_KINDS = frozenset({"class_declaration", "abstract_class_declaration", "class"})
 TYPE_NAME_KINDS = frozenset({"type_identifier", "nested_type_identifier"})
-WRAPPER_KINDS = frozenset({"type_annotation", "union_type"})
+WRAPPER_KINDS = frozenset({"type_annotation", "union_type", "parenthesized_type"})
+GENERIC_KIND = "generic_type"
 FIELD_KIND = "public_field_definition"
 THIS = "this"
 
@@ -42,9 +43,18 @@ def type_bindings(source: Node | ParsedFile) -> dict[str, str]:
 
 
 def type_names(annotation: Node) -> list[str]:
-    if annotation.type in WRAPPER_KINDS:
-        return [name for child in annotation.named_children for name in type_names(child)]
-    return [node_text(annotation) or ""] if annotation.type in TYPE_NAME_KINDS else []
+    names: list[str] = []
+    pending = [annotation]
+    while pending:
+        current = pending.pop()
+        if current.type in WRAPPER_KINDS:
+            pending.extend(reversed(current.named_children))
+        elif current.type == GENERIC_KIND:
+            name = current.child_by_field_name("name")
+            pending.extend([] if name is None else [name])
+        elif current.type in TYPE_NAME_KINDS:
+            names.append(node_text(current) or "")
+    return names
 
 
 def qualified_type(name: str, bindings: dict[str, str]) -> str | None:
@@ -92,7 +102,7 @@ def script_injections(source: Node | ParsedFile) -> Iterator[InjectedClient]:
 
 
 def callee_paths(scope: Node) -> set[tuple[str, ...]]:
-    calls = (node for node in all_nodes(scope) if node.type == "call_expression")
+    calls = (node for node in owned_nodes(scope, CLASS_KINDS) if node.type == "call_expression")
     paths = (dotted_path(call.child_by_field_name("function")) for call in calls)
     return {(RECEIVER, *path[1:]) if path[0] == THIS else path for path in paths if path is not None}
 

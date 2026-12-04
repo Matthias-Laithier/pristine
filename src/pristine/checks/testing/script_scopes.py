@@ -13,9 +13,14 @@ from pristine.syntax.parsing import ParsedFile, all_nodes, node_text
 LEXICAL_SCOPES = frozenset({"statement_block", "catch_clause", "for_statement", "for_in_statement"})
 SCOPES = FUNCTION_KINDS | LEXICAL_SCOPES | {"program"}
 FRAMEWORKS = frozenset({"vitest", "@jest/globals"})
-GLOBALS = frozenset({"test", "it", "expect", "vi", "jest", "describe", "beforeEach", "beforeAll", "Math", "setTimeout"})
+GLOBALS = frozenset(
+    {"test", "it", "expect", "vi", "jest", "describe", "beforeEach", "beforeAll", "Math", "setTimeout"}
+) | {"fit", "fdescribe", "xit", "xtest", "xdescribe"}
 TEST_NAMES = frozenset({"test", "it"})
 MODIFIERS = frozenset({"only", "skip", "todo", "concurrent", "sequential"})
+SCRIPT_TEST_SUFFIXES = tuple(
+    f".{kind}.{ext}" for kind in ("test", "spec") for ext in ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs")
+)
 
 
 def parents(node: Node) -> Iterator[Node]:
@@ -137,20 +142,7 @@ def callback(call: Node) -> Node | None:
 
 def test_callbacks(parsed: ParsedFile, resolution: ScriptResolution) -> list[Node]:
     if parsed.language not in {"javascript", "typescript", "tsx"} or not PurePath(parsed.path).name.endswith(
-        (
-            ".test.ts",
-            ".spec.ts",
-            ".test.tsx",
-            ".spec.tsx",
-            ".test.js",
-            ".spec.js",
-            ".test.jsx",
-            ".spec.jsx",
-            ".test.mts",
-            ".spec.mts",
-            ".test.cts",
-            ".spec.cts",
-        )
+        SCRIPT_TEST_SUFFIXES
     ):
         return []
     return [

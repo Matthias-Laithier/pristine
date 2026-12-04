@@ -71,7 +71,7 @@ class OutcomeCache:
                 misses.append(path)
             else:
                 hits[path] = outcome
-                self.inputs.observed(path, outcome)
+                self.inputs.observed(path, outcome, use_verified=True)
                 self.fresh[path] = self.stored[path]
         return hits, misses
 

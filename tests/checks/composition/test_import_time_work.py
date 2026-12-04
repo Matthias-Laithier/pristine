@@ -156,3 +156,33 @@ def test_python_deferred_class_expressions(
 def test_entrypoints_and_tests_are_exempt(run_pristine: RunPristine, path: str, source: str) -> None:
     _, report = run_pristine({path: source})
     assert rule_findings(report, CHECK_ID) == []
+
+
+def test_flags_module_scope_asyncio_primitives_and_allows_threading_or_function_scope(
+    run_pristine: RunPristine,
+) -> None:
+    source = (
+        "import asyncio\n"
+        "import threading\n"
+        "from asyncio import Condition\n"
+        "from threading import Lock\n"
+        "LOCK = asyncio.Lock()\n"
+        "SEM = asyncio.Semaphore(4)\n"
+        "BSEM = asyncio.BoundedSemaphore(4)\n"
+        "EVT = asyncio.Event()\n"
+        "QUEUE = asyncio.Queue()\n"
+        "COND = Condition()\n"
+        "THREAD_LOCK = threading.Lock()\n"
+        "PLAIN_LOCK = Lock()\n"
+        "async def build() -> asyncio.Lock:\n"
+        "    return asyncio.Lock()\n"
+    )
+    _, report = run_pristine({"state.py": source})
+    assert rule_findings(report, CHECK_ID) == [
+        (5, "error"),
+        (6, "error"),
+        (7, "error"),
+        (8, "error"),
+        (9, "error"),
+        (10, "error"),
+    ]

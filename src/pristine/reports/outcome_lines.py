@@ -32,6 +32,8 @@ def checked_record(outcome: Checked) -> dict[str, object]:
     record: dict[str, object] = {"kind": "checked", "findings": [finding_record(item) for item in outcome.findings]}
     if outcome.reads is not None:
         record["reads"] = {path: read_record(read) for path, read in outcome.reads.items()}
+    if outcome.suppressed:
+        record["suppressed"] = outcome.suppressed
     return record
 
 
@@ -85,10 +87,22 @@ def decoded_finding(entry: object) -> Finding:
     return Finding(path, line, check_id, Severity(severity), message, FindingKind(kind))
 
 
+def decoded_suppressed(value: object) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise MalformedOutcomeLine("suppressed count must be a non-negative integer")
+    return value
+
+
 def decoded_body(document: dict[str, object]) -> Outcome:
     kind, reason, findings = document.get("kind"), document.get("reason"), document.get("findings")
     if kind == "checked" and isinstance(findings, list):
-        return Checked([decoded_finding(entry) for entry in findings], decoded_reads(document.get("reads")))
+        return Checked(
+            [decoded_finding(entry) for entry in findings],
+            decoded_reads(document.get("reads")),
+            decoded_suppressed(document.get("suppressed")),
+        )
     if isinstance(kind, str) and kind in REASON_OUTCOMES and isinstance(reason, str):
         return REASON_OUTCOMES[kind](reason)
     raise MalformedOutcomeLine("the outcome has no known kind with its fields")
