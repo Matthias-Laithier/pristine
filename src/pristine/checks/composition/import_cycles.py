@@ -1,13 +1,8 @@
-from collections import defaultdict
-from pathlib import Path, PurePath
+import os
 
 from pristine.checks.definitions import PathCheck
-from pristine.files.classification import is_generated
 from pristine.imports.cycles import ImportCycle, dependency_graph, import_cycles
-from pristine.imports.edges import ImportEdge, ImportReader, SourceFile
-from pristine.imports.python_imports import read_python_edges
-from pristine.imports.repository import with_repository_files
-from pristine.imports.script_imports import read_script_edges
+from pristine.imports.repository import FULL_GRAPH_READERS, repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-3"
@@ -15,64 +10,29 @@ CYCLE_FIXES = (
     "move the shared contract into a lower-level module that depends on neither side, invert one dependency "
     "through a contract wired at the composition root, or merge modules that cannot be separated"
 )
-READERS: dict[str, ImportReader] = {
-    ".py": read_python_edges,
-    ".ts": read_script_edges,
-    ".tsx": read_script_edges,
-    ".js": read_script_edges,
-    ".jsx": read_script_edges,
-    ".mjs": read_script_edges,
-    ".cjs": read_script_edges,
-    ".mts": read_script_edges,
-    ".cts": read_script_edges,
-}
-
-type ImportLines = dict[str, dict[str, int]]
 
 
-def read_source(path: str) -> SourceFile | None:
-    try:
-        text = Path(path).read_text(errors="replace")
-    except OSError:
-        return None
-    return None if is_generated(text) else SourceFile(path, text)
-
-
-def sources_by_reader(paths: list[str]) -> dict[ImportReader, list[SourceFile]]:
-    sources: dict[ImportReader, list[SourceFile]] = defaultdict(list)
-    for path in paths:
-        reader = READERS.get(PurePath(path).suffix)
-        source = None if reader is None else read_source(path)
-        if reader is not None and source is not None:
-            sources[reader].append(source)
-    return sources
-
-
-def import_lines(edges: list[ImportEdge]) -> ImportLines:
-    lines: ImportLines = defaultdict(dict)
-    for edge in sorted(edges, key=lambda edge: edge.line, reverse=True):
-        lines[edge.source][edge.target] = edge.line
-    return lines
-
-
-def cycle_description(cycle: ImportCycle) -> str:
+def cycle_finding(cycle: ImportCycle, line: int) -> Finding:
     description = " -> ".join(cycle.path)
-    if cycle.component_size == len(cycle.path) - 1:
-        return description
-    return f"{description}, one of the cycles among {cycle.component_size} mutually dependent files"
-
-
-def cycle_finding(cycle: ImportCycle, lines: ImportLines) -> Finding:
-    first, following = cycle.path[0], cycle.path[1]
-    message = f"import cycle {cycle_description(cycle)}; {CYCLE_FIXES}"
-    return Finding(first, lines[first][following], CHECK_ID, Severity.ERROR, message)
+    if cycle.component_size != len(cycle.path) - 1:
+        description = f"{description}, one of the cycles among {cycle.component_size} mutually dependent files"
+    return Finding(cycle.path[0], line, CHECK_ID, Severity.ERROR, f"import cycle {description}; {CYCLE_FIXES}")
 
 
 def check_import_cycles(paths: list[str]) -> list[Finding]:
-    sources = sources_by_reader(with_repository_files(paths))
-    edges = [edge for reader, reader_sources in sources.items() for edge in reader(reader_sources)]
-    lines = import_lines(edges)
-    return [cycle_finding(cycle, lines) for cycle in import_cycles(dependency_graph(edges), set(paths))]
+    if not any(os.path.splitext(path)[1] in FULL_GRAPH_READERS for path in paths):
+        return []
+    _, edges = repository_import_graph(paths)
+    cycles = import_cycles(dependency_graph(edges), set(paths))
+    if not cycles:
+        return []
+    needed = {(cycle.path[0], cycle.path[1]) for cycle in cycles}
+    lines: dict[tuple[str, str], int] = {}
+    for edge in edges:
+        pair = (edge.source, edge.target)
+        if pair in needed and (pair not in lines or edge.line < lines[pair]):
+            lines[pair] = edge.line
+    return [cycle_finding(cycle, lines[cycle.path[0], cycle.path[1]]) for cycle in cycles]
 
 
 CHECK = PathCheck(

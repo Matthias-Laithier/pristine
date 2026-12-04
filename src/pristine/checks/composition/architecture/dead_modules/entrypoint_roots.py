@@ -10,7 +10,7 @@ from pristine.contract import ContractError, contract_relative, load_contract, m
 from pristine.files.discovery import relative_to
 from pristine.files.path_roles import holds_test_material, is_test_path
 from pristine.imports.edges import SourceFile
-from pristine.imports.repository import project_scope_root, repository_root
+from pristine.imports.repository import parsed_ast, project_scope_root, repository_root
 from pristine.imports.script_imports import candidate_paths
 
 PYTHON_INIT = "__init__.py"
@@ -50,7 +50,8 @@ def _walk_ancestors(start: Path, stop: Path, current: str, found: dict[Path, str
 def _manifest_dirs(paths: list[str], sources: dict[str, SourceFile]) -> list[tuple[Path, str]]:
     current = os.path.realpath(os.getcwd())
     current_path = Path(current)
-    starts = {current_path} | {Path(p).resolve().parent for p in (*paths, *sources)}
+    raw_dirs = {os.path.dirname(p) for p in (*paths, *sources)}
+    starts = {current_path} | {Path(d).resolve() for d in raw_dirs if d}
     found: dict[Path, str] = {}
     for start in sorted(starts):
         scope = project_scope_root(start) or repository_root(start)
@@ -108,22 +109,17 @@ def _script_targets_in(directory: Path, rel_dir: str) -> list[str]:
         html = (directory / "index.html").read_text(encoding="utf-8", errors="replace")
     except OSError:
         html = ""
-    raw_targets.extend(m.group(1).strip() for m in HTML_SCRIPT_SRC.finditer(html))
+    if "<script" in html.lower():
+        raw_targets.extend(m.group(1).strip() for m in HTML_SCRIPT_SRC.finditer(html))
     local = (t for t in raw_targets if t and not t.startswith(EXTERNAL_PREFIXES))
     return [variant for t in local for variant in _script_target_variants(t, rel_dir)]
 
 
-def _resolve_script(target: str, known: set[str]) -> str | None:
-    return next((c for c in candidate_paths(target) if c in known), None)
-
-
-def _defines_dunder_all(text: str) -> bool:
-    try:
-        body = ast.parse(text).body
-    except SyntaxError, ValueError:
+def _defines_dunder_all(path: str, text: str) -> bool:
+    if "__all__" not in text or (tree := parsed_ast(path, text)) is None:
         return False
-    assigns = [t for s in body if isinstance(s, ast.Assign) for t in s.targets]
-    ann_assigns = [s.target for s in body if isinstance(s, ast.AnnAssign)]
+    assigns = [t for s in tree.body if isinstance(s, ast.Assign) for t in s.targets]
+    ann_assigns = [s.target for s in tree.body if isinstance(s, ast.AnnAssign)]
     return any(isinstance(t, ast.Name) and t.id == "__all__" for t in (*assigns, *ann_assigns))
 
 
@@ -138,12 +134,14 @@ def _is_static_root(path: str, source: SourceFile, sources: dict[str, SourceFile
         return True
     if any(part.lower() in ROOT_DIRS for part in pure.parts[:-1]):
         return True
-    if pure.suffix == ".py" and (source.text.startswith("#!") or MAIN_GUARD.search(source.text) is not None):
+    if pure.suffix == ".py" and (
+        source.text.startswith("#!") or ("__main__" in source.text and MAIN_GUARD.search(source.text) is not None)
+    ):
         return True
     return (
         pure.name == PYTHON_INIT
         and str(pure.parent.parent / PYTHON_INIT) not in sources
-        and _defines_dunder_all(source.text)
+        and _defines_dunder_all(path, source.text)
     )
 
 
@@ -154,13 +152,17 @@ def _contract_roots(paths: list[str], sources: dict[str, SourceFile]) -> set[str
     except ContractError:
         return set()
     globs = contract.entrypoints
+    if not globs:
+        return set()
     return {p for p in sources if any(matches_glob(contract_relative(p, contract.root_dir), g) for g in globs)}
 
 
 def _matches_py(path: str, suffixes: list[tuple[str, ...]]) -> bool:
+    if not path.endswith(".py"):
+        return False
     parts = PurePosixPath(path).with_suffix("").parts
     clean = parts[:-1] if parts and parts[-1] == "__init__" else parts
-    return path.endswith(".py") and any(clean[-len(s) :] == s for s in suffixes)
+    return any(clean[-len(s) :] == s for s in suffixes)
 
 
 def discover_entrypoint_roots(paths: list[str], sources: dict[str, SourceFile], *, has_edges: bool) -> set[str]:
@@ -169,8 +171,12 @@ def discover_entrypoint_roots(paths: list[str], sources: dict[str, SourceFile], 
         py_mods.update(_pyproject_modules(directory))
         js_targets.extend(_script_targets_in(directory, rel_dir))
     suffixes = [tuple(d.split(".")) for d in py_mods]
-    manifest = _contract_roots(paths, sources) | {p for p in sources if _matches_py(p, suffixes)}
-    manifest.update(res for t in js_targets if (res := _resolve_script(t, known)) is not None)
+    manifest = _contract_roots(paths, sources)
+    if suffixes:
+        manifest.update(p for p in sources if _matches_py(p, suffixes))
+    manifest.update(
+        res for t in js_targets if (res := next((c for c in candidate_paths(t) if c in known), None)) is not None
+    )
     if not has_edges and not manifest:
         return set()
     return manifest | {p for p, src in sources.items() if _is_static_root(p, src, sources)}

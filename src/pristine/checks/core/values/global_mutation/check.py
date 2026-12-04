@@ -1,69 +1,58 @@
 lazy from tree_sitter import Node
 
-from pristine.checks.core.values.global_mutation.lazy_initialization import is_lazy_initialization
-from pristine.checks.core.values.global_mutation.module_globals import binds_locally, module_globals
-from pristine.checks.core.values.global_mutation.ownership import is_registration, owned_collections
-from pristine.checks.core.values.global_mutation.scopes import SCOPE_KINDS
-from pristine.checks.core.values.global_mutation.writes import Mutation, find_mutation
+from pristine.checks.core.values.global_mutation.ownership import (
+    is_lazy_initialization,
+    is_registration,
+    owned_collections,
+)
+from pristine.checks.core.values.global_mutation.writes import (
+    MUTATION_NODE_KINDS,
+    SCOPE_KINDS,
+    Mutation,
+    binds_locally,
+    find_mutation,
+    module_globals,
+)
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
-from pristine.syntax.parsing import ParsedFile, all_nodes, function_name, line_of, node_text, typed_nodes
+from pristine.syntax.parsing import ParsedFile, function_name, line_of, node_text
+from pristine.syntax.python_scopes import ancestors
 
 CHECK_ID = "SAFE-10"
 TEST_HOOKS = frozenset({"beforeEach", "beforeAll", "afterEach", "afterAll"})
-FIXTURE_MARKER = "fixture"
 LAZY_OPERATORS = frozenset({"??=", "||="})
 FIX_HINT = "give the state an owner passed to its consumers and keep module-level values as read-only config"
 REGISTRY_HINT = "write the registry as a dict literal in its owning module, listing every entry"
 
 
 def enclosing_scopes(node: Node) -> list[Node]:
-    scopes: list[Node] = []
-    parent = node.parent
-    while parent is not None:
-        scopes.extend([parent] if parent.type in SCOPE_KINDS else [])
-        parent = parent.parent
-    return scopes
-
-
-def is_test_hook(scope: Node) -> bool:
-    arguments = scope.parent
-    call = arguments.parent if arguments is not None and arguments.type == "arguments" else None
-    return call is not None and node_text(call.child_by_field_name("function")) in TEST_HOOKS
-
-
-def is_fixture(scope: Node) -> bool:
-    holder = scope.parent
-    decorators = holder.named_children if holder is not None and holder.type == "decorated_definition" else []
-    return any(FIXTURE_MARKER in (node_text(node) or "") for node in decorators if node.type == "decorator")
+    return [ancestor for ancestor in ancestors(node) if ancestor.type in SCOPE_KINDS]
 
 
 def is_test_setup(scope: Node) -> bool:
-    return is_test_hook(scope) or is_fixture(scope)
+    parent = scope.parent
+    if parent is None:
+        return False
+    if parent.type == "arguments" and parent.parent is not None:
+        return node_text(parent.parent.child_by_field_name("function")) in TEST_HOOKS
+    return parent.type == "decorated_definition" and any(
+        "fixture" in (node_text(node) or "") for node in parent.named_children if node.type == "decorator"
+    )
 
 
 def lazily_initialized(parsed: ParsedFile) -> set[str]:
-    writes = list(typed_nodes(parsed, "augmented_assignment_expression"))
-    lazy = [node for node in writes if node_text(node.child_by_field_name("operator")) in LAZY_OPERATORS]
-    return {node_text(node.child_by_field_name("left")) or "" for node in lazy}
+    if parsed.language == "python":
+        return set()
+    return {
+        node_text(node.child_by_field_name("left")) or ""
+        for node in parsed.nodes_of("augmented_assignment_expression")
+        if node_text(node.child_by_field_name("operator")) in LAZY_OPERATORS
+    }
 
 
-def writes_module_state(mutation: Mutation) -> bool:
-    scopes = enclosing_scopes(mutation.node)
-    return bool(scopes) and not any(binds_locally(scope, mutation.name) for scope in scopes)
-
-
-def is_reportable(mutation: Mutation, owned: set[str]) -> bool:
-    scopes = enclosing_scopes(mutation.node)
-    if mutation.name in owned or is_lazy_initialization(mutation):
-        return False
-    return not any(is_test_setup(scope) for scope in scopes)
-
-
-def mutation_finding(path: str, mutation: Mutation) -> Finding:
-    scope_name = function_name(enclosing_scopes(mutation.node)[0])
+def mutation_finding(path: str, mutation: Mutation, scope: Node) -> Finding:
     hint = REGISTRY_HINT if is_registration(mutation) else FIX_HINT
-    message = f"function '{scope_name}' {mutation.action} module-level '{mutation.name}'; {hint}"
+    message = f"function '{function_name(scope)}' {mutation.action} module-level '{mutation.name}'; {hint}"
     return Finding(path, line_of(mutation.node), CHECK_ID, Severity.ERROR, message)
 
 
@@ -79,15 +68,27 @@ def check_global_mutation(parsed: ParsedFile) -> list[Finding]:
     collected = module_globals(parsed.language, parsed)
     if collected is None:
         return []
-    lazy_names = lazily_initialized(parsed)
+    lazy_names = lazily_initialized(parsed) if collected else set[str]()
     globals_kinds = {name: kinds for name, kinds in collected.items() if name not in lazy_names}
-    nodes = list(all_nodes(parsed))
-    found = (find_mutation(node, globals_kinds) for node in nodes) if globals_kinds else iter(())
-    candidates = [mutation for mutation in found if mutation is not None and writes_module_state(mutation)]
-    owned = owned_collections(candidates)
-    mutations = [mutation for mutation in candidates if is_reportable(mutation, owned)]
-    findings = [mutation_finding(parsed.path, mutation) for mutation in mutations]
-    findings += [global_finding(parsed.path, node) for node in nodes if node.type == "global_statement"]
+    global_statements = parsed.nodes_of("global_statement") if parsed.language == "python" else []
+    if not globals_kinds and not global_statements:
+        return []
+    candidates = [
+        (mutation, scopes)
+        for node in (parsed.nodes_of(*MUTATION_NODE_KINDS) if globals_kinds else ())
+        if (mutation := find_mutation(node, globals_kinds)) is not None
+        and (scopes := enclosing_scopes(mutation.node))
+        and not any(binds_locally(scope, mutation.name) for scope in scopes)
+    ]
+    owned = owned_collections([mutation for mutation, _ in candidates])
+    findings = [
+        mutation_finding(parsed.path, mutation, scopes[0])
+        for mutation, scopes in candidates
+        if mutation.name not in owned
+        and not is_lazy_initialization(mutation)
+        and not any(is_test_setup(scope) for scope in scopes)
+    ]
+    findings.extend(global_finding(parsed.path, node) for node in global_statements)
     return sorted(findings, key=lambda finding: finding.line)
 
 

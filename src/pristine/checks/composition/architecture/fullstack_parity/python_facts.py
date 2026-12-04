@@ -1,9 +1,22 @@
 import ast
+from collections.abc import Iterator
 from typing import NamedTuple
 
 from pristine.checks.composition.ast_names import dotted_name as dotted
+from pristine.imports.python_statements import parse_python_ast
 
 HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
+_BODY_ONLY = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.With,
+    ast.AsyncWith,
+    ast.ExceptHandler,
+    ast.match_case,
+)
+_BODY_ORELSE = (ast.If, ast.For, ast.AsyncFor, ast.While)
+_TRY_NODES = (ast.Try, ast.TryStar)
 
 
 class PyFacts(NamedTuple):
@@ -13,6 +26,25 @@ class PyFacts(NamedTuple):
     mounts: list[tuple[str, str]]
     imports: dict[str, tuple[int, str | None]]
     settings: dict[str, tuple[int, str]]
+
+
+def _iter_stmts(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    pending: list[ast.AST] = list(reversed(body))
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, _BODY_ONLY):
+            pending.extend(reversed(node.body))
+        elif isinstance(node, _BODY_ORELSE):
+            pending.extend(reversed(node.orelse))
+            pending.extend(reversed(node.body))
+        elif isinstance(node, _TRY_NODES):
+            pending.extend(reversed(node.finalbody))
+            pending.extend(reversed(node.orelse))
+            pending.extend(reversed(node.handlers))
+            pending.extend(reversed(node.body))
+        elif isinstance(node, ast.Match):
+            pending.extend(reversed(node.cases))
 
 
 def _kw_str(call: ast.Call, name: str) -> str:
@@ -70,17 +102,18 @@ def _env_prefix(cls: ast.ClassDef) -> str:
     return ""
 
 
-def _extract_settings(nodes: list[ast.AST]) -> dict[str, tuple[int, str]]:
-    cls_list = [n for n in nodes if isinstance(n, ast.ClassDef)]
-    s_cls = [(c, _env_prefix(c)) for c in cls_list if any((dotted(b) or "").endswith("BaseSettings") for b in c.bases)]
-    fields: dict[str, tuple[int, str]] = {}
-    for prefix, stmt in ((pfx, s) for cls, pfx in s_cls for s in cls.body if isinstance(s, ast.AnnAssign)):
+def _record_settings_class(cls: ast.ClassDef, fields: dict[str, tuple[int, str]]) -> None:
+    if not any((dotted(b) or "").endswith("BaseSettings") for b in cls.bases):
+        return
+    prefix = _env_prefix(cls)
+    for stmt in cls.body:
+        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+            continue
         ann = stmt.annotation.value if isinstance(stmt.annotation, ast.Subscript) else stmt.annotation
-        if not isinstance(stmt.target, ast.Name) or (dotted(ann) or "").rsplit(".", 1)[-1] == "ClassVar":
+        if (dotted(ann) or "").rsplit(".", 1)[-1] == "ClassVar":
             continue
         if not stmt.target.id.startswith("_") and stmt.target.id != "model_config":
             fields.setdefault(f"{prefix}{stmt.target.id}".lower(), (stmt.lineno, stmt.target.id))
-    return fields
 
 
 def _router_decl(stmt: ast.stmt) -> tuple[str, int, str] | None:
@@ -96,27 +129,56 @@ def _include_router_target(call: ast.Call) -> str | None:
     return dotted(arg) if arg is not None else None
 
 
-def analyze_python(text: str) -> PyFacts | None:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError, ValueError:
+def _record_imports(node: ast.AST, imps: dict[str, tuple[int, str | None]]) -> None:
+    if isinstance(node, ast.Import):
+        imps.update((alias.asname or alias.name.split(".")[0], (node.lineno, None)) for alias in node.names)
+    elif isinstance(node, ast.ImportFrom):
+        imps.update(
+            (alias.asname or alias.name, (node.lineno, alias.name)) for alias in node.names if alias.name != "*"
+        )
+
+
+def _fn_routes(stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[str, str, str, int]]:
+    return [r for d in stmt.decorator_list if isinstance(d, ast.Call) for r in _dec_routes(d)]
+
+
+def _collect_stmt_facts(
+    body: list[ast.stmt], *, want_routes: bool, want_settings: bool, want_include: bool
+) -> tuple[list[tuple[str, str, str, int]], dict[str, tuple[int, str]], dict[str, tuple[int, str | None]]]:
+    routes: list[tuple[str, str, str, int]] = []
+    settings: dict[str, tuple[int, str]] = {}
+    imps: dict[str, tuple[int, str | None]] = {}
+    for stmt in _iter_stmts(body):
+        if want_routes and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.decorator_list:
+            routes.extend(_fn_routes(stmt))
+        elif want_settings and isinstance(stmt, ast.ClassDef):
+            _record_settings_class(stmt, settings)
+        elif want_include:
+            _record_imports(stmt, imps)
+    return routes, settings, imps
+
+
+def analyze_python(text: str, *, tree: ast.Module | None = None) -> PyFacts | None:
+    parsed = parse_python_ast(text) if tree is None else tree
+    if parsed is None:
         return None
-    routers = {name: (ln, pfx) for stmt in tree.body if (decl := _router_decl(stmt)) for name, ln, pfx in (decl,)}
-    nodes = list(ast.walk(tree))
-    funcs = [n for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    routes = [r for fn in funcs for d in fn.decorator_list if isinstance(d, ast.Call) for r in _dec_routes(d)]
-    imps: dict[str, tuple[int, str | None]] = {
-        a.asname or a.name.split(".")[0]: (n.lineno, None) for n in nodes if isinstance(n, ast.Import) for a in n.names
-    }
-    imps.update(
-        {
-            a.asname or a.name: (n.lineno, a.name)
-            for n in nodes
-            if isinstance(n, ast.ImportFrom)
-            for a in n.names
-            if a.name != "*"
-        }
+    routers = (
+        {name: (ln, pfx) for stmt in parsed.body if (decl := _router_decl(stmt)) for name, ln, pfx in (decl,)}
+        if "APIRouter" in text
+        else {}
     )
-    inc = [n for n in nodes if isinstance(n, ast.Call) and (dotted(n.func) or "").endswith("include_router")]
+    want_routes, want_settings, want_include = "@" in text, "BaseSettings" in text, "include_router" in text
+    routes, settings, imps = (
+        _collect_stmt_facts(
+            parsed.body, want_routes=want_routes, want_settings=want_settings, want_include=want_include
+        )
+        if want_routes or want_settings or want_include
+        else ([], {}, {})
+    )
+    inc = (
+        [n for n in ast.walk(parsed) if isinstance(n, ast.Call) and (dotted(n.func) or "").endswith("include_router")]
+        if want_include
+        else []
+    )
     mounts = [(t, _kw_str(c, "prefix")) for c in inc if (t := _include_router_target(c)) is not None]
-    return PyFacts(routers, routes, bool(inc), mounts, imps, _extract_settings(nodes))
+    return PyFacts(routers, routes, bool(inc), mounts, imps, settings)

@@ -3,7 +3,6 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.execution.unbounded_calls.calls import Violation
 from pristine.checks.prefilters import heads
 from pristine.reports.findings import Severity
 from pristine.syntax.calls import BoundedCall, calls_of, has_unknown_argument
@@ -17,6 +16,8 @@ from pristine.syntax.python_calls import (
     positional_arguments,
     qualified_callee,
 )
+
+type Violation = tuple[Node, str, BoundedCall]
 
 INTERACTIVE_PROGRAM = re.compile(r"\b(EDITOR|VISUAL|PAGER)\b|^[\"'](vi|vim|nvim|nano|emacs|less|more)[\"']$")
 URL_SOCKET_TIMEOUT = re.compile(r"[?&]socket_timeout=")
@@ -55,12 +56,14 @@ CLIENT_TIMEOUT_CALLS: dict[str, tuple[tuple[str, ...], BoundedCall]] = {
     "asyncpg.create_pool": (("timeout", "command_timeout"), ASYNCPG_TIMEOUT),
     "asyncpg.connect": (("timeout", "command_timeout"), ASYNCPG_TIMEOUT),
 }
-PYTHON_REQUIRED_TEXT = (*heads(EXTERNAL_CALLS), *heads(CLIENT_TIMEOUT_CALLS), "timeout")
+PYTHON_KNOWN_ROOTS = frozenset((*heads(EXTERNAL_CALLS), *heads(CLIENT_TIMEOUT_CALLS)))
 
 
 def is_interactive_launch(qualified: str, arguments: list[Node]) -> bool:
+    if not qualified.startswith("subprocess."):
+        return False
     command = next(iter(positional_arguments(arguments)), None)
-    if not qualified.startswith("subprocess.") or command is None or command.type != "list":
+    if command is None or command.type != "list":
         return False
     program = node_text(command.named_children[0]) if command.named_children else None
     is_terminal_bound = keyword_values(arguments).keys().isdisjoint(OUTPUT_CAPTURE_KEYWORDS)
@@ -120,25 +123,46 @@ def _has_explicit_none_timeout(callee: str, qualified: str, arguments: list[Node
 
 
 def _violation_for(
-    node: Node, callee: str, qualified: str, arguments: list[Node], *, has_http_import: bool
+    node: Node,
+    callee: str,
+    qualified: str,
+    arguments: list[Node],
+    *,
+    has_http_import: bool,
+    check_none_timeout: bool,
 ) -> Violation | None:
     if (call := EXTERNAL_CALLS.get(qualified)) is not None:
         missing = not _has_external_bound(arguments, call) and not is_interactive_launch(qualified, arguments)
-        return Violation(node, callee, call) if missing else None
+        return (node, callee, call) if missing else None
     if (client_spec := CLIENT_TIMEOUT_CALLS.get(qualified)) is not None:
         bounds, bounded_call = client_spec
-        return None if _has_any_bound(qualified, arguments, bounds) else Violation(node, callee, bounded_call)
-    if _has_explicit_none_timeout(callee, qualified, arguments, has_http_import=has_http_import):
-        return Violation(node, callee, KEYWORD_TIMEOUT)
+        return None if _has_any_bound(qualified, arguments, bounds) else (node, callee, bounded_call)
+    if (
+        check_none_timeout
+        and arguments
+        and _has_explicit_none_timeout(callee, qualified, arguments, has_http_import=has_http_import)
+    ):
+        return node, callee, KEYWORD_TIMEOUT
     return None
 
 
 def scan_python(parsed: ParsedFile) -> Iterator[Violation]:
     bindings = import_bindings(parsed)
-    has_http_import = any(target.partition(".")[0] in HTTP_IMPORT_ROOTS for target in bindings.values())
+    roots = {target.partition(".")[0] for target in bindings.values()}
+    check_none_timeout = "timeout" in parsed.text and "None" in parsed.text
+    if not check_none_timeout and roots.isdisjoint(PYTHON_KNOWN_ROOTS):
+        return
+    has_http_import = not roots.isdisjoint(HTTP_IMPORT_ROOTS)
     for node, callee, arguments in calls_of(parsed, "call"):
         qualified = qualified_callee(callee, bindings) or ""
         if (
-            violation := _violation_for(node, callee, qualified, arguments, has_http_import=has_http_import)
+            violation := _violation_for(
+                node,
+                callee,
+                qualified,
+                arguments,
+                has_http_import=has_http_import,
+                check_none_timeout=check_none_timeout,
+            )
         ) is not None:
             yield violation

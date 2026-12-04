@@ -1,3 +1,4 @@
+import posixpath
 from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
@@ -18,6 +19,22 @@ ZERO_MSG = "unreachable production module with zero importers; remove dead code 
 TEST_MSG = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
 
 
+def _parent_inits(path: str, sources: dict[str, SourceFile]) -> list[str]:
+    inits: list[str] = []
+    cur = posixpath.dirname(path)
+    while cur and cur != "/":
+        candidate = f"{cur}/{PYTHON_INIT}"
+        if candidate in sources:
+            inits.append(candidate)
+        nxt = posixpath.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    if PYTHON_INIT in sources:
+        inits.append(PYTHON_INIT)
+    return inits
+
+
 def _reachability(
     roots: set[str], sources: dict[str, SourceFile], edges: list[ImportEdge]
 ) -> tuple[set[str], dict[str, set[str]]]:
@@ -29,8 +46,8 @@ def _reachability(
     reachable, queue = set(roots), deque(roots)
     while queue:
         cur = queue.popleft()
-        parents = PurePosixPath(cur).parents if cur.endswith(".py") else ()
-        unseen = (outgoing.get(cur, set()) | {i for p in parents if (i := str(p / PYTHON_INIT)) in sources}) - reachable
+        extra = set(_parent_inits(cur, sources)) if cur.endswith(".py") else set()
+        unseen = (outgoing.get(cur, set()) | extra) - reachable
         reachable.update(unseen)
         queue.extend(unseen)
     return reachable, importers
@@ -47,22 +64,24 @@ def _unreachable_finding(path: str, incoming: set[str]) -> Finding | None:
 
 
 def check_dead_modules(paths: list[str]) -> list[Finding]:
+    candidates = [
+        p
+        for p in sorted(set(paths))
+        if not p.lower().endswith(DECLARATION_SUFFIXES) and not is_test_path(PurePosixPath(p))
+    ]
+    if not candidates:
+        return []
     sources, edges = repository_import_graph(paths)
     if not (roots := discover_entrypoint_roots(paths, sources, has_edges=bool(edges))):
         return []
     reachable, importers = _reachability(roots, sources, edges)
-    live = (
-        p
-        for p in sorted(set(paths))
-        if p in sources
-        and p not in reachable
-        and not p.lower().endswith(DECLARATION_SUFFIXES)
-        and not is_test_path(PurePosixPath(p))
-    )
     return [
         f
-        for p in live
-        if not is_pure_barrel(p, sources[p].text) and (f := _unreachable_finding(p, importers.get(p, set())))
+        for p in candidates
+        if p in sources
+        and p not in reachable
+        and not is_pure_barrel(p, sources[p].text)
+        and (f := _unreachable_finding(p, importers.get(p, set())))
     ]
 
 

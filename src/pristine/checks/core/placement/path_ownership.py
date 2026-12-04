@@ -1,13 +1,12 @@
 import ast
 from collections.abc import Iterator
-from pathlib import Path, PurePath
+from pathlib import Path
 
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
 from pristine.contract import ContractError, contract_relative, load_contract, matches_glob
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import calls_of
@@ -15,41 +14,32 @@ from pristine.syntax.parsing import ParsedFile, line_of, node_text
 from pristine.syntax.python_calls import import_bindings, keyword_values, positional_arguments, qualified_callee
 from pristine.syntax.python_strings import is_constant_string
 
-CHECK_ID = "STR-14"
+CHECK_ID, PATHS_NAME, MODULE_BINDING, MIN_QUOTED_LENGTH = "STR-14", "paths", "*", 2
 REQUIRED_TEXT = {
     "python": ("pathlib", "Path", "os.path", "join", "abspath", "expanduser", "open", "__file__"),
-    **dict.fromkeys(SCRIPT_LANGUAGES, ("join", "resolve", "path", "__dirname", "__filename", "import.meta")),
+    **dict.fromkeys(SCRIPT_LANGUAGES, ("path",)),
 }
-PATHS_NAME = "paths"
-TYPE_DECLARATION_SUFFIX = ".d.ts"
-MIGRATION_FOLDER_MARKER = "migration"
+MENTIONS_PATH = mentions_any(REQUIRED_TEXT)
 MIGRATION_FOLDER_NAMES = frozenset({"alembic", "migrate"})
 TRIVIAL_LITERALS = frozenset({"", ".", ".."})
-PYTHON_PATH_ANCHOR = "__file__"
 PYTHON_PATH_CALLS = frozenset({"pathlib.Path", "os.path.join", "os.path.abspath", "os.path.expanduser"})
 PYTHON_OPEN_CALLEES = frozenset({"open", "builtins.open"})
 PATH_MODULES = frozenset({"path", "node:path", "path/posix", "node:path/posix", "path/win32", "node:path/win32"})
 SCRIPT_PATH_METHODS = frozenset({"join", "resolve"})
 SCRIPT_PATH_NAMESPACES = frozenset({"posix", "win32"})
 SCRIPT_PATH_ANCHORS = frozenset({"__dirname", "__filename", "import.meta.dirname", "import.meta.filename"})
-IMPORT_OR_DECLARATOR_KINDS = frozenset({"import_statement", "variable_declarator"})
-MODULE_BINDING = "*"
-REQUIRE_NAME = "require"
-MIN_QUOTED_LENGTH = 2
 MOVE_FIX = "move filesystem path construction into a canonical paths module (paths.py/paths.ts or paths/)"
 
 
-def _is_statically_exempt(path: str) -> bool:
-    location = PurePath(path)
-    parents = location.parent.parts
-    is_migration = any(p.lower() in MIGRATION_FOLDER_NAMES or MIGRATION_FOLDER_MARKER in p.lower() for p in parents)
-    return (
-        location.stem == PATHS_NAME
-        or PATHS_NAME in parents
-        or location.name.endswith(TYPE_DECLARATION_SUFFIX)
-        or ".config." in location.name.lower()
-        or is_test_path(location)
-        or is_migration
+def _is_statically_exempt(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return True
+    loc = parsed.pure_path
+    if loc.stem == PATHS_NAME or loc.name.endswith(".d.ts") or ".config." in loc.name.lower():
+        return True
+    parents = loc.parent.parts
+    return PATHS_NAME in parents or any(
+        (low := p.lower()) in MIGRATION_FOLDER_NAMES or "migration" in low for p in parents
     )
 
 
@@ -62,8 +52,7 @@ def _is_contract_path_file(path: str) -> bool:
 
 
 def _python_string_value(node: Node) -> str | None:
-    text = node_text(node) if is_constant_string(node) else None
-    if text is None:
+    if not is_constant_string(node) or (text := node_text(node)) is None:
         return None
     try:
         value = ast.literal_eval(text)
@@ -73,10 +62,9 @@ def _python_string_value(node: Node) -> str | None:
 
 
 def _is_python_hardcoded_arg(node: Node) -> bool:
-    value = _python_string_value(node)
-    return (node.type == "identifier" and node_text(node) == PYTHON_PATH_ANCHOR) or (
-        value is not None and value not in TRIVIAL_LITERALS
-    )
+    if node.type == "identifier" and node_text(node) == "__file__":
+        return True
+    return (value := _python_string_value(node)) is not None and value not in TRIVIAL_LITERALS
 
 
 def _is_hardcoded_python_call(callee: str, arguments: list[Node], bindings: dict[str, str]) -> bool:
@@ -91,12 +79,15 @@ def _is_hardcoded_python_call(callee: str, arguments: list[Node], bindings: dict
 
 
 def _finding(path: str, node: Node, callee: str) -> Finding:
-    message = f"hardcoded filesystem path in '{callee}(...)'; {MOVE_FIX}"
-    return Finding(path, line_of(node), CHECK_ID, Severity.ERROR, message)
+    return Finding(
+        path, line_of(node), CHECK_ID, Severity.ERROR, f"hardcoded filesystem path in '{callee}(...)'; {MOVE_FIX}"
+    )
 
 
 def _python_findings(parsed: ParsedFile) -> list[Finding]:
     bindings = import_bindings(parsed)
+    if "open" not in parsed.text and not any(v == "os" or v.startswith(("pathlib", "os.")) for v in bindings.values()):
+        return []
     return [
         _finding(parsed.path, node, callee)
         for node, callee, arguments in calls_of(parsed, "call")
@@ -113,36 +104,39 @@ def _script_string_value(node: Node | None) -> str | None:
     return text[1:-1] if len(text) >= MIN_QUOTED_LENGTH else None
 
 
-def _script_clause_bindings(clause: Node) -> Iterator[tuple[str, str]]:
+def _clause_bindings(clause: Node) -> Iterator[tuple[str, str]]:
     for child in clause.named_children:
         if child.type in {"identifier", "namespace_import"}:
             yield node_text(child.named_children[0] if child.named_children else child) or "", MODULE_BINDING
-        for spec in child.named_children if child.type == "named_imports" else []:
+        for spec in child.named_children if child.type == "named_imports" else ():
             name = node_text(spec.child_by_field_name("name")) or ""
             yield node_text(spec.child_by_field_name("alias")) or name, name
 
 
 def _script_import_bindings(node: Node) -> Iterator[tuple[str, str]]:
+    if node.type == "import_statement":
+        clause = next((c for c in node.named_children if c.type == "import_clause"), None)
+        if clause is not None and _script_string_value(node.child_by_field_name("source")) in PATH_MODULES:
+            yield from _clause_bindings(clause)
+        return
     value = node.child_by_field_name("value")
-    args = (
-        value.child_by_field_name("arguments")
-        if value is not None
-        and value.type == "call_expression"
-        and node_text(value.child_by_field_name("function")) == REQUIRE_NAME
-        else None
-    )
-    if args is not None and args.named_children and _script_string_value(args.named_children[0]) in PATH_MODULES:
-        target = node.child_by_field_name("name") or node
-        if target.type == "identifier":
-            yield node_text(target) or "", MODULE_BINDING
-        for item in target.named_children if target.type == "object_pattern" else []:
-            yield (
-                node_text(item.child_by_field_name("value") or item) or "",
-                node_text(item.child_by_field_name("key") or item) or "",
-            )
-    clause = next((child for child in node.named_children if child.type == "import_clause"), None)
-    if clause is not None and _script_string_value(node.child_by_field_name("source")) in PATH_MODULES:
-        yield from _script_clause_bindings(clause)
+    if (
+        value is None
+        or value.type != "call_expression"
+        or node_text(value.child_by_field_name("function")) != "require"
+    ):
+        return
+    args = value.child_by_field_name("arguments")
+    if args is None or not args.named_children or _script_string_value(args.named_children[0]) not in PATH_MODULES:
+        return
+    target = node.child_by_field_name("name") or node
+    if target.type == "identifier":
+        yield node_text(target) or "", MODULE_BINDING
+    for item in target.named_children if target.type == "object_pattern" else ():
+        yield (
+            node_text(item.child_by_field_name("value") or item) or "",
+            node_text(item.child_by_field_name("key") or item) or "",
+        )
 
 
 def _is_script_path_call(callee: str, bindings: dict[str, str]) -> bool:
@@ -161,14 +155,17 @@ def _is_script_path_call(callee: str, bindings: dict[str, str]) -> bool:
 
 
 def _is_script_hardcoded_arg(node: Node) -> bool:
-    value = _script_string_value(node)
-    if value is not None:
+    if (value := _script_string_value(node)) is not None:
         return value not in TRIVIAL_LITERALS
     return "".join((node_text(node) or "").split()) in SCRIPT_PATH_ANCHORS
 
 
 def _script_findings(parsed: ParsedFile) -> list[Finding]:
-    bindings = dict(b for node in parsed.nodes_of(*IMPORT_OR_DECLARATOR_KINDS) for b in _script_import_bindings(node))
+    bindings = dict(
+        b for node in parsed.nodes_of("import_statement", "variable_declarator") for b in _script_import_bindings(node)
+    )
+    if not bindings:
+        return []
     return [
         _finding(parsed.path, node, callee)
         for node, callee, arguments in calls_of(parsed, "call_expression")
@@ -177,13 +174,17 @@ def _script_findings(parsed: ParsedFile) -> list[Finding]:
 
 
 def check_path_ownership(parsed: ParsedFile) -> list[Finding]:
-    if _is_statically_exempt(parsed.path):
+    if _is_statically_exempt(parsed):
         return []
     if parsed.language == "python":
         findings = _python_findings(parsed)
     else:
         findings = _script_findings(parsed) if parsed.language in SCRIPT_LANGUAGES else []
     return [] if findings and _is_contract_path_file(parsed.path) else findings
+
+
+def _may_construct_paths(parsed: ParsedFile) -> bool:
+    return parsed.language in REQUIRED_TEXT and not _is_statically_exempt(parsed) and MENTIONS_PATH(parsed)
 
 
 CHECK = FileCheck(
@@ -194,5 +195,5 @@ CHECK = FileCheck(
         "JS/TS path.join/path.resolve outside a canonical paths module (paths.*, paths/, or contract path_files). "
         "Variable-only path calls, tests, migrations, and .d.ts files are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_path_ownership),
+    run=requiring(_may_construct_paths, check_path_ownership),
 )

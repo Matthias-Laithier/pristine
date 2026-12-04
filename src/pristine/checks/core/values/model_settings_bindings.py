@@ -1,3 +1,5 @@
+import re
+
 lazy from tree_sitter import Node
 
 from pristine.clients.libraries import SCRIPT_MODEL_CLIENTS
@@ -6,40 +8,40 @@ from pristine.clients.script_calls import LEXICAL_SCOPES, bound_names
 from pristine.clients.script_imports import import_bindings, is_type_only_import
 from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, node_text
+from pristine.syntax.python_scopes import ancestors
 
 TYPE_WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression"})
 SCOPE_KINDS = LEXICAL_SCOPES | FUNCTION_KINDS
-DECLARATION_FIELDS = {
-    "variable_declarator": "name",
-    "required_parameter": "pattern",
-    "optional_parameter": "pattern",
-    "function_declaration": "name",
-    "class_declaration": "name",
-    "abstract_class_declaration": "name",
-    "type_alias_declaration": "name",
-    "interface_declaration": "name",
-    "type_parameter": "name",
-    "catch_clause": "parameter",
-    "for_in_statement": "left",
-    "function_expression": "name",
-}
+DECLARATION_FIELDS = (
+    dict.fromkeys(
+        ("variable_declarator", "function_declaration", "class_declaration", "abstract_class_declaration"), "name"
+    )
+    | dict.fromkeys(
+        ("type_alias_declaration", "interface_declaration", "type_parameter", "function_expression"), "name"
+    )
+    | dict.fromkeys(("required_parameter", "optional_parameter"), "pattern")
+    | {"catch_clause": "parameter", "for_in_statement": "left"}
+)
 TYPE_DECLARATIONS = frozenset({"type_alias_declaration", "interface_declaration", "type_parameter"})
+CLASS_DECLARATIONS = frozenset({"class_declaration", "abstract_class_declaration"})
+BINDING_NODE_KINDS = tuple(
+    dict.fromkeys(("import_statement", *DECLARATION_FIELDS, *TYPE_DECLARATIONS, *FUNCTION_KINDS))
+)
+MODEL_FAMILIES = r"gpt|claude|mistral|gemini|llama|ministral|codestral|pixtral|magistral|devstral|voxtral"
+MODEL_NAME = re.compile(MODEL_FAMILIES, re.IGNORECASE)
 
 
 class ModelBindings:
     def __init__(self) -> None:
         self.values: dict[int, dict[str, Node]] = {}
         self.types: dict[int, dict[str, Node]] = {}
-        self.runtime_imports: set[int] = set()
-        self.type_imports: set[int] = set()
-        self.assigned: set[int] = set()
+        self.runtime_imports, self.type_imports, self.assigned = set[int](), set[int](), set[int]()
 
     def resolve(self, use: Node, name: str, *, annotation: bool = False) -> Node | None:
         scopes = self.types if annotation else self.values
         holder: Node | None = use
         while holder is not None:
-            binding = scopes.get(holder.id, {}).get(name)
-            if binding is not None:
+            if (binding := scopes.get(holder.id, {}).get(name)) is not None:
                 return None if not annotation and binding.id in self.assigned else binding
             holder = holder.parent
         return None
@@ -57,59 +59,53 @@ def declaration_scope(node: Node) -> Node:
         or (node.type == "for_in_statement" and node_text(node.child_by_field_name("kind")) == "var")
     )
     kinds = FUNCTION_KINDS | {"program"} if function_local else SCOPE_KINDS
-    while parent is not None and parent.type not in kinds:
-        parent = parent.parent
-    return node if parent is None else parent
-
-
-def imported_bindings(statement: Node) -> list[tuple[str, Node]]:
-    pairs = []
-    items = [
-        item
-        for binding in import_bindings(statement)
-        for item in (binding.named_children if binding.type == "named_imports" else [binding])
-    ]
-    for item in items:
-        name = item.child_by_field_name("alias") or item.child_by_field_name("name")
-        if item.type == "namespace_import":
-            name = next(iter(item.named_children), None)
-        pairs.append((node_text(name or item) or "", item))
-    return pairs
+    return next((ancestor for ancestor in ancestors(node) if ancestor.type in kinds), node)
 
 
 def register_import(statement: Node, bindings: ModelBindings) -> None:
     owner = declaration_scope(statement).id
     model_sdk = string_content(statement.child_by_field_name("source")) in SCRIPT_MODEL_CLIENTS
-    for name, node in imported_bindings(statement):
-        bindings.types.setdefault(owner, {})[name] = node
+    stmt_type_only = is_type_only_import(statement)
+    items = [
+        item for b in import_bindings(statement) for item in (b.named_children if b.type == "named_imports" else (b,))
+    ]
+    for item in items:
+        node = (
+            next(iter(item.named_children), None)
+            if item.type == "namespace_import"
+            else item.child_by_field_name("alias") or item.child_by_field_name("name")
+        )
+        name = node_text(node or item) or ""
+        bindings.types.setdefault(owner, {})[name] = item
         if model_sdk:
-            bindings.type_imports.add(node.id)
-        if is_type_only_import(statement) or is_type_only_import(node):
+            bindings.type_imports.add(item.id)
+        if stmt_type_only or is_type_only_import(item):
             continue
-        bindings.values.setdefault(owner, {})[name] = node
+        bindings.values.setdefault(owner, {})[name] = item
         if model_sdk:
-            bindings.runtime_imports.add(node.id)
+            bindings.runtime_imports.add(item.id)
 
 
 def register_declaration(node: Node, bindings: ModelBindings) -> None:
     field = DECLARATION_FIELDS.get(node.type)
-    names = bound_names(node.child_by_field_name(field)) if field is not None else set()
-    if node.type in TYPE_DECLARATIONS | {"class_declaration", "abstract_class_declaration"}:
-        names = {node_text(node.child_by_field_name("name")) or ""}
     if node.type in FUNCTION_KINDS:
-        parameters = node.child_by_field_name("parameters")
-        items = [] if parameters is None else parameters.named_children
-        single = node.child_by_field_name("parameter")
-        for parameter in items + ([] if single is None else [single]):
-            bindings.values.setdefault(node.id, {}).update(dict.fromkeys(bound_names(parameter), parameter))
+        params, single = node.child_by_field_name("parameters"), node.child_by_field_name("parameter")
+        all_params = (*(params.named_children if params else ()), *((single,) if single else ()))
+        for param in all_params:
+            bindings.values.setdefault(node.id, {}).update(dict.fromkeys(bound_names(param), param))
+    names = (
+        {node_text(node.child_by_field_name("name")) or ""}
+        if node.type in TYPE_DECLARATIONS | CLASS_DECLARATIONS
+        else (bound_names(node.child_by_field_name(field)) if field is not None else set())
+    )
     if not names:
         return
-    owns_binding = node.type in {"catch_clause", "function_expression"} or (
+    owns = node.type in {"catch_clause", "function_expression"} or (
         node.type == "for_in_statement" and node_text(node.child_by_field_name("kind")) != "var"
     )
-    owner = node if owns_binding or node.type in FUNCTION_KINDS and field is None else declaration_scope(node)
+    owner = node if owns or (node.type in FUNCTION_KINDS and field is None) else declaration_scope(node)
     tables = [bindings.types] if node.type in TYPE_DECLARATIONS else [bindings.values]
-    if node.type in {"class_declaration", "abstract_class_declaration"}:
+    if node.type in CLASS_DECLARATIONS:
         tables.append(bindings.types)
     for table in tables:
         table.setdefault(owner.id, {}).update(dict.fromkeys(names, node))
@@ -117,19 +113,14 @@ def register_declaration(node: Node, bindings: ModelBindings) -> None:
 
 def model_bindings(parsed: ParsedFile) -> ModelBindings:
     bindings = ModelBindings()
-    for node in parsed.nodes:
-        if node.type == "import_statement":
-            register_import(node, bindings)
-        else:
-            register_declaration(node, bindings)
-    assignments = parsed.nodes_of("assignment_expression", "augmented_assignment_expression", "update_expression")
-    assigned = {
-        declaration.id
-        for node in assignments
+    for node in parsed.nodes_of(*BINDING_NODE_KINDS):
+        (register_import if node.type == "import_statement" else register_declaration)(node, bindings)
+    bindings.assigned = {
+        decl.id
+        for node in parsed.nodes_of("assignment_expression", "augmented_assignment_expression", "update_expression")
         for name in bound_names(node.child_by_field_name("left") or node.child_by_field_name("argument"))
-        if (declaration := bindings.resolve(node, name)) is not None
+        if (decl := bindings.resolve(node, name)) is not None
     }
-    bindings.assigned = assigned
     return bindings
 
 
@@ -137,50 +128,69 @@ def literal_value(value: Node, bindings: ModelBindings) -> Node:
     value = unwrapped(value)
     if value.type not in {"identifier", "shorthand_property_identifier"}:
         return value
-    declaration = bindings.resolve(value, node_text(value) or "")
-    name = None if declaration is None else declaration.child_by_field_name("name")
-    if name is None or name.type != "identifier":
+    decl = bindings.resolve(value, node_text(value) or "")
+    name = None if decl is None else decl.child_by_field_name("name")
+    if decl is None or name is None or name.type != "identifier" or (init := decl.child_by_field_name("value")) is None:
         return value
-    initializer = None if declaration is None else declaration.child_by_field_name("value")
-    return value if initializer is None else unwrapped(initializer)
+    return unwrapped(init)
 
 
 def imported_reference(node: Node, bindings: ModelBindings, *, annotation: bool = False) -> bool:
-    head = (node_text(node) or "").split(".")[0]
-    declaration = bindings.resolve(node, head, annotation=annotation)
-    imports = bindings.type_imports if annotation else bindings.runtime_imports
-    return declaration is not None and declaration.id in imports
+    decl = bindings.resolve(node, (node_text(node) or "").split(".")[0], annotation=annotation)
+    return decl is not None and decl.id in (bindings.type_imports if annotation else bindings.runtime_imports)
 
 
 def sdk_annotation(node: Node, bindings: ModelBindings) -> bool:
     if node.type in {"type_identifier", "nested_type_identifier"}:
         return imported_reference(node, bindings, annotation=True)
-    if node.type not in {"type_annotation", "union_type", "parenthesized_type"}:
-        return False
-    return any(sdk_annotation(child, bindings) for child in node.named_children)
+    return node.type in {"type_annotation", "union_type", "parenthesized_type"} and any(
+        sdk_annotation(child, bindings) for child in node.named_children
+    )
 
 
 def model_client(call: Node, bindings: ModelBindings) -> bool:
-    function = call.child_by_field_name("function")
-    if function is None:
+    fn = call.child_by_field_name("function")
+    if fn is None:
         return False
-    if imported_reference(function, bindings):
+    if imported_reference(fn, bindings):
         return True
-    head = (node_text(function) or "").split(".")[0]
-    declaration = bindings.resolve(call, head)
-    pattern = (
-        None
-        if declaration is None
-        else declaration.child_by_field_name("name") or declaration.child_by_field_name("pattern")
-    )
-    if pattern is None or pattern.type != "identifier":
+    decl = bindings.resolve(call, (node_text(fn) or "").split(".")[0])
+    pattern = None if decl is None else decl.child_by_field_name("name") or decl.child_by_field_name("pattern")
+    if decl is None or pattern is None or pattern.type != "identifier":
         return False
-    annotation = None if declaration is None else declaration.child_by_field_name("type")
-    if annotation is not None and sdk_annotation(annotation, bindings):
+    if (ann := decl.child_by_field_name("type")) is not None and sdk_annotation(ann, bindings):
         return True
-    value = None if declaration is None else declaration.child_by_field_name("value")
-    value = None if value is None else unwrapped(value)
-    constructor = (
-        None if value is None else value.child_by_field_name("constructor") or value.child_by_field_name("function")
+    value = None if (raw := decl.child_by_field_name("value")) is None else unwrapped(raw)
+    ctor = None if value is None else value.child_by_field_name("constructor") or value.child_by_field_name("function")
+    return ctor is not None and imported_reference(ctor, bindings)
+
+
+def script_options(call: Node) -> dict[str, Node]:
+    args = call.child_by_field_name("arguments")
+    first = unwrapped(args.named_children[0]) if args and args.named_children else None
+    if first is None or first.type != "object":
+        return {}
+    pairs = {
+        (node_text(e.child_by_field_name("key")) or "").strip("\"'"): v
+        for e in first.named_children
+        if e.type == "pair" and (v := e.child_by_field_name("value")) is not None
+    }
+    pairs.update((node_text(e) or "", e) for e in first.named_children if e.type == "shorthand_property_identifier")
+    return pairs
+
+
+def is_script_model(value: Node, *, is_client: bool) -> bool:
+    text = (node_text(value) or "").strip("\"'`")
+    literal = value.type == "string" or (
+        value.type == "template_string" and not any(c.type == "template_substitution" for c in value.named_children)
     )
-    return constructor is not None and imported_reference(constructor, bindings)
+    return literal and bool(text) and (is_client or MODEL_NAME.search(text) is not None or "/" in text)
+
+
+def is_script_tuned(value: Node, neutral: float) -> bool:
+    try:
+        return (
+            value.type in {"number", "unary_expression"} and float((node_text(value) or "").replace("_", "")) != neutral
+        )
+    except ValueError:
+        return False

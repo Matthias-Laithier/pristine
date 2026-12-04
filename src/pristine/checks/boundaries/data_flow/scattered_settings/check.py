@@ -1,32 +1,34 @@
 import re
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.data_flow.scattered_settings.composition_roots import is_composition_root, is_within
-from pristine.checks.boundaries.data_flow.scattered_settings.scripts import (
-    environment_reads as script_environment_reads,
-)
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
+from pristine.clients.literals import string_content
+from pristine.clients.script_calls import ScriptScopes, enclosing_function, script_scopes
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
-from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, function_name, line_of, module_statements, node_text
 from pristine.syntax.python_calls import import_bindings, qualified_callee
 from pristine.syntax.python_strings import is_constant_string
 
 CHECK_ID = "SAFE-1"
-REQUIRED_TEXT = {"python": ("environ", "getenv"), **dict.fromkeys(SCRIPT_LANGUAGES, ("process.env",))}
-PYTEST_HOOK_PREFIX = "pytest_"
+MENTIONS_ENVIRONMENT = mentions_any(
+    {"python": ("environ", "getenv"), **dict.fromkeys(SCRIPT_LANGUAGES, ("process.env",))}
+)
+MESSAGE = "environment read inside a function; validate settings once at startup and pass the typed settings value in"
 SETTINGS_BASES = ("pydantic_settings", "pydantic.BaseSettings", "pydantic.v1.BaseSettings")
-ENVIRONMENT = "os.environ"
 ENVIRONMENT_CALLS = frozenset({"os.environ.get", "os.getenv"})
 WRITE_TARGETS = {"assignment": "left", "augmented_assignment": "left"}
-DELETE_KIND = "delete_statement"
+SCRIPT_ASSIGN_KINDS = frozenset({"assignment_expression", "augmented_assignment_expression"})
+PUBLIC_PREFIXES = ("NEXT_PUBLIC_", "REACT_APP_", "VITE_", "PUBLIC_")
+STARTUP_NAMES = frozenset(["main", "bootstrap", "startup", "configure", "loadSettings", "loadConfig", "getConfig"])
+STARTUP_FILES = frozenset(
+    ["main", "cli", "config", "settings", "next.config", "vite.config", "nuxt.config", "svelte.config"]
+)
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 PROCESS_VARIABLES = re.compile(
     r"PATH|HOME|USER(NAME|PROFILE)?|SHELL|TERM|EDITOR|VISUAL|PAGER|TE?MP(DIR)?|PWD|LANG|LC_\w+|XDG_\w+|DISPLAY"
@@ -36,21 +38,22 @@ PROCESS_VARIABLES = re.compile(
 )
 
 
-def is_settings_base(base: str, bindings: dict[str, str]) -> bool:
-    return is_within(qualified_callee(base, bindings), SETTINGS_BASES)
-
-
-def class_bases(node: Node) -> list[str]:
-    bases = node.child_by_field_name("superclasses")
-    return [] if bases is None else [node_text(base) or "" for base in bases.named_children]
+def is_app_setting(name: str) -> bool:
+    return VARIABLE_NAME.fullmatch(name) is not None and PROCESS_VARIABLES.fullmatch(name) is None
 
 
 def defines_settings_class(parsed: ParsedFile, bindings: dict[str, str]) -> bool:
-    classes = {
-        node_text(node.child_by_field_name("name")) or "": class_bases(node)
-        for node in parsed.nodes_of("class_definition")
+    classes: dict[str, list[str]] = {}
+    for node in parsed.nodes_of("class_definition"):
+        bases = node.child_by_field_name("superclasses")
+        classes[parsed.text_of(node.child_by_field_name("name")) or ""] = (
+            [] if bases is None else [parsed.text_of(b) or "" for b in bases.named_children]
+        )
+    settings = {
+        name
+        for name, bases in classes.items()
+        if any(is_within(qualified_callee(base, bindings), SETTINGS_BASES) for base in bases)
     }
-    settings = {name for name, bases in classes.items() if any(is_settings_base(base, bindings) for base in bases)}
     pending = classes.keys() - settings
     while subclasses := {name for name in pending if not settings.isdisjoint(classes[name])}:
         settings |= subclasses
@@ -58,82 +61,95 @@ def defines_settings_class(parsed: ParsedFile, bindings: dict[str, str]) -> bool
     return bool(settings)
 
 
-def is_exempt(parsed: ParsedFile, bindings: dict[str, str]) -> bool:
-    is_settings_module = defines_settings_class(parsed, bindings)
-    return is_test_path(PurePath(parsed.path)) or is_settings_module or is_composition_root(parsed, bindings)
-
-
-def is_written(subscript: Node) -> bool:
-    parent = subscript.parent
-    if parent is None:
-        return False
-    target = parent.child_by_field_name(WRITE_TARGETS.get(parent.type, ""))
-    return target == subscript or parent.type == DELETE_KIND
-
-
 def read_key(node: Node, bindings: dict[str, str]) -> Node | None:
     if node.type == "call" and qualified_callee(callee_of(node), bindings) in ENVIRONMENT_CALLS:
         arguments = node.child_by_field_name("arguments")
-        return None if arguments is None or not arguments.named_children else arguments.named_children[0]
+        return arguments.named_children[0] if arguments and arguments.named_children else None
     subject = node_text(node.child_by_field_name("value")) or ""
-    is_environment = node.type == "subscript" and qualified_callee(subject, bindings) == ENVIRONMENT
-    return node.child_by_field_name("subscript") if is_environment and not is_written(node) else None
+    parent = node.parent
+    is_written = parent is not None and (
+        parent.child_by_field_name(WRITE_TARGETS.get(parent.type, "")) == node or parent.type == "delete_statement"
+    )
+    if node.type == "subscript" and qualified_callee(subject, bindings) == "os.environ" and not is_written:
+        return node.child_by_field_name("subscript")
+    return None
 
 
-def module_strings(root: Node) -> dict[str, Node]:
-    assignments = (statement for statement in module_statements(root) if statement.type == "assignment")
-    pairs = ((node_text(node.child_by_field_name("left")), node.child_by_field_name("right")) for node in assignments)
-    return {
-        name: value for name, value in pairs if name is not None and value is not None and is_constant_string(value)
+def python_environment_reads(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Node]:
+    constants = {
+        name: value
+        for stmt in module_statements(parsed.root)
+        if stmt.type == "assignment"
+        and (name := parsed.text_of(stmt.child_by_field_name("left"))) is not None
+        and (value := stmt.child_by_field_name("right")) is not None
+        and is_constant_string(value)
     }
-
-
-def is_setting_name(key: Node | None, constants: dict[str, Node]) -> bool:
-    literal = constants.get(node_text(key) or "") if key is not None and key.type == "identifier" else key
-    if literal is None or not is_constant_string(literal):
-        return False
-    name = (node_text(literal) or "").strip("'\"")
-    return VARIABLE_NAME.fullmatch(name) is not None and PROCESS_VARIABLES.fullmatch(name) is None
-
-
-def is_inside_application_function(node: Node) -> bool:
-    scope = node.parent
-    while scope is not None and scope.type not in FUNCTION_KINDS:
-        scope = scope.parent
-    return scope is not None and not function_name(scope).startswith(PYTEST_HOOK_PREFIX)
-
-
-def environment_reads(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Node]:
-    constants = module_strings(parsed.root)
     for node in parsed.nodes_of("call", "subscript"):
         key = read_key(node, bindings)
-        if is_setting_name(key, constants) and is_inside_application_function(node):
+        literal = constants.get(parsed.text_of(key) or "") if key is not None and key.type == "identifier" else key
+        if (
+            literal is None
+            or not is_constant_string(literal)
+            or not is_app_setting((parsed.text_of(literal) or "").strip("'\""))
+        ):
+            continue
+        scope = enclosing_function(node)
+        if scope is not None and not function_name(scope).startswith("pytest_"):
             yield node
 
 
-def check_scattered_settings(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language in {"javascript", "typescript", "tsx"}:
-        message = (
-            "environment read inside a function; validate settings once at startup and pass the typed settings value in"
-        )
-        lines = sorted(
-            {
-                line_of(node)
-                for node, key in script_environment_reads(parsed)
-                if VARIABLE_NAME.fullmatch(key) and PROCESS_VARIABLES.fullmatch(key) is None
-            }
-        )
-        return [Finding(parsed.path, line, CHECK_ID, Severity.WARNING, message) for line in lines]
-    if parsed.language != "python":
+def python_read_lines(parsed: ParsedFile) -> list[int]:
+    if parsed.is_test:
         return []
     bindings = import_bindings(parsed)
-    if is_exempt(parsed, bindings):
+    lines = sorted({line_of(node) for node in python_environment_reads(parsed, bindings)})
+    if not lines or defines_settings_class(parsed, bindings) or is_composition_root(parsed, bindings):
         return []
-    message = (
-        "environment read inside a function; validate settings once at startup and pass the typed settings value in"
+    return lines
+
+
+def script_environment_key(node: Node, scopes: ScriptScopes) -> str | None:
+    if node_text(node.child_by_field_name("object")) != "process.env" or scopes.is_shadowed(node, "process"):
+        return None
+    key = node.child_by_field_name("property") or node.child_by_field_name("index")
+    name = node_text(key) if node.type == "member_expression" else string_content(key)
+    parent = node.parent
+    is_write = parent is not None and (
+        (parent.type in SCRIPT_ASSIGN_KINDS and parent.child_by_field_name("left") == node)
+        or parent.type == "update_expression"
+        or (parent.type == "unary_expression" and node_text(parent.child_by_field_name("operator")) == "delete")
     )
-    lines = sorted({line_of(node) for node in environment_reads(parsed, bindings)})
-    return [Finding(parsed.path, line, CHECK_ID, Severity.WARNING, message) for line in lines]
+    return None if is_write else name
+
+
+def script_read_lines(parsed: ParsedFile) -> list[int]:
+    if parsed.is_test or parsed.pure_path.stem in STARTUP_FILES or parsed.text.startswith("#!"):
+        return []
+    scopes = script_scopes(parsed)
+    lines: set[int] = set()
+    for node in parsed.nodes_of("member_expression", "subscript_expression"):
+        key = script_environment_key(node, scopes)
+        if (
+            key is None
+            or not is_app_setting(key)
+            or key.startswith(PUBLIC_PREFIXES)
+            or key in {"NODE_ENV", "NODE_OPTIONS"}
+        ):
+            continue
+        function = enclosing_function(node)
+        if function is not None and function_name(function) not in STARTUP_NAMES:
+            lines.add(line_of(node))
+    return sorted(lines)
+
+
+def check_scattered_settings(parsed: ParsedFile) -> list[Finding]:
+    if parsed.language in SCRIPT_LANGUAGES:
+        lines = script_read_lines(parsed)
+    elif parsed.language == "python":
+        lines = python_read_lines(parsed)
+    else:
+        return []
+    return [Finding(parsed.path, line, CHECK_ID, Severity.WARNING, MESSAGE) for line in lines]
 
 
 CHECK = FileCheck(
@@ -148,5 +164,5 @@ CHECK = FileCheck(
         " JS/TS literal process.env property/index reads in functions; tests, shebangs, named startup/config "
         "modules and functions, process variables, NODE_ENV/NODE_OPTIONS and framework public-env prefixes are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_scattered_settings),
+    run=requiring(lambda p: not p.is_test and MENTIONS_ENVIRONMENT(p), check_scattered_settings),
 )

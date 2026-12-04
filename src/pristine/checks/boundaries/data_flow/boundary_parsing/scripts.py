@@ -1,4 +1,6 @@
+from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 lazy from tree_sitter import Node
 
@@ -9,10 +11,10 @@ from pristine.checks.boundaries.data_flow.boundary_parsing.script_zod import (
     zod_aliases,
     zod_any_findings,
 )
+from pristine.clients.script_calls import enclosing_function
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
-from pristine.syntax.nodes import FUNCTION_KINDS
-from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes
+from pristine.syntax.parsing import ParsedFile, compact_text, line_of, node_text
 
 CHECK_ID = "SAFE-16"
 ASSERTION_PARTS = 2
@@ -39,6 +41,13 @@ SAFE_TARGETS = frozenset({"unknown", "any", "const"})
 ZOD_FIX = "parse external data through a Zod schema (Schema.parse(...)) instead of trusting its type"
 
 
+@dataclass(frozen=True)
+class _ScriptScanFlags:
+    has_assertions: bool
+    has_typed_json: bool
+    has_parse: bool
+
+
 def _has_arguments(call: Node) -> bool:
     args = call.child_by_field_name("arguments")
     return args is not None and any(child.type != "comment" for child in args.named_children)
@@ -49,7 +58,7 @@ def _boundary_source(node: Node | None) -> str | None:
     if expr is None:
         return None
     if expr.type == "member_expression":
-        dotted = "".join((node_text(expr) or "").split())
+        dotted = compact_text(expr)
         return dotted if dotted in UNVALIDATED_PROPERTIES else None
     if expr.type != "call_expression":
         return None
@@ -70,18 +79,24 @@ def _assertion_finding(parsed: ParsedFile, node: Node, raw_vars: dict[str, str])
     )
     if target_node.type == "type_arguments" and target_node.named_children:
         target_node = target_node.named_children[0]
-    target = (node_text(target_node) or "").strip()
+    target = (parsed.text_of(target_node) or "").strip()
     if not target or target in SAFE_TARGETS:
         return None
-    unwrapped = unwrap_script_expr(expression)
     source = _boundary_source(expression)
-    if source is None and unwrapped is not None and unwrapped.type == "identifier":
-        source = raw_vars.get(node_text(unwrapped) or "")
+    if source is None:
+        unwrapped = unwrap_script_expr(expression)
+        if unwrapped is not None and unwrapped.type == "identifier":
+            source = raw_vars.get(parsed.text_of(unwrapped) or "")
     if source is None:
         return None
     label = source if source in UNVALIDATED_PROPERTIES else f"{source}()"
-    msg = f"asserts type '{target}' on unvalidated '{label}'; {ZOD_FIX}"
-    return Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, msg)
+    return Finding(
+        parsed.path,
+        line_of(node),
+        CHECK_ID,
+        Severity.ERROR,
+        f"asserts type '{target}' on unvalidated '{label}'; {ZOD_FIX}",
+    )
 
 
 def _annotated_variable_finding(parsed: ParsedFile, node: Node) -> Finding | None:
@@ -91,50 +106,82 @@ def _annotated_variable_finding(parsed: ParsedFile, node: Node) -> Finding | Non
     source = _boundary_source(value_node)
     if source is None or not (source == "JSON.parse" or source.endswith(".json")):
         return None
-    target = (node_text(type_node) or "").lstrip(":").strip()
+    target = (parsed.text_of(type_node) or "").lstrip(":").strip()
     if not target or target in SAFE_TARGETS:
         return None
     msg = f"assigns unvalidated '{source}()' directly to typed '{target}'; {ZOD_FIX}"
     return Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, msg)
 
 
-def _track_declarator(node: Node, raw_vars: dict[str, str], zod_vars: set[str], aliases: set[str]) -> None:
+def _track_declarator(
+    node: Node, raw_vars: dict[str, str], zod_vars: set[str], aliases: set[str], flags: _ScriptScanFlags
+) -> None:
     name_node, value_node = node.child_by_field_name("name"), node.child_by_field_name("value")
     name = node_text(name_node) if name_node is not None and name_node.type == "identifier" else None
     if name is None:
         return
-    if (src := _boundary_source(value_node)) is not None:
+    if flags.has_assertions and (src := _boundary_source(value_node)) is not None:
         raw_vars[name] = src
-    if is_zod_chain(value_node, zod_vars, aliases):
-        zod_vars.add(name)
-    else:
-        zod_vars.discard(name)
+    if flags.has_parse:
+        if is_zod_chain(value_node, zod_vars, aliases):
+            zod_vars.add(name)
+        else:
+            zod_vars.discard(name)
 
 
-def _scope_boundary_findings(
-    parsed: ParsedFile, scope: Node, zod_vars: set[str], aliases: set[str]
+def _scan_scope_nodes(
+    parsed: ParsedFile, nodes: list[Node], zod_vars: set[str], aliases: set[str], flags: _ScriptScanFlags
 ) -> Iterator[Finding]:
     raw_vars: dict[str, str] = {}
-    for node in owned_nodes(scope, FUNCTION_KINDS):
+    for node in nodes:
         if node.type == "variable_declarator":
-            _track_declarator(node, raw_vars, zod_vars, aliases)
-            finding = _annotated_variable_finding(parsed, node)
+            _track_declarator(node, raw_vars, zod_vars, aliases, flags)
+            finding = _annotated_variable_finding(parsed, node) if flags.has_typed_json else None
         elif node.type in {"as_expression", "type_assertion"}:
             finding = _assertion_finding(parsed, node, raw_vars)
-        elif node.type == "expression_statement":
-            finding = discarded_zod_parse_finding(parsed, node, zod_vars, aliases, CHECK_ID)
         else:
-            finding = None
+            finding = discarded_zod_parse_finding(parsed, node, zod_vars, aliases, CHECK_ID)
         if finding is not None:
             yield finding
+
+
+def _scoped_boundary_findings(parsed: ParsedFile, aliases: set[str], flags: _ScriptScanFlags) -> Iterator[Finding]:
+    kinds = ["variable_declarator"]
+    if flags.has_assertions:
+        kinds.extend(("as_expression", "type_assertion"))
+    if flags.has_parse:
+        kinds.append("expression_statement")
+    root = parsed.root
+    by_scope: dict[Node, list[Node]] = defaultdict(list)
+    for node in parsed.nodes_of(*kinds):
+        by_scope[enclosing_function(node) or root].append(node)
+    module_zod: set[str] = set()
+    if (root_nodes := by_scope.pop(root, None)) is not None:
+        yield from _scan_scope_nodes(parsed, root_nodes, module_zod, aliases, flags)
+    for scope_nodes in by_scope.values():
+        yield from _scan_scope_nodes(parsed, scope_nodes, set(module_zod), aliases, flags)
 
 
 def script_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
     if parsed.path.endswith(DECLARATION_SUFFIXES):
         return
-    aliases = zod_aliases(parsed)
-    yield from zod_any_findings(parsed, aliases, CHECK_ID)
-    module_zod: set[str] = set()
-    yield from _scope_boundary_findings(parsed, parsed.tree.root_node, module_zod, aliases)
-    for scope in parsed.nodes_of(*FUNCTION_KINDS):
-        yield from _scope_boundary_findings(parsed, scope, set(module_zod), aliases)
+    text, by_type = parsed.text, parsed.nodes_by_type
+    has_any = ".any" in text or (("zod" in text or "z." in text) and "any" in text)
+    flags = _ScriptScanFlags(
+        has_assertions="as_expression" in by_type or "type_assertion" in by_type,
+        has_typed_json=("json" in text or "JSON" in text) and ":" in text and "variable_declarator" in by_type,
+        has_parse="parse" in text and "expression_statement" in by_type,
+    )
+    aliases = zod_aliases(parsed) if has_any or flags.has_parse else set()
+    if has_any:
+        yield from zod_any_findings(parsed, aliases, CHECK_ID)
+    if not (flags.has_assertions or flags.has_typed_json or flags.has_parse):
+        return
+    if not flags.has_assertions and not flags.has_parse:
+        yield from (
+            finding
+            for node in parsed.nodes_of("variable_declarator")
+            if (finding := _annotated_variable_finding(parsed, node)) is not None
+        )
+        return
+    yield from _scoped_boundary_findings(parsed, aliases, flags)

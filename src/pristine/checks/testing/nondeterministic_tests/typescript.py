@@ -1,15 +1,9 @@
 lazy from tree_sitter import Node
 
-from pristine.checks.testing.script_scopes import (
-    ScriptResolution,
-    callback,
-    framework_call,
-    owned_calls,
-    parents,
-    script_tests,
-)
+from pristine.checks.testing.script_scopes import ScriptResolution, callback, framework_call, owned_calls, script_tests
 from pristine.syntax.calls import callee_of, calls_of
 from pristine.syntax.parsing import ParsedFile
+from pristine.syntax.python_scopes import ancestors
 
 FAKE_TIMERS = frozenset(
     {"vi.useFakeTimers", "jest.useFakeTimers", "vitest.vi.useFakeTimers", "@jest/globals.jest.useFakeTimers"}
@@ -20,20 +14,12 @@ SUITES = frozenset({"describe"})
 CALL_KINDS = {"Math.random": "random", "setTimeout": "sleep"}
 
 
-def suite_of(node: Node, resolution: ScriptResolution) -> Node:
-    return next(
-        (
-            holder
-            for holder in parents(node)
-            if holder.type == "program"
-            or (holder.type == "call_expression" and framework_call(holder, SUITES, resolution))
-        ),
-        node,
-    )
+def is_suite(holder: Node, resolution: ScriptResolution) -> bool:
+    return holder.type == "program" or (holder.type == "call_expression" and framework_call(holder, SUITES, resolution))
 
 
 def direct_setup(call: Node, owner: Node) -> bool:
-    for holder in parents(call):
+    for holder in ancestors(call):
         if holder == owner:
             return True
         if holder.type not in {"expression_statement", "statement_block", "await_expression"}:
@@ -61,15 +47,15 @@ class TimerSetup:
         self.hooks = [
             (self.suite(call), body)
             for call, _, _ in calls_of(parsed, "call_expression")
-            if framework_call(call, HOOKS, resolution)
+            if (body := callback(call)) is not None
+            and framework_call(call, HOOKS, resolution)
             and direct_setup(call, callback(self.suite(call)) or self.suite(call))
-            and (body := callback(call)) is not None
         ]
         self.states: dict[Node, tuple[bool, bool]] = {}
 
     def suite(self, node: Node) -> Node:
         if node not in self.suites:
-            self.suites[node] = suite_of(node, self.resolution)
+            self.suites[node] = next((h for h in ancestors(node) if is_suite(h, self.resolution)), node)
         return self.suites[node]
 
     def state(self, body: Node) -> tuple[bool, bool]:
@@ -82,44 +68,53 @@ class TimerSetup:
 
 
 def hooks_fake(test: Node, setup: TimerSetup) -> bool:
-    resolution = setup.resolution
-    owners = {
-        setup.suite(test),
-        *(
-            holder
-            for holder in parents(test)
-            if holder.type == "program"
-            or holder.type == "call_expression"
-            and framework_call(holder, SUITES, resolution)
-        ),
-    }
+    owners = {setup.suite(test), *(h for h in ancestors(test) if is_suite(h, setup.resolution))}
     hooks = [body for owner, body in setup.hooks if owner in owners]
-    return (
-        bool(hooks) and any(setup.state(body)[0] for body in hooks) and not any(setup.state(body)[1] for body in hooks)
-    )
+    return bool(hooks) and any(setup.state(b)[0] for b in hooks) and not any(setup.state(b)[1] for b in hooks)
 
 
 def fake_at(call: Node, test: Node, resolution: ScriptResolution, *, setup: bool) -> bool:
     restored = any(
         resolution.qualified(item) in REAL_TIMERS and item.start_byte < call.start_byte for item in owned_calls(test)
     )
-    return timer_state(test, resolution, call.start_byte) or setup and not restored
+    return timer_state(test, resolution, call.start_byte) or (setup and not restored)
+
+
+def _is_faked(
+    call: Node, test: Node, resolution: ScriptResolution, timer_setup: TimerSetup | None, setup_cache: dict[int, bool]
+) -> bool:
+    if timer_setup is None:
+        return False
+    if test.id not in setup_cache:
+        setup_cache[test.id] = hooks_fake(test, timer_setup)
+    return fake_at(call, test, resolution, setup=setup_cache[test.id])
 
 
 def typescript_nondeterministic_calls(parsed: ParsedFile) -> list[tuple[Node, str, str]]:
-    found = []
     tests = script_tests(parsed)
     resolution, callbacks = tests.resolution, tests.callbacks
     if not callbacks:
         return []
-    timer_setup = TimerSetup(parsed, resolution)
-    tests = [(test, hooks_fake(test, timer_setup)) for test in callbacks]
-    calls = ((test, setup, call) for test, setup in tests for call, _, _ in calls_of(test, "call_expression"))
-    for test, setup, call in calls:
-        kind = CALL_KINDS.get(resolution.qualified(call))
-        if kind is None:
-            continue
-        if kind == "sleep" and fake_at(call, test, resolution, setup=setup):
-            continue
-        found.append((call, callee_of(call), kind))
-    return found
+    candidates = [
+        (call, callee) for call in parsed.nodes_of("call_expression") if (callee := callee_of(call)) in CALL_KINDS
+    ]
+    if not candidates:
+        return []
+    timer_setup = (
+        TimerSetup(parsed, resolution)
+        if "useFakeTimers" in parsed.text and any(callee == "setTimeout" for _, callee in candidates)
+        else None
+    )
+    setup_cache: dict[int, bool] = {}
+    in_tests = (
+        (test, call, callee)
+        for test in callbacks
+        for call, callee in candidates
+        if test.start_byte <= call.start_byte and call.end_byte <= test.end_byte
+    )
+    return [
+        (call, callee, kind)
+        for test, call, callee in in_tests
+        if (kind := CALL_KINDS.get(resolution.qualified(call))) is not None
+        and not (kind == "sleep" and _is_faked(call, test, resolution, timer_setup, setup_cache))
+    ]

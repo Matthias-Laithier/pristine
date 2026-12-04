@@ -1,5 +1,4 @@
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
@@ -9,8 +8,6 @@ from pristine.checks.boundaries.backend.settings_providers import (
     provider_findings,
 )
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import heads, mentions_any, requiring
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, line_of
@@ -31,12 +28,18 @@ HEAVYWEIGHT_FACTORIES = frozenset(
     | {"openai.OpenAI", "openai.AsyncOpenAI", "anthropic.Anthropic", "anthropic.AsyncAnthropic", "mistralai.Mistral"}
     | {"qdrant_client.QdrantClient", "qdrant_client.AsyncQdrantClient", "boto3.Session", "boto3.client"}
 )
-REQUIRED_TEXT = {"python": (*heads(HEAVYWEIGHT_FACTORIES), "BaseSettings", "Settings")}
+HEAVYWEIGHT_PREFIXES = frozenset(
+    ".".join(p[:i]) for t in HEAVYWEIGHT_FACTORIES for p in (t.split("."),) for i in range(1, len(p) + 1)
+)
 
 
-def _is_exempt_path(path: str) -> bool:
-    pure = PurePath(path)
-    return is_test_path(pure) or pure.name in EXEMPT_FILES or any(p.lower() in EXEMPT_DIRS for p in pure.parts[:-1])
+def _is_exempt_path(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return True
+    path = parsed.path
+    if path.endswith("__main__.py") and parsed.pure_path.name in EXEMPT_FILES:
+        return True
+    return "scripts" in path.lower() and any(p.lower() in EXEMPT_DIRS for p in parsed.pure_path.parts[:-1])
 
 
 def _is_route_decorator(decorator: Node) -> bool:
@@ -53,7 +56,7 @@ def _is_route_function(function: Node) -> bool:
     return (
         parent is not None
         and parent.type == "decorated_definition"
-        and any(_is_route_decorator(child) for child in parent.named_children if child.type == "decorator")
+        and any(_is_route_decorator(c) for c in parent.named_children if c.type == "decorator")
     )
 
 
@@ -65,19 +68,21 @@ def _enclosing_loop_or_function(node: Node) -> tuple[bool, Node | None]:
             continue
         if current.type in STOP_SCOPE_KINDS:
             return in_loop, current if current.type == "function_definition" else None
-        if (
-            current.type == "for_statement" and child != current.child_by_field_name("right")
-        ) or current.type == "while_statement":
+        if (current.type == "for_statement" and child != current.child_by_field_name("right")) or (
+            current.type == "while_statement"
+        ):
             in_loop = True
         child, current = current, current.parent
     return in_loop, None
 
 
 def _call_site_findings(
-    parsed: ParsedFile, bindings: dict[str, str], local_settings: frozenset[str]
+    parsed: ParsedFile, bindings: dict[str, str], local_settings: frozenset[str], candidate_heads: set[str]
 ) -> Iterator[Finding]:
     for call in parsed.nodes_of("call"):
         callee = callee_of(call)
+        if callee.partition(".")[0] not in candidate_heads:
+            continue
         qualified = qualified_callee(callee, bindings)
         label = qualified if qualified in HEAVYWEIGHT_FACTORIES else (callee if callee in local_settings else None)
         if label is None:
@@ -91,16 +96,34 @@ def _call_site_findings(
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, msg)
 
 
+def _has_call_context(parsed: ParsedFile) -> bool:
+    return bool(
+        parsed.nodes_of("for_statement")
+        or parsed.nodes_of("while_statement")
+        or parsed.nodes_of("decorated_definition")
+    )
+
+
 def check_resource_lifecycle(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language != "python" or _is_exempt_path(parsed.path):
+    if parsed.language != "python" or _is_exempt_path(parsed):
+        return []
+    if not parsed.nodes_of("import_statement") and not parsed.nodes_of("import_from_statement"):
+        return []
+    has_ctx, has_settings = _has_call_context(parsed), "Settings" in parsed.text
+    if not has_settings and not has_ctx:
         return []
     bindings = import_bindings(parsed)
-    local_settings = local_settings_classes(parsed, bindings)
+    local_settings = (
+        local_settings_classes(parsed, bindings)
+        if has_settings and "BaseSettings" in parsed.text and parsed.nodes_of("class_definition")
+        else frozenset()
+    )
+    heads = {k for k, v in bindings.items() if v in HEAVYWEIGHT_PREFIXES} | local_settings if has_ctx else set[str]()
     findings = [
-        *_call_site_findings(parsed, bindings, local_settings),
-        *provider_findings(parsed, CHECK_ID, bindings, local_settings, _is_route_function),
+        *(_call_site_findings(parsed, bindings, local_settings, heads) if heads and parsed.nodes_of("call") else ()),
+        *(provider_findings(parsed, CHECK_ID, bindings, local_settings, _is_route_function) if has_settings else ()),
     ]
-    return sorted(findings, key=lambda finding: finding.line)
+    return sorted(findings, key=lambda finding: finding.line) if len(findings) > 1 else findings
 
 
 CHECK = FileCheck(
@@ -111,5 +134,5 @@ CHECK = FileCheck(
         "route handlers, and uncached BaseSettings provider functions missing @lru_cache/@cache. "
         "Tests, scripts/, and __main__.py are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_resource_lifecycle),
+    run=check_resource_lifecycle,
 )

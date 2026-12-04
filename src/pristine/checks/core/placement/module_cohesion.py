@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 from collections import defaultdict
 from pathlib import PurePosixPath
@@ -8,14 +9,13 @@ from pristine.files.path_roles import is_test_path
 from pristine.imports.barrels import is_pure_barrel
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.python_statements import PythonImport, python_imports
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository import parsed_ast, repository_import_graph
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.match_groups import group_text
 
 CHECK_ID = "STR-19"
 MIN_PUBLIC_SYMBOLS, MIN_CLUSTER_SIZE, MIN_CLUSTERS, ERROR_CLUSTERS, MAX_IMPORT_LINES = 4, 2, 2, 3, 20
 PYTHON_SUFFIX, PACKAGE_INIT, TYPE_DECLARATION_SUFFIX = ".py", "__init__.py", ".d.ts"
-UNPARSABLE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
 DEF_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 SCRIPT_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`", re.DOTALL)
 SCRIPT_DECL = re.compile(
@@ -34,8 +34,7 @@ SUMMARY = (
 type Graph = dict[str, set[str]]
 type Sources = dict[str, SourceFile]
 type Edges = list[ImportEdge]
-type ImportCache = dict[str, dict[int, list[PythonImport]]]
-type EdgeCache = tuple[ImportCache, dict[str, list[str]]]
+type EdgeCache = tuple[dict[str, dict[int, list[PythonImport]]], dict[str, list[str]]]
 
 
 def _assigned_names(stmt: ast.stmt) -> list[str]:
@@ -48,17 +47,15 @@ def _assigned_names(stmt: ast.stmt) -> list[str]:
 
 
 def _link_all(neighbors: Graph, node: str, targets: set[str]) -> None:
+    neighbors[node].update(targets)
     for target in targets:
-        neighbors[node].add(target)
         neighbors[target].add(node)
 
 
-def _python_symbol_graph(text: str) -> tuple[set[str], Graph]:
-    try:
-        module = ast.parse(text)
-    except UNPARSABLE_ERRORS:
+def _python_symbol_graph(path: str, text: str) -> tuple[set[str], Graph]:
+    if (module := parsed_ast(path, text)) is None:
         return set(), {}
-    public = {stmt.name for stmt in module.body if isinstance(stmt, DEF_NODES) and not stmt.name.startswith("_")}
+    public = {s.name for s in module.body if isinstance(s, DEF_NODES) and not s.name.startswith("_")}
     if len(public) < MIN_PUBLIC_SYMBOLS:
         return set(), {}
     nodes: dict[str, list[ast.AST]] = defaultdict(list)
@@ -92,6 +89,8 @@ def _strip_noise(match: re.Match[str]) -> str:
 
 
 def _script_symbol_graph(text: str) -> tuple[set[str], Graph]:
+    if text.count("export") < MIN_PUBLIC_SYMBOLS:
+        return set(), {}
     cleaned = SCRIPT_NOISE.sub(_strip_noise, text)
     matches = [(m, name) for m in SCRIPT_DECL.finditer(cleaned) if (name := group_text(m, "name")) is not None]
     public = {name for match, name in matches if group_text(match, "export") is not None}
@@ -150,14 +149,14 @@ def _disjoint_group_count(dir_sets: list[set[str]]) -> int:
 def _coimports(
     path: str, public: set[str], neighbors: Graph, incoming: Edges, sources: Sources, cache: EdgeCache
 ) -> Graph | None:
-    by_importer: Graph = defaultdict(set)
+    stem, by_importer = PurePosixPath(path).stem, defaultdict[str, set[str]](set)
     for edge in incoming:
-        if (symbols := _edge_symbols(edge, public, PurePosixPath(path).stem, sources, cache)) is None:
+        if (symbols := _edge_symbols(edge, public, stem, sources, cache)) is None:
             return None
         by_importer[edge.source].update(symbols)
     consumers: Graph = defaultdict(set)
     for importer, symbols in by_importer.items():
-        ordered, parent = sorted(symbols), str(PurePosixPath(importer).parent)
+        ordered, parent = sorted(symbols), os.path.dirname(importer) or "."
         _link_all(neighbors, ordered[0], set(ordered[1:])) if len(ordered) > 1 else None
         for symbol in ordered:
             consumers[symbol].add(parent)
@@ -165,9 +164,11 @@ def _coimports(
 
 
 def _module_finding(path: str, sources: Sources, incoming: Edges, cache: EdgeCache) -> Finding | None:
+    if len(incoming) < MIN_CLUSTERS or len({os.path.dirname(e.source) or "." for e in incoming}) < MIN_CLUSTERS:
+        return None
     text = sources[path].text
-    public, neighbors = _python_symbol_graph(text) if path.endswith(PYTHON_SUFFIX) else _script_symbol_graph(text)
-    if len(public) < MIN_PUBLIC_SYMBOLS or not incoming:
+    public, neighbors = _python_symbol_graph(path, text) if path.endswith(PYTHON_SUFFIX) else _script_symbol_graph(text)
+    if len(public) < MIN_PUBLIC_SYMBOLS:
         return None
     if (consumers := _coimports(path, public, neighbors, incoming, sources, cache)) is None:
         return None
@@ -182,17 +183,17 @@ def _module_finding(path: str, sources: Sources, incoming: Edges, cache: EdgeCac
 
 def check_module_cohesion(paths: list[str]) -> list[Finding]:
     sources, edges = repository_import_graph(paths)
-    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
+    excluded = {p for p, s in sources.items() if is_pure_barrel(p, s.text) or is_test_path(PurePosixPath(p))}
     incoming: dict[str, Edges] = defaultdict(list)
-    for edge in edges:
-        if edge.source != edge.target and edge.source not in barrels and not is_test_path(PurePosixPath(edge.source)):
-            incoming[edge.target].append(edge)
+    for e in edges:
+        if e.source != e.target and e.source not in excluded:
+            incoming[e.target].append(e)
     cache: EdgeCache = ({}, {})
     return [
         f
         for p in sorted(set(paths))
-        if p in sources and p not in barrels and not p.endswith((PACKAGE_INIT, TYPE_DECLARATION_SUFFIX))
-        if not is_test_path(PurePosixPath(p)) and (f := _module_finding(p, sources, incoming[p], cache)) is not None
+        if p in sources and p not in excluded and not p.endswith((PACKAGE_INIT, TYPE_DECLARATION_SUFFIX))
+        if (f := _module_finding(p, sources, incoming[p], cache)) is not None
     ]
 
 

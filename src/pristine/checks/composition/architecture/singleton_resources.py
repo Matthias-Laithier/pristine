@@ -1,18 +1,17 @@
 import ast
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import PurePosixPath
 
 from pristine.checks.composition.ast_names import dotted_name as _dotted_name
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
-from pristine.imports.repository import nearest_manifest_root, repository_import_graph
+from pristine.imports.repository import nearest_manifest_root, parsed_ast, repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-10"
 EXEMPT_DIRS = frozenset({"tests", "migrations", "alembic", "scripts"})
-EXEMPT_FILES = frozenset({"__main__.py"})
-BASE_SETTINGS_TARGET = "pydantic_settings.BaseSettings"
-BOTO3_CLIENT = "boto3.client"
+BASE_SETTINGS_TARGET, BOTO3_CLIENT = "pydantic_settings.BaseSettings", "boto3.client"
 SINGLETON_FACTORIES = frozenset(
     {"sqlalchemy.create_engine", "sqlalchemy.ext.asyncio.create_async_engine", "asyncpg.create_pool"}
     | {"psycopg_pool.ConnectionPool", "psycopg_pool.AsyncConnectionPool", "pymongo.MongoClient"}
@@ -33,47 +32,47 @@ SUMMARY = (
 )
 
 type _ModuleData = tuple[ast.Module, dict[str, str], dict[str, str]]
+type _ClassInfo = tuple[str, str, tuple[str, ...]]
 type _SiteKey = tuple[str, bool]
+type _SiteMap = dict[tuple[str, _SiteKey], dict[str, int]]
 
 
 def _is_eligible_python_file(path: str) -> bool:
+    if not path.endswith(".py") or path in {"__main__.py"} or path.endswith("/__main__.py"):
+        return False
     pure = PurePosixPath(path)
-    return (
-        pure.suffix == ".py"
-        and pure.name not in EXEMPT_FILES
-        and not is_test_path(pure)
-        and all(part.lower() not in EXEMPT_DIRS for part in pure.parts[:-1])
-    )
+    return not is_test_path(pure) and all(part.lower() not in EXEMPT_DIRS for part in pure.parts[:-1])
 
 
-def _bind_import(node: ast.Import, bindings: dict[str, str]) -> None:
-    for alias in node.names:
-        local = alias.asname or alias.name.split(".")[0]
-        bindings[local] = alias.name if alias.asname is not None else local
+def _mentions_any(text: str, tokens: Iterable[str]) -> bool:
+    return not text.isascii() or any(tok in text for tok in tokens)
 
 
-def _bind_from(node: ast.ImportFrom, bindings: dict[str, str], imported: dict[str, str]) -> None:
+def _record_import(node: ast.AST, bindings: dict[str, str], imported: dict[str, str]) -> None:
+    if isinstance(node, ast.Import):
+        for a in node.names:
+            local = a.asname or a.name.split(".")[0]
+            bindings[local] = a.name if a.asname is not None else local
+        return
+    if not isinstance(node, ast.ImportFrom):
+        return
     prefix = f"{node.module}." if node.level == 0 and node.module is not None else ""
-    for alias in node.names:
-        if alias.name == "*":
+    for a in node.names:
+        if a.name == "*":
             continue
-        local = alias.asname or alias.name
-        imported[local] = alias.name
+        local = a.asname or a.name
+        imported[local] = a.name
         if prefix:
-            bindings[local] = f"{prefix}{alias.name}"
+            bindings[local] = f"{prefix}{a.name}"
 
 
-def _parse_module(text: str) -> _ModuleData | None:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError, ValueError:
+def _parse_module(path: str, text: str) -> _ModuleData | None:
+    if (tree := parsed_ast(path, text)) is None:
         return None
     bindings, imported = dict[str, str](), dict[str, str]()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            _bind_import(node, bindings)
-        elif isinstance(node, ast.ImportFrom):
-            _bind_from(node, bindings, imported)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _record_import(node, bindings, imported)
     return tree, bindings, imported
 
 
@@ -82,113 +81,116 @@ def _qualify(name: str, bindings: dict[str, str]) -> str | None:
     return None if head not in bindings else f"{bindings[head]}{dot}{rest}"
 
 
-def _is_base_settings(raw: tuple[str, ...], bindings: dict[str, str]) -> bool:
-    return any(_qualify(base, bindings) == BASE_SETTINGS_TARGET for base in raw)
-
-
 def _inherits_known(
-    path: str, raw: tuple[str, ...], known_defs: set[tuple[str, str]], local_names: set[str], imported: dict[str, str]
+    p: str, raw: tuple[str, ...], known: set[tuple[str, str]], local: set[str], imp: dict[str, str]
 ) -> bool:
-    known_names = {name for _, name in known_defs}
+    names = {n for _, n in known}
     return any(
-        (path, base) in known_defs
-        if "." not in base and base in local_names
-        else base.rsplit(".", 1)[-1] in known_names or imported.get(base) in known_names
-        for base in raw
+        (p, b) in known if "." not in b and b in local else b.rsplit(".", 1)[-1] in names or imp.get(b) in names
+        for b in raw
     )
 
 
-def _settings_classes(modules: dict[str, _ModuleData]) -> tuple[frozenset[str], dict[str, set[str]]]:
-    infos = [
-        (path, node.name, tuple(name for b in node.bases if (name := _dotted_name(b)) is not None))
-        for path, (tree, _, _) in modules.items()
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef)
+def _class_bases(node: ast.ClassDef) -> tuple[str, ...]:
+    return tuple(x for b in node.bases if (x := _dotted_name(b)) is not None)
+
+
+def _load_classes(
+    paths: list[str], eligible: dict[str, str], modules: dict[str, _ModuleData], locals_map: dict[str, set[str]]
+) -> list[_ClassInfo]:
+    found: list[_ClassInfo] = []
+    for path in paths:
+        if (mod := modules.get(path) or _parse_module(path, eligible[path])) is None:
+            continue
+        modules[path] = mod
+        classes = [(path, n.name, _class_bases(n)) for n in ast.walk(mod[0]) if isinstance(n, ast.ClassDef)]
+        found.extend(classes)
+        locals_map[path].update(name for _, name, _ in classes)
+    return found
+
+
+def _discover_settings(
+    eligible: dict[str, str], modules: dict[str, _ModuleData]
+) -> tuple[frozenset[str], dict[str, set[str]]]:
+    locals_map: dict[str, set[str]] = defaultdict(set)
+    direct = [
+        p
+        for p, t in eligible.items()
+        if "class " in t and (not t.isascii() or ("BaseSettings" in t and "pydantic_settings" in t))
     ]
-    local_classes: dict[str, set[str]] = defaultdict(set)
-    for path, name, _ in infos:
-        local_classes[path].add(name)
-    known_defs = {(path, name) for path, name, raw in infos if _is_base_settings(raw, modules[path][1])}
-    while added := {
-        (p, n)
-        for p, n, raw in infos
-        if (p, n) not in known_defs and _inherits_known(p, raw, known_defs, local_classes[p], modules[p][2])
-    }:
-        known_defs.update(added)
-    non_settings = {path: {n for n in names if (path, n) not in known_defs} for path, names in local_classes.items()}
-    return frozenset(name for _, name in known_defs), non_settings
+    infos = _load_classes(direct, eligible, modules, locals_map)
+    known = {(p, n) for p, n, raw in infos if any(_qualify(b, modules[p][1]) == BASE_SETTINGS_TARGET for b in raw)}
+    if not known:
+        return frozenset[str](), {}
+    scanned = set(direct)
+    while True:
+        names = {n for _, n in known}
+        extra = [p for p, t in eligible.items() if p not in scanned and "class " in t and _mentions_any(t, names)]
+        scanned.update(extra)
+        infos.extend(_load_classes(extra, eligible, modules, locals_map))
+        added = {
+            (p, n)
+            for p, n, raw in infos
+            if (p, n) not in known and _inherits_known(p, raw, known, locals_map[p], modules[p][2])
+        }
+        if not added:
+            break
+        known.update(added)
+    return frozenset(n for _, n in known), {p: {n for n in ns if (p, n) not in known} for p, ns in locals_map.items()}
 
 
-def _boto3_service_arg(call: ast.Call) -> str | None:
-    candidates = [*call.args[:1], *(kw.value for kw in call.keywords if kw.arg == "service_name")]
-    return next((arg.value for arg in candidates if isinstance(arg, ast.Constant) and isinstance(arg.value, str)), None)
-
-
-def _resource_key(
-    call: ast.Call, module: _ModuleData, settings_classes: frozenset[str], local_non_settings: set[str]
-) -> _SiteKey | None:
-    callee = _dotted_name(call.func)
-    if callee is None:
+def _resource_key(call: ast.Call, mod: _ModuleData, settings: frozenset[str], ns: set[str]) -> _SiteKey | None:
+    if (callee := _dotted_name(call.func)) is None:
         return None
-    _, bindings, imported = module
+    _, bindings, imported = mod
     qualified = _qualify(callee, bindings)
     canonical = None if qualified is None else FACTORY_ALIASES.get(qualified, qualified)
     if canonical == BOTO3_CLIENT:
-        service = _boto3_service_arg(call)
-        return None if service is None else (f'{BOTO3_CLIENT}("{service}")', False)
+        args = [*call.args[:1], *(kw.value for kw in call.keywords if kw.arg == "service_name")]
+        svc = next((a.value for a in args if isinstance(a, ast.Constant) and isinstance(a.value, str)), None)
+        return None if svc is None else (f'{BOTO3_CLIENT}("{svc}")', False)
     if canonical in SINGLETON_FACTORIES:
         return (canonical, False)
     if "." not in callee:
         resolved = imported.get(callee, callee)
-        return (resolved, True) if callee not in local_non_settings and resolved in settings_classes else None
+        return (resolved, True) if callee not in ns and resolved in settings else None
     head, _, tail = callee.rpartition(".")
-    root = head.split(".")[0]
-    return (tail, True) if tail in settings_classes and (root in bindings or root in imported) else None
+    return (tail, True) if tail in settings and ((r := head.split(".")[0]) in bindings or r in imported) else None
 
 
-def _record_sites(
-    path: str,
-    app_root: str,
-    module: _ModuleData,
-    settings_classes: frozenset[str],
-    non_settings: set[str],
-    sites: dict[tuple[str, _SiteKey], dict[str, int]],
-) -> None:
-    for call in sorted((n for n in ast.walk(module[0]) if isinstance(n, ast.Call)), key=lambda n: n.lineno):
-        key = _resource_key(call, module, settings_classes, non_settings)
-        if key is not None and path not in sites[(app_root, key)]:
-            sites[(app_root, key)][path] = call.lineno
+def _record_sites(path: str, mod: _ModuleData, settings: frozenset[str], ns: set[str], sites: _SiteMap) -> None:
+    app_root = nearest_manifest_root(path)
+    for call in sorted((n for n in ast.walk(mod[0]) if isinstance(n, ast.Call)), key=lambda n: n.lineno):
+        if (key := _resource_key(call, mod, settings, ns)) is not None:
+            sites[(app_root, key)].setdefault(path, call.lineno)
 
 
 def _duplicate_finding(path: str, line: int, key: _SiteKey, by_mod: dict[str, int]) -> Finding:
-    label, is_settings = key
     others = ", ".join(other for other in sorted(by_mod) if other != path)
-    kind, advice = ("settings", SETTINGS_ADVICE) if is_settings else ("resource", RESOURCE_ADVICE)
-    message = f"singleton {kind} '{label}' constructed in multiple modules (also in {others}); {advice}"
-    return Finding(path, line, CHECK_ID, Severity.ERROR, message)
+    kind, advice = ("settings", SETTINGS_ADVICE) if key[1] else ("resource", RESOURCE_ADVICE)
+    msg = f"singleton {kind} '{key[0]}' constructed in multiple modules (also in {others}); {advice}"
+    return Finding(path, line, CHECK_ID, Severity.ERROR, msg)
 
 
 def check_singleton_resources(paths: list[str]) -> list[Finding]:
-    checked = set(paths)
-    sources, _ = repository_import_graph(paths)
+    if not any(_is_eligible_python_file(p) for p in paths):
+        return []
+    checked, (sources, _) = set(paths), repository_import_graph(paths)
     eligible = {path: src.text for path, src in sources.items() if _is_eligible_python_file(path)}
-    modules = {p: m for p, t in eligible.items() if "class " in t and (m := _parse_module(t)) is not None}
-    settings_classes, non_settings = _settings_classes(modules)
-    tokens = FACTORY_ROOTS | settings_classes
-    extra = {
-        p: m
-        for p, t in eligible.items()
-        if p not in modules and any(k in t for k in tokens) and (m := _parse_module(t))
-    }
-    modules.update(extra)
-    sites: dict[tuple[str, _SiteKey], dict[str, int]] = defaultdict(dict)
+    modules: dict[str, _ModuleData] = {}
+    settings, non_settings = _discover_settings(eligible, modules)
+    tokens = FACTORY_ROOTS | settings
+    for path, text in eligible.items():
+        if path not in modules and _mentions_any(text, tokens) and (mod := _parse_module(path, text)) is not None:
+            modules[path] = mod
+    sites: _SiteMap = defaultdict(dict)
     for path, module in modules.items():
-        _record_sites(path, nearest_manifest_root(path), module, settings_classes, non_settings.get(path, set()), sites)
+        _record_sites(path, module, settings, non_settings.get(path, set()), sites)
     findings = [
-        _duplicate_finding(p, ln, key, by_mod)
-        for (_, key), by_mod in sorted(sites.items())
-        if len(by_mod) > 1
-        for p, ln in sorted(by_mod.items())
+        _duplicate_finding(p, ln, k, m)
+        for (_, k), m in sorted(sites.items())
+        if len(m) > 1
+        for p, ln in sorted(m.items())
         if p in checked
     ]
     return sorted(findings, key=lambda f: (f.path, f.line, f.message))

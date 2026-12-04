@@ -1,3 +1,4 @@
+import posixpath
 from collections import defaultdict
 from pathlib import PurePosixPath
 
@@ -15,7 +16,6 @@ FAN_OUT_ERROR = 20
 HUB_MIN_CA = 8
 HUB_MIN_CE = 5
 HUB_MAX_INSTABILITY = 0.35
-MIN_NESTED_PACKAGE_DEPTH = 2
 COMPOSITION_ROOTS = frozenset(
     {
         "main.py",
@@ -32,27 +32,35 @@ COMPOSITION_ROOTS = frozenset(
 )
 
 
-def _is_local_package_import(source: str, target: str) -> bool:
-    source_dir = PurePosixPath(source).parent
-    if source_dir == PurePosixPath(".") or len(source_dir.parts) < MIN_NESTED_PACKAGE_DEPTH:
+def _is_local_package_import(source_dir: str, target_dir: str) -> bool:
+    if source_dir == "/" or "/" not in source_dir:
         return False
-    source_dir_text = str(source_dir)
-    target_dir_text = str(PurePosixPath(target).parent)
-    return target_dir_text == source_dir_text or is_ancestor(source_dir_text, target_dir_text)
+    return target_dir == source_dir or is_ancestor(source_dir, target_dir)
 
 
 def _coupling_sets(edges: list[ImportEdge], barrels: set[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     efferent: dict[str, set[str]] = defaultdict(set)
     afferent: dict[str, set[str]] = defaultdict(set)
+    is_test_cache: dict[str, bool] = {}
+    dir_cache: dict[str, str] = {}
     for edge in edges:
-        if edge.source == edge.target:
+        src, dst = edge.source, edge.target
+        if src == dst:
             continue
-        if is_test_path(PurePosixPath(edge.source)) or is_test_path(PurePosixPath(edge.target)):
+        if (src_test := is_test_cache.get(src)) is None:
+            src_test = is_test_cache[src] = is_test_path(PurePosixPath(src))
+        if src_test:
             continue
-        if not _is_local_package_import(edge.source, edge.target):
-            efferent[edge.source].add(edge.target)
-        if edge.source not in barrels:
-            afferent[edge.target].add(edge.source)
+        if (dst_test := is_test_cache.get(dst)) is None:
+            dst_test = is_test_cache[dst] = is_test_path(PurePosixPath(dst))
+        if dst_test:
+            continue
+        source_dir = dir_cache.get(src) or dir_cache.setdefault(src, posixpath.dirname(src) or ".")
+        target_dir = dir_cache.get(dst) or dir_cache.setdefault(dst, posixpath.dirname(dst) or ".")
+        if not _is_local_package_import(source_dir, target_dir):
+            efferent[src].add(dst)
+        if src not in barrels:
+            afferent[dst].add(src)
     return efferent, afferent
 
 
@@ -77,17 +85,22 @@ def _module_findings(path: str, efferent: dict[str, set[str]], afferent: dict[st
 
 
 def check_coupling_budgets(paths: list[str]) -> list[Finding]:
-    checked = set(paths)
+    candidates = [
+        path
+        for path in sorted(set(paths))
+        if posixpath.basename(path) not in COMPOSITION_ROOTS and not is_test_path(PurePosixPath(path))
+    ]
+    if not candidates:
+        return []
     sources, edges = repository_import_graph(paths)
     barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
     efferent, afferent = _coupling_sets(edges, barrels)
-    findings: list[Finding] = []
-    for path in sorted(checked):
-        pure = PurePosixPath(path)
-        if path not in sources or is_test_path(pure) or path in barrels or pure.name in COMPOSITION_ROOTS:
-            continue
-        findings.extend(_module_findings(path, efferent, afferent))
-    return findings
+    return [
+        finding
+        for path in candidates
+        if path in sources and path not in barrels
+        for finding in _module_findings(path, efferent, afferent)
+    ]
 
 
 CHECK = PathCheck(

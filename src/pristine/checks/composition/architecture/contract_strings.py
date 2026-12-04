@@ -1,3 +1,4 @@
+import os
 import re
 from collections import defaultdict
 from collections.abc import Iterator
@@ -28,21 +29,20 @@ STORAGE_RE = re.compile(
 API_PATH_RE = re.compile(
     r"""(?:@[\w.]+\.(?:get|post|put|patch|delete)|\bfetch)\s*\(\s*(['"`])(/(?:api|v\d+)/[A-Za-z0-9_/{}-]+)\1"""
 )
+API_VERSION_RE = re.compile(r"/v\d+/")
 QUERY_KEY_RE = re.compile(r"""\bqueryKey\s*:\s*\[\s*(['"])([^'"\n]{4,})\1""")
 EVENT_TOPIC_RE = re.compile(r"""\b(?:emit|publish|subscribe)\s*\(\s*(['"])([a-z][a-z0-9_.:-]{3,})\1""")
-PYTHON_PREFILTER = ("/api/", "/v", "emit(", "publish(", "subscribe(")
-SCRIPT_PREFILTER = (*PYTHON_PREFILTER, "localStorage", "sessionStorage", "queryKey")
-PYTHON_PATTERNS = (("route", API_PATH_RE), ("event", EVENT_TOPIC_RE))
-SCRIPT_PATTERNS = (
-    ("storage", STORAGE_RE),
-    ("route", API_PATH_RE),
-    ("queryKey", QUERY_KEY_RE),
-    ("event", EVENT_TOPIC_RE),
-)
 
 
 def _strip_comments(text: str, *, is_python: bool) -> str:
-    pattern = PY_COMMENT_OR_STR if is_python else JS_COMMENT_OR_STR
+    if is_python:
+        if "#" not in text:
+            return text
+        pattern = PY_COMMENT_OR_STR
+    else:
+        if "//" not in text and "/*" not in text:
+            return text
+        pattern = JS_COMMENT_OR_STR
 
     def _replace(match: re.Match[str]) -> str:
         comment = match.group(1)
@@ -52,9 +52,9 @@ def _strip_comments(text: str, *, is_python: bool) -> str:
 
 
 def _is_eligible(path: str) -> bool:
-    pure = PurePosixPath(path)
-    if pure.suffix.lower() not in ELIGIBLE_SUFFIXES or path.lower().endswith(DECLARATION_SUFFIX):
+    if os.path.splitext(path)[1].lower() not in ELIGIBLE_SUFFIXES or path.lower().endswith(DECLARATION_SUFFIX):
         return False
+    pure = PurePosixPath(path)
     return not is_test_path(pure) and pure.stem.lower() not in EXEMPT_STEMS
 
 
@@ -70,12 +70,24 @@ def _pattern_hits(cleaned: str, pattern: re.Pattern[str]) -> Iterator[tuple[str,
             yield value, line
 
 
+def _active_patterns(text: str, *, is_python: bool) -> list[tuple[str, re.Pattern[str]]]:
+    active: list[tuple[str, re.Pattern[str]]] = []
+    if not is_python and ("localStorage" in text or "sessionStorage" in text):
+        active.append(("storage", STORAGE_RE))
+    if ("@" in text or "fetch" in text) and ("/api/" in text or API_VERSION_RE.search(text) is not None):
+        active.append(("route", API_PATH_RE))
+    if not is_python and "queryKey" in text:
+        active.append(("queryKey", QUERY_KEY_RE))
+    if "emit" in text or "publish" in text or "subscribe" in text:
+        active.append(("event", EVENT_TOPIC_RE))
+    return active
+
+
 def _extract_literals(text: str, *, is_python: bool) -> dict[tuple[str, str], int]:
-    tokens = PYTHON_PREFILTER if is_python else SCRIPT_PREFILTER
-    if not any(tok in text for tok in tokens):
+    patterns = _active_patterns(text, is_python=is_python)
+    if not patterns:
         return {}
     cleaned = _strip_comments(text, is_python=is_python)
-    patterns = PYTHON_PATTERNS if is_python else SCRIPT_PATTERNS
     found: dict[tuple[str, str], int] = {}
     for kind, pattern in patterns:
         for value, line in _pattern_hits(cleaned, pattern):
@@ -85,6 +97,8 @@ def _extract_literals(text: str, *, is_python: bool) -> dict[tuple[str, str], in
 
 
 def check_contract_strings(paths: list[str]) -> list[Finding]:
+    if not any(_is_eligible(path) for path in paths):
+        return []
     checked = set(paths)
     sources, _ = repository_import_graph(paths)
     occurrences: dict[tuple[str, str, str], dict[str, int]] = defaultdict(dict)

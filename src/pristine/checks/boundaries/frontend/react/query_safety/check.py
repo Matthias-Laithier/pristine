@@ -1,9 +1,8 @@
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.frontend.jsx_nodes import non_comment_children, unwrap_hoc_holder
+from pristine.checks.boundaries.frontend import jsx_nodes as jn
 from pristine.checks.boundaries.frontend.react.query_safety.scope import (
     IDENT_KINDS,
     bound_names,
@@ -12,25 +11,17 @@ from pristine.checks.boundaries.frontend.react.query_safety.scope import (
     refs,
 )
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
-from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax import parsing as sp
-from pristine.syntax.calls import callee_of, has_unknown_argument
+from pristine.syntax.calls import has_unknown_argument
 from pristine.syntax.nodes import FUNCTION_KINDS
 
 CHECK_ID = "SAFE-35"
-DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
-HOOK_PREFIX_LEN = 3
 FETCH_INIT_ARGS = 2
 QUERY_CALLS = frozenset({"useQuery", "useSuspenseQuery", "useInfiniteQuery", "queryOptions"})
-FETCH_CALLEES = frozenset({"fetch", "window.fetch", "globalThis.fetch"})
+QUERY_FN_KINDS = frozenset({"function_declaration", "arrow_function", "function_expression", "method_definition"})
 REQUEST_CTORS = frozenset({"Request", "window.Request", "globalThis.Request"})
 FN_VALUE_KINDS = frozenset({"arrow_function", "function_expression", "method_definition"})
-REQUIRED_TEXT = dict.fromkeys(
-    SCRIPT_LANGUAGES, ("useQuery", "useSuspenseQuery", "useInfiniteQuery", "queryOptions", "invalidateQueries")
-)
 KEY_FIX = "include every local variable used in queryFn inside queryKey so the cache invalidates on change"
 WATERFALL_FIX = "combine independent useSuspenseQuery calls into useSuspenseQueries to avoid serial waterfalls"
 INVALIDATE_FIX = "pass a specific queryKey or predicate to invalidateQueries instead of clearing the entire cache"
@@ -41,13 +32,10 @@ def _finding(path: str, node: Node, severity: Severity, message: str) -> Finding
     return Finding(path, sp.line_of(node), CHECK_ID, severity, message)
 
 
-def _query_props(call: Node) -> dict[str, Node] | None:
-    if callee_of(call).rsplit(".", 1)[-1] not in QUERY_CALLS:
-        return None
+def _first_object_props(parsed: sp.ParsedFile, call: Node) -> dict[str, Node] | None:
     args = call.child_by_field_name("arguments")
-    if args is None or not args.named_children or args.named_children[0].type != "object":
-        return None
-    return object_props(args.named_children[0])[0]
+    first = args.named_child(0) if args is not None and args.named_child_count else None
+    return object_props(parsed, first)[0] if first is not None and first.type == "object" else None
 
 
 def _fn_local_patterns(fn_node: Node) -> Iterator[Node | None]:
@@ -60,130 +48,143 @@ def _fn_local_patterns(fn_node: Node) -> Iterator[Node | None]:
             yield c.child_by_field_name("parameter")
 
 
-def _missing_key(path: str, call: Node, props: dict[str, Node], scoped: set[str]) -> Finding | None:
+def _missing_key(parsed: sp.ParsedFile, call: Node, props: dict[str, Node], scoped: set[str]) -> Finding | None:
     key_node, fn_node = props.get("queryKey"), props.get("queryFn")
     if key_node is None or fn_node is None or fn_node.type not in FN_VALUE_KINDS or key_node.type in IDENT_KINDS:
         return None
-    excluded = pattern_names(*_fn_local_patterns(fn_node))
-    used = {n for n in refs(fn_node, skip_callees=True) if n in scoped and n not in excluded and not n[0].isupper()}
-    if not (missing := sorted(used - refs(key_node))):
+    excluded = pattern_names(parsed, *_fn_local_patterns(fn_node))
+    used = {
+        n for n in refs(parsed, fn_node, skip_callees=True) if n in scoped and n not in excluded and not n[0].isupper()
+    }
+    if not (missing := sorted(used - refs(parsed, key_node))):
         return None
-    return _finding(path, call, Severity.ERROR, f"queryFn uses {', '.join(missing)} missing from queryKey; {KEY_FIX}")
+    return _finding(
+        parsed.path, call, Severity.ERROR, f"queryFn uses {', '.join(missing)} missing from queryKey; {KEY_FIX}"
+    )
 
 
-def _is_component_or_hook(node: Node) -> bool:
-    name = sp.script_function_name(node) or ""
-    if name:
-        is_hook = len(name) > HOOK_PREFIX_LEN and name.startswith("use") and name[HOOK_PREFIX_LEN].isupper()
-        return is_hook or (name[0].isupper() and any(ch.islower() for ch in name))
-    holder = unwrap_hoc_holder(node)
-    return holder is not None and holder.type == "export_statement" and sp.returns_jsx(node)
-
-
-def _record_decl(node: Node, decls: list[tuple[int, set[str]]], prior: set[str], *, track_prior: bool) -> None:
-    val, names = node.child_by_field_name("value"), pattern_names(node.child_by_field_name("name"))
+def _record_decl(
+    parsed: sp.ParsedFile, node: Node, decls: list[tuple[int, set[str]]], prior: set[str], *, track_prior: bool
+) -> None:
+    val, names = node.child_by_field_name("value"), pattern_names(parsed, node.child_by_field_name("name"))
     if val is None or val.type not in FN_VALUE_KINDS:
         decls.append((node.end_byte, names))
-    if track_prior and val is not None and not prior.isdisjoint(refs(val)):
+    if track_prior and val is not None and not prior.isdisjoint(refs(parsed, val)):
         prior.update(names)
 
 
-def _scoped_names(params: set[str], decls: list[tuple[int, set[str]]], start_byte: int) -> set[str]:
-    return params.union(*(names for end_byte, names in decls if end_byte < start_byte))
-
-
-def _fn_findings(path: str, fn: Node, body: Node) -> Iterator[Finding]:
+def _fn_findings(parsed: sp.ParsedFile, fn: Node, body: Node, *, has_suspense: bool) -> Iterator[Finding]:
     if body.type in FUNCTION_KINDS:
         return
-    check_wf = _is_component_or_hook(fn)
-    params = pattern_names(fn.child_by_field_name("parameter"), fn.child_by_field_name("parameters"))
-    decls: list[tuple[int, set[str]]] = []
-    prior, seen = set[str](), 0
+    check_wf = has_suspense and jn.scope_role(parsed, fn, require_jsx_for_named=False)[0] is not None
+    params = pattern_names(parsed, fn.child_by_field_name("parameter"), fn.child_by_field_name("parameters"))
+    decls, prior, seen = list[tuple[int, set[str]]](), set[str](), 0
     for node in (body, *sp.owned_nodes(body, FUNCTION_KINDS)):
         if node.type == "variable_declarator":
-            _record_decl(node, decls, prior, track_prior=check_wf and seen > 0)
-        if node.type != "call_expression":
+            _record_decl(parsed, node, decls, prior, track_prior=check_wf and seen > 0)
+        if (
+            node.type != "call_expression"
+            or (tail := jn.callee_text(parsed, node).rsplit(".", 1)[-1]) not in QUERY_CALLS
+        ):
             continue
-        if (props := _query_props(node)) is not None and (
-            f := _missing_key(path, node, props, _scoped_names(params, decls, node.start_byte))
-        ) is not None:
+        scoped = params.union(*(names for end_byte, names in decls if end_byte < node.start_byte))
+        if (props := _first_object_props(parsed, node)) is not None and (
+            f := _missing_key(parsed, node, props, scoped)
+        ):
             yield f
-        if not check_wf or callee_of(node).rsplit(".", 1)[-1] != "useSuspenseQuery":
+        if not check_wf or tail != "useSuspenseQuery":
             continue
         args = node.child_by_field_name("arguments")
-        if seen > 0 and prior.isdisjoint(set() if args is None else refs(args)):
-            yield _finding(path, node, Severity.WARNING, f"independent serial useSuspenseQuery; {WATERFALL_FIX}")
+        if seen > 0 and prior.isdisjoint(set() if args is None else refs(parsed, args)):
+            yield _finding(parsed.path, node, Severity.WARNING, f"independent serial useSuspenseQuery; {WATERFALL_FIX}")
         seen += 1
-        prior.update(bound_names(node))
+        prior.update(bound_names(parsed, node))
 
 
-def _is_broad_query_key(props: dict[str, Node]) -> bool:
-    if (key_val := props.get("queryKey")) is None or sp.node_text(key_val) == "undefined":
+def _is_broad_query_key(parsed: sp.ParsedFile, props: dict[str, Node]) -> bool:
+    if (key_val := props.get("queryKey")) is None or parsed.text_of(key_val) == "undefined":
         return True
-    if key_val.type == "array" and not non_comment_children(key_val):
+    if key_val.type == "array" and not jn.non_comment_children(key_val):
         return (exact := props.get("exact")) is None or exact.type != "true"
     return False
 
 
-def _invalidate_finding(path: str, call: Node) -> Finding | None:
-    if not callee_of(call).endswith(".invalidateQueries"):
-        return None
+def _invalidate_finding(parsed: sp.ParsedFile, call: Node) -> Finding | None:
     arg_list = [] if (a := call.child_by_field_name("arguments")) is None else a.named_children
     if not arg_list:
-        return _finding(path, call, Severity.ERROR, f"invalidateQueries() called without filters; {INVALIDATE_FIX}")
-    props, spread = object_props(arg_list[0]) if arg_list[0].type == "object" else ({}, True)
-    has_pred = (pred := props.get("predicate")) is not None and sp.node_text(pred) != "undefined"
-    if spread or has_pred or not _is_broad_query_key(props):
+        return _finding(
+            parsed.path, call, Severity.ERROR, f"invalidateQueries() called without filters; {INVALIDATE_FIX}"
+        )
+    props, spread = object_props(parsed, arg_list[0]) if arg_list[0].type == "object" else ({}, True)
+    has_pred = (pred := props.get("predicate")) is not None and parsed.text_of(pred) != "undefined"
+    if spread or has_pred or not _is_broad_query_key(parsed, props):
         return None
-    return _finding(path, call, Severity.ERROR, f"invalidateQueries() lacks queryKey or predicate; {INVALIDATE_FIX}")
+    return _finding(
+        parsed.path, call, Severity.ERROR, f"invalidateQueries() lacks queryKey or predicate; {INVALIDATE_FIX}"
+    )
 
 
-def _init_has_signal(init: Node) -> bool:
+def _init_has_signal(parsed: sp.ParsedFile, init: Node) -> bool:
     if init.type != "object":
         return True
-    opts, spread = object_props(init)
+    opts, spread = object_props(parsed, init)
     sig = opts.get("signal")
-    return spread or (sig is not None and sp.node_text(sig) != "undefined")
+    return spread or (sig is not None and parsed.text_of(sig) != "undefined")
 
 
-def _request_has_signal(arg: Node) -> bool:
-    ctor = (
-        "".join((sp.node_text(arg.child_by_field_name("constructor")) or "").split())
-        if arg.type == "new_expression"
-        else ""
-    )
+def _request_has_signal(parsed: sp.ParsedFile, arg: Node) -> bool:
+    ctor = jn.compact_of(parsed, arg.child_by_field_name("constructor")) if arg.type == "new_expression" else ""
     if ctor not in REQUEST_CTORS:
         return False
     req_args = [] if (a := arg.child_by_field_name("arguments")) is None else a.named_children
-    return has_unknown_argument(req_args) or (len(req_args) >= FETCH_INIT_ARGS and _init_has_signal(req_args[1]))
+    return has_unknown_argument(req_args) or (
+        len(req_args) >= FETCH_INIT_ARGS and _init_has_signal(parsed, req_args[1])
+    )
 
 
-def _query_fetch_findings(path: str, fn_node: Node) -> Iterator[Finding]:
+def _query_fetch_findings(parsed: sp.ParsedFile, fn_node: Node) -> Iterator[Finding]:
     for call in sp.typed_nodes(fn_node, "call_expression"):
+        if jn.callee_text(parsed, call) not in jn.FETCH_CALLEES:
+            continue
         args = [] if (a := call.child_by_field_name("arguments")) is None else a.named_children
-        if callee_of(call) not in FETCH_CALLEES or has_unknown_argument(args):
+        if has_unknown_argument(args):
             continue
         has_sig = (
-            _init_has_signal(args[1]) if len(args) >= FETCH_INIT_ARGS else bool(args) and _request_has_signal(args[0])
+            _init_has_signal(parsed, args[1])
+            if len(args) >= FETCH_INIT_ARGS
+            else bool(args) and _request_has_signal(parsed, args[0])
         )
         if not has_sig:
-            yield _finding(path, call, Severity.WARNING, f"fetch() in queryFn omits AbortSignal; {SIGNAL_FIX}")
+            yield _finding(parsed.path, call, Severity.WARNING, f"fetch() in queryFn omits AbortSignal; {SIGNAL_FIX}")
 
 
 def check_query_safety(parsed: sp.ParsedFile) -> list[Finding]:
-    exempt = parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES)
-    if exempt or is_test_path(PurePath(parsed.path)):
+    if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET, skip_tests=True):
         return []
-    findings: list[Finding] = []
+    text = parsed.text
+    has_query, has_inv = any(token in text for token in QUERY_CALLS), "invalidateQueries" in text
+    if not has_query and not has_inv:
+        return []
+    has_fetch, has_suspense = "fetch" in text, "useSuspenseQuery" in text
+    findings, fns_with_queries = list[Finding](), dict[int, Node]()
     for call in parsed.nodes_of("call_expression"):
-        if (inv := _invalidate_finding(parsed.path, call)) is not None:
+        callee = jn.callee_text(parsed, call)
+        if has_inv and callee.endswith(".invalidateQueries") and (inv := _invalidate_finding(parsed, call)) is not None:
             findings.append(inv)
-        is_suspense = callee_of(call).rsplit(".", 1)[-1] == "useSuspenseQuery"
-        if not is_suspense and (props := _query_props(call)) is not None and (fn := props.get("queryFn")) is not None:
-            findings.extend(_query_fetch_findings(parsed.path, fn))
-    for fn in parsed.nodes_of("function_declaration", "arrow_function", "function_expression", "method_definition"):
+        if not has_query or (tail := callee.rsplit(".", 1)[-1]) not in QUERY_CALLS:
+            continue
+        if (fn := jn.enclosing_body_function(call)) is not None and fn.type in QUERY_FN_KINDS:
+            fns_with_queries[fn.id] = fn
+        if (
+            has_fetch
+            and tail != "useSuspenseQuery"
+            and (props := _first_object_props(parsed, call)) is not None
+            and (qfn := props.get("queryFn")) is not None
+        ):
+            findings.extend(_query_fetch_findings(parsed, qfn))
+    for fn in sorted(fns_with_queries.values(), key=lambda node: (node.start_byte, -node.end_byte)):
         if (body := fn.child_by_field_name("body")) is not None:
-            findings.extend(_fn_findings(parsed.path, fn, body))
+            findings.extend(_fn_findings(parsed, fn, body, has_suspense=has_suspense))
     return findings
 
 
@@ -195,5 +196,5 @@ CHECK = FileCheck(
         "independent serial useSuspenseQuery waterfalls, broad invalidateQueries() calls lacking queryKey or "
         "predicate, and fetch() calls inside queryFn omitting AbortSignal. Tests and .d.ts are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_query_safety),
+    run=check_query_safety,
 )

@@ -1,5 +1,6 @@
 import re
 from collections import defaultdict
+from itertools import islice
 from pathlib import PurePosixPath
 
 from pristine.checks.definitions import PathCheck
@@ -21,32 +22,42 @@ PACKAGE_MAIN_STEM = "__main__"
 SCRIPT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
 EXEMPT_FILE_NAMES = frozenset({"types.py", "schemas.py", "__main__.py", "conftest.py", "paths.py"})
 TYPE_DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
-STORY_MARKER = ".stories."
-CONFIG_MARKER = ".config."
-MIGRATION_FOLDER_MARKER = "migration"
 MIGRATION_FOLDER_NAMES = frozenset({"alembic", "migrate"})
 PYTHON_MODULE_RUN = re.compile(r"""['"]-m['"]\s*,\s*['"]([A-Za-z_][\w.]*)['"]""")
 MESSAGE = "production module is not imported directly or transitively by any test; add behavioral tests covering it"
 
 
 def _ecosystem(path: str) -> str | None:
-    suffix = PurePosixPath(path).suffix.lower()
+    dot = path.rfind(".")
+    if dot <= path.rfind("/") + 1:
+        return None
+    suffix = path[dot:].lower()
     if suffix == PYTHON_SUFFIX:
         return PYTHON_ECOSYSTEM
     return SCRIPT_ECOSYSTEM if suffix in SCRIPT_SUFFIXES else None
 
 
+def _has_enough_lines(text: str) -> bool:
+    non_blank = (line for line in text.splitlines() if line.strip())
+    return sum(1 for _ in islice(non_blank, MIN_NON_BLANK_LINES)) >= MIN_NON_BLANK_LINES
+
+
 def _is_exempt_production_file(path: str, source: SourceFile) -> bool:
-    pure = PurePosixPath(path)
-    lower_name = pure.name.lower()
-    if is_test_path(pure) or pure.name in EXEMPT_FILE_NAMES or lower_name.endswith(TYPE_DECLARATION_SUFFIXES):
+    slash = path.rfind("/")
+    name = path[slash + 1 :]
+    lower_name = name.lower()
+    if (
+        name in EXEMPT_FILE_NAMES
+        or lower_name.endswith(TYPE_DECLARATION_SUFFIXES)
+        or ".stories." in lower_name
+        or ".config." in lower_name
+    ):
         return True
-    if STORY_MARKER in lower_name or CONFIG_MARKER in lower_name or is_generated(source.text):
+    if slash > 0 and any(
+        (low := part.lower()) in MIGRATION_FOLDER_NAMES or "migration" in low for part in path[:slash].split("/")
+    ):
         return True
-    is_migration = any(
-        part.lower() in MIGRATION_FOLDER_NAMES or MIGRATION_FOLDER_MARKER in part.lower() for part in pure.parent.parts
-    )
-    if is_migration or sum(1 for line in source.text.splitlines() if line.strip()) < MIN_NON_BLANK_LINES:
+    if is_generated(source.text) or not _has_enough_lines(source.text):
         return True
     return is_pure_barrel(path, source.text)
 
@@ -68,15 +79,19 @@ def _python_module_targets(sources: dict[str, SourceFile]) -> dict[str, list[str
     return by_suffix
 
 
-def _python_m_targets(path: str, text: str, module_targets: dict[str, list[str]]) -> set[str]:
-    if not path.endswith(PYTHON_SUFFIX) or "-m" not in text:
-        return set()
-    return {
-        target
-        for match in PYTHON_MODULE_RUN.finditer(text)
-        for target in module_targets.get(group_text(match, 1) or "", ())
-        if target != path
-    }
+def _add_python_m_edges(
+    outgoing: dict[str, set[str]], sources: dict[str, SourceFile], m_sources: list[tuple[str, str]]
+) -> None:
+    module_targets = _python_module_targets(sources)
+    for path, text in m_sources:
+        targets = {
+            target
+            for match in PYTHON_MODULE_RUN.finditer(text)
+            for target in module_targets.get(group_text(match, 1) or "", ())
+            if target != path
+        }
+        if targets:
+            outgoing[path].update(targets)
 
 
 def _build_outgoing(sources: dict[str, SourceFile], edges: list[ImportEdge]) -> dict[str, set[str]]:
@@ -84,20 +99,34 @@ def _build_outgoing(sources: dict[str, SourceFile], edges: list[ImportEdge]) -> 
     for edge in edges:
         if edge.source != edge.target:
             outgoing[edge.source].add(edge.target)
-    module_targets = _python_module_targets(sources)
-    for path, source in sources.items():
-        outgoing[path].update(_python_m_targets(path, source.text, module_targets))
+    m_sources = [(p, s.text) for p, s in sources.items() if p.endswith(PYTHON_SUFFIX) and "-m" in s.text]
+    if m_sources:
+        _add_python_m_edges(outgoing, sources, m_sources)
     return outgoing
 
 
+def _parent_inits(current: str, inits: set[str]) -> list[str]:
+    found: list[str] = []
+    idx = current.rfind("/")
+    while idx > 0:
+        if (init := f"{current[:idx]}/{PACKAGE_INIT}") in inits:
+            found.append(init)
+        idx = current.rfind("/", 0, idx)
+    if PACKAGE_INIT in inits:
+        found.append(PACKAGE_INIT)
+    return found
+
+
 def _reachable_from(starts: list[str], outgoing: dict[str, set[str]], sources: dict[str, SourceFile]) -> set[str]:
+    inits = {p for p in sources if p == PACKAGE_INIT or p.endswith("/" + PACKAGE_INIT)}
     visited = set(starts)
     pending = list(starts)
     while pending:
         current = pending.pop()
-        parents = PurePosixPath(current).parents if current.endswith(PYTHON_SUFFIX) else ()
-        parent_inits = {init for p in parents if (init := str(p / PACKAGE_INIT)) in sources}
-        unseen = (outgoing[current] | parent_inits) - visited
+        neighbors = list(outgoing.get(current, ()))
+        if inits and current.endswith(PYTHON_SUFFIX):
+            neighbors.extend(_parent_inits(current, inits))
+        unseen = [target for target in neighbors if target not in visited]
         visited.update(unseen)
         pending.extend(unseen)
     return visited
@@ -105,9 +134,8 @@ def _reachable_from(starts: list[str], outgoing: dict[str, set[str]], sources: d
 
 def check_test_reachability(paths: list[str]) -> list[Finding]:
     sources, edges = repository_import_graph(paths)
-    test_files = [
-        path for path in sources if is_test_path(PurePosixPath(path)) and PurePosixPath(path).name != PACKAGE_INIT
-    ]
+    test_paths = {path for path in sources if is_test_path(PurePosixPath(path))}
+    test_files = [path for path in test_paths if path != PACKAGE_INIT and not path.endswith("/" + PACKAGE_INIT)]
     tested_ecosystems = {eco for path in test_files if (eco := _ecosystem(path)) is not None}
     if not tested_ecosystems:
         return []
@@ -117,6 +145,7 @@ def check_test_reachability(paths: list[str]) -> list[Finding]:
         for path in sorted(set(paths))
         if path in sources
         and path not in reachable
+        and path not in test_paths
         and _ecosystem(path) in tested_ecosystems
         and not _is_exempt_production_file(path, sources[path])
     ]

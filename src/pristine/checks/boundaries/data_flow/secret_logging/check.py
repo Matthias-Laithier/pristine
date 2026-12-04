@@ -1,5 +1,5 @@
+import re
 from collections.abc import Callable, Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
@@ -10,8 +10,7 @@ from pristine.checks.boundaries.data_flow.secret_logging.patterns import (
     iter_arg_values,
 )
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
+from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -22,23 +21,50 @@ PYTHON_LOG_RECEIVERS = frozenset({"logger", "log", "logging"})
 PYTHON_LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
 SCRIPT_LOG_RECEIVERS = frozenset({"console", "logger", "log"})
 SCRIPT_LOG_METHODS = frozenset({"log", "info", "warn", "error", "debug"})
-REQUIRED_TEXT = {
-    "python": ("logger", "logging", "log", "print"),
-    **dict.fromkeys(SCRIPT_LANGUAGES, ("console", "logger", "log")),
-}
+PYTHON_LOG_TOKENS = ("logger", "logging", "log", "print")
+SCRIPT_LOG_TOKENS = ("console", "logger", "log")
+SECRET_HINT = re.compile(
+    r"password|passwd|secret|authorization|(?:api|private)_?key|(?:access|refresh|auth|id|bearer)_?token",
+    re.IGNORECASE,
+)
 LOG_FIX = "redact or omit credentials and environment maps before logging"
 
 
-def _python_log_callee(callee: str) -> bool:
-    receiver, sep, method = callee.rpartition(".")
-    return callee == "print" or (
-        bool(sep) and receiver.rsplit(".", 1)[-1] in PYTHON_LOG_RECEIVERS and method in PYTHON_LOG_METHODS
-    )
+def _may_log_secret(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return False
+    text = parsed.text
+    if parsed.language == "python":
+        return any(token in text for token in PYTHON_LOG_TOKENS) and (
+            "environ" in text or "getenv" in text or SECRET_HINT.search(text) is not None
+        )
+    if parsed.language in SCRIPT_LANGUAGES:
+        return any(token in text for token in SCRIPT_LOG_TOKENS) and (
+            "process.env" in text or SECRET_HINT.search(text) is not None
+        )
+    return False
 
 
-def _script_log_callee(callee: str) -> bool:
-    receiver, sep, method = callee.rpartition(".")
-    return bool(sep) and receiver.rsplit(".", 1)[-1] in SCRIPT_LOG_RECEIVERS and method in SCRIPT_LOG_METHODS
+def _is_python_log_call(parsed: ParsedFile, call: Node) -> bool:
+    fn = call.child_by_field_name("function")
+    if fn is None:
+        return False
+    if fn.type == "identifier":
+        return parsed.text_of(fn) == "print"
+    if fn.type != "attribute" or parsed.text_of(fn.child_by_field_name("attribute")) not in PYTHON_LOG_METHODS:
+        return False
+    receiver = parsed.text_of(fn.child_by_field_name("object")) or ""
+    return receiver.rsplit(".", 1)[-1].strip() in PYTHON_LOG_RECEIVERS
+
+
+def _is_script_log_call(parsed: ParsedFile, call: Node) -> bool:
+    fn = call.child_by_field_name("function")
+    if fn is None or fn.type != "member_expression":
+        return False
+    if parsed.text_of(fn.child_by_field_name("property")) not in SCRIPT_LOG_METHODS:
+        return False
+    receiver = parsed.text_of(fn.child_by_field_name("object")) or ""
+    return receiver.rsplit(".", 1)[-1].strip() in SCRIPT_LOG_RECEIVERS
 
 
 def _python_env_secret(node: Node) -> str | None:
@@ -89,14 +115,14 @@ def _script_node_secret(node: Node) -> str | None:
 
 
 def _log_findings(
-    parsed: ParsedFile, call_kind: str, is_log: Callable[[str], bool], detect: Callable[[Node], str | None]
+    parsed: ParsedFile, call_kind: str, is_log: Callable[[ParsedFile, Node], bool], detect: Callable[[Node], str | None]
 ) -> Iterator[Finding]:
     for call in parsed.nodes_of(call_kind):
-        if not is_log(callee_of(call)):
+        if not is_log(parsed, call):
             continue
         args = call.child_by_field_name("arguments")
         leaked = next(
-            (found for node in ([] if args is None else iter_arg_values(args)) if (found := detect(node)) is not None),
+            (found for node in (() if args is None else iter_arg_values(args)) if (found := detect(node)) is not None),
             None,
         )
         if leaked is not None:
@@ -106,12 +132,12 @@ def _log_findings(
 
 
 def check_secret_logging(parsed: ParsedFile) -> list[Finding]:
-    if is_test_path(PurePath(parsed.path)):
+    if parsed.is_test:
         return []
     if parsed.language == "python":
-        return list(_log_findings(parsed, "call", _python_log_callee, _python_node_secret))
+        return list(_log_findings(parsed, "call", _is_python_log_call, _python_node_secret))
     if parsed.language in SCRIPT_LANGUAGES:
-        return list(_log_findings(parsed, "call_expression", _script_log_callee, _script_node_secret))
+        return list(_log_findings(parsed, "call_expression", _is_script_log_call, _script_node_secret))
     return []
 
 
@@ -122,5 +148,5 @@ CHECK = FileCheck(
         "Logging full os.environ / process.env maps or secret-named identifiers, attributes, object properties, "
         "and method calls via Python logging/print or JS/TS console/logger. Redaction/boolean/len helpers and tests are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_secret_logging),
+    run=requiring(_may_log_secret, check_secret_logging),
 )

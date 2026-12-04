@@ -1,12 +1,12 @@
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
-from pristine.checks.boundaries.data_flow.injection.constructed import SQL_START, Injection
-from pristine.checks.boundaries.data_flow.injection.python.execution import scan_execution
-from pristine.checks.boundaries.data_flow.injection.python.sql import scan_sql
+lazy from tree_sitter import Node
+
+from pristine.checks.boundaries.data_flow.injection.python.execution import SQL_START, scan_execution, scan_sql
 from pristine.checks.boundaries.data_flow.injection.scripts.injection import scan_script
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
+from pristine.checks.prefilters import mentions_any
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import calls_of
@@ -24,29 +24,26 @@ MENTIONS_INJECTION = mentions_any(
 )
 
 
-def scan_python(parsed: ParsedFile) -> Iterator[Injection]:
+def scan_python(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    has_execution = MENTIONS_INJECTION(parsed)
+    has_sql = QUOTED_SQL.search(parsed.text) is not None
+    if not has_execution and not has_sql:
+        return
     calls = list(calls_of(parsed, "call"))
-    yield from scan_sql(calls)
-    yield from scan_execution(parsed, calls)
-
-
-SCANNERS: dict[str, Callable[[ParsedFile], Iterator[Injection]]] = dict.fromkeys(SCRIPT_LANGUAGES, scan_script) | {
-    "python": scan_python,
-}
-
-
-def may_inject(parsed: ParsedFile) -> bool:
-    quoted_sql = parsed.language == "python" and QUOTED_SQL.search(parsed.text) is not None
-    return quoted_sql or MENTIONS_INJECTION(parsed)
+    if has_sql:
+        yield from scan_sql(parsed, calls)
+    if has_execution:
+        yield from scan_execution(parsed, calls)
 
 
 def check_injection(parsed: ParsedFile) -> list[Finding]:
-    scanner = SCANNERS.get(parsed.language)
-    injections = [] if scanner is None else scanner(parsed)
-    return [
-        Finding(parsed.path, line_of(injection.node), CHECK_ID, Severity.ERROR, injection.message)
-        for injection in injections
-    ]
+    if parsed.language == "python":
+        injections: Iterator[tuple[Node, str]] = scan_python(parsed)
+    elif parsed.language in SCRIPT_LANGUAGES and MENTIONS_INJECTION(parsed):
+        injections = scan_script(parsed)
+    else:
+        return []
+    return [Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message) for node, message in injections]
 
 
 CHECK = FileCheck(
@@ -57,5 +54,5 @@ CHECK = FileCheck(
         "pickle, and unsafe yaml.load; JS/TS/JSX/TSX non-literal markup, child_process exec of built strings, "
         "Prisma raw unsafe queries, and eval."
     ),
-    run=requiring(may_inject, check_injection),
+    run=check_injection,
 )

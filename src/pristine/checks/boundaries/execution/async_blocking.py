@@ -3,12 +3,8 @@ from collections.abc import Iterator
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.clients.script_calls import (
-    ScriptScopes,
-    qualified_script_call,
-    script_bindings,
-)
+from pristine.checks.prefilters import requiring
+from pristine.clients.script_calls import qualified_script_call, script_bindings, script_scopes
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -48,33 +44,18 @@ SYNC_SDK_CALLS = frozenset(
 BLOCKING_CALLS = frozenset(EXTERNAL_CALLS) | SYNC_HTTPX_CALLS | SYNC_SDK_CALLS | {"time.sleep", "psycopg2.connect"}
 BLOCKING_ROOTS = frozenset({call.partition(".")[0] for call in BLOCKING_CALLS})
 OFFLOAD_CALLS = frozenset({"asyncio.to_thread", "anyio.to_thread.run_sync"})
-EXECUTOR_METHOD = ".run_in_executor"
-FUNCTION_KIND = "function_definition"
-ASYNC_KEYWORD = "async"
 SYNC_FS_METHODS = frozenset(
-    {
-        "readFileSync",
-        "writeFileSync",
-        "appendFileSync",
-        "readdirSync",
-        "statSync",
-        "lstatSync",
-        "accessSync",
-        "existsSync",
-        "unlinkSync",
-        "mkdirSync",
-        "rmSync",
-        "renameSync",
-        "copyFileSync",
-        "openSync",
-        "closeSync",
-        "readSync",
-        "writeSync",
-        "realpathSync",
-        "readlinkSync",
-        "fsyncSync",
-    }
+    {"readFileSync", "writeFileSync", "appendFileSync", "readdirSync", "statSync", "lstatSync", "accessSync"}
+    | {"existsSync", "unlinkSync", "mkdirSync", "rmSync", "renameSync", "copyFileSync", "openSync", "closeSync"}
+    | {"readSync", "writeSync", "realpathSync", "readlinkSync", "fsyncSync"}
 )
+
+
+def _may_block_async(parsed: ParsedFile) -> bool:
+    text = parsed.text
+    if parsed.language == "python":
+        return "async" in text and any(root in text for root in BLOCKING_ROOTS)
+    return parsed.language in SCRIPT_LANGUAGES and "async" in text and "fs" in text and "Sync" in text
 
 
 def _enclosing_script_function(node: Node) -> Node | None:
@@ -85,19 +66,21 @@ def _enclosing_script_function(node: Node) -> Node | None:
 
 
 def is_script_async(function: Node | None) -> bool:
-    return function is not None and any(child.type == ASYNC_KEYWORD for child in function.children)
+    return function is not None and any(child.type == "async" for child in function.children)
 
 
 def script_blocking_findings(parsed: ParsedFile) -> list[Finding]:
     bindings = script_bindings(parsed)
-    scopes = ScriptScopes()
+    if not any(target == "fs" or target.startswith(("fs/", "node:fs")) for target in bindings.values()):
+        return []
+    scopes = script_scopes(parsed)
     findings = []
     for call in parsed.nodes_of("call_expression"):
-        function = _enclosing_script_function(call)
-        if not is_script_async(function):
+        if not is_script_async(_enclosing_script_function(call)):
             continue
-        target = qualified_script_call(call, bindings, scopes)
-        module, _, method = (target or "").replace("/default/", "/").partition("/")
+        module, _, method = (
+            (qualified_script_call(call, bindings, scopes) or "").replace("/default/", "/").partition("/")
+        )
         if module in {"fs", "node:fs"} and method in SYNC_FS_METHODS:
             message = (
                 f"'{callee_of(call)}' blocks the event loop inside an async function; await a Node fs/promises API"
@@ -106,19 +89,18 @@ def script_blocking_findings(parsed: ParsedFile) -> list[Finding]:
     return findings
 
 
-def is_offload(callee: str, qualified: str | None) -> bool:
-    return qualified in OFFLOAD_CALLS or callee.endswith(EXECUTOR_METHOD)
-
-
 def blocking_calls(body: Node, bindings: dict[str, str]) -> Iterator[tuple[Node, str]]:
     pending = list(body.named_children)
     while pending:
         node = pending.pop()
         if node.type in NESTED_SCOPE_KINDS:
             continue
-        callee = callee_of(node) if node.type == "call" else ""
-        qualified = qualified_callee(callee, bindings) if callee else None
-        if callee and is_offload(callee, qualified):
+        if node.type != "call":
+            pending.extend(node.named_children)
+            continue
+        callee = callee_of(node)
+        qualified = qualified_callee(callee, bindings)
+        if qualified in OFFLOAD_CALLS or callee.endswith(".run_in_executor"):
             continue
         if qualified in BLOCKING_CALLS:
             yield node, callee
@@ -126,9 +108,8 @@ def blocking_calls(body: Node, bindings: dict[str, str]) -> Iterator[tuple[Node,
 
 
 def async_function_findings(path: str, function: Node, bindings: dict[str, str]) -> Iterator[Finding]:
-    name = function_name(function)
-    body = function.child_by_field_name("body")
-    for call, callee in [] if body is None else blocking_calls(body, bindings):
+    name, body = function_name(function), function.child_by_field_name("body")
+    for call, callee in () if body is None else blocking_calls(body, bindings):
         message = (
             f"'{callee}' blocks the event loop inside async function '{name}'; "
             "await an async API, or offload the call with asyncio.to_thread"
@@ -137,15 +118,18 @@ def async_function_findings(path: str, function: Node, bindings: dict[str, str])
 
 
 def check_async_blocking(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language in {"javascript", "typescript", "tsx"}:
+    if parsed.language in SCRIPT_LANGUAGES:
         return script_blocking_findings(parsed)
     if parsed.language != "python":
         return []
     bindings = import_bindings(parsed)
     if not any(target.partition(".")[0] in BLOCKING_ROOTS for target in bindings.values()):
         return []
-    functions = [node for node in parsed.nodes_of(FUNCTION_KIND) if is_async(node)]
-    findings = (async_function_findings(parsed.path, function, bindings) for function in functions)
+    findings = (
+        async_function_findings(parsed.path, fn, bindings)
+        for fn in parsed.nodes_of("function_definition")
+        if is_async(fn)
+    )
     return sorted((finding for group in findings for finding in group), key=lambda finding: finding.line)
 
 
@@ -160,5 +144,5 @@ CHECK = FileCheck(
         "to a thread are exempt. JS/TS imported Node fs synchronous IO in async functions; nested synchronous "
         "callbacks are exempt."
     ),
-    run=requiring(mentions_any(dict.fromkeys(("python", *SCRIPT_LANGUAGES), (ASYNC_KEYWORD,))), check_async_blocking),
+    run=requiring(_may_block_async, check_async_blocking),
 )
