@@ -4,10 +4,11 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
+from pristine.clients.script_calls import ScriptScopes, imported_names
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
+from pristine.syntax.parsing import JSX_KINDS, ParsedFile, all_nodes, line_of, node_text
 
 CHECK_ID = "SAFE-20"
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
@@ -20,15 +21,19 @@ USE_EFFECT_FIX = (
 )
 
 
-def _react_effect_bindings(parsed: ParsedFile) -> tuple[set[str], set[str]]:
-    direct = set(BANNED_EFFECTS)
-    namespaces: set[str] = {"React"}
+def _react_effect_bindings(parsed: ParsedFile) -> tuple[set[str], set[str], set[str], bool]:
+    imported_direct: set[str] = set()
+    namespaces: set[str] = set()
+    other_imports: set[str] = set()
+    has_react_import = False
     for statement in parsed.nodes_of("import_statement"):
         source = (node_text(statement.child_by_field_name("source")) or "").strip("\"'")
-        if source not in REACT_MODULES:
-            continue
-        _collect_import_bindings(statement, direct, namespaces)
-    return direct, namespaces
+        if source in REACT_MODULES:
+            has_react_import = True
+            _collect_import_bindings(statement, imported_direct, namespaces)
+        else:
+            other_imports.update(imported_names(statement))
+    return imported_direct, namespaces, other_imports, has_react_import
 
 
 def _namespace_identifiers(node: Node) -> Iterator[str]:
@@ -56,11 +61,17 @@ def _collect_import_bindings(statement: Node, direct: set[str], namespaces: set[
 
 
 def _use_effect_calls(parsed: ParsedFile) -> Iterator[Finding]:
-    direct, namespaces = _react_effect_bindings(parsed)
-    qualified_targets = {f"{namespace}.{effect}" for namespace in namespaces for effect in BANNED_EFFECTS}
+    imported_direct, namespaces, other_imports, has_react_import = _react_effect_bindings(parsed)
+    has_context = has_react_import or bool(parsed.nodes_of(*JSX_KINDS))
+    direct = imported_direct | (BANNED_EFFECTS - other_imports if has_context else set())
+    all_namespaces = namespaces | (set() if "React" in other_imports else {"React"})
+    qualified_targets = {f"{namespace}.{effect}" for namespace in all_namespaces for effect in BANNED_EFFECTS}
+    scopes = ScriptScopes()
     for call in parsed.nodes_of("call_expression"):
         callee = callee_of(call)
-        if callee in direct or callee in qualified_targets:
+        if (callee in direct or callee in qualified_targets) and not scopes.is_shadowed(
+            call, callee.split(".", 1)[0], include_imports=False
+        ):
             message = f"do not use '{callee}'; {USE_EFFECT_FIX}"
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
 

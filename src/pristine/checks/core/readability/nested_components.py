@@ -2,11 +2,12 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
+from pristine.checks.boundaries.frontend import unwrap_hoc_holder
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.nodes import FUNCTION_KINDS
-from pristine.syntax.parsing import ParsedFile, line_of, returns_jsx, script_function_name
+from pristine.syntax.parsing import JSX_KINDS, ParsedFile, line_of, returns_jsx, script_function_name
 
 CHECK_ID = "STR-13"
 JSX_LANGUAGES = ("tsx", "javascript")
@@ -24,7 +25,8 @@ def _component_name_if_rendered(node: Node) -> str | None:
     name = script_function_name(node)
     if _is_component_name(name) and returns_jsx(node):
         return name
-    if node.parent is not None and node.parent.type == "export_statement" and returns_jsx(node):
+    holder = unwrap_hoc_holder(node)
+    if holder is not None and holder.type == "export_statement" and returns_jsx(node):
         return "default"
     return None
 
@@ -51,7 +53,7 @@ def _nested_components(parsed: ParsedFile) -> Iterator[Finding]:
 
 
 def check_nested_components(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language not in JSX_LANGUAGES:
+    if parsed.language not in JSX_LANGUAGES or not parsed.nodes_of(*JSX_KINDS):
         return []
     return list(_nested_components(parsed))
 

@@ -2,7 +2,8 @@ import ast
 import re
 from pathlib import PurePath
 
-from pristine.contract import OwnershipRule, contract_relative, matches_glob
+from pristine.checks.composition.ast_names import dotted_name as _dotted_expr
+from pristine.contract import OwnershipRule, matches_glob
 from pristine.imports.edges import SourceFile
 from pristine.imports.python_imports import python_external_imports
 from pristine.imports.script_imports import script_external_imports
@@ -10,6 +11,8 @@ from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-7"
 PYTHON_SUFFIX = ".py"
+FUNCTION_PREFIX_WINDOW = 32
+WHITESPACE = re.compile(r"\s+")
 SCRIPT_STRIP = re.compile(
     r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`",
     re.DOTALL,
@@ -48,18 +51,6 @@ def _python_import_bindings(tree: ast.Module) -> dict[str, str]:
     for node in ast.walk(tree):
         _record_import(node, bindings)
     return bindings
-
-
-def _dotted_expr(node: ast.expr) -> str | None:
-    parts: list[str] = []
-    current: ast.expr = node
-    while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
-        current = current.value
-    if not isinstance(current, ast.Name):
-        return None
-    parts.append(current.id)
-    return ".".join(reversed(parts))
 
 
 def _matches_python_call(raw: str, resolved: str, target: str, *, is_bound: bool) -> bool:
@@ -101,17 +92,21 @@ def _script_aliases(text: str) -> dict[str, str]:
 
 
 def _script_calls(text: str) -> list[tuple[str, str, bool, int]]:
-    aliases = _script_aliases(text)
     cleaned = SCRIPT_STRIP.sub(_preserve_newlines, text)
+    aliases = _script_aliases(cleaned)
     found: list[tuple[str, str, bool, int]] = []
+    line = 1
+    last_pos = 0
     for match in SCRIPT_CALL.finditer(cleaned):
-        if FUNCTION_DECLARATION_PREFIX.search(cleaned[: match.start()]):
+        start = match.start()
+        line += cleaned.count("\n", last_pos, start)
+        last_pos = start
+        if FUNCTION_DECLARATION_PREFIX.search(cleaned, max(0, start - FUNCTION_PREFIX_WINDOW), start):
             continue
-        raw = re.sub(r"\s+", "", match.group(1))
+        raw = WHITESPACE.sub("", match.group(1))
         head, dot, rest = raw.partition(".")
         is_bound = head in aliases
         resolved = aliases[head] + dot + rest if is_bound else raw
-        line = cleaned.count("\n", 0, match.start()) + 1
         found.append((raw, resolved, is_bound, line))
     return found
 
@@ -149,9 +144,9 @@ def _call_ownership_findings(source: SourceFile, rules: list[OwnershipRule]) -> 
 
 
 def _file_ownership_findings(
-    source: SourceFile, rules: tuple[OwnershipRule, ...], root_dir: str | None
+    source: SourceFile, rules: tuple[OwnershipRule, ...], rel_paths: dict[str, str]
 ) -> list[Finding]:
-    rel = contract_relative(source.path, root_dir)
+    rel = rel_paths[source.path]
     active = [rule for rule in rules if not any(matches_glob(rel, pattern) for pattern in rule.only_in)]
     if not active:
         return []
@@ -159,7 +154,7 @@ def _file_ownership_findings(
 
 
 def ownership_findings(
-    sources: dict[str, SourceFile], checked: set[str], rules: tuple[OwnershipRule, ...], root_dir: str | None
+    sources: dict[str, SourceFile], checked: set[str], rules: tuple[OwnershipRule, ...], rel_paths: dict[str, str]
 ) -> list[Finding]:
     if not rules:
         return []
@@ -167,5 +162,5 @@ def ownership_findings(
         finding
         for path in sorted(checked)
         if (source := sources.get(path)) is not None
-        for finding in _file_ownership_findings(source, rules, root_dir)
+        for finding in _file_ownership_findings(source, rules, rel_paths)
     ]

@@ -1,4 +1,5 @@
 import io
+import re
 import tokenize
 from collections.abc import Iterator
 from itertools import pairwise
@@ -25,6 +26,8 @@ HOC_WRAPPERS = frozenset({"memo", "React.memo", "forwardRef", "React.forwardRef"
 JSX_KINDS = frozenset({"jsx_element", "jsx_self_closing_element", "jsx_fragment"})
 _LAZY_KEYWORD = "lazy"
 _LAZY_IMPORT_KEYWORDS = frozenset({("lazy", keyword) for keyword in ("import", "from")})
+_LAZY_IMPORT_PATTERN = re.compile(r"\blazy\s+(?:import|from)\b")
+_STATEMENT_START_TOKENS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT})
 _PYTHON = "python"
 
 
@@ -95,16 +98,18 @@ def is_docstring(node: Node) -> bool:
 def _lazy_keyword_positions(text: str) -> list[int]:
     starts = [0, *(index + 1 for index, character in enumerate(text) if character == "\n")]
     with io.StringIO(text) as source:
-        return [
-            starts[token.start[0] - 1] + token.start[1]
-            for token, following in pairwise(tokenize.generate_tokens(source.readline))
-            if token.type == following.type == tokenize.NAME
-            and (token.string, following.string) in _LAZY_IMPORT_KEYWORDS
-        ]
+        tokens = list(tokenize.generate_tokens(source.readline))
+    return [
+        starts[token.start[0] - 1] + token.start[1]
+        for index, (token, following) in enumerate(pairwise(tokens))
+        if token.type == following.type == tokenize.NAME
+        and (token.string, following.string) in _LAZY_IMPORT_KEYWORDS
+        and (index == 0 or tokens[index - 1].type in _STATEMENT_START_TOKENS or tokens[index - 1].string == ";")
+    ]
 
 
 def _parser_text(text: str, language: str) -> str:
-    if language != _PYTHON or _LAZY_KEYWORD not in text:
+    if language != _PYTHON or _LAZY_IMPORT_PATTERN.search(text) is None:
         return text
     try:
         positions = _lazy_keyword_positions(text)

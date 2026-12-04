@@ -98,3 +98,13 @@ def test_subset_scan_in_git_repo_reports_only_checked_files(tmp_path: Path, monk
     findings = _check_tree(repo, monkeypatch, files, subset=["src/a.ts"])
     assert [(f.path, f.line, f.severity) for f in findings] == [("src/a.ts", 1, Severity.WARNING)]
     assert "hardcoded in 2 files" in findings[0].message
+
+
+def test_keys_contract_literals_by_kind_so_storage_and_query_keys_do_not_collide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "src/a.ts": 'localStorage.getItem("user_session");\n',
+        "src/b.ts": 'export const q = { queryKey: ["user_session"] };\n',
+    }
+    assert _check_tree(tmp_path, monkeypatch, files) == []

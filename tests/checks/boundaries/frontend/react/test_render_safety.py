@@ -149,3 +149,24 @@ def test_flags_unconditional_state_setter_and_insertion_effect_and_exemptions() 
     assert _lines(_run(source)) == [(6, Severity.ERROR), (4, Severity.ERROR), (10, Severity.ERROR)]
     assert _run(source, path="src/Counter.test.tsx") == []
     assert _run(source, path="src/Counter.d.ts", language="typescript") == []
+
+
+def test_exempts_plain_pascal_utils_and_module_jsx_and_catches_omitted_slot_and_default_hoc() -> None:
+    util_ts = (
+        "export function CreateClient() { return new QueryClient(); }\n"
+        "export function FormatCurrency(n: number) { return new Intl.NumberFormat('en').format(n); }\n"
+        "export function FetchUser(id: string) { return fetch(`/api/${id}`); }\n"
+    )
+    assert _run(util_ts, path="src/utils.ts", language="typescript") == []
+
+    tsx = (
+        "import { createContext, memo, useState } from 'react';\n"
+        "const Ctx = createContext(null);\n"
+        "const MODULE_EL = <Ctx.Provider value={{ a: 1 }} />;\n"
+        "export default memo(() => {\n"
+        "  const [, setValue] = useState(0);\n"
+        "  setValue(1);\n"
+        "  return <div data-x={String(Boolean(MODULE_EL))} />;\n"
+        "});\n"
+    )
+    assert _lines(_run(tsx)) == [(6, Severity.ERROR)]

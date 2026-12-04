@@ -80,3 +80,17 @@ def test_skips_test_paths_and_aliased_imports_work() -> None:
     source = "import sqlalchemy.ext.asyncio as sa_async\nfactory = sa_async.async_sessionmaker(engine)\n"
     assert [(f.line, f.severity) for f in _run(source)] == [(2, Severity.ERROR)]
     assert _run(source, path="tests/test_db.py") == []
+
+
+def test_exempts_null_pool_static_pool_and_write_only_mapped_relationships() -> None:
+    source = (
+        "from sqlalchemy import create_engine\n"
+        "from sqlalchemy.ext.asyncio import AsyncSession\n"
+        "from sqlalchemy.orm import WriteOnlyMapped, relationship\n"
+        "from sqlalchemy.pool import NullPool, StaticPool\n"
+        "eng_a = create_engine('postgresql://localhost/app', poolclass=NullPool)\n"
+        "eng_b = create_engine('postgresql://localhost/app', poolclass=StaticPool)\n"
+        "class User:\n"
+        "    items: WriteOnlyMapped['Item'] = relationship()\n"
+    )
+    assert _run(source) == []

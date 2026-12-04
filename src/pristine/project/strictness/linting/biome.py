@@ -12,7 +12,7 @@ BIOME = TOOLS_BY_NAME["biome"]
 BIOME_CONFIGS = ("biome.json", "biome.jsonc")
 PACKAGE_MANIFEST = "package.json"
 LOCAL_PREFIXES = ("./", "../")
-ENABLED_LEVELS = frozenset({"error", "warn"})
+ENABLED_LEVELS = frozenset({"error", "warn", "on"})
 FIRST_LINE = 1
 BIOME_FIX = (
     "enable linter.rules.recommended = true with noExplicitAny "
@@ -76,16 +76,15 @@ def biome_rule_enabled(value: object) -> bool:
 
 
 def group_flag(group: dict[str, object]) -> bool | None:
-    for key in ("recommended", "all"):
-        value = group.get(key)
-        if isinstance(value, bool):
-            return value
-    return None
+    flags = [value for key in ("all", "recommended") if isinstance(value := group.get(key), bool)]
+    return any(flags) if flags else None
 
 
 def rule_active(group_value: object, rule_name: str, *, inherited: bool) -> bool:
     if group_value == "off":
         return False
+    if group_value == "on":
+        return True
     if not isinstance(group_value, dict):
         return inherited
     if rule_name in group_value:
@@ -108,7 +107,7 @@ def missing_biome_rules(project: Project, document: dict[str, object]) -> list[s
     if linter.get("enabled") is False:
         return ["linter.enabled"]
     rules = table(linter, "rules")
-    recommended = rules.get("recommended") is True or rules.get("all") is True
+    recommended = rules.get("all") is True or rules.get("recommended") is not False
     missing = [] if recommended else ["recommended"]
     if not rule_active(rules.get("suspicious"), "noExplicitAny", inherited=recommended):
         missing.append("noExplicitAny")

@@ -3,6 +3,7 @@ from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
+from pristine.checks.boundaries.frontend.jsx_nodes import unwrap_hoc_holder
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
 from pristine.files.path_roles import is_test_path
@@ -13,7 +14,6 @@ from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import (
     JSX_KINDS,
     ParsedFile,
-    all_nodes,
     line_of,
     owned_nodes,
     returns_jsx,
@@ -40,18 +40,19 @@ def _component_or_hook_label(node: Node) -> str | None:
     if name is not None and name:
         is_component = name[0].isupper() and any(ch.islower() for ch in name)
         return name if is_component or _is_custom_hook(name) else None
-    if node.parent is not None and node.parent.type == "export_statement" and returns_jsx(node):
+    holder = unwrap_hoc_holder(node)
+    if holder is not None and holder.type == "export_statement" and returns_jsx(node):
         return "<default export>"
     return None
 
 
 def _count_direct_use_state(function: Node) -> int:
     body = function.child_by_field_name("body")
-    if body is None:
+    if body is None or body.type in FUNCTION_KINDS:
         return 0
     return sum(
         1
-        for node in owned_nodes(body, FUNCTION_KINDS)
+        for node in (body, *owned_nodes(body, FUNCTION_KINDS))
         if node.type == "call_expression" and callee_of(node) in USE_STATE_CALLEES
     )
 
@@ -79,7 +80,9 @@ def _has_ternary_ancestor(node: Node) -> bool:
 
 
 def _branch_has_jsx(branch: Node | None) -> bool:
-    return branch is not None and any(node.type in JSX_KINDS for node in all_nodes(branch))
+    if branch is None or branch.type in FUNCTION_KINDS:
+        return False
+    return branch.type in JSX_KINDS or any(node.type in JSX_KINDS for node in owned_nodes(branch, FUNCTION_KINDS))
 
 
 def _nested_jsx_ternary_findings(parsed: ParsedFile) -> Iterator[Finding]:
@@ -98,7 +101,11 @@ def check_component_complexity(parsed: ParsedFile) -> list[Finding]:
         return []
     if is_test_path(PurePath(parsed.path)):
         return []
-    findings = [*_state_soup_findings(parsed), *_nested_jsx_ternary_findings(parsed)]
+    findings: list[Finding] = []
+    if "useState" in parsed.text:
+        findings.extend(_state_soup_findings(parsed))
+    if parsed.nodes_of(*JSX_KINDS):
+        findings.extend(_nested_jsx_ternary_findings(parsed))
     return sorted(findings, key=lambda finding: finding.line)
 
 

@@ -79,3 +79,33 @@ def test_sut_verify_and_check_calls_do_not_bypass_missing_assertions(run_pristin
     exit_code, report = run_pristine({"tests/test_sut.py": python_source, "tests/sut.test.ts": ts_source})
     assert exit_code == 1
     assert len(rule_findings(report, "TEST-7")) == 2
+
+
+def test_scopes_python_tests_supports_self_helpers_and_vitest_expect_element(run_pristine: RunPristine) -> None:
+    py_source = (
+        "def testdata_path() -> str:\n"
+        "    return '/tmp/data'\n"
+        "class FakeClient:\n"
+        "    def test_connection(self) -> bool:\n"
+        "        return True\n"
+        "def test_outer() -> None:\n"
+        "    def test_nested() -> int:\n"
+        "        return 1\n"
+        "    assert test_nested() == 1\n"
+        "class TestOrders:\n"
+        "    def _check_total(self, val: int) -> None:\n"
+        "        assert val == 10\n"
+        "    def test_uses_helper(self) -> None:\n"
+        "        self._check_total(10)\n"
+        "    def test_empty_method(self) -> None:\n"
+        "        testdata_path()\n"
+    )
+    ts_source = (
+        "import { test, expect } from 'vitest';\n"
+        "test('browser', async () => { await expect.element(document.body).toBeVisible(); });\n"
+    )
+    exit_code, report = run_pristine({"tests/test_scoped.py": py_source, "tests/browser.test.ts": ts_source})
+    assert exit_code == 1
+    assert [(f["path"], f["line"], f["severity"]) for f in report["findings"] if f["check_id"] == "TEST-7"] == [
+        ("tests/test_scoped.py", 15, "error")
+    ]

@@ -121,3 +121,20 @@ def test_flags_unsplit_jsx_routes_and_allows_react_lazy_and_tests() -> None:
     assert _lines(_run(unsplit)) == [(4, Severity.WARNING)]
     assert _run(lazy_jsx) == []
     assert _run(unsplit, path="src/AppRoutes.test.tsx") == []
+
+
+def test_scopes_network_checks_to_ui_components_and_hooks_and_checks_jsx_js() -> None:
+    route_module = (
+        "export const loader = () => fetch('/api/items');\n"
+        "export async function action() { return fetch('/api/save'); }\n"
+        "export function useBadFeed() { return fetch('/api/hook'); }\n"
+        "export default function Page() {\n"
+        "  const onClick = () => fetch('/api/click');\n"
+        "  return <button onClick={onClick}>Go</button>;\n"
+        "}\n"
+    )
+    assert _lines(_run(route_module, path="src/routes/Page.tsx")) == [(3, Severity.ERROR), (5, Severity.ERROR)]
+    js_component = (
+        "export function Feed() { const go = () => fetch('/api/x'); return <button onClick={go}>Go</button>; }\n"
+    )
+    assert _lines(_run(js_component, path="src/components/Feed.js", language="javascript")) == [(1, Severity.ERROR)]

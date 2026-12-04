@@ -1,40 +1,65 @@
 lazy from tree_sitter import Node
 
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import node_text
+from pristine.syntax.parsing import node_text, typed_nodes
+from pristine.syntax.python_calls import qualified_callee
 
 RAW_DICT_TYPES = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
 CONTAINER_WRAPPERS = frozenset({"Optional", "Union", "Annotated", "list", "List", "Sequence", "Iterable"})
 DEPENDENCY_CALLS = frozenset({"Depends", "Security"})
+WRAPPER_KINDS = frozenset({"type", "parenthesized_expression", "binary_operator", "union_type"})
 
 
-def is_dependency_param(param: Node, annotation: Node | None) -> bool:
-    default = param.child_by_field_name("value") if param.type == "typed_default_parameter" else None
-    if default is not None and default.type == "call" and callee_of(default).rsplit(".", 1)[-1] in DEPENDENCY_CALLS:
+def _is_dependency_call(call: Node, bindings: dict[str, str] | None) -> bool:
+    callee = callee_of(call)
+    if callee.rsplit(".", 1)[-1] in DEPENDENCY_CALLS:
         return True
-    text = "" if annotation is None else (node_text(annotation) or "")
+    qualified = qualified_callee(callee, bindings) if bindings is not None else None
+    return qualified is not None and qualified.rsplit(".", 1)[-1] in DEPENDENCY_CALLS
+
+
+def is_dependency_param(param: Node, annotation: Node | None, bindings: dict[str, str] | None = None) -> bool:
+    default = param.child_by_field_name("value") if param.type == "typed_default_parameter" else None
+    if default is not None and default.type == "call" and _is_dependency_call(default, bindings):
+        return True
+    if annotation is None:
+        return False
+    if any(_is_dependency_call(call, bindings) for call in typed_nodes(annotation, "call")):
+        return True
+    text = node_text(annotation) or ""
     return "Depends(" in text or "Security(" in text
 
 
-def _generic_contains_raw_dict(inner: Node) -> bool:
-    head = (node_text(inner.named_children[0]) or "").rsplit(".", 1)[-1]
-    if head in RAW_DICT_TYPES:
-        return True
-    if head not in CONTAINER_WRAPPERS or len(inner.named_children) <= 1:
-        return False
-    args = inner.named_children[1].named_children
-    return any(contains_raw_dict(arg) for arg in (args[:1] if head == "Annotated" else args))
+def _container_parts(node: Node) -> tuple[str, list[Node]] | None:
+    if node.type == "generic_type" and node.named_children:
+        head = (node_text(node.named_children[0]) or "").rsplit(".", 1)[-1]
+        args = node.named_children[1].named_children if len(node.named_children) > 1 else []
+        return head, list(args)
+    if node.type == "subscript":
+        head = (node_text(node.child_by_field_name("value")) or "").rsplit(".", 1)[-1]
+        return head, list(node.children_by_field_name("subscript"))
+    return None
+
+
+def _expand_node(node: Node) -> tuple[bool, list[Node]]:
+    if node.type in WRAPPER_KINDS:
+        return False, list(node.named_children)
+    if (parts := _container_parts(node)) is not None:
+        head, args = parts
+        if head in RAW_DICT_TYPES:
+            return True, []
+        return False, list(args[:1] if head == "Annotated" else args if head in CONTAINER_WRAPPERS else ())
+    return (node_text(node) or "").rsplit(".", 1)[-1] in RAW_DICT_TYPES, []
 
 
 def contains_raw_dict(type_node: Node | None) -> bool:
-    if type_node is None:
-        return False
-    inner = type_node.named_children[0] if type_node.type == "type" and type_node.named_children else type_node
-    if inner.type in {"binary_operator", "union_type"}:
-        return any(contains_raw_dict(child) for child in inner.named_children)
-    if inner.type == "generic_type" and inner.named_children:
-        return _generic_contains_raw_dict(inner)
-    return (node_text(inner) or "").rsplit(".", 1)[-1] in RAW_DICT_TYPES
+    pending = [] if type_node is None else [type_node]
+    while pending:
+        is_raw, next_nodes = _expand_node(pending.pop())
+        if is_raw:
+            return True
+        pending.extend(next_nodes)
+    return False
 
 
 def parameter_name_and_type(param: Node) -> tuple[str, Node | None]:

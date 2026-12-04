@@ -36,3 +36,10 @@ def test_flags_pydantic_v1_methods_without_local_pydantic_import_and_v1_shim(run
     exit_code, report = run_pristine({"service.py": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-24") == [(1, "error"), (4, "error")]
+
+
+def test_ignores_parse_file_when_pydantic_is_not_imported(run_pristine: RunPristine) -> None:
+    source = "def load(parser, path: str) -> object:\n    return parser.parse_file(path)\n"
+    exit_code, report = run_pristine({"parser.py": source})
+    assert exit_code == 0
+    assert rule_findings(report, "SAFE-24") == []

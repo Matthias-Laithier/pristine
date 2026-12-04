@@ -102,8 +102,9 @@ def check_pydantic_v1(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python":
         return []
     bindings = import_bindings(parsed)
-    findings = [*_v1_import_findings(parsed), *_v1_method_findings(parsed)]
+    findings = list(_v1_import_findings(parsed))
     if _imports_pydantic(bindings):
+        findings.extend(_v1_method_findings(parsed))
         findings.extend(_decorator_findings(parsed, bindings))
         findings.extend(_config_class_findings(parsed, bindings))
     return sorted(findings, key=lambda finding: finding.line)

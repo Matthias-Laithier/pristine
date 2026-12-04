@@ -16,6 +16,8 @@ TENACITY_CALLS = frozenset(
     {"tenacity.retry", "tenacity.Retrying", "tenacity.AsyncRetrying", "tenacity.asyncio.AsyncRetrying"}
 )
 RETRY_EXC_TYPE_CALLS = frozenset({"tenacity.retry_if_exception_type", "tenacity.retry.retry_if_exception_type"})
+STOP_NEVER_TARGETS = frozenset({"tenacity.stop_never", "tenacity.stop.stop_never"})
+WAIT_NONE_TARGETS = frozenset({"tenacity.wait_none", "tenacity.wait.wait_none"})
 BROAD_EXCEPTIONS = frozenset({"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"})
 JITTERLESS_WAITS = frozenset(
     {"tenacity.wait_fixed", "tenacity.wait_exponential", "tenacity.wait.wait_fixed", "tenacity.wait.wait_exponential"}
@@ -71,7 +73,9 @@ def _call_retries_broad_exception(call: Node) -> bool:
     arguments = call.child_by_field_name("arguments")
     if arguments is None:
         return False
-    children = arguments.named_children
+    children = [child for child in arguments.named_children if child.type != "comment"]
+    if not children:
+        return True
     candidates = positional_arguments(children)
     if (explicit := keyword_values(children).get("exception_types")) is not None:
         candidates = [*candidates, explicit]
@@ -85,24 +89,43 @@ def _has_broad_retry(retry_expr: Node, bindings: dict[str, str]) -> bool:
     )
 
 
+def _is_stop_never(stop_expr: Node, bindings: dict[str, str]) -> bool:
+    raw = callee_of(stop_expr) if stop_expr.type == "call" else (node_text(stop_expr) or "")
+    return qualified_callee(raw, bindings) in STOP_NEVER_TARGETS
+
+
+def _is_wait_none(wait_expr: Node, bindings: dict[str, str]) -> bool:
+    called = {qualified_callee(callee_of(call), bindings) for call in typed_nodes(wait_expr, "call")}
+    if called:
+        return called <= WAIT_NONE_TARGETS
+    return qualified_callee(node_text(wait_expr) or "", bindings) in WAIT_NONE_TARGETS
+
+
 def _is_jitterless_wait(wait_expr: Node, bindings: dict[str, str]) -> bool:
     called = {qualified_callee(callee_of(call), bindings) for call in typed_nodes(wait_expr, "call")}
     return bool(called & JITTERLESS_WAITS) and not (called & JITTER_WAITS)
 
 
 def _missing_reraise(keywords: dict[str, Node]) -> bool:
-    if "retry_error_callback" in keywords:
+    callback = keywords.get("retry_error_callback")
+    if callback is not None and (node_text(callback) or "").strip("() ") != "None":
         return False
     reraise = keywords.get("reraise")
-    return reraise is None or node_text(reraise) == "False"
+    return reraise is None or (node_text(reraise) or "").strip("() ") == "False"
 
 
 def _explicit_arg_findings(
-    parsed: ParsedFile, call: Node, keywords: dict[str, Node], bindings: dict[str, str]
+    parsed: ParsedFile, call: Node, qualified: str, keywords: dict[str, Node], bindings: dict[str, str]
 ) -> Iterator[Finding]:
     if (retry_expr := keywords.get("retry")) is not None and _has_broad_retry(retry_expr, bindings):
         yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, BROAD_RETRY_MSG)
-    if (wait_expr := keywords.get("wait")) is not None and _is_jitterless_wait(wait_expr, bindings):
+    if (stop_expr := keywords.get("stop")) is not None and _is_stop_never(stop_expr, bindings):
+        message = f"'{qualified}()' uses 'stop=stop_never' and can retry forever; {STOP_FIX}"
+        yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
+    if (wait_expr := keywords.get("wait")) is not None and _is_wait_none(wait_expr, bindings):
+        message = f"'{qualified}()' uses 'wait=wait_none()' with no backoff; {WAIT_FIX}"
+        yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
+    elif wait_expr is not None and _is_jitterless_wait(wait_expr, bindings):
         yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, JITTER_MSG)
 
 
@@ -113,7 +136,7 @@ def _call_findings(parsed: ParsedFile, call: Node, bindings: dict[str, str]) -> 
     if qualified == "tenacity.Retrying" and _in_async_function(call):
         yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, ASYNC_RETRYING_MSG)
     keywords, has_splat = _call_keywords(call)
-    yield from _explicit_arg_findings(parsed, call, keywords, bindings)
+    yield from _explicit_arg_findings(parsed, call, qualified, keywords, bindings)
     if has_splat:
         return
     if "stop" not in keywords:

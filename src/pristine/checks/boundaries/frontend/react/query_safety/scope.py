@@ -14,12 +14,19 @@ PATTERN_FIELDS = {"required_parameter": "pattern", "optional_parameter": "patter
 }
 
 
+def _prop_key(key_node: Node) -> str | None:
+    text = sp.node_text(key_node)
+    if text is None:
+        return None
+    return text.strip("\"'") if key_node.type == "string" else text
+
+
 def object_props(obj: Node) -> tuple[dict[str, Node], bool]:
     props: dict[str, Node] = {}
     for child in obj.named_children:
         key_node = child.child_by_field_name("key") or child.child_by_field_name("name") or child
         val = child.child_by_field_name("value") if child.type == "pair" else child
-        if child.type in PROP_KINDS and (key := sp.node_text(key_node)) is not None and val is not None:
+        if child.type in PROP_KINDS and (key := _prop_key(key_node)) is not None and val is not None:
             props[key] = val
     return props, any(child.type == "spread_element" for child in obj.named_children)
 

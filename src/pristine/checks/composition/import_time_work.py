@@ -5,7 +5,7 @@ from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
-from pristine.checks.composition.script_eager import eager_children
+from pristine.checks.composition.script_eager import eager_children, is_exempt_env_destructure
 from pristine.checks.definitions import FileCheck
 from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
@@ -97,7 +97,19 @@ SCRIPT_PATTERNS = (
     WorkPattern("expression_statement", r"require\(['\"]dotenv/config['\"]\);?", DOTENV),
     WorkPattern("import_statement", r"import['\"]dotenv/config['\"];?", DOTENV),
 )
-PATTERNS_BY_LANGUAGE = {"python": PYTHON_PATTERNS} | dict.fromkeys(SCRIPT_LANGUAGES, SCRIPT_PATTERNS)
+type PatternIndex = dict[str, tuple[tuple[re.Pattern[str], ExternalWork], ...]]
+
+
+def _index_patterns(patterns: tuple[WorkPattern, ...]) -> PatternIndex:
+    grouped: dict[str, list[tuple[re.Pattern[str], ExternalWork]]] = {}
+    for item in patterns:
+        grouped.setdefault(item.kind, []).append((re.compile(item.pattern), item.work))
+    return {kind: tuple(entries) for kind, entries in grouped.items()}
+
+
+PATTERNS_BY_LANGUAGE: dict[str, PatternIndex] = {"python": _index_patterns(PYTHON_PATTERNS)} | dict.fromkeys(
+    SCRIPT_LANGUAGES, _index_patterns(SCRIPT_PATTERNS)
+)
 
 
 def compact_text(node: Node | None) -> str:
@@ -129,6 +141,7 @@ def import_time_nodes(root: Node, language: str) -> Iterator[Node]:
     while pending:
         node = pending.pop()
         if is_main_guard(node):
+            pending.extend(reversed(node.children_by_field_name("alternative")))
             continue
         yield node
         pending.extend(reversed(import_time_children(node, language)))
@@ -139,21 +152,14 @@ def subject_of(node: Node) -> Node | None:
     return node if subject_field is None else node.child_by_field_name(subject_field)
 
 
-def work_of(node: Node, language_patterns: tuple[WorkPattern, ...], bindings: dict[str, str]) -> ExternalWork | None:
-    candidates = [pattern for pattern in language_patterns if pattern.kind == node.type]
-    if not candidates:
+def work_of(node: Node, patterns: PatternIndex, bindings: dict[str, str]) -> ExternalWork | None:
+    candidates = patterns.get(node.type)
+    if candidates is None or (node.type == "variable_declarator" and is_exempt_env_destructure(node)):
         return None
     subject = compact_text(subject_of(node))
     qualified = qualified_callee(subject, bindings) if bindings and node.type == "call" else None
     targets = (subject, qualified) if qualified is not None and qualified != subject else (subject,)
-    return next(
-        (
-            candidate.work
-            for candidate in candidates
-            if any(re.fullmatch(candidate.pattern, target) for target in targets)
-        ),
-        None,
-    )
+    return next((work for pattern, work in candidates if any(pattern.fullmatch(t) for t in targets)), None)
 
 
 def is_entrypoint_or_test(parsed: ParsedFile) -> bool:
@@ -161,10 +167,10 @@ def is_entrypoint_or_test(parsed: ParsedFile) -> bool:
     return is_entrypoint or is_test_path(PurePath(parsed.path))
 
 
-def work_finding(parsed: ParsedFile, node: Node, work: ExternalWork) -> Finding:
-    preview = parsed.text.splitlines()[line_of(node) - 1].strip()[:PREVIEW_LENGTH]
+def work_finding(path: str, lines: list[str], node: Node, work: ExternalWork) -> Finding:
+    preview = lines[line_of(node) - 1].strip()[:PREVIEW_LENGTH]
     message = f"{work.description} at import time ('{preview}'); move it into a function the entrypoint calls"
-    return Finding(parsed.path, line_of(node), CHECK_ID, work.severity, message)
+    return Finding(path, line_of(node), CHECK_ID, work.severity, message)
 
 
 def check_import_time_work(parsed: ParsedFile) -> list[Finding]:
@@ -172,11 +178,13 @@ def check_import_time_work(parsed: ParsedFile) -> list[Finding]:
     if language_patterns is None or is_entrypoint_or_test(parsed):
         return []
     bindings = import_bindings(parsed) if parsed.language == "python" else {}
+    lines: list[str] = []
     findings: dict[int, Finding] = {}
     for node in import_time_nodes(parsed.root, parsed.language):
         work = work_of(node, language_patterns, bindings)
         if work is not None and line_of(node) not in findings:
-            findings[line_of(node)] = work_finding(parsed, node, work)
+            lines = lines or parsed.text.splitlines()
+            findings[line_of(node)] = work_finding(parsed.path, lines, node, work)
     return list(findings.values())
 
 

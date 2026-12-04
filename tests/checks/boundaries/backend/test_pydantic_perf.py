@@ -73,14 +73,13 @@ def test_flags_double_serde_round_trips_and_allows_direct_json_methods() -> None
     findings = _scan("src/serde.py", source)
     assert [(f.line, f.check_id, f.severity) for f in findings] == [
         (5, CHECK_ID, Severity.WARNING),
-        (6, CHECK_ID, Severity.WARNING),
         (7, CHECK_ID, Severity.WARNING),
         (10, CHECK_ID, Severity.WARNING),
         (11, CHECK_ID, Severity.WARNING),
         (12, CHECK_ID, Severity.WARNING),
     ]
     assert ".model_dump_json()" in findings[0].message
-    assert ".model_validate_json()" in findings[3].message
+    assert ".model_validate_json()" in findings[2].message
 
 
 def test_flags_plain_str_secret_fields_on_base_settings() -> None:
@@ -110,3 +109,30 @@ def test_test_paths_are_exempt() -> None:
         "    return TypeAdapter(list[int])\n"
     )
     assert _scan("tests/test_settings.py", source) == []
+
+
+def test_pydantic_perf_exempts_json_kwargs_param_generic_default_arg_cached_factory_and_flags_annotated_secret() -> (
+    None
+):
+    source = (
+        "import json\n"
+        "import typing\n"
+        "from functools import lru_cache\n"
+        "from typing import Annotated\n"
+        "from pydantic import Field, TypeAdapter\n"
+        "from pydantic_settings import BaseSettings\n"
+        "def pretty(user: object) -> tuple[str, str]:\n"
+        "    return json.dumps(user.model_dump(), sort_keys=True), json.dumps(user.model_dump(), indent=2)\n"
+        "def dynamic_list(model: type, raw: bytes) -> object:\n"
+        "    return TypeAdapter(list[model]).validate_json(raw)\n"
+        "def with_default(raw: bytes, adapter: object = TypeAdapter(list[int])) -> object:\n"
+        "    return adapter.validate_json(raw)\n"
+        "@lru_cache\n"
+        "def get_adapter() -> TypeAdapter:\n"
+        "    return TypeAdapter(list[int])\n"
+        "class AppSettings(BaseSettings):\n"
+        "    api_key: Annotated[str, Field(min_length=1)]\n"
+        "    signing_secret: typing.Annotated[str | None, Field()] = None\n"
+    )
+    findings = _scan("src/perf_edges.py", source)
+    assert [(f.line, f.severity) for f in findings] == [(17, Severity.ERROR), (18, Severity.ERROR)]

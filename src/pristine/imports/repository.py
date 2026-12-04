@@ -34,9 +34,10 @@ type ImportGraph = tuple[dict[str, SourceFile], list[ImportEdge]]
 
 class _GraphSession:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._active = 0
         self._cache: dict[tuple[str, tuple[str, ...]], ImportGraph] = {}
+        self._files: dict[tuple[Path, str], tuple[str, ...]] = {}
 
     def enter(self) -> None:
         with self._lock:
@@ -47,6 +48,16 @@ class _GraphSession:
             self._active = max(0, self._active - 1)
             if self._active == 0:
                 self._cache.clear()
+                self._files.clear()
+
+    def files_in(self, root: Path, current: str) -> tuple[str, ...]:
+        key = (root, current)
+        with self._lock:
+            if not self._active:
+                return _list_repository_files(root, current)
+            if key not in self._files:
+                self._files[key] = _list_repository_files(root, current)
+            return self._files[key]
 
     def get_or_build(self, paths: list[str]) -> ImportGraph:
         key = (os.path.realpath(os.getcwd()), tuple(paths))
@@ -112,11 +123,14 @@ def is_kept(name: str) -> bool:
     return not is_vendored(PurePath(name)) and not is_cache(PurePath(name))
 
 
-@lru_cache(maxsize=64)
-def repository_files(root: Path, current: str) -> tuple[str, ...]:
+def _list_repository_files(root: Path, current: str) -> tuple[str, ...]:
     listed, resolved_root = root.as_posix(), root.resolve().as_posix()
     names = (name for name in ls_files(root, *UNIGNORED_FILES) or [] if os.path.isfile(f"{listed}/{name}"))
     return tuple(relative_to(f"{resolved_root}/{name}", current) for name in names if is_kept(name))
+
+
+def repository_files(root: Path, current: str) -> tuple[str, ...]:
+    return _GRAPH_SESSION.files_in(root, current)
 
 
 def _contract_excludes(paths: list[str]) -> tuple[list[str], str | None]:

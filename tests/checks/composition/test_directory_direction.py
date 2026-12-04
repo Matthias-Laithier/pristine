@@ -1,4 +1,9 @@
-from tests.conftest import RunPristine, rule_findings
+from pathlib import Path
+
+import pytest
+
+from pristine.checks.composition.directory_direction import check_directory_direction
+from tests.conftest import RunPristine, rule_findings, run_git
 
 
 def test_flags_bidirectional_directory_imports_without_file_cycle(run_pristine: RunPristine) -> None:
@@ -89,3 +94,40 @@ def test_allows_one_way_parent_child_barrels_and_facade_diamonds(run_pristine: R
     exit_code, report = run_pristine(files)
     assert exit_code == 0
     assert rule_findings(report, "DEP-6") == []
+
+
+def _init_repo_files(repo: Path, files: dict[str, str]) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    run_git(repo, "init")
+    for rel, content in files.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def test_excludes_barrels_in_directory_cycles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    files = {
+        "src/a/index.ts": "export { b } from '../b/mod';\n",
+        "src/a/mod.ts": "export const a = 1;\n",
+        "src/b/mod.ts": "import { a } from '../a/mod';\nexport const b = a;\n",
+    }
+    _init_repo_files(repo, files)
+    monkeypatch.chdir(repo)
+    assert check_directory_direction(sorted(files)) == []
+
+
+def test_subset_scan_never_reports_unchecked_files_in_directory_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cycle_repo = tmp_path / "cycle"
+    cycle_files = {
+        "src/a/unused.ts": "export const u = 1;\n",
+        "src/a/link.ts": "import { b } from '../b/link';\nexport const a = b;\n",
+        "src/b/link.ts": "import { a } from '../a/link';\nexport const b = a;\n",
+    }
+    _init_repo_files(cycle_repo, cycle_files)
+    monkeypatch.chdir(cycle_repo)
+    assert check_directory_direction(["src/a/unused.ts"]) == []
+    findings = check_directory_direction(["src/b/link.ts"])
+    assert [f.path for f in findings] == ["src/b/link.ts"]

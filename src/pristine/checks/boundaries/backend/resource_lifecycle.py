@@ -60,6 +60,9 @@ def _is_route_function(function: Node) -> bool:
 def _enclosing_loop_or_function(node: Node) -> tuple[bool, Node | None]:
     child, current, in_loop = node, node.parent, False
     while current is not None:
+        if current.type == "function_definition" and child == current.child_by_field_name("parameters"):
+            child, current = current, current.parent
+            continue
         if current.type in STOP_SCOPE_KINDS:
             return in_loop, current if current.type == "function_definition" else None
         if (

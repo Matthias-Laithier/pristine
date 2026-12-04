@@ -5,6 +5,7 @@ from pristine.checks.boundaries.frontend import (
     jsx_accessibility,
     vite_tailwind,
 )
+from pristine.checks.boundaries.frontend.jsx_nodes import unwrap_hoc_holder
 from pristine.checks.boundaries.frontend.react import (
     component_complexity,
     query_safety,
@@ -24,6 +25,7 @@ __all__ = [
     "render_safety",
     "router_and_ui",
     "tailwind_tokens",
+    "unwrap_hoc_holder",
     "vite_tailwind",
     "zod_type_drift",
 ]

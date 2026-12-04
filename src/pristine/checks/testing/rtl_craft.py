@@ -9,13 +9,16 @@ from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
+from pristine.syntax.nodes import FUNCTION_KINDS
+from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes
 
 CHECK_ID = "TEST-8"
 REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("@testing-library/",))
 DOM_QUERY_METHODS = frozenset({"querySelector", "querySelectorAll", "getElementsByClassName"})
 CONTAINER_PROPERTIES = frozenset({"firstChild", "children"})
-USER_EVENT_METHODS = frozenset({"click", "dblClick", "type", "clear", "selectOptions", "keyboard", "pointer", "tab"})
+USER_EVENT_METHODS = frozenset(
+    {"click", "dblClick", "tripleClick", "type", "clear", "selectOptions", "deselectOptions", "upload"}
+) | {"hover", "unhover", "keyboard", "pointer", "tab", "paste", "copy", "cut"}
 SNAPSHOT_MATCHERS = frozenset({"toMatchSnapshot", "toMatchInlineSnapshot"})
 WHOLE_DOM_NAMES = frozenset({"container", "baseElement"})
 CALLBACK_KINDS = frozenset({"arrow_function", "function_expression"})
@@ -77,7 +80,7 @@ def _user_event_bindings(parsed: ParsedFile) -> frozenset[str]:
 
 def _is_event_side_effect(call: Node, user_vars: frozenset[str]) -> bool:
     callee = callee_of(call)
-    if callee.startswith(("fireEvent.", "userEvent.")):
+    if callee == "fireEvent" or callee.startswith(("fireEvent.", "userEvent.")):
         return True
     fn = call.child_by_field_name("function")
     if fn is None or fn.type != "member_expression":
@@ -106,7 +109,10 @@ def _waitfor_callback(call: Node) -> Node | None:
 def _callback_event_findings(
     parsed: ParsedFile, callback: Node, user_vars: frozenset[str], seen: set[int]
 ) -> Iterator[Finding]:
-    for inner in all_nodes(callback):
+    body = callback.child_by_field_name("body")
+    if body is None or body.type in FUNCTION_KINDS:
+        return
+    for inner in (body, *owned_nodes(body, FUNCTION_KINDS)):
         if inner.type == "call_expression" and inner.start_byte not in seen and _is_event_side_effect(inner, user_vars):
             seen.add(inner.start_byte)
             yield Finding(parsed.path, line_of(inner), CHECK_ID, Severity.ERROR, WAITFOR_EVENT_MESSAGE)

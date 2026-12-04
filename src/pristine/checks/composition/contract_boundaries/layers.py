@@ -1,12 +1,14 @@
 from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
-from pristine.contract import contract_relative, matches_glob
+from pristine.contract import matches_glob
 from pristine.files.path_roles import is_test_path
 from pristine.imports.edges import ImportEdge
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-7"
+
+type Violation = tuple[list[str], int] | None
 
 
 def _matches_layer(path: str, layer: str, parts: tuple[str, ...]) -> bool:
@@ -28,24 +30,33 @@ def _outgoing_non_test(edges: list[ImportEdge]) -> dict[str, list[str]]:
     return {source: sorted(targets) for source, targets in outgoing.items()}
 
 
+def _reconstruct_chain(parents: dict[str, str | None], end: str) -> list[str]:
+    chain: list[str] = []
+    node: str | None = end
+    while node is not None:
+        chain.append(node)
+        node = parents[node]
+    chain.reverse()
+    return chain
+
+
 def _step_layer_bfs(
     current: str,
-    chain: list[str],
     source_layer: int,
     outgoing: dict[str, list[str]],
     node_layers: dict[str, int | None],
-    queue: deque[tuple[str, list[str]]],
-    seen: set[str],
-) -> tuple[list[str], int] | None:
+    queue: deque[str],
+    parents: dict[str, str | None],
+) -> Violation:
     for nxt in outgoing.get(current, ()):
-        if nxt in seen:
+        if nxt in parents:
             continue
-        seen.add(nxt)
+        parents[nxt] = current
         nxt_layer = node_layers.get(nxt)
         if nxt_layer is not None and source_layer > nxt_layer:
-            return [*chain, nxt], nxt_layer
+            return _reconstruct_chain(parents, nxt), nxt_layer
         if nxt_layer is None:
-            queue.append((nxt, [*chain, nxt]))
+            queue.append(nxt)
     return None
 
 
@@ -54,14 +65,19 @@ def _transitive_violation(
     source_layer: int,
     outgoing: dict[str, list[str]],
     node_layers: dict[str, int | None],
-) -> tuple[list[str], int] | None:
-    queue: deque[tuple[str, list[str]]] = deque([(start, [start])])
-    seen = {start}
+    memo: dict[tuple[str, int], Violation],
+) -> Violation:
+    key = (start, source_layer)
+    if key in memo:
+        return memo[key]
+    queue: deque[str] = deque([start])
+    parents: dict[str, str | None] = {start: None}
     while queue:
-        current, chain = queue.popleft()
-        result = _step_layer_bfs(current, chain, source_layer, outgoing, node_layers, queue, seen)
+        result = _step_layer_bfs(queue.popleft(), source_layer, outgoing, node_layers, queue, parents)
         if result is not None:
+            memo[key] = result
             return result
+    memo[key] = None
     return None
 
 
@@ -83,6 +99,7 @@ def _edge_layer_finding(
     flow: str,
     outgoing: dict[str, list[str]],
     node_layers: dict[str, int | None],
+    memo: dict[tuple[str, int], Violation],
 ) -> Finding | None:
     if is_test_path(PurePosixPath(edge.source)) or is_test_path(PurePosixPath(edge.target)):
         return None
@@ -92,7 +109,7 @@ def _edge_layer_finding(
     target_layer = node_layers.get(edge.target)
     if target_layer is not None:
         return _direct_layer_finding(edge, layers, source_layer, target_layer, flow)
-    hit = _transitive_violation(edge.target, source_layer, outgoing, node_layers)
+    hit = _transitive_violation(edge.target, source_layer, outgoing, node_layers, memo)
     if hit is None:
         return None
     chain, reached_layer = hit
@@ -105,14 +122,15 @@ def _edge_layer_finding(
 
 
 def layer_findings(
-    edges: list[ImportEdge], checked: set[str], layers: tuple[str, ...], root_dir: str | None
+    edges: list[ImportEdge], checked: set[str], layers: tuple[str, ...], rel_paths: dict[str, str]
 ) -> list[Finding]:
     if not layers:
         return []
     nodes = {edge.source for edge in edges} | {edge.target for edge in edges}
-    node_layers = {node: layer_index(contract_relative(node, root_dir), layers) for node in nodes}
+    node_layers = {node: layer_index(rel_paths[node], layers) for node in nodes}
     outgoing = _outgoing_non_test(edges)
     flow = " -> ".join(layers)
+    memo: dict[tuple[str, int], Violation] = {}
     checked_edges = [edge for edge in edges if edge.source in checked]
-    findings = (_edge_layer_finding(edge, layers, flow, outgoing, node_layers) for edge in checked_edges)
+    findings = (_edge_layer_finding(edge, layers, flow, outgoing, node_layers, memo) for edge in checked_edges)
     return [finding for finding in findings if finding is not None]

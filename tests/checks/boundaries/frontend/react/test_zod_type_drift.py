@@ -71,3 +71,19 @@ def test_checks_tsx_and_exempts_tests_declarations_and_js() -> None:
     assert _run("src/Form.test.ts", source, "typescript") == []
     assert _run("src/Form.d.ts", source, "typescript") == []
     assert _run("src/form.js", "const FormSchema = z.object({ a: 1, b: 2 });", "javascript") == []
+
+
+def test_handles_multiline_zod_and_exempts_zod_schema_extends_and_methods() -> None:
+    source = (
+        "import { z, ZodSchema } from 'zod';\n"
+        "export const MultiSchema = z\n"
+        "  .object({ id: z.string(), email: z.string() });\n"
+        "export interface Multi { id: string; email: string; }\n"
+        "export interface Coupled { id: string; email: string; role: string; }\n"
+        "export const CoupledSchema: ZodSchema<Coupled> = z.object({ id: z.string(), email: z.string(), role: z.string() });\n"
+        "export interface SubMulti extends Coupled { id: string; email: string; }\n"
+        "export interface MultiService { id: string; email: string; save(): void; }\n"
+        "export type MultiIndex = { id: string; email: string; [key: string]: string };\n"
+    )
+    findings = _run("src/multi.ts", source)
+    assert [(f.line, f.check_id, f.severity) for f in findings] == [(4, "STR-16", Severity.ERROR)]

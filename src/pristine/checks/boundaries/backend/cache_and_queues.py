@@ -16,7 +16,8 @@ from pristine.syntax.python_scopes import is_method, parameter_names
 CHECK_ID = "SAFE-29"
 REQUIRED_TEXT = {"python": ("cache", "Queue")}
 CACHE_DECORATORS = frozenset({"functools.cache", "functools.lru_cache"})
-STATIC_OR_CLASS_DECORATORS = frozenset({"staticmethod", "classmethod", "builtins.staticmethod", "builtins.classmethod"})
+CLASSMETHOD_DECORATORS = frozenset({"classmethod", "builtins.classmethod"})
+STATIC_OR_CLASS_DECORATORS = frozenset({"staticmethod", "builtins.staticmethod"}) | CLASSMETHOD_DECORATORS
 NON_PARAM_KINDS = frozenset({"positional_separator", "keyword_separator", "comment"})
 QUEUE_FACTORIES = frozenset({"asyncio.Queue", "queue.Queue", "queue.LifoQueue", "queue.PriorityQueue"})
 ASYNC_CACHE_MESSAGE = "@lru_cache/@cache on async def caches the single-use coroutine and crashes on the second call"
@@ -27,6 +28,17 @@ UNBOUNDED_CACHE_MESSAGE = (
 UNBOUNDED_QUEUE_MESSAGE = "unbounded queue has no backpressure and can OOM; pass a positive maxsize="
 
 
+def _unwrap_parens(node: Node | None) -> Node | None:
+    while node is not None and node.type == "parenthesized_expression":
+        node = node.named_children[0] if node.named_children else None
+    return node
+
+
+def _call_args(call: Node) -> list[Node]:
+    arguments = call.child_by_field_name("arguments")
+    return [] if arguments is None else [child for child in arguments.named_children if child.type != "comment"]
+
+
 def _decorator_target(decorator: Node) -> tuple[Node | None, str]:
     expr = decorator.named_children[0] if decorator.named_children else None
     if expr is None:
@@ -35,50 +47,62 @@ def _decorator_target(decorator: Node) -> tuple[Node | None, str]:
     return expr, raw
 
 
+def _cache_maxsize(expr: Node) -> Node | None:
+    if expr.type != "call":
+        return None
+    children = _call_args(expr)
+    maxsize = keyword_values(children).get("maxsize")
+    if maxsize is None:
+        positional = positional_arguments(children)
+        maxsize = positional[0] if positional else None
+    return _unwrap_parens(maxsize)
+
+
 def _is_unbounded_cache(expr: Node, qualified: str) -> bool:
     if qualified == "functools.cache":
         return True
-    if expr.type != "call":
+    maxsize = _cache_maxsize(expr)
+    return maxsize is not None and node_text(maxsize) == "None"
+
+
+def _is_zero_maxsize(expr: Node, qualified: str) -> bool:
+    if qualified != "functools.lru_cache":
         return False
-    arguments = expr.child_by_field_name("arguments")
-    children = [] if arguments is None else arguments.named_children
-    maxsize = keyword_values(children).get("maxsize")
-    if maxsize is not None:
-        return node_text(maxsize) == "None"
-    positional = positional_arguments(children)
-    return bool(positional) and node_text(positional[0]) == "None"
+    maxsize = _cache_maxsize(expr)
+    return maxsize is not None and _literal_number(maxsize) == 0
 
 
-def _has_static_or_class_decorator(decorated: Node) -> bool:
+def _has_decorator(decorated: Node, names: frozenset[str]) -> bool:
     for child in decorated.named_children:
         if child.type != "decorator":
             continue
         _, raw = _decorator_target(child)
-        if raw in STATIC_OR_CLASS_DECORATORS:
+        if raw in names:
             return True
     return False
 
 
 def _is_instance_method(decorated: Node, function: Node) -> bool:
-    if not is_method(function) or _has_static_or_class_decorator(decorated):
+    if not is_method(function) or _has_decorator(decorated, STATIC_OR_CLASS_DECORATORS):
         return False
     names = parameter_names(function)
     return bool(names) and names[0] == "self"
 
 
-def _parameter_count(function: Node) -> int:
+def _parameter_count(decorated: Node, function: Node) -> int:
     params = function.child_by_field_name("parameters")
     if params is None:
         return 0
-    return sum(1 for child in params.named_children if child.type not in NON_PARAM_KINDS)
+    count = sum(1 for child in params.named_children if child.type not in NON_PARAM_KINDS)
+    return max(0, count - 1) if _has_decorator(decorated, CLASSMETHOD_DECORATORS) else count
 
 
 def _cache_violation_message(decorated: Node, function: Node, expr: Node, qualified: str) -> str | None:
     if is_async(function):
         return ASYNC_CACHE_MESSAGE
-    if _is_instance_method(decorated, function):
+    if _is_instance_method(decorated, function) and not _is_zero_maxsize(expr, qualified):
         return METHOD_CACHE_MESSAGE
-    if _is_unbounded_cache(expr, qualified) and _parameter_count(function) >= 1:
+    if _is_unbounded_cache(expr, qualified) and _parameter_count(decorated, function) >= 1:
         return UNBOUNDED_CACHE_MESSAGE
     return None
 
@@ -119,7 +143,9 @@ def _literal_number(node: Node) -> int | float | None:
         value = ast.literal_eval(text)
     except SyntaxError, ValueError:
         return None
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if isinstance(value, bool):
+        return int(value)
+    return value if isinstance(value, (int, float)) else None
 
 
 def _is_unbounded_queue_args(arguments: list[Node]) -> bool:
@@ -140,9 +166,7 @@ def _queue_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Fi
         qualified = qualified_callee(_call_base_callee(call), bindings)
         if qualified not in QUEUE_FACTORIES:
             continue
-        arguments = call.child_by_field_name("arguments")
-        children = [] if arguments is None else arguments.named_children
-        if _is_unbounded_queue_args(children):
+        if _is_unbounded_queue_args(_call_args(call)):
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, UNBOUNDED_QUEUE_MESSAGE)
 
 

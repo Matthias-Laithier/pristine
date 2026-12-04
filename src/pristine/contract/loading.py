@@ -27,6 +27,8 @@ def _read_toml(file: Path, shown: str) -> dict[str, object]:
         text = file.read_text(encoding="utf-8")
     except OSError as error:
         raise ContractError(shown, f"could not read {shown}: {error.strerror}") from error
+    except UnicodeDecodeError as error:
+        raise ContractError(shown, f"invalid UTF-8 in {shown}: {error}") from error
     try:
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
@@ -74,3 +76,18 @@ def matches_glob(path: str, pattern: str) -> bool:
     candidate = PurePosixPath(path)
     cleaned = pattern.rstrip("/")
     return bool(cleaned) and (candidate.full_match(cleaned) or candidate.full_match(f"{cleaned}/**"))
+
+
+def cwd_exclude_patterns(patterns: tuple[str, ...], root_dir: str | None) -> list[str]:
+    if root_dir is None or not patterns:
+        return list(patterns)
+    cwd = Path.cwd().resolve().as_posix()
+    normalized_root = root_dir.rstrip("/")
+    if cwd == root_dir:
+        return list(patterns)
+    if cwd.startswith(f"{normalized_root}/"):
+        prefix = cwd.removeprefix(f"{normalized_root}/") + "/"
+        adjusted = [pattern.removeprefix(prefix) for pattern in patterns if pattern.startswith(prefix)]
+        return [*patterns, *adjusted]
+    rel_root = relative_to(root_dir, cwd).rstrip("/")
+    return [f"{rel_root}/{cleaned}" for pattern in patterns if (cleaned := pattern.lstrip("/"))]

@@ -117,3 +117,20 @@ def test_exempts_tests_scripts_and_main() -> None:
     assert _check(source, "tests/test_api.py") == []
     assert _check(source, "scripts/smoke.py") == []
     assert _check(source, "app/__main__.py") == []
+
+
+def test_depends_keyword_zero_maxsize_lru_cache_and_default_arg_client() -> None:
+    source = (
+        "from functools import lru_cache\n"
+        "import httpx\n"
+        "from fastapi import Depends\n"
+        "from app.config import AppSettings\n"
+        "@lru_cache(maxsize=0)\n"
+        "def get_settings() -> AppSettings:\n"
+        "    return AppSettings()\n"
+        "@router.get('/health')\n"
+        "def health(s: AppSettings = Depends(dependency=get_settings), client=httpx.Client()) -> str:\n"
+        "    return s.env\n"
+    )
+    findings = _check(source)
+    assert [(f.line, f.severity) for f in findings] == [(6, Severity.ERROR)]

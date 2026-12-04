@@ -7,7 +7,7 @@ from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
 from pristine.syntax.python_calls import import_bindings, qualified_callee
-from pristine.syntax.python_tests import is_python_test_module, is_test_definition
+from pristine.syntax.python_tests import is_python_test_module
 
 CHECK_ID = "TEST-7"
 PAIR_SIZE = 2
@@ -51,21 +51,65 @@ def _is_assertion_call(call: Node, bindings: dict[str, str], asserting_locals: s
     return method in MOCK_ASSERT_METHODS or method.lstrip("_").startswith(HELPER_PREFIXES)
 
 
-def _local_asserting_helpers(parsed: ParsedFile, bindings: dict[str, str]) -> set[str]:
-    helpers: set[str] = set()
+def _direct_enclosing_class(function: Node) -> Node | None:
+    stmt = (
+        function.parent if function.parent is not None and function.parent.type == "decorated_definition" else function
+    )
+    container = stmt.parent
+    if (
+        container is not None
+        and container.type == "block"
+        and container.parent is not None
+        and container.parent.type == "class_definition"
+    ):
+        return container.parent
+    return None
+
+
+def _inside_function(node: Node) -> bool:
+    holder = node.parent
+    while holder is not None:
+        if holder.type == "function_definition":
+            return True
+        holder = holder.parent
+    return False
+
+
+def _test_owner(function: Node) -> tuple[bool, Node | None]:
+    name = node_text(function.child_by_field_name("name")) or ""
+    if not name.startswith("test_"):
+        return False, None
+    stmt = (
+        function.parent if function.parent is not None and function.parent.type == "decorated_definition" else function
+    )
+    if stmt.parent is not None and stmt.parent.type == "module":
+        return True, None
+    cls = _direct_enclosing_class(function)
+    if cls is None or _inside_function(cls):
+        return False, None
+    cls_name = node_text(cls.child_by_field_name("name")) or ""
+    return (True, cls) if cls_name.startswith("Test") or cls_name.endswith("TestCase") else (False, None)
+
+
+def _local_asserting_helpers(parsed: ParsedFile, bindings: dict[str, str]) -> tuple[set[str], dict[int, set[str]]]:
+    module_helpers: set[str] = set()
+    class_helpers: dict[int, set[str]] = {}
     for function in parsed.nodes_of("function_definition"):
-        if is_test_definition(function):
-            continue
-        name = node_text(function.child_by_field_name("name"))
-        if name is None:
+        name = node_text(function.child_by_field_name("name")) or ""
+        if not name or name.startswith("test_"):
             continue
         has_assert = any(
             node.type == "assert_statement" or (node.type == "call" and _is_assertion_call(node, bindings, set()))
             for node in all_nodes(function)
         )
-        if has_assert:
-            helpers.add(name)
-    return helpers
+        if not has_assert:
+            continue
+        cls = _direct_enclosing_class(function)
+        if cls is not None:
+            class_helpers.setdefault(cls.id, set()).add(f"self.{name}")
+        else:
+            module_helpers.add(name)
+    return module_helpers, class_helpers
 
 
 def _is_existence_only_assert(statement: Node) -> bool:
@@ -131,10 +175,12 @@ def python_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
     if not is_python_test_module(parsed) or not _is_test_filename(parsed.path):
         return
     bindings = import_bindings(parsed)
-    asserting_locals = _local_asserting_helpers(parsed, bindings)
+    module_helpers, class_helpers = _local_asserting_helpers(parsed, bindings)
     for function in parsed.nodes_of("function_definition"):
-        if not is_test_definition(function) or _is_fixture_decorated(function, bindings):
+        is_test, owner_cls = _test_owner(function)
+        if not is_test or _is_fixture_decorated(function, bindings):
             continue
+        asserting_locals = module_helpers | (class_helpers.get(owner_cls.id, set()) if owner_cls is not None else set())
         finding = _test_finding(parsed, function, bindings, asserting_locals)
         if finding is not None:
             yield finding

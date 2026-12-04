@@ -85,3 +85,20 @@ def test_flags_sync_retrying_in_async_broad_exception_and_jitterless_wait(run_pr
     assert "AsyncRetrying" in messages[0]
     assert "jitter" in messages[1]
     assert "Exception/BaseException" in messages[2]
+
+
+def test_flags_stop_never_wait_none_bare_retry_if_exception_type_and_none_callback(
+    run_pristine: RunPristine,
+) -> None:
+    source = (
+        "from tenacity import retry, retry_if_exception_type, stop_after_attempt, stop_never, wait_exponential_jitter, wait_none\n"
+        "@retry(stop=stop_never, wait=wait_none(), retry=retry_if_exception_type(), retry_error_callback=None)\n"
+        "def bad() -> int:\n"
+        "    return 1\n"
+        "@retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(), retry_error_callback=None, reraise=True)\n"
+        "def ok() -> int:\n"
+        "    return 2\n"
+    )
+    exit_code, report = run_pristine({"edge_retries.py": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-23") == [(2, "error"), (2, "error"), (2, "error"), (2, "warning")]

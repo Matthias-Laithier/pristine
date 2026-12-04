@@ -106,3 +106,17 @@ def test_exempts_test_and_declaration_files() -> None:
     source = "export const Card = () => <div className='bg-[#ff0000] !p-0 p-[13px]' style={{ color: 'red' }} />;\n"
     assert _run("src/Card.test.tsx", source) == []
     assert _run("src/Card.d.ts", source, "typescript") == []
+
+
+def test_exempts_space_reverse_bg_v4_modifiers_and_css_var_inline_styles() -> None:
+    source = (
+        "export function Styled() {\n"
+        "  return (\n"
+        "    <div\n"
+        "      className='space-x-4 space-x-reverse space-y-2 space-y-reverse bg-red-500 bg-top-left bg-size-auto bg-position-top'\n"
+        "      style={{ color: 'var(--brand-fg)', padding: `VAR(--space-md)` }}\n"
+        "    />\n"
+        "  );\n"
+        "}\n"
+    )
+    assert _run("src/Styled.tsx", source) == []

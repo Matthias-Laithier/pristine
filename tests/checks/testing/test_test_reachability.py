@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from pristine.checks.testing import reachability_of_tests
 from pristine.checks.testing.reachability_of_tests import CHECK_ID, MESSAGE, check_test_reachability
 from pristine.reports.findings import Finding, Severity
 
@@ -106,3 +107,56 @@ def test_follows_python_dash_m_subprocess_worker_edges(tmp_path: Path, monkeypat
         "tests/test_runner.py": "from pkg.runner import run_0\ndef test_run() -> None:\n    assert run_0() == 0\n",
     }
     assert _run_reachability(tmp_path, monkeypatch, files) == []
+
+
+def test_propagates_parent_inits_python_m_package_main_and_exempts_configs_and_mts_dts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "pkg/__init__.py": "from pkg.boot import boot_0\n",
+        "pkg/boot.py": _python_body("boot"),
+        "pkg/sub/__init__.py": "",
+        "pkg/sub/mod.py": _python_body("mod"),
+        "pkg/__main__.py": "from pkg.cli import cli_0\n" + _python_body("main"),
+        "pkg/cli.py": _python_body("cli"),
+        "tests/test_pkg.py": (
+            'import sys\nfrom pkg.sub.mod import mod_0\nCMD = (sys.executable, "-m", "pkg")\n'
+            "def test_ok() -> None:\n    assert mod_0() == 0\n"
+        ),
+        "web/covered.ts": _ts_body("w"),
+        "web/types.d.mts": _ts_body("dm"),
+        "web/types.d.cts": _ts_body("dc"),
+        "web/vite.config.ts": _ts_body("vc"),
+        "web/vitest.config.ts": _ts_body("vtc"),
+        "web/covered.test.ts": "import { w0 } from './covered';\nexport const ok = w0();\n",
+    }
+    assert _run_reachability(tmp_path, monkeypatch, files) == []
+
+
+def test_evaluates_barrels_lazily_only_for_unreachable_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    real_is_barrel = reachability_of_tests.is_pure_barrel
+    real_graph = reachability_of_tests.repository_import_graph
+
+    def spy_barrel(path: str, text: str) -> bool:
+        seen.append(path)
+        return real_is_barrel(path, text)
+
+    def full_graph(
+        paths: list[str],
+    ) -> tuple[dict[str, reachability_of_tests.SourceFile], list[reachability_of_tests.ImportEdge]]:
+        return real_graph(sorted({*paths, "web/out_of_scope.ts", "web/covered.test.ts"}))
+
+    monkeypatch.setattr(reachability_of_tests, "is_pure_barrel", spy_barrel)
+    monkeypatch.setattr(reachability_of_tests, "repository_import_graph", full_graph)
+    files = {
+        "web/covered.ts": _ts_body("cov"),
+        "web/out_of_scope.ts": _ts_body("oos"),
+        "web/orphan.ts": _ts_body("orp"),
+        "web/covered.test.ts": "import { cov0 } from './covered';\nexport const ok = cov0();\n",
+    }
+    findings = _run_reachability(tmp_path, monkeypatch, files, checked=["web/covered.ts", "web/orphan.ts"])
+    assert [f.path for f in findings] == ["web/orphan.ts"]
+    assert seen == ["web/orphan.ts"]

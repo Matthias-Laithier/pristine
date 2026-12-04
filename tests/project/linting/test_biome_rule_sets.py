@@ -77,3 +77,25 @@ def test_biome_extends_handles_local_and_external_bases(run_project: RunProject)
     finding = next(finding for finding in report["findings"] if finding["check_id"] == "PROJ-3")
     assert finding["kind"] == "verification"
     assert "not a local file" in finding["message"]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"linter": {"enabled": True}},
+        {"linter": {"rules": {"recommended": False, "all": True}}},
+        {
+            "linter": {
+                "rules": {
+                    "recommended": True,
+                    "suspicious": {"noExplicitAny": "on"},
+                    "a11y": {"recommended": False, "all": True},
+                }
+            }
+        },
+    ],
+)
+def test_biome_accepts_omitted_recommended_all_override_and_on_severity(
+    run_project: RunProject, config: dict[str, object]
+) -> None:
+    assert lint_messages(biome_files(json.dumps(config)), run_project) == []

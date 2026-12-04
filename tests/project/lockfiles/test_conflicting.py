@@ -8,6 +8,7 @@ from tests.project.lockfiles.fixtures import CONTRACT
     ("lockfiles", "expected_list"),
     [
         (("package-lock.json", "pnpm-lock.yaml"), "package-lock.json, pnpm-lock.yaml"),
+        (("npm-shrinkwrap.json", "yarn.lock"), "npm-shrinkwrap.json, yarn.lock"),
         (("yarn.lock", "bun.lock"), "bun.lock, yarn.lock"),
         (("bun.lock", "bun.lockb"), "bun.lock, bun.lockb"),
     ],
@@ -55,3 +56,13 @@ def test_conflicting_nested_js_lockfiles_are_reported(run_project: RunProject) -
             1,
         )
     ]
+
+
+def test_test_fixture_lockfiles_are_ignored(run_project: RunProject) -> None:
+    files = {
+        "Makefile": CONTRACT,
+        "tests/fixtures/sample/package-lock.json": "",
+        "tests/fixtures/sample/yarn.lock": "",
+    }
+    _, report = run_project(files)
+    assert rule_findings(report, "PROJ-4") == []

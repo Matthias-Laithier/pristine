@@ -5,11 +5,10 @@ lazy from tree_sitter import Node
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
-from pristine.syntax.python_calls import positional_arguments, qualified_callee
+from pristine.syntax.python_calls import keyword_values, positional_arguments, qualified_callee
 from pristine.syntax.python_scopes import is_method, own_nodes
 
 STOP_SCOPE_KINDS = frozenset({"function_definition", "lambda", "class_definition"})
-CACHE_DECORATORS = frozenset({"functools.lru_cache", "functools.cache"})
 PROVIDER_NAMES = frozenset({"get_settings", "get_config", "load_settings"})
 SETTINGS_MODULE_MARKERS = ("settings", "config")
 BASE_SETTINGS_TARGET = "pydantic_settings.BaseSettings"
@@ -64,6 +63,18 @@ def imported_settings_classes(parsed: ParsedFile) -> frozenset[str]:
     )
 
 
+def _is_zero_maxsize(expr: Node) -> bool:
+    if expr.type != "call":
+        return False
+    arguments = expr.child_by_field_name("arguments")
+    children = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+    maxsize = keyword_values(children).get("maxsize")
+    if maxsize is None:
+        positional = positional_arguments(children)
+        maxsize = positional[0] if positional else None
+    return maxsize is not None and (node_text(maxsize) or "").strip("() ") in {"0", "False"}
+
+
 def _has_cache_decorator(function: Node, bindings: dict[str, str]) -> bool:
     parent = function.parent
     if parent is None or parent.type != "decorated_definition":
@@ -73,7 +84,8 @@ def _has_cache_decorator(function: Node, bindings: dict[str, str]) -> bool:
             continue
         expr = child.named_children[0]
         raw = callee_of(expr) if expr.type == "call" else (node_text(expr) or "")
-        if qualified_callee(raw, bindings) in CACHE_DECORATORS:
+        qualified = qualified_callee(raw, bindings)
+        if qualified == "functools.cache" or (qualified == "functools.lru_cache" and not _is_zero_maxsize(expr)):
             return True
     return False
 
@@ -82,8 +94,10 @@ def _depends_target(call: Node) -> str | None:
     if callee_of(call).rsplit(".", 1)[-1] != "Depends":
         return None
     arguments = call.child_by_field_name("arguments")
-    positional = positional_arguments([] if arguments is None else arguments.named_children)
-    return node_text(positional[0]) if positional and positional[0].type == "identifier" else None
+    children = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+    positional = positional_arguments(children)
+    target = positional[0] if positional else keyword_values(children).get("dependency")
+    return node_text(target) if target is not None and target.type == "identifier" else None
 
 
 def _route_usage_names(parsed: ParsedFile, is_route: Callable[[Node], bool]) -> set[str]:

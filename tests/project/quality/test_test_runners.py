@@ -22,6 +22,8 @@ def gate_files(check_recipe: str, scripts: dict[str, str] | None = None) -> dict
         ("bunx vitest src/app.test.ts", None),
         ("npm test", {"test": "vitest"}),
         ("pnpm test", {"test": "vitest"}),
+        ("vitest run --watch", None),
+        ("npm run check -- --run", {"check": "vitest && eslint ."}),
     ],
 )
 def test_bare_vitest_in_make_check_is_flagged(
@@ -51,6 +53,7 @@ def test_bare_vitest_in_make_check_is_flagged(
         ("CI=true npm test", {"test": "vitest"}),
         ("npm test -- --run", {"test": "vitest"}),
         ("npm test", {"test": "vitest run"}),
+        ("yarn vitest", {"vitest": "vitest run"}),
     ],
 )
 def test_non_interactive_vitest_passes(run_project: RunProject, recipe: str, scripts: dict[str, str] | None) -> None:
@@ -66,6 +69,7 @@ def test_non_interactive_vitest_passes(run_project: RunProject, recipe: str, scr
         ("npx jest --watchAll=true", None),
         ("npm test", {"test": "jest --watch"}),
         ("pnpm test", {"test": "jest --watchAll"}),
+        ("jest --watch --watchAll=false", None),
     ],
 )
 def test_jest_watch_flags_in_make_check_are_flagged(

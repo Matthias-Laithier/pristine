@@ -12,6 +12,9 @@ from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-14"
 SCRIPT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
+PY_PREFILTER = frozenset({"APIRouter", "include_router", "BaseSettings", ".get(", ".post("}) | frozenset(
+    {".put(", ".patch(", ".delete(", ".api_route("}
+)
 PARAM_RE = re.compile(r"(?:\$\{[^}]+\}|\{[^}]+\}|\[[^\]]+\])")
 FILE_ROUTER_MARKER = "/routers/api/"
 FILE_ROUTER_NAMES = frozenset({"route.py"})
@@ -31,6 +34,18 @@ def _norm_route(*parts: str) -> str:
     return re.sub(r"/+", "/", f"/{PARAM_RE.sub('{}', joined)}").rstrip("/") or "/"
 
 
+def _bind_mount(
+    facts: dict[str, PyFacts],
+    mounted: dict[tuple[str, str], set[str]],
+    expanded: set[str],
+    sym: str | None,
+    prefix: str,
+) -> None:
+    for mod in expanded:
+        key = sym if sym is not None and mod in facts and sym in facts[mod].routers else "*"
+        mounted[(mod, key)].add(prefix)
+
+
 def _mount_prefixes(
     facts: dict[str, PyFacts], edges: list[ImportEdge], barrels: set[str]
 ) -> dict[tuple[str, str], set[str]]:
@@ -41,13 +56,17 @@ def _mount_prefixes(
             barrel_out[edge.source].add(edge.target)
     mounted: dict[tuple[str, str], set[str]] = defaultdict(set)
     for path, arg, prefix in ((p, a, pfx) for p, info in facts.items() for a, pfx in info.mounts):
-        head, info = arg.split(".", 1)[0], facts[path]
-        if head in info.routers:
+        head, dot, tail = arg.partition(".")
+        info = facts[path]
+        if not dot and head in info.routers:
             mounted[(path, head)].add(prefix)
-        targets = by_line.get((path, info.imports.get(head, -1)), set())
+        imp = info.imports.get(head)
+        if imp is None:
+            continue
+        targets = by_line.get((path, imp[0]), set())
         expanded = targets | {t for b in targets if b in barrels for t in barrel_out.get(b, set())}
-        for mod in expanded:
-            mounted[(mod, "*")].add(prefix)
+        sym = tail.rsplit(".", 1)[-1] if dot else imp[1]
+        _bind_mount(facts, mounted, expanded, sym, prefix)
     return mounted
 
 
@@ -72,12 +91,15 @@ def _route_findings(
     for path, info, (recv, method, raw, line) in ((p, i, r) for p, i in sorted(facts.items()) for r in i.routes):
         r_pfx = info.routers[recv][1] if recv in info.routers else ""
         file_pfx = _file_router_prefix(path)
-        if not raw.startswith("/") and not r_pfx.startswith("/") and file_pfx is None:
-            continue
         prefixes = (
             {file_pfx} if file_pfx is not None else (mounted.get((path, recv)) or mounted.get((path, "*")) or {""})
         )
-        for m_pfx in sorted(prefixes):
+        valid_prefixes = (
+            p
+            for p in sorted(prefixes)
+            if raw.startswith("/") or r_pfx.startswith("/") or p.startswith("/") or file_pfx is not None
+        )
+        for m_pfx in valid_prefixes:
             sites[(nearest_manifest_root(path), method, _norm_route(m_pfx, r_pfx, raw))].append((path, line))
     findings = [
         Finding(p, ln, CHECK_ID, Severity.ERROR, DUP_ROUTE_MSG.format(m, rt, others))
@@ -99,6 +121,8 @@ def _matches_backend(norm: str, backend_paths: set[str]) -> bool:
 
 
 def _file_fetch_mismatches(path: str, text: str, backend_paths: set[str]) -> list[Finding]:
+    if "fetch" not in text or "/api/" not in text:
+        return []
     cleaned = JS_NOISE.sub(lambda m: "\n" * m.group(1).count("\n") if isinstance(m.group(1), str) else m.group(0), text)
     hits = ((m.start(), m.group("lit") or m.group("tpl")) for m in FETCH_API_RE.finditer(cleaned))
     msg = "frontend fetch('{}') does not match any backend FastAPI route"
@@ -149,7 +173,13 @@ def check_fullstack_parity(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
     barrels = {p for p, src in sources.items() if is_pure_barrel(p, src.text)}
-    py = [p for p in sources if p.endswith(".py") and not is_test_path(PurePosixPath(p))]
+    py = [
+        p
+        for p in sources
+        if p.endswith(".py")
+        and not is_test_path(PurePosixPath(p))
+        and any(tok in sources[p].text for tok in PY_PREFILTER)
+    ]
     facts = {p: f for p in py if (f := analyze_python(sources[p].text)) is not None}
     findings = [*_unregistered_routers(facts, edges, barrels, checked), *_duplicate_settings(facts, checked)]
     dup_routes, backend_paths = _route_findings(facts, _mount_prefixes(facts, edges, barrels), checked)

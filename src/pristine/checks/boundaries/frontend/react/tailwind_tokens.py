@@ -49,18 +49,19 @@ SINGLE_PREFIXES = frozenset(
 ROUNDED_SIZES = frozenset({"none", "xs", "sm", "md", "lg", "xl", "2xl", "3xl", "full"})
 BG_NON_COLOR_EXACT = frozenset(
     {"none", "auto", "cover", "contain", "bottom", "center", "left", "left-bottom", "left-top", "right"}
-    | {"right-bottom", "right-top", "top", "repeat", "no-repeat", "repeat-x", "repeat-y", "repeat-round"}
-    | {"repeat-space", "fixed", "local", "scroll"}
+    | {"right-bottom", "right-top", "top", "top-left", "top-right", "bottom-left", "bottom-right"}
+    | {"repeat", "no-repeat", "repeat-x", "repeat-y", "repeat-round", "repeat-space", "fixed", "local", "scroll"}
 )
-BG_STYLE_PREFIXES = ("opacity-", "gradient-", "linear-", "radial-", "conic-", "clip-", "origin-", "blend-")
+BG_STYLE_PREFIXES = tuple(
+    f"{p}-" for p in ("opacity", "gradient", "linear", "radial", "conic", "clip", "origin", "blend", "size", "position")
+)
 BG_NON_COLOR_PREFIXES = BG_STYLE_PREFIXES + ("[url(", "[length:", "[position:")
 STATIC_STYLE_PROPS = frozenset(
     {"color", "backgroundColor", "background", "padding", "paddingTop", "paddingBottom", "paddingLeft"}
     | {"paddingRight", "margin", "marginTop", "marginBottom", "marginLeft", "marginRight"}
     | {"fontSize", "borderRadius", "gap", "boxShadow"}
 )
-MIN_TWO_PART = 3
-MIN_PAIR = 2
+MIN_TWO_PART, MIN_PAIR = 3, 2
 
 
 def _warn(path: str, line: int, message: str) -> Finding:
@@ -100,10 +101,10 @@ def _conflict_group(utility: str) -> str | None:
     base = utility.lstrip("-")
     parts = base.split("-", 2)
     two = f"{parts[0]}-{parts[1]}" if len(parts) >= MIN_TWO_PART else base
+    if base in {"space-x-reverse", "space-y-reverse"} or len(parts) < MIN_PAIR:
+        return None
     if two in TWO_PART_PREFIXES:
         return two
-    if len(parts) < MIN_PAIR:
-        return None
     head, rest = parts[0], base[len(parts[0]) + 1 :]
     if head in SINGLE_PREFIXES:
         return head
@@ -114,15 +115,13 @@ def _conflict_group(utility: str) -> str | None:
 
 def _is_magic_scale(utility: str) -> bool:
     prefix, has_arb, rest = utility.lstrip("!").rstrip("!").lstrip("-").partition("-[")
-    value, sep, _ = rest.partition("]")
-    val = value.lower()
+    val, sep, _ = rest.lower().partition("]")
     exempt = val in EXEMPT_SCALE_VALUES or val.startswith(EXEMPT_SCALE_PREFIXES)
     return bool(has_arb and sep and not exempt and MAGIC_SCALE_PATTERN.fullmatch(val)) and prefix in SCALE_PREFIXES
 
 
 def _token_findings(path: str, line: int, tokens: list[str]) -> Iterator[Finding]:
-    seen: dict[tuple[str, str], str] = {}
-    reported: set[tuple[str, str]] = set()
+    seen, reported = dict[tuple[str, str], str](), set[tuple[str, str]]()
     for token in tokens:
         variant, utility = _split_variant(token)
         if "[var(--" not in token.lower() and RAW_COLOR_PATTERN.search(token):
@@ -147,19 +146,20 @@ def _is_static_template(node: Node) -> bool:
 
 def _class_literal_findings(parsed: ParsedFile) -> Iterator[Finding]:
     for node in parsed.nodes_of("string", "template_string"):
-        if node.type == "template_string" and not _is_static_template(node):
+        if (node.type == "template_string" and not _is_static_template(node)) or not _in_class_context(node):
             continue
-        if _in_class_context(node) and len(raw := node_text(node) or "") >= MIN_PAIR and (tokens := raw[1:-1].split()):
+        if len(raw := node_text(node) or "") >= MIN_PAIR and (tokens := raw[1:-1].split()):
             yield from _token_findings(parsed.path, line_of(node), tokens)
 
 
 def _is_static_style_value(node: Node | None) -> bool:
     if node is None:
         return False
-    is_lit = node.type in {"string", "number"} or (node.type == "template_string" and _is_static_template(node))
+    if node.type == "string" or (node.type == "template_string" and _is_static_template(node)):
+        return not (node_text(node) or "")[1:-1].strip().lower().startswith("var(--")
     arg = node.child_by_field_name("argument") if node.type == "unary_expression" else None
     is_num = arg is not None and arg.type == "number" and node_text(node.child_by_field_name("operator")) in {"-", "+"}
-    return is_lit or is_num
+    return node.type == "number" or is_num
 
 
 def _style_pair_finding(path: str, pair: Node) -> Finding | None:

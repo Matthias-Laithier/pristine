@@ -139,3 +139,44 @@ def test_skips_test_paths_and_non_python() -> None:
     source = "from fastapi import FastAPI\napp = FastAPI()\n@app.on_event('startup')\ndef boot() -> None:\n    pass\n"
     assert _run(source, path="tests/test_app.py") == []
     assert CHECK.run(parse_file("app.ts", "const x = 1;\n", "typescript")) == []
+
+
+def test_fastapi_lifecycle_upload_comments_minus_one_and_unawaited_aclose() -> None:
+    source = (
+        "from contextlib import asynccontextmanager\n"
+        "import httpx\n"
+        "from fastapi import FastAPI, UploadFile\n"
+        "app = FastAPI()\n"
+        "@app.post('/upload')\n"
+        "async def upload(file: UploadFile) -> tuple[bytes, bytes]:\n"
+        "    a = await file.read(\n"
+        "        # unbounded\n"
+        "    )\n"
+        "    b = await file.read(-1)\n"
+        "    return a, b\n"
+        "@asynccontextmanager\n"
+        "async def lifespan(app: FastAPI):\n"
+        "    app.state.http = httpx.AsyncClient()\n"
+        "    yield\n"
+        "    app.state.http.aclose()\n"
+    )
+    assert [(f.line, f.severity) for f in _run(source)] == [
+        (7, Severity.WARNING),
+        (10, Severity.WARNING),
+        (14, Severity.ERROR),
+    ]
+
+
+def test_fastapi_lifecycle_allows_pydantic_client_body_in_background_tasks() -> None:
+    source = (
+        "from fastapi import BackgroundTasks, FastAPI\n"
+        "from pydantic import BaseModel\n"
+        "app = FastAPI()\n"
+        "class Client(BaseModel):\n"
+        "    name: str\n"
+        "@app.post('/clients')\n"
+        "async def create_client(client: Client, bg: BackgroundTasks) -> dict[str, str]:\n"
+        "    bg.add_task(notify, client)\n"
+        "    return {'name': client.name}\n"
+    )
+    assert _run(source) == []

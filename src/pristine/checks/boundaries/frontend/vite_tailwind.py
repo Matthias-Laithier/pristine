@@ -18,6 +18,7 @@ DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 SECRET_MARKERS = ("SECRET", "PRIVATE", "PASSWORD", "PASSWD", "API_KEY", "ACCESS_KEY", "TOKEN", "CREDENTIAL", "AUTH_KEY")
 PUBLIC_MARKERS = ("PUBLIC", "PUBLISHABLE")
 CLASS_HELPER_NAMES = frozenset({"cn", "clsx", "classNames", "classnames", "twMerge", "twJoin", "cva"})
+COMPARISON_OPS = frozenset({"==", "===", "!=", "!=="})
 REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("VITE_", "`"))
 VITE_FIX = "remove secrets from VITE_* client env vars and keep them on the backend"
 TAILWIND_FIX = "map dynamic variants to complete static Tailwind class strings instead of interpolating prefixes"
@@ -45,10 +46,19 @@ def _env_aliases(parsed: ParsedFile) -> set[str]:
     return aliases
 
 
+def _pattern_key(child: Node) -> str:
+    if child.type == "pair_pattern":
+        key_node = child.child_by_field_name("key")
+        text = node_text(key_node) or ""
+        return text.strip("\"'") if key_node is not None and key_node.type == "string" else text
+    if child.type == "object_assignment_pattern":
+        return node_text(child.child_by_field_name("left")) or ""
+    return node_text(child) or ""
+
+
 def _pattern_secret_findings(parsed: ParsedFile, pattern: Node) -> Iterator[Finding]:
     for child in pattern.named_children:
-        key_node = child.child_by_field_name("key") if child.type == "pair_pattern" else child
-        prop = node_text(key_node) or ""
+        prop = _pattern_key(child)
         if _is_secret_vite_name(prop):
             message = f"exposes secret-like Vite client env '{prop}' to the browser bundle; {VITE_FIX}"
             yield Finding(parsed.path, line_of(child), CHECK_ID, Severity.ERROR, message)
@@ -81,16 +91,18 @@ def _vite_secret_findings(parsed: ParsedFile) -> Iterator[Finding]:
 
 
 def _in_class_context(node: Node) -> bool:
-    holder = node.parent
+    current, holder = node, node.parent
     while holder is not None:
+        op = node_text(holder.child_by_field_name("operator")) if holder.type == "binary_expression" else None
+        is_cond = holder.type == "ternary_expression" and current == holder.child_by_field_name("condition")
+        if op in COMPARISON_OPS or is_cond or holder.type in {"statement_block", "program"}:
+            return False
         if holder.type == "jsx_attribute":
             attr_name = node_text(holder.named_children[0]) if holder.named_children else ""
             return attr_name == "className"
         if holder.type == "call_expression":
             return callee_of(holder).rsplit(".", 1)[-1] in CLASS_HELPER_NAMES
-        if holder.type in {"statement_block", "program"}:
-            return False
-        holder = holder.parent
+        current, holder = holder, holder.parent
     return False
 
 
@@ -128,7 +140,12 @@ def check_vite_tailwind(parsed: ParsedFile) -> list[Finding]:
         or is_test_path(PurePath(parsed.path))
     ):
         return []
-    return [*_vite_secret_findings(parsed), *_tailwind_findings(parsed)]
+    findings: list[Finding] = []
+    if "VITE_" in parsed.text:
+        findings.extend(_vite_secret_findings(parsed))
+    if "`" in parsed.text:
+        findings.extend(_tailwind_findings(parsed))
+    return findings
 
 
 CHECK = FileCheck(

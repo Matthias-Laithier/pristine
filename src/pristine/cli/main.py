@@ -2,7 +2,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,7 +29,7 @@ lazy from pristine.engine.grammar_downloads import grammar_download_notices
 lazy from pristine.files.discovery import discover_changed_lines, missing_paths
 lazy from pristine.imports.repository import import_graph_session, repository_import_graph
 lazy from pristine.project.inspection import inspect_project
-lazy from pristine.reports.findings import Finding, Severity
+lazy from pristine.reports.findings import Finding, FindingKind, Severity
 lazy from pristine.reports.outcomes import Outcome
 lazy from pristine.reports.report import Report, build_report
 lazy from pristine.reports.triage import DependencyEdge
@@ -92,15 +92,29 @@ def _execute_checks(
     return outcomes, path_findings, edges
 
 
+def _collect_path_findings(pending: list[tuple[PathCheck, Future[list[Finding]]]]) -> list[Finding]:
+    findings: list[Finding] = []
+    for check, future in pending:
+        error = future.exception()
+        if error is None:
+            findings.extend(future.result())
+            continue
+        if not isinstance(error, Exception):
+            raise error
+        message = f"path check {check.check_id} failed ({type(error).__name__}: {error})"
+        findings.append(Finding(".", 1, check.check_id, Severity.WARNING, message, FindingKind.VERIFICATION))
+    return findings
+
+
 def _run_workers(
     files: list[str], jobs: int, arguments: argparse.Namespace, checks: list[PathCheck]
 ) -> tuple[dict[str, Outcome], list[Finding]]:
     if not checks:
         return file_outcomes(files, jobs, arguments), []
     with ThreadPoolExecutor(max_workers=len(checks)) as executor:
-        pending = [executor.submit(check.run, files) for check in checks]
+        pending = [(check, executor.submit(check.run, files)) for check in checks]
         outcomes = file_outcomes(files, jobs, arguments)
-        return outcomes, [finding for future in pending for finding in future.result()]
+        return outcomes, _collect_path_findings(pending)
 
 
 def run_check(arguments: argparse.Namespace) -> int:

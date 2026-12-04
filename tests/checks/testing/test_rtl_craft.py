@@ -97,3 +97,21 @@ def test_skips_non_test_files_and_tests_without_testing_library() -> None:
     )
     assert _run(rtl_source, path="src/Button.tsx") == []
     assert _run(plain_test, path="src/dom.test.ts", language="typescript") == []
+
+
+def test_flags_direct_fire_event_and_extended_user_methods_while_skipping_deferred_arrows() -> None:
+    source = (
+        "import { fireEvent, screen, waitFor } from '@testing-library/react';\n"
+        "import userEvent from '@testing-library/user-event';\n"
+        "test('events', async () => {\n"
+        "  const user = userEvent.setup();\n"
+        "  await waitFor(async () => {\n"
+        "    fireEvent(screen.getByRole('button'), new MouseEvent('click'));\n"
+        "    await user.hover(screen.getByRole('button'));\n"
+        "    await user.paste('hello');\n"
+        "    const deferred = () => fireEvent.click(screen.getByRole('button'));\n"
+        "    expect(deferred).toBeDefined();\n"
+        "  });\n"
+        "});\n"
+    )
+    assert _lines_and_severities(_run(source)) == [(6, "error"), (7, "error"), (8, "error")]

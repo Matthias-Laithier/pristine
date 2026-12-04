@@ -21,6 +21,7 @@ from pristine.imports.repository import repository_import_graph, repository_root
 
 GLOBAL_CONFIG_NAMES = frozenset({"pyproject.toml", "package.json", "pristine.toml", "conftest.py", "Makefile"})
 MIGRATION_DIRS = frozenset({"migrations", "alembic"})
+PERCENT_SCALE = 100
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,12 @@ def _format_list(title: str, items: tuple[str, ...]) -> list[str]:
     return [f"{title}: {len(items)}", *(f"  - {item}" for item in items)]
 
 
+def _exceeds_blast_radius(report: ImpactReport, max_blast_radius: int | None) -> bool:
+    if max_blast_radius is None or report.total_production_files == 0:
+        return False
+    return len(report.transitive_dependents) * PERCENT_SCALE > max_blast_radius * report.total_production_files
+
+
 def render_impact_text(report: ImpactReport, max_blast_radius: int | None) -> str:
     lines = [
         "Impact analysis",
@@ -84,7 +91,7 @@ def render_impact_text(report: ImpactReport, max_blast_radius: int | None) -> st
         *_format_list("affected tests", report.affected_tests),
         f"global impact: {'yes' if report.global_impact else 'no'}",
     ]
-    if max_blast_radius is not None and report.blast_radius_pct > max_blast_radius:
+    if _exceeds_blast_radius(report, max_blast_radius):
         lines.append(f"blast radius {report.blast_radius_pct:.1f}% exceeds max {max_blast_radius}%")
     return "\n".join(lines) + "\n"
 
@@ -120,14 +127,17 @@ def _resolve_touched(paths: list[Path], excludes: list[str], *, changed: bool, d
     return discover_files(paths, excludes)
 
 
-def _emit_git_error(*, diff: str | None, as_json: bool) -> int:
-    scope = f"--diff {diff}" if diff is not None else "--changed"
-    message = f"could not resolve git changes for {scope}"
+def _emit_error(message: str, exit_code: int, *, as_json: bool) -> int:
     if as_json:
         sys.stdout.write(json.dumps({"error": message}, indent=2) + "\n")
     else:
         sys.stderr.write(f"pristine: {message}\n")
-    return EXIT_UNRESOLVED
+    return exit_code
+
+
+def _emit_git_error(*, diff: str | None, as_json: bool) -> int:
+    scope = f"--diff {diff}" if diff is not None else "--changed"
+    return _emit_error(f"could not resolve git changes for {scope}", EXIT_UNRESOLVED, as_json=as_json)
 
 
 def _render_output(report: ImpactReport, *, tests_only: bool, as_json: bool, max_blast_radius: int | None) -> str:
@@ -157,7 +167,9 @@ def run_impact(arguments: argparse.Namespace) -> int:
         sys.stderr.write("pristine: provide at least one path, or pass --changed or --diff REF\n")
         return EXIT_USAGE
     anchor = next((path for path in paths if path.exists()), Path("."))
-    contract, _ = load_safe_contract(anchor)
+    contract, contract_error = load_safe_contract(anchor)
+    if contract_error is not None:
+        return _emit_error(contract_error.message, EXIT_USAGE, as_json=as_json)
     excludes = [*contract_exclude_patterns(contract), *list(getattr(arguments, "exclude", []))]
     touched = _resolve_touched(paths, excludes, changed=changed, diff=diff)
     if touched is None:
@@ -166,5 +178,4 @@ def run_impact(arguments: argparse.Namespace) -> int:
     sources, edges = repository_import_graph(sorted({*touched, *workspace_files}))
     report = compute_impact(touched, sources, edges)
     sys.stdout.write(_render_output(report, tests_only=tests_only, as_json=as_json, max_blast_radius=max_blast_radius))
-    exceeded = max_blast_radius is not None and report.blast_radius_pct > max_blast_radius
-    return EXIT_THRESHOLD_EXCEEDED if exceeded else EXIT_CLEAN
+    return EXIT_THRESHOLD_EXCEEDED if _exceeds_blast_radius(report, max_blast_radius) else EXIT_CLEAN

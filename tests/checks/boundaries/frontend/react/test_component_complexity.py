@@ -78,3 +78,17 @@ def test_exempts_test_files_and_declaration_files() -> None:
     )
     assert _run(source, path="src/Panel.test.tsx") == []
     assert _run(source, path="src/Panel.d.ts", language="typescript") == []
+
+
+def test_checks_default_hoc_and_ignores_callbacks_in_nested_ternaries() -> None:
+    source = (
+        "import { memo, useState } from 'react';\n"
+        "export default memo(({ a, b }: { a: boolean; b: boolean }) => {\n"
+        "  const [s1] = useState(1); const [s2] = useState(2); const [s3] = useState(3);\n"
+        "  const [s4] = useState(4); const [s5] = useState(5);\n"
+        "  const fn = a ? (b ? () => <span /> : () => <div />) : null;\n"
+        "  return <div>{s1 + s2 + s3 + s4 + s5}{fn?.()}</div>;\n"
+        "});\n"
+        "export const useNested = () => useState(useState(useState(useState(useState(0)))));\n"
+    )
+    assert _lines_and_severities(_run(source)) == [(2, "warning"), (8, "warning")]

@@ -4,7 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from pristine.catalog.check_listing import matches_selector, select_entries
-from pristine.contract import ContractError, load_contract
+from pristine.contract import ContractError, cwd_exclude_patterns, load_contract
 from pristine.files.discovery import discover_changed_files, discover_files
 from pristine.reports.findings import Finding, FindingKind
 from pristine.reports.report import Report
@@ -35,14 +35,7 @@ def validate_check_args(arguments: argparse.Namespace) -> int | None:
 
 
 def _cwd_excludes(patterns: tuple[str, ...], root_dir: str | None) -> list[str]:
-    if root_dir is None or not patterns:
-        return list(patterns)
-    cwd = Path.cwd().resolve().as_posix()
-    prefix = "" if cwd == root_dir or not cwd.startswith(f"{root_dir}/") else cwd.removeprefix(f"{root_dir}/") + "/"
-    if not prefix:
-        return list(patterns)
-    adjusted = [pattern.removeprefix(prefix) for pattern in patterns if pattern.startswith(prefix)]
-    return [*patterns, *adjusted]
+    return cwd_exclude_patterns(patterns, root_dir)
 
 
 def contract_excludes(paths: list[Path]) -> tuple[list[str], Report | None]:
@@ -88,8 +81,11 @@ def _function_spans(path: str) -> list[FunctionSpan]:
 
 
 def _touches_function(finding: Finding, allowed: set[int], spans: list[FunctionSpan]) -> bool:
-    matched = next((span for span in spans if span.start_line == finding.line), None)
-    return matched is not None and any(matched.start_line <= line <= matched.end_line for line in allowed)
+    if finding.check_id == "STR-3":
+        matching = [span for span in spans if span.start_line <= finding.line <= span.end_line]
+    else:
+        matching = [span for span in spans if span.start_line == finding.line]
+    return any(span.start_line <= line <= span.end_line for span in matching for line in allowed)
 
 
 def _in_changed_lines(

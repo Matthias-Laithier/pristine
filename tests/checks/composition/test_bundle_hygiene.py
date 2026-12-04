@@ -93,3 +93,25 @@ def test_exempts_type_exports_router_exports_stories_tests_and_declarations() ->
     assert _run("src/Button.stories.tsx", bad_source) == []
     assert _run("src/Button.test.tsx", bad_source) == []
     assert _run("src/types.d.ts", bad_source, "typescript") == []
+
+
+def test_recognizes_nextjs_route_config_exports_and_observer_styled_default_components() -> None:
+    next_route = (
+        "export const fetchCache = 'force-no-store';\n"
+        "export const preferredRegion = 'iad1';\n"
+        "export const maxDuration = 30;\n"
+        "export default function Page() { return <main />; }\n"
+    )
+    observer_default = (
+        "import { observer } from 'mobx-react-lite';\n"
+        "export function Header() { return <header />; }\n"
+        "export default observer(Body);\n"
+    )
+    styled_default = (
+        "import styled from 'styled-components';\n"
+        "export function Label() { return <span />; }\n"
+        "export default styled.div`color: red;`;\n"
+    )
+    assert _run("src/app/page.tsx", next_route) == []
+    assert _run("src/View.tsx", observer_default) == []
+    assert _run("src/Box.tsx", styled_default) == []

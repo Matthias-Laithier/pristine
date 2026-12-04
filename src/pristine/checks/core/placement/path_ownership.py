@@ -30,7 +30,7 @@ PYTHON_PATH_CALLS = frozenset({"pathlib.Path", "os.path.join", "os.path.abspath"
 PYTHON_OPEN_CALLEES = frozenset({"open", "builtins.open"})
 PATH_MODULES = frozenset({"path", "node:path", "path/posix", "node:path/posix", "path/win32", "node:path/win32"})
 SCRIPT_PATH_METHODS = frozenset({"join", "resolve"})
-SCRIPT_DIRECT_CALLEES = frozenset({"path.join", "path.resolve"})
+SCRIPT_PATH_NAMESPACES = frozenset({"posix", "win32"})
 SCRIPT_PATH_ANCHORS = frozenset({"__dirname", "__filename", "import.meta.dirname", "import.meta.filename"})
 IMPORT_OR_DECLARATOR_KINDS = frozenset({"import_statement", "variable_declarator"})
 MODULE_BINDING = "*"
@@ -146,14 +146,18 @@ def _script_import_bindings(node: Node) -> Iterator[tuple[str, str]]:
 
 
 def _is_script_path_call(callee: str, bindings: dict[str, str]) -> bool:
-    if callee in SCRIPT_DIRECT_CALLEES:
-        return True
-    receiver, _, member = callee.rpartition(".")
-    return (
-        bindings.get(receiver) == MODULE_BINDING and member in SCRIPT_PATH_METHODS
-        if receiver
-        else bindings.get(callee) in SCRIPT_PATH_METHODS
-    )
+    match callee.split("."):
+        case [name]:
+            return bindings.get(name) in SCRIPT_PATH_METHODS
+        case [root, method]:
+            bound = bindings.get(root)
+            return (bound == MODULE_BINDING or bound in SCRIPT_PATH_NAMESPACES) and method in SCRIPT_PATH_METHODS
+        case [root, ns, method]:
+            return (
+                bindings.get(root) == MODULE_BINDING and ns in SCRIPT_PATH_NAMESPACES and method in SCRIPT_PATH_METHODS
+            )
+        case _:
+            return False
 
 
 def _is_script_hardcoded_arg(node: Node) -> bool:

@@ -4,27 +4,49 @@ lazy from tree_sitter import Node
 
 from pristine.clients.injection.matching import RECEIVER, InjectedClient, called_injections, dotted_path
 from pristine.clients.libraries import PYTHON_ENTRY_POINTS
-from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text, typed_nodes
+from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes, typed_nodes
 from pristine.syntax.python_calls import import_bindings, qualified_callee
-from pristine.syntax.python_scopes import CLASS_KIND, ancestors, enclosing_functions, is_method, receiver_name
+from pristine.syntax.python_scopes import (
+    CLASS_KIND,
+    ancestors,
+    enclosing_functions,
+    is_method,
+    own_nodes,
+    receiver_name,
+)
 
 PARAMETER_KINDS = frozenset({"typed_parameter", "typed_default_parameter"})
-WRAPPER_KINDS = frozenset({"type", "binary_operator"})
+WRAPPER_KINDS = frozenset({"type", "binary_operator", "union_type", "parenthesized_expression", "type_parameter"})
 GENERIC_KIND = "generic_type"
-OPTIONAL = "typing.Optional"
+OPTIONAL_OR_UNION = frozenset({"typing.Optional", "typing.Union"})
+CLASS_STOP = frozenset({CLASS_KIND})
 
 
 class PythonInjections:
     def __init__(self, source: Node | ParsedFile) -> None:
         self.bindings = import_bindings(source)
 
+    def _generic_args(self, node: Node) -> list[Node] | None:
+        if node.type == GENERIC_KIND and node.named_children:
+            head = qualified_callee(node_text(node.named_children[0]) or "", self.bindings)
+            return list(node.named_children[1:]) if head in OPTIONAL_OR_UNION else None
+        if node.type == "subscript":
+            head = qualified_callee(node_text(node.child_by_field_name("value")) or "", self.bindings)
+            return list(node.children_by_field_name("subscript")) if head in OPTIONAL_OR_UNION else None
+        return None
+
     def members(self, annotation: Node) -> list[Node]:
-        if annotation.type in WRAPPER_KINDS:
-            return [member for child in annotation.named_children for member in self.members(child)]
-        head = annotation.named_children[0] if annotation.type == GENERIC_KIND else None
-        if head is not None and qualified_callee(node_text(head) or "", self.bindings) == OPTIONAL:
-            return [member for child in annotation.named_children[1:] for member in self.members(child)]
-        return [] if annotation.type == "type_parameter" else [annotation]
+        found: list[Node] = []
+        pending = [annotation]
+        while pending:
+            current = pending.pop()
+            if current.type in WRAPPER_KINDS:
+                pending.extend(reversed(current.named_children))
+            elif (children := self._generic_args(current)) is not None:
+                pending.extend(reversed(children))
+            else:
+                found.append(current)
+        return found
 
     def entry_point(self, annotation: Node | None) -> str | None:
         members = [] if annotation is None else self.members(annotation)
@@ -71,7 +93,7 @@ def receiver_attribute(target: Node | None, function: Node) -> str | None:
 
 def receiver_stores(function: Node) -> Iterator[tuple[Node, str, Node | None]]:
     owner = owning_class(function) if is_method(function) else None
-    assignments = (node for node in all_nodes(function) if node.type == "assignment") if owner is not None else ()
+    assignments = (node for node in own_nodes(function) if node.type == "assignment") if owner is not None else ()
     for assignment in assignments:
         attribute = receiver_attribute(assignment.child_by_field_name("left"), function)
         if owner is not None and attribute is not None:
@@ -91,16 +113,27 @@ def attribute_target(assignment: Node) -> tuple[Node, str] | None:
     return (owner, node_text(left) or "") if is_field else None
 
 
+def _memoized_receiver(function: Node | None, cache: dict[Node, str | None]) -> str | None:
+    if function is None:
+        return None
+    if function not in cache:
+        cache[function] = receiver_name(function)
+    return cache[function]
+
+
 def callee_paths(scope: Node) -> set[tuple[str, ...]]:
-    calls = (node for node in all_nodes(scope) if node.type == "call")
-    paths = set()
-    for call in calls:
-        path = dotted_path(call.child_by_field_name("function"))
-        function = next(enclosing_functions(call), None)
-        if path is not None and function is not None and path[0] == receiver_name(function):
+    paths: set[tuple[str, ...]] = set()
+    receivers: dict[Node, str | None] = {}
+    for node in owned_nodes(scope, CLASS_STOP):
+        if node.type != "call":
+            continue
+        path = dotted_path(node.child_by_field_name("function"))
+        if path is None:
+            continue
+        function = next(enclosing_functions(node), None)
+        if path[0] == _memoized_receiver(function, receivers):
             path = (RECEIVER, *path[1:])
-        if path is not None:
-            paths.add(path)
+        paths.add(path)
     return paths
 
 

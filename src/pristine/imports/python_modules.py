@@ -129,10 +129,9 @@ class ModuleIndex:
     def targets(self, importer: PythonModule, statement: PythonImport) -> list[str]:
         module = statement.module
         if not statement.names:
-            return [target for target in [self.resolve(importer, statement.level, module)] if target is not None]
+            target = self.resolve(importer, statement.level, module)
+            return [] if target is None else [target]
+        fallback = self.resolve(importer, statement.level, module)
         submodules = [".".join(part for part in (module, name) if part) for name in statement.names]
-        resolved = [
-            self.resolve(importer, statement.level, submodule) or self.resolve(importer, statement.level, module)
-            for submodule in submodules
-        ]
-        return [target for target in resolved if target is not None]
+        resolved = [self.resolve(importer, statement.level, sub) or fallback for sub in submodules]
+        return list(dict.fromkeys(target for target in resolved if target is not None))

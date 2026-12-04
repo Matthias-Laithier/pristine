@@ -67,4 +67,25 @@ def test_flags_httpx_async_client_and_fetch_then_without_duplicates(run_pristine
     )
     exit_code, report = run_pristine({"services/async_http.py": py_source, "services/query.ts": ts_source})
     assert exit_code == 1
-    assert rule_findings(report, "SAFE-17") == [(5, "error"), (9, "error"), (2, "error"), (7, "error")]
+    assert sorted(rule_findings(report, "SAFE-17")) == [(2, "error"), (5, "error"), (7, "error"), (9, "error")]
+
+
+def test_flags_aiohttp_as_pattern_module_level_and_annotated_clients(run_pristine: RunPristine) -> None:
+    source = (
+        "import aiohttp\n"
+        "import httpx\n"
+        "shared = httpx.AsyncClient()\n"
+        "async def fetch_aio(url: str) -> object:\n"
+        "    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:\n"
+        "        async with session.get(url) as resp:\n"
+        "            return await resp.json()\n"
+        "async def fetch_module(url: str) -> object:\n"
+        "    r = await shared.get(url, timeout=5)\n"
+        "    return r.json()\n"
+        "async def fetch_param(client: httpx.AsyncClient, url: str) -> object:\n"
+        "    r = await client.get(url, timeout=5)\n"
+        "    return r.json()\n"
+    )
+    exit_code, report = run_pristine({"services/aio.py": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-17") == [(7, "error"), (10, "error"), (13, "error")]

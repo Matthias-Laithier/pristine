@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from pristine.checks.composition.architecture.dead_modules import CHECK_ID, check_dead_modules
+from pristine.checks.composition.architecture.dead_modules.entrypoint_roots import _collect_strings
 from pristine.reports.findings import Finding, Severity
 from tests.conftest import run_git
 
@@ -116,3 +117,29 @@ def test_exempts_tool_configs_declarations_and_web_worker_urls(tmp_path: Path, m
         "src/worker.ts": "self.onmessage = () => {};\n",
     }
     assert _run_on_tree(tmp_path, monkeypatch, files) == []
+
+
+def test_nested_manifests_nextjs_app_router_and_deep_exports_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested: object = "./src/deep.ts"
+    for _ in range(1100):
+        nested = [nested]
+    assert _collect_strings(nested) == []
+
+    files = {
+        "backend/pyproject.toml": '[project.scripts]\nrun = "pkg.cli:main"\n',
+        "backend/src/pkg/__init__.py": "",
+        "backend/src/pkg/cli.py": "from pkg.core import work\ndef main() -> int:\n    return work()\n",
+        "backend/src/pkg/core.py": "def work() -> int:\n    return 1\n",
+        "packages/web/package.json": '{"main": "./dist/index.js"}',
+        "packages/web/src/index.ts": "import { helper } from './helper';\nexport const out = helper;\n",
+        "packages/web/src/helper.ts": "export const helper = 2;\n",
+        "packages/web/src/app/dashboard/page.tsx": "export default function Page() { return null; }\n",
+        "packages/web/src/app/layout.tsx": "export default function Layout() { return null; }\n",
+        "packages/web/src/middleware.ts": "export function middleware() { return null; }\n",
+        "packages/web/src/main.jsx": "export const boot = 1;\n",
+        "packages/web/src/orphan.ts": "export const dead = 9;\n",
+    }
+    findings = _run_on_tree(tmp_path, monkeypatch, files)
+    assert [f.path for f in findings] == ["packages/web/src/orphan.ts"]

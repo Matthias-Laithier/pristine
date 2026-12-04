@@ -32,3 +32,16 @@ def test_flags_nested_components_inside_memo_and_forward_ref(run_pristine: RunPr
     exit_code, report = run_pristine({"Outer.tsx": source})
     assert exit_code == 1
     assert rule_findings(report, "STR-13") == [(3, "error")]
+
+
+def test_flags_nested_component_inside_default_exported_memo(run_pristine: RunPristine) -> None:
+    source = (
+        "import { memo } from 'react';\n"
+        "export default memo(() => {\n"
+        "  const Inner = () => <span>nested</span>;\n"
+        "  return <div><Inner /></div>;\n"
+        "});\n"
+    )
+    exit_code, report = run_pristine({"DefaultOuter.tsx": source})
+    assert exit_code == 1
+    assert rule_findings(report, "STR-13") == [(3, "error")]

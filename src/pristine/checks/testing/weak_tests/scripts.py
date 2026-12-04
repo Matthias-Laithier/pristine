@@ -10,7 +10,7 @@ from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
 CHECK_ID = "TEST-7"
 EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
 NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined"})
-EXPECT_CALLEES = frozenset({"expect", "expect.soft", "expect.poll"})
+EXPECT_CALLEES = frozenset({"expect", "expect.soft", "expect.poll", "expect.element"})
 HELPER_PREFIXES = ("assert", "expect")
 EMPTY_FIX = "assert observable outputs, state transitions, or thrown errors"
 WEAK_FIX = "assert the expected value or contract invariant instead of bare existence or truthiness"
@@ -93,8 +93,11 @@ def _callback_finding(parsed: ParsedFile, callback: Node, asserting_locals: set[
 
 
 def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
+    callbacks = script_tests(parsed).callbacks
+    if not callbacks:
+        return
     asserting_locals = _local_asserting_helpers(parsed)
-    for callback in script_tests(parsed).callbacks:
+    for callback in callbacks:
         finding = _callback_finding(parsed, callback, asserting_locals)
         if finding is not None:
             yield finding

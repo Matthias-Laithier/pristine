@@ -44,3 +44,31 @@ def test_flags_hooks_in_forward_ref_memo_callbacks_and_nullish_coalescing(run_pr
     exit_code, report = run_pristine({"Card.tsx": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-25") == [(3, "error"), (5, "error"), (8, "error")]
+
+
+def test_handles_hoisted_components_helpers_expr_arrows_default_hoc_and_caught_throws(
+    run_pristine: RunPristine,
+) -> None:
+    source = (
+        "import { memo, useState } from 'react';\n"
+        "export default memo(({ ok }: { ok: boolean }) => {\n"
+        "  try { if (!ok) throw new Error('local'); } catch {}\n"
+        "  const [count] = useState(0);\n"
+        "  function badHelper() { return useState(1); }\n"
+        "  if (!ok) return <div onClick={badHelper}>{count}</div>;\n"
+        "  return <HoistedChild />;\n"
+        "  function HoistedChild() {\n"
+        "    const [inner] = useState(2);\n"
+        "    return <span>{inner}</span>;\n"
+        "  }\n"
+        "});\n"
+        "export const useCond = (ok: boolean) => ok && useState(0);\n"
+        "export function Rethrow({ ok }: { ok: boolean }) {\n"
+        "  try { if (!ok) throw new Error('x'); } catch (e) { throw e; }\n"
+        "  const [late] = useState(0);\n"
+        "  return <div>{late}</div>;\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"Edge.tsx": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-25") == [(5, "error"), (13, "error"), (16, "error")]

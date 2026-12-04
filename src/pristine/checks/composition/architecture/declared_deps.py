@@ -29,6 +29,11 @@ NODE_BUILTINS = frozenset(
     | {"string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi"}
     | {"worker_threads", "zlib"}
 )
+SUMMARY = (
+    "Production JS/TS files importing packages listed only in devDependencies (error) or missing from "
+    "package.json altogether (warning). Skips node:/virtual:/bun: specifiers, Node builtins, URLs, "
+    "?raw/?url asset queries, tsconfig path aliases, configs, scripts, stories, tests, and .d.ts files."
+)
 
 
 class _PackageDeps(NamedTuple):
@@ -60,35 +65,62 @@ def _load_package_json(path: Path) -> _PackageDeps | None:
     if not isinstance(raw, dict):
         return None
     data = dict[object, object](raw)
-    raw_name = data.get("name")
-    name = raw_name if isinstance(raw_name, str) else ""
+    name = raw_name if isinstance(raw_name := data.get("name"), str) else ""
     runtime = (
         _dep_keys(data, "dependencies") | _dep_keys(data, "peerDependencies") | _dep_keys(data, "optionalDependencies")
     )
     return _PackageDeps(name, frozenset(runtime), frozenset(_dep_keys(data, "devDependencies")))
 
 
-def _find_package_deps(directory: Path, cache: dict[Path, _PackageDeps | None]) -> _PackageDeps | None:
+def _manifest_chain(
+    directory: Path,
+    manifest_cache: dict[Path, _PackageDeps | None],
+    chain_cache: dict[Path, tuple[_PackageDeps, ...]],
+) -> tuple[_PackageDeps, ...]:
+    trail: list[Path] = []
+    cur = directory
+    tail: tuple[_PackageDeps, ...] = ()
+    while cur not in chain_cache:
+        trail.append(cur)
+        if (cur / GIT_ENTRY).exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    else:
+        tail = chain_cache[cur]
+    chain: tuple[_PackageDeps, ...] = tail
+    for node in reversed(trail):
+        manifest = node / PACKAGE_JSON
+        if manifest not in manifest_cache:
+            manifest_cache[manifest] = _load_package_json(manifest) if manifest.is_file() else None
+        loaded = manifest_cache[manifest]
+        chain = (loaded,) + chain if loaded is not None else chain
+        chain_cache[node] = chain
+    return chain
+
+
+def _find_package_deps(
+    directory: Path,
+    cache: dict[Path, _PackageDeps | None],
+    manifest_cache: dict[Path, _PackageDeps | None],
+    chain_cache: dict[Path, tuple[_PackageDeps, ...]],
+) -> _PackageDeps | None:
     if directory in cache:
         return cache[directory]
-    found: list[_PackageDeps] = []
-    for candidate in (directory, *directory.parents):
-        manifest = candidate / PACKAGE_JSON
-        if manifest.is_file() and (loaded := _load_package_json(manifest)) is not None:
-            found.append(loaded)
-        if (candidate / GIT_ENTRY).exists():
-            break
+    found = _manifest_chain(directory, manifest_cache, chain_cache)
     if not found:
         cache[directory] = None
         return None
     dev = found[0].dev - found[0].runtime
-    runtime = frozenset[str]().union(*(item.runtime for item in found)) - dev
-    deps = _PackageDeps(found[0].name, runtime, dev)
-    cache[directory] = deps
-    return deps
+    cache[directory] = _PackageDeps(found[0].name, frozenset[str]().union(*(item.runtime for item in found)) - dev, dev)
+    return cache[directory]
 
 
 def _matches_ts_rule(specifier: str, rule: TsPathRule) -> bool:
+    if rule.pattern == "*":
+        targets = (
+            posixpath.normpath(posixpath.join(rule.base_dir, t.replace("*", specifier, 1))) for t in rule.targets
+        )
+        return any(Path(cand).is_file() for target in targets for cand in candidate_paths(target))
     if "*" not in rule.pattern:
         return specifier == rule.pattern
     prefix, suffix = rule.pattern.split("*", 1)
@@ -149,29 +181,20 @@ def _file_findings(path: str, deps: _PackageDeps, ts_config: TsPathConfig | None
 
 def check_declared_deps(paths: list[str]) -> list[Finding]:
     pkg_cache: dict[Path, _PackageDeps | None] = {}
+    manifest_cache: dict[Path, _PackageDeps | None] = {}
+    chain_cache: dict[Path, tuple[_PackageDeps, ...]] = {}
     ts_cache: dict[str, TsPathConfig | None] = {}
     findings: list[Finding] = []
     for path in sorted(set(paths)):
         if not _is_eligible(path):
             continue
-        directory = Path(path).resolve().parent
-        deps = _find_package_deps(directory, pkg_cache)
+        deps = _find_package_deps(Path(path).resolve().parent, pkg_cache, manifest_cache, chain_cache)
         if deps is None:
             continue
         rel_dir = posixpath.dirname(path)
-        if rel_dir not in ts_cache:
-            ts_cache[rel_dir] = find_ts_config(rel_dir)
-        findings.extend(_file_findings(path, deps, ts_cache[rel_dir]))
+        ts_cfg = ts_cache[rel_dir] if rel_dir in ts_cache else ts_cache.setdefault(rel_dir, find_ts_config(rel_dir))
+        findings.extend(_file_findings(path, deps, ts_cfg))
     return findings
 
 
-CHECK = PathCheck(
-    check_id=CHECK_ID,
-    title="Declared Package Dependencies",
-    summary=(
-        "Production JS/TS files importing packages listed only in devDependencies (error) or missing from "
-        "package.json altogether (warning). Skips node:/virtual:/bun: specifiers, Node builtins, URLs, "
-        "?raw/?url asset queries, tsconfig path aliases, configs, scripts, stories, tests, and .d.ts files."
-    ),
-    run=check_declared_deps,
-)
+CHECK = PathCheck(CHECK_ID, "Declared Package Dependencies", SUMMARY, check_declared_deps)

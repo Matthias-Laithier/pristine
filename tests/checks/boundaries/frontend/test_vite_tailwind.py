@@ -40,3 +40,15 @@ def test_flags_destructured_subscript_aliased_vite_secrets_and_arbitrary_tailwin
     exit_code, report = run_pristine({"SecretCard.tsx": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-26") == [(2, "error"), (3, "error"), (5, "error"), (6, "error")]
+
+
+def test_catches_defaulted_vite_secret_and_exempts_classname_comparison_templates(run_pristine: RunPristine) -> None:
+    source = (
+        "export function Card({ keyName, id }: { keyName: string; id: string }) {\n"
+        "  const { VITE_API_KEY = 'PUBLIC' } = import.meta.env;\n"
+        "  return <div className={keyName === `bg-${id}` ? 'p-4' : 'p-2'}>{VITE_API_KEY}</div>;\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"Card.tsx": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-26") == [(2, "error")]

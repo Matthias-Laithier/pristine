@@ -119,6 +119,20 @@ def ruff_annotations(project: Project, arguments: list[str]) -> str | None:
     return per_file_shortfall(lint, path)
 
 
+def _gitignore_patterns(text: str) -> list[str]:
+    patterns: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "!")):
+            continue
+        without_trailing = line.rstrip("/")
+        cleaned = without_trailing.lstrip("/")
+        if not cleaned:
+            continue
+        patterns.append(f"/{cleaned}" if "/" in without_trailing else cleaned)
+    return patterns
+
+
 def verify_gitignore_scope(project: Project, arguments: list[str], settings: dict[str, object]) -> None:
     if "--no-respect-gitignore" in arguments or settings.get("respect-gitignore") is False:
         return
@@ -131,8 +145,5 @@ def verify_gitignore_scope(project: Project, arguments: list[str], settings: dic
         parent = path.rpartition("/")[0]
         prefix = parent + "/" if parent else ""
         relative = [source.removeprefix(prefix) for source in sources if source.startswith(prefix)]
-        patterns = [
-            line.strip().strip("/") for line in text.splitlines() if line.strip() and not line.startswith(("#", "!"))
-        ]
-        if excluded_python_sources(relative, patterns):
+        if excluded_python_sources(relative, _gitignore_patterns(text)):
             raise UnverifiedConfigError(path, "Git ignore rules may exclude discovered Python source from Ruff")

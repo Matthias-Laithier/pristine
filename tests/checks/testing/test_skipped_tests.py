@@ -52,3 +52,34 @@ def test_flags_pytestmark_skipif_true_and_fixture_skip(run_pristine: RunPristine
     exit_code, report = run_pristine({"tests/test_marks.py": source})
     assert exit_code == 1
     assert rule_findings(report, "TEST-6") == [(2, "error"), (3, "error"), (8, "error")]
+
+
+def test_handles_shadowed_globals_concurrent_skipif_mjs_and_python_mark_variants(run_pristine: RunPristine) -> None:
+    py_source = (
+        "import pytest\n"
+        "pytestmark = [pytest.mark.skip, pytest.mark.skipif(True, reason='always')]\n"
+        "@pytest.mark.skipif(condition=True, reason='kw')\n"
+        "def test_kw() -> None:\n"
+        "    assert 1 == 1\n"
+    )
+    mjs_source = "function fit(x) { return x; }\nconst test = { skip: () => {} };\nfit(1);\ntest.skip();\n"
+    ts_source = (
+        "import { test, expect } from 'vitest';\n"
+        "test.concurrent.only('a', () => { expect(1).toBe(1); });\n"
+        "test.concurrent.skip('b', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(true)('c', () => { expect(1).toBe(1); });\n"
+        "test.skipIf(process.env.CI)('d', () => { expect(1).toBe(1); });\n"
+    )
+    exit_code, report = run_pristine(
+        {"tests/test_more.py": py_source, "tests/shadow.test.mjs": mjs_source, "tests/extra.test.ts": ts_source}
+    )
+    assert exit_code == 1
+    found = [(f["path"], f["line"]) for f in report["findings"] if f["check_id"] == "TEST-6"]
+    assert found == [
+        ("tests/extra.test.ts", 2),
+        ("tests/extra.test.ts", 3),
+        ("tests/extra.test.ts", 4),
+        ("tests/test_more.py", 2),
+        ("tests/test_more.py", 2),
+        ("tests/test_more.py", 3),
+    ]

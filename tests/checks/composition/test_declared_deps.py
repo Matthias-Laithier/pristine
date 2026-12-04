@@ -105,3 +105,20 @@ def test_uses_nearest_package_json_and_deduplicates_subpath_imports(
     }
     findings = _check_tree(tmp_path, monkeypatch, files)
     assert [(f.path, f.line, f.severity) for f in findings] == [("packages/web/src/index.ts", 2, Severity.ERROR)]
+
+
+def test_catch_all_wildcard_ts_path_only_exempts_existing_local_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "package.json": '{"dependencies": {}, "devDependencies": {"vitest": "^2.0.0"}}',
+        "tsconfig.json": '{"compilerOptions": {"paths": {"*": ["./src/*"]}}}',
+        "src/local_util.ts": "export const val = 1;\n",
+        "src/app.ts": (
+            'import { val } from "local_util";\n'
+            'import { describe } from "vitest";\n'
+            "export const out = [val, describe];\n"
+        ),
+    }
+    findings = _check_tree(tmp_path, monkeypatch, files)
+    assert [(f.path, f.line, f.severity) for f in findings] == [("src/app.ts", 2, Severity.ERROR)]

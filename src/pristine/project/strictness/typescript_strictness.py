@@ -97,14 +97,21 @@ def is_vite_project(project: Project) -> bool:
     return has_dependency or any(fnmatchcase(entry, VITE_CONFIG_PATTERN) for entry in project.entries)
 
 
+def _safe_compiler_option(project: Project, path: str, option: str) -> bool | None:
+    try:
+        return compiler_option(project, path, option, frozenset())
+    except UnverifiedConfigError:
+        return None
+
+
 def config_advisories(project: Project, path: str, *, vite: bool) -> list[tuple[str, str]]:
-    if strict_setting(project, path, frozenset()) is not True:
+    if _safe_compiler_option(project, path, STRICT_OPTION) is not True:
         return []
     advisories: list[tuple[str, str]] = []
-    if compiler_option(project, path, UNCHECKED_INDEX_OPTION, frozenset()) is False:
+    if _safe_compiler_option(project, path, UNCHECKED_INDEX_OPTION) is False:
         advisories.append((path, UNCHECKED_INDEX_WARNING))
-    verbatim = compiler_option(project, path, VERBATIM_MODULE_OPTION, frozenset())
-    isolated = compiler_option(project, path, ISOLATED_MODULES_OPTION, frozenset())
+    verbatim = _safe_compiler_option(project, path, VERBATIM_MODULE_OPTION)
+    isolated = _safe_compiler_option(project, path, ISOLATED_MODULES_OPTION)
     if vite and verbatim is False and isolated is False:
         advisories.append((path, VITE_MODULE_WARNING))
     elif verbatim is False:
@@ -117,9 +124,16 @@ def typescript_advisories(project: Project) -> list[tuple[str, str]]:
         return []
     vite = is_vite_project(project)
     try:
-        return [item for path in checked_configs(project) for item in config_advisories(project, path, vite=vite)]
+        configs = checked_configs(project)
     except UnverifiedConfigError:
         return []
+    advisories: list[tuple[str, str]] = []
+    for path in configs:
+        try:
+            advisories.extend(config_advisories(project, path, vite=vite))
+        except UnverifiedConfigError:
+            continue
+    return advisories
 
 
 TYPESCRIPT = Probe("TypeScript", typescript_shortfall)

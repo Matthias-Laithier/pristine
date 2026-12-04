@@ -32,6 +32,11 @@ def is_called(injected: InjectedClient, paths: set[tuple[str, ...]]) -> bool:
 
 
 def called_injections(injections: Iterable[InjectedClient], callee_paths: CalleePaths) -> Iterator[tuple[str, int]]:
+    paths_by_scope: dict[Node, set[tuple[str, ...]]] = {}
     for injected in injections:
-        if is_called(injected, callee_paths(injected.scope)):
+        paths = paths_by_scope.get(injected.scope)
+        if paths is None:
+            paths = callee_paths(injected.scope)
+            paths_by_scope[injected.scope] = paths
+        if is_called(injected, paths):
             yield injected.entry_point, injected.line

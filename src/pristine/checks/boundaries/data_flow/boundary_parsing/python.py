@@ -15,6 +15,9 @@ from pristine.syntax.python_calls import import_bindings, qualified_callee
 
 CHECK_ID = "SAFE-16"
 ROUTE_METHODS = frozenset({"get", "post", "put", "patch", "delete", "options", "head", "api_route"})
+ROUTE_RECEIVERS = frozenset({"app", "router", "bp"})
+ROUTE_RECEIVER_SUFFIXES = ("_app", "_router", "_bp")
+WEB_FRAMEWORKS = frozenset({"fastapi", "starlette", "flask", "litestar", "sanic", "quart", "aiohttp", "bottle"})
 PYDANTIC_VALIDATORS = frozenset(
     {"model_validate", "model_validate_json", "validate_python", "validate_json", "parse_obj"}
 )
@@ -59,24 +62,38 @@ def _validated_var_names(function: Node) -> tuple[bool, set[str]]:
     return has_direct_validation, validated_vars
 
 
-def _is_route_decorated(function: Node) -> bool:
+def _is_route_decorator_expr(expr: Node | None, bindings: dict[str, str], *, has_web_import: bool) -> bool:
+    if expr is None or expr.type != "call":
+        return False
+    callee = callee_of(expr)
+    receiver, dot, method = callee.rpartition(".")
+    if not dot or method not in ROUTE_METHODS:
+        return False
+    qualified = qualified_callee(callee, bindings)
+    if qualified is not None and qualified.partition(".")[0] not in WEB_FRAMEWORKS:
+        return False
+    tail = receiver.rsplit(".", 1)[-1].lower()
+    return tail in ROUTE_RECEIVERS or tail.endswith(ROUTE_RECEIVER_SUFFIXES) or has_web_import
+
+
+def _is_route_decorated(function: Node, bindings: dict[str, str], *, has_web_import: bool) -> bool:
     parent = function.parent
     if parent is None or parent.type != "decorated_definition":
         return False
-    for child in parent.named_children:
-        if child.type != "decorator":
-            continue
-        expr = child.named_children[0] if child.named_children else None
-        if expr is not None and expr.type == "call" and callee_of(expr).rsplit(".", 1)[-1] in ROUTE_METHODS:
-            return True
-    return False
+    return any(
+        _is_route_decorator_expr(
+            child.named_children[0] if child.named_children else None, bindings, has_web_import=has_web_import
+        )
+        for child in parent.named_children
+        if child.type == "decorator"
+    )
 
 
-def _route_findings(parsed: ParsedFile, function: Node) -> Iterator[Finding]:
+def _route_findings(parsed: ParsedFile, function: Node, bindings: dict[str, str]) -> Iterator[Finding]:
     params = function.child_by_field_name("parameters")
     for param in [] if params is None else params.named_children:
         name, annotation = parameter_name_and_type(param)
-        if name and not is_dependency_param(param, annotation) and contains_raw_dict(annotation):
+        if name and not is_dependency_param(param, annotation, bindings) and contains_raw_dict(annotation):
             message = f"route parameter '{name}' accepts a raw dict; {ROUTE_DICT_FIX}"
             yield Finding(parsed.path, line_of(param), CHECK_ID, Severity.ERROR, message)
     has_validation, _ = _validated_var_names(function)
@@ -169,7 +186,8 @@ def _hand_parse_findings(parsed: ParsedFile, function: Node, bindings: dict[str,
 
 def python_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
     bindings = import_bindings(parsed)
+    has_web_import = any(target.partition(".")[0] in WEB_FRAMEWORKS for target in bindings.values())
     for function in parsed.nodes_of("function_definition"):
-        if _is_route_decorated(function):
-            yield from _route_findings(parsed, function)
+        if _is_route_decorated(function, bindings, has_web_import=has_web_import):
+            yield from _route_findings(parsed, function, bindings)
         yield from _hand_parse_findings(parsed, function, bindings)

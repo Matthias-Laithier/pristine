@@ -73,3 +73,39 @@ def test_flags_unbounded_queues_and_allows_positive_maxsize_and_tests() -> None:
     ]
     assert all("backpressure" in finding.message for finding in findings)
     assert _check(source, "tests/test_worker.py") == []
+
+
+def test_cache_zero_maxsize_parenthesized_none_and_classmethod_cls() -> None:
+    source = (
+        "from functools import cache, lru_cache\n"
+        "class Service:\n"
+        "    @lru_cache(maxsize=0)\n"
+        "    def uncached_method(self, key: str) -> str:\n"
+        "        return key\n"
+        "    @classmethod\n"
+        "    @cache\n"
+        "    def singleton(cls) -> object:\n"
+        "        return cls()\n"
+        "@lru_cache(maxsize=(None))\n"
+        "def bad_parens(x: int) -> int:\n"
+        "    return x\n"
+    )
+    assert [(f.line, f.severity) for f in _check(source)] == [(10, Severity.ERROR)]
+
+
+def test_queue_bool_false_and_comments_in_arguments() -> None:
+    source = (
+        "import queue\n"
+        "def queues() -> list[object]:\n"
+        "    return [\n"
+        "        queue.Queue(False),\n"
+        "        queue.Queue(\n"
+        "            # comment\n"
+        "        ),\n"
+        "        queue.Queue(\n"
+        "            # comment\n"
+        "            64,\n"
+        "        ),\n"
+        "    ]\n"
+    )
+    assert [(f.line, f.severity) for f in _check(source)] == [(4, Severity.ERROR), (5, Severity.ERROR)]

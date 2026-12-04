@@ -91,6 +91,9 @@ def read_config(project: Project, path: str) -> dict[str, object]:
 
 
 def flat_config_path(project: Project) -> str | None:
+    supported = next((name for name in SUPPORTED_FLAT_CONFIGS if name in project.entries), None)
+    if supported is not None:
+        return supported
     return next((entry for entry in sorted(project.entries) if fnmatchcase(entry, FLAT_CONFIG_PATTERN)), None)
 
 

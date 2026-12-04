@@ -82,7 +82,7 @@ def pyright_mode(project: Project, flavor: PyrightFlavor) -> tuple[str, object]:
 def pyright_check(flavor: PyrightFlavor) -> StrictnessCheck:
     def check(project: Project, _: Arguments) -> Shortfall | None:
         path, mode = pyright_mode(project, flavor)
-        strict = mode in flavor.strict_modes if mode is not None else flavor.default_is_strict
+        strict = isinstance(mode, str) and mode in flavor.strict_modes if mode is not None else flavor.default_is_strict
         return None if strict else Shortfall(path, PYRIGHT_FIX)
 
     return check

@@ -57,12 +57,7 @@ def _resolve_config_ref(base_dir: Path, raw_ref: str) -> Path | None:
 
 def _extends_paths(data: dict[str, object], base_dir: Path) -> list[Path]:
     raw = data.get("extends")
-    if isinstance(raw, str):
-        items = [raw]
-    elif isinstance(raw, list):
-        items = [item for item in raw if isinstance(item, str)]
-    else:
-        items = []
+    items = [raw] if isinstance(raw, str) else ([i for i in raw if isinstance(i, str)] if isinstance(raw, list) else [])
     return [resolved for item in items if (resolved := _resolve_config_ref(base_dir, item)) is not None]
 
 
@@ -87,9 +82,16 @@ def _extract_rules(raw_paths: object, base_dir: str, owner_dir: str) -> tuple[Ts
     return tuple(rules)
 
 
+def _rule_priority(rule: TsPathRule) -> tuple[int, int]:
+    if "*" not in rule.pattern:
+        return (0, 0)
+    prefix, _ = rule.pattern.split("*", 1)
+    return (1, -len(prefix))
+
+
 def _merge_configs(configs: list[TsPathConfig]) -> TsPathConfig | None:
     base_dirs = tuple(dict.fromkeys(base for cfg in configs for base in cfg.base_dirs))
-    rules = tuple(dict.fromkeys(rule for cfg in configs for rule in cfg.rules))
+    rules = tuple(sorted(dict.fromkeys(rule for cfg in configs for rule in cfg.rules), key=_rule_priority))
     return TsPathConfig(base_dirs, rules) if base_dirs or rules else None
 
 
@@ -108,12 +110,8 @@ def _load_inherited(
 
 
 def _load_references(data: dict[str, object], parent_dir: Path, seen: frozenset[Path]) -> list[TsPathConfig]:
-    configs: list[TsPathConfig] = []
-    for ref in _reference_paths(data, parent_dir):
-        _, ref_cfg = _load_single(ref, None, seen)
-        if ref_cfg is not None:
-            configs.append(ref_cfg)
-    return configs
+    loaded = (_load_single(ref, None, seen)[1] for ref in _reference_paths(data, parent_dir))
+    return [cfg for cfg in loaded if cfg is not None]
 
 
 def _load_single(
@@ -134,29 +132,47 @@ def _load_single(
         _norm(config_dir, _expand(raw_base, active_owner)) if isinstance(raw_base, str) and raw_base.strip() else None
     )
     effective_base = own_base or inherited_base
+    has_own_paths = isinstance(compiler.get("paths"), dict)
     own_rules = _extract_rules(compiler.get("paths"), effective_base or config_dir, active_owner)
     own_bases = (effective_base,) if effective_base is not None else ()
     own_part = [TsPathConfig(own_bases, own_rules)] if own_rules or own_bases else []
-    parts = [*own_part, *reversed(inherited_configs), *_load_references(data, resolved.parent, next_seen)]
+    inherited_parts = (
+        [TsPathConfig(cfg.base_dirs, ()) for cfg in reversed(inherited_configs)]
+        if has_own_paths
+        else list(reversed(inherited_configs))
+    )
+    parts = [*own_part, *inherited_parts, *_load_references(data, resolved.parent, next_seen)]
     return effective_base, _merge_configs(parts)
 
 
 def _dir_ts_config(directory: Path) -> TsPathConfig | None:
-    configs: list[TsPathConfig] = []
-    for name in TSCONFIG_NAMES:
-        _, cfg = _load_single(directory / name)
-        if cfg is not None:
-            configs.append(cfg)
-    return _merge_configs(configs)
+    loaded = (_load_single(directory / name)[1] for name in TSCONFIG_NAMES)
+    return _merge_configs([cfg for cfg in loaded if cfg is not None])
+
+
+class TsConfigLookup:
+    def __init__(self) -> None:
+        self._cache: dict[Path, TsPathConfig | None] = {}
+
+    def find(self, directory: str) -> TsPathConfig | None:
+        start = Path(directory or ".").resolve()
+        visited: list[Path] = []
+        found: TsPathConfig | None = None
+        for candidate in (start, *start.parents):
+            if candidate in self._cache:
+                found = self._cache[candidate]
+                break
+            visited.append(candidate)
+            found = _dir_ts_config(candidate)
+            if found is not None or (candidate / ".git").exists():
+                break
+        for directory_path in visited:
+            self._cache[directory_path] = found
+        return found
 
 
 def find_ts_config(directory: str) -> TsPathConfig | None:
-    start = Path(directory or ".").resolve()
-    for candidate in (start, *start.parents):
-        found = _dir_ts_config(candidate)
-        if found is not None or (candidate / ".git").exists():
-            return found
-    return None
+    return TsConfigLookup().find(directory)
 
 
 def _match_rule(specifier: str, rule: TsPathRule) -> Iterator[str]:
@@ -171,10 +187,10 @@ def _match_rule(specifier: str, rule: TsPathRule) -> Iterator[str]:
     return iter(_norm(rule.base_dir, target.replace("*", matched, 1)) for target in rule.targets)
 
 
-def alias_targets(specifier: str, config: TsPathConfig) -> Iterator[str]:
-    current = os.path.realpath(os.getcwd())
-    for rule in config.rules:
+def alias_targets(specifier: str, config: TsPathConfig, current: str | None = None) -> Iterator[str]:
+    cwd = os.path.realpath(os.getcwd()) if current is None else current
+    for rule in sorted(config.rules, key=_rule_priority):
         for resolved in _match_rule(specifier, rule):
-            yield relative_to(resolved, current)
+            yield relative_to(resolved, cwd)
     for base_dir in config.base_dirs:
-        yield relative_to(_norm(base_dir, specifier), current)
+        yield relative_to(_norm(base_dir, specifier), cwd)

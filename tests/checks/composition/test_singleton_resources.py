@@ -133,3 +133,23 @@ def test_scopes_singletons_per_monorepo_app_manifest(tmp_path: Path, monkeypatch
         "apps/worker/main.py": "import httpx\ndef client() -> object:\n    return httpx.AsyncClient()\n",
     }
     assert _check_tree(tmp_path, monkeypatch, tree) == []
+
+
+def test_unrelated_same_named_non_settings_class_and_deep_attr_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep_chain = "obj" + ".a" * 1200 + "()\n"
+    tree = {
+        "app/a.py": (
+            "from pydantic_settings import BaseSettings\n"
+            "class Settings(BaseSettings):\n    env: str = 'prod'\n"
+            "def load() -> Settings:\n    return Settings()\n"
+        ),
+        "app/b.py": (
+            "from pydantic import BaseModel\n"
+            "class Settings(BaseModel):\n    theme: str = 'dark'\n"
+            "def ui() -> Settings:\n    return Settings()\n"
+        ),
+        "app/deep.py": f"def run(obj: object) -> object:\n    return {deep_chain}",
+    }
+    assert _check_tree(tmp_path, monkeypatch, tree) == []

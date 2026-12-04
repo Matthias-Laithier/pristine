@@ -65,3 +65,49 @@ def test_allows_daemon_worker_polling_loop_without_retry_sleep_in_except(run_pri
     exit_code, report = run_pristine({"worker.py": source})
     assert exit_code == 0
     assert rule_findings(report, "SAFE-18") == []
+
+
+def test_catches_script_for_of_retries_and_ignores_nested_callbacks(run_pristine: RunPristine) -> None:
+    ts_source = (
+        "export async function retryForOf(delays: number[], action: () => Promise<string>): Promise<string> {\n"
+        "  for (const ms of delays) {\n"
+        "    try {\n"
+        "      return await action();\n"
+        "    } catch {\n"
+        "      await new Promise((resolve) => setTimeout(resolve, ms));\n"
+        "    }\n"
+        "  }\n"
+        "  throw new Error('failed');\n"
+        "}\n"
+        "export function notRetry(items: string[], onClick: (fn: () => void) => void): void {\n"
+        "  for (const item of items) {\n"
+        "    try {\n"
+        "      onClick(() => { return; });\n"
+        "    } catch {\n"
+        "      onClick(() => { setTimeout(() => {}, 10); });\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"retry_of.ts": ts_source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-18") == [(2, "error")]
+
+
+def test_python_retries_stop_at_nested_function_boundaries(run_pristine: RunPristine) -> None:
+    py_source = (
+        "import time\n"
+        "def not_retry(items: list[str], register) -> None:\n"
+        "    for item in items:\n"
+        "        try:\n"
+        "            def helper() -> int:\n"
+        "                return 1\n"
+        "            register(helper)\n"
+        "        except RuntimeError:\n"
+        "            def later() -> None:\n"
+        "                time.sleep(1)\n"
+        "            register(later)\n"
+    )
+    exit_code, report = run_pristine({"nested.py": py_source})
+    assert exit_code == 0
+    assert rule_findings(report, "SAFE-18") == []

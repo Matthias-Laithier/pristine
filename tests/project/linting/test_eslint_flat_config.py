@@ -146,3 +146,43 @@ def test_flat_config_explicit_rules_without_preset_stays_unproved(run_project: R
     finding = next(finding for finding in report["findings"] if finding["check_id"] == "PROJ-3")
     assert finding["kind"] == "verification"
     assert "do not prove the @typescript-eslint/strict-type-checked preset" in finding["message"]
+
+
+def test_flat_config_typed_binding_no_semicolon_scoped_override_and_supported_precedence(
+    run_project: RunProject,
+) -> None:
+    content = (
+        "import ts from 'typescript-eslint'\n"
+        "import hooks from 'eslint-plugin-react-hooks'\n"
+        "import a11y from 'eslint-plugin-jsx-a11y'\n"
+        "const cfg: Linter.Config[] = [\n"
+        "  ...ts.configs.strictTypeChecked,\n"
+        "  hooks.configs['recommended-latest'],\n"
+        "  a11y.flatConfigs.recommended,\n"
+        "  { files: ['**/*.test.ts'], rules: { '@typescript-eslint/no-explicit-any': 'off' } },\n"
+        "]\n"
+        "export default cfg\n"
+    )
+    files = {**flat_files("eslint.config.mjs", content), "eslint.config.d.ts": "export default [];\n"}
+    assert lint_messages(files, run_project) == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "export default " + "[" * 80 + "]" * 80 + ";\n",
+        "export default [{ rules: { a: " + "9" * 5000 + " } }];\n",
+        (
+            "import ts from 'typescript-eslint';\n"
+            "const cfg = [...ts.configs.strictTypeChecked];\n"
+            "cfg.push({ rules: { '@typescript-eslint/no-explicit-any': 'off' } });\n"
+            "export default cfg;\n"
+        ),
+    ],
+)
+def test_flat_config_bounds_depth_severity_and_post_declaration_mutations(
+    run_project: RunProject, content: str
+) -> None:
+    _, report = run_project(flat_files("eslint.config.js", content))
+    finding = next(finding for finding in report["findings"] if finding["check_id"] == "PROJ-3")
+    assert finding["kind"] == "verification"

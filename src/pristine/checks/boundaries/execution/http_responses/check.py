@@ -17,7 +17,7 @@ DETECTORS: dict[str, Detector] = {
     **dict.fromkeys(SCRIPT_LANGUAGES, script_http_responses),
 }
 REQUIRED_TEXT = {
-    "python": ("requests", "httpx"),
+    "python": ("requests", "httpx", "aiohttp"),
     **dict.fromkeys(SCRIPT_LANGUAGES, ("fetch",)),
 }
 

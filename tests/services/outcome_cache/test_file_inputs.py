@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -82,3 +83,15 @@ def test_the_same_file_seen_from_another_directory_is_inspected_again(
     monkeypatch.chdir(tmp_path / "pkg")
     _, inspected = scan()
     assert inspected == ["cli.py"]
+
+
+def test_mtime_only_bump_on_dependency_does_not_wipe_cache_hits(tmp_path: Path, scan: Scan) -> None:
+    write(tmp_path, {"pkg/cli.py": SETTINGS_READ, "pyproject.toml": SCRIPTS_MANIFEST})
+    scan()
+    manifest = tmp_path / "pyproject.toml"
+    stat = manifest.stat()
+    os.utime(manifest, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    _, second_inspected = scan()
+    _, third_inspected = scan()
+    assert second_inspected == []
+    assert third_inspected == []

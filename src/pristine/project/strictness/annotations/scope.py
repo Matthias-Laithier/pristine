@@ -95,8 +95,16 @@ def covers(target: str, source: str, project: Project) -> bool:
     return target in {".", source} or source.startswith(target.rstrip("/") + "/")
 
 
+def _expand_gitignore_pattern(pattern: str) -> tuple[str, ...]:
+    without_trailing = pattern.rstrip("/")
+    cleaned = without_trailing.lstrip("/")
+    if not cleaned:
+        return ()
+    return (cleaned,) if "/" in without_trailing else (cleaned, f"**/{cleaned}")
+
+
 def excluded_python_sources(sources: list[str], patterns: list[str]) -> bool:
-    expanded = [candidate for pattern in patterns for candidate in (pattern, f"**/{pattern}")]
+    expanded = [candidate for pattern in patterns for candidate in _expand_gitignore_pattern(pattern)]
     return any(is_excluded(source, expanded) for source in sources)
 
 

@@ -1,10 +1,10 @@
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
 from pristine.imports.barrels import is_pure_barrel
-from pristine.imports.cycles import cyclic_components, shortest_cycle
+from pristine.imports.cycles import cyclic_components, shortest_cycle, trace_back
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
@@ -24,10 +24,14 @@ def is_ancestor(first: str, second: str) -> bool:
     return len(first_parts) < len(second_parts) and second_parts[: len(first_parts)] == first_parts
 
 
-def _directory_edges(edges: list[ImportEdge]) -> tuple[dict[str, list[str]], dict[tuple[str, str], list[ImportEdge]]]:
+def _directory_edges(
+    edges: list[ImportEdge], barrels: set[str]
+) -> tuple[dict[str, list[str]], dict[tuple[str, str], list[ImportEdge]]]:
     targets: dict[str, set[str]] = defaultdict(set)
     by_pair: dict[tuple[str, str], list[ImportEdge]] = defaultdict(list)
     for edge in edges:
+        if edge.source in barrels or edge.target in barrels:
+            continue
         if is_test_path(PurePosixPath(edge.source)) or is_test_path(PurePosixPath(edge.target)):
             continue
         source_dir = str(PurePosixPath(edge.source).parent)
@@ -77,24 +81,56 @@ def _has_parent_child_cycle(parent_out: set[str], parent_in: set[str], same_dir:
     return not parent_out.isdisjoint(parent_in) or _reaches_any(parent_in, parent_out, same_dir)
 
 
-def _representative_edge(edges: list[ImportEdge], checked: set[str]) -> ImportEdge:
-    ordered = sorted(edges, key=lambda edge: (edge.source not in checked, edge.source, edge.line, edge.target))
-    return ordered[0]
+def _representative_edge(edges: list[ImportEdge], checked: set[str]) -> ImportEdge | None:
+    checked_edges = [edge for edge in edges if edge.source in checked]
+    if not checked_edges:
+        return None
+    return min(checked_edges, key=lambda edge: (edge.source, edge.line, edge.target))
 
 
-def _component_start(
+def _shortest_path(graph: dict[str, list[str]], component: set[str], start: str, goal: str) -> list[str]:
+    parents: dict[str, str] = {}
+    queue = deque([start])
+    while queue:
+        node = queue.popleft()
+        if node == goal:
+            return trace_back(parents, node, start)
+        fresh = [nxt for nxt in graph.get(node, ()) if nxt in component and nxt != start and nxt not in parents]
+        parents.update((nxt, node) for nxt in fresh)
+        queue.extend(fresh)
+    return [start, goal]
+
+
+def _cycle_finding(
     component: set[str],
-    checked_dirs: set[str],
+    graph: dict[str, list[str]],
     by_pair: dict[tuple[str, str], list[ImportEdge]],
     checked: set[str],
-) -> str:
-    in_checked = sorted(component & checked_dirs)
-    direct = [
-        directory
-        for directory in in_checked
-        if any(edge.source in checked for target in component for edge in by_pair.get((directory, target), ()))
+) -> Finding | None:
+    checked_pairs = [
+        (src, dst)
+        for src in sorted(component)
+        for dst in graph.get(src, ())
+        if dst in component and any(edge.source in checked for edge in by_pair.get((src, dst), ()))
     ]
-    return direct[0] if direct else in_checked[0]
+    if not checked_pairs:
+        return None
+    cycle = shortest_cycle(graph, component, checked_pairs[0][0])
+    chosen: tuple[list[str], ImportEdge] | None = None
+    for idx in range(len(cycle) - 1):
+        if (edge := _representative_edge(by_pair[cycle[idx], cycle[idx + 1]], checked)) is not None:
+            rotated = [*cycle[idx:-1], *cycle[:idx], cycle[idx]] if idx else cycle
+            chosen = (rotated, edge)
+            break
+    if chosen is None:
+        src, dst = checked_pairs[0]
+        edge = _representative_edge(by_pair[src, dst], checked)
+        if edge is None:
+            return None
+        chosen = ([src, *_shortest_path(graph, component, dst, src)], edge)
+    chain, witness = " -> ".join(chosen[0]), chosen[1]
+    message = f"bidirectional directory dependency {chain} ({witness.source} imports {witness.target}); {DIRECTION_FIX}"
+    return Finding(witness.source, witness.line, CHECK_ID, Severity.ERROR, message)
 
 
 def _ancestor_pair_finding(
@@ -109,6 +145,8 @@ def _ancestor_pair_finding(
     if not _has_parent_child_cycle({edge.source for edge in down}, {edge.target for edge in up}, same_dir):
         return None
     edge = _representative_edge([*down, *up], checked)
+    if edge is None:
+        return None
     message = (
         f"bidirectional parent-child directory dependency {parent_dir} <-> {child_dir} "
         f"({edge.source} imports {edge.target}); {DIRECTION_FIX}"
@@ -138,17 +176,12 @@ def check_directory_direction(paths: list[str]) -> list[Finding]:
     checked_dirs = {str(PurePosixPath(path).parent) for path in paths if not is_test_path(PurePosixPath(path))}
     sources, edges = repository_import_graph(paths)
     barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
-    graph, by_pair = _directory_edges(edges)
-    findings: list[Finding] = []
-    for component in sorted(cyclic_components(graph), key=min):
-        if not component & checked_dirs:
-            continue
-        start = _component_start(component, checked_dirs, by_pair, checked)
-        cycle = shortest_cycle(graph, component, start)
-        edge = _representative_edge(by_pair[cycle[0], cycle[1]], checked)
-        chain = " -> ".join(cycle)
-        message = f"bidirectional directory dependency {chain} ({edge.source} imports {edge.target}); {DIRECTION_FIX}"
-        findings.append(Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, message))
+    graph, by_pair = _directory_edges(edges, barrels)
+    findings = [
+        finding
+        for component in sorted(cyclic_components(graph), key=min)
+        if component & checked_dirs and (finding := _cycle_finding(component, graph, by_pair, checked)) is not None
+    ]
     return [*findings, *_ancestor_findings(edges, barrels, checked, checked_dirs)]
 
 

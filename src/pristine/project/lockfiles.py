@@ -1,6 +1,7 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 
+from pristine.files.path_roles import is_test_path
 from pristine.project.repository.loading import Project
 from pristine.reports.findings import Finding, FindingKind, Severity
 from pristine.services.git import tracked_files
@@ -11,6 +12,7 @@ MIN_CONFLICTING_LOCKFILES = 2
 JS_CONFLICTING_LOCKFILES = frozenset(
     {
         "package-lock.json",
+        "npm-shrinkwrap.json",
         "pnpm-lock.yaml",
         "yarn.lock",
         "bun.lock",
@@ -67,7 +69,11 @@ def uncommitted_lockfiles(project: Project) -> list[Finding]:
 
 
 def js_lockfiles_by_directory(project: Project) -> dict[str, list[str]]:
-    discovered = {path for path in project.files if PurePosixPath(path).name in JS_CONFLICTING_LOCKFILES}
+    discovered = {
+        path
+        for path in project.files
+        if (pure := PurePosixPath(path)).name in JS_CONFLICTING_LOCKFILES and not is_test_path(pure)
+    }
     root_entries = {
         entry for entry in project.entries if entry in JS_CONFLICTING_LOCKFILES and project.reader.is_local_file(entry)
     }

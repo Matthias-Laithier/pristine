@@ -8,6 +8,7 @@ from pristine.contract import ContractError, load_contract
 from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
+from pristine.syntax.python_strings import STRING_KINDS, is_constant_string
 
 CHECK_ID = "STR-20"
 PACKAGE_INIT = "__init__.py"
@@ -16,6 +17,9 @@ MIGRATION_FOLDER_MARKER = "migration"
 MIGRATION_FOLDER_NAMES = frozenset({"alembic", "migrate"})
 ALLOWED_IMPORT_KINDS = frozenset({"import_statement", "import_from_statement", "future_import_statement"})
 ALLOWED_ASSIGNMENT_NAMES = frozenset({"__all__", "__version__"})
+SCALAR_LITERAL_KINDS = frozenset({"integer", "float", "true", "false", "none"})
+CONTAINER_LITERAL_KINDS = frozenset({"list", "tuple", "set", "parenthesized_expression"})
+UNARY_LITERAL_OPS = frozenset({"+", "-"})
 CODE_MESSAGE = (
     "__init__.py must not contain implementation code; "
     "move definitions to a named module and keep __init__.py empty or re-export only"
@@ -49,8 +53,51 @@ def _unwrap_expression(node: Node) -> Node:
     return node
 
 
+def _unwrap_parens(node: Node) -> Node:
+    current = node
+    while current.type == "parenthesized_expression" and len(current.named_children) == 1:
+        current = current.named_children[0]
+    return current
+
+
 def _is_module_docstring(node: Node, index: int) -> bool:
-    return index == 0 and _unwrap_expression(node).type == "string"
+    return index == 0 and is_constant_string(_unwrap_parens(_unwrap_expression(node)))
+
+
+def _expand_literal_children(node: Node) -> list[Node] | None:
+    if node.type in CONTAINER_LITERAL_KINDS:
+        return [child for child in node.named_children if child.type != "comment"]
+    if node.type == "unary_operator":
+        op = node_text(node.child_by_field_name("operator"))
+        arg = node.child_by_field_name("argument")
+        return [arg] if op in UNARY_LITERAL_OPS and arg is not None else None
+    if node.type != "dictionary":
+        return None
+    entries = [child for child in node.named_children if child.type != "comment"]
+    if any(entry.type != "pair" for entry in entries):
+        return None
+    children: list[Node] = []
+    for entry in entries:
+        key, val = entry.child_by_field_name("key"), entry.child_by_field_name("value")
+        if key is None or val is None:
+            return None
+        children.extend((key, val))
+    return children
+
+
+def _is_constant_literal(node: Node) -> bool:
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type in SCALAR_LITERAL_KINDS or is_constant_string(current):
+            continue
+        if current.type in STRING_KINDS:
+            return False
+        children = _expand_literal_children(current)
+        if children is None:
+            return False
+        stack.extend(children)
+    return True
 
 
 def _is_allowed_assignment(node: Node) -> bool:
@@ -60,7 +107,7 @@ def _is_allowed_assignment(node: Node) -> bool:
     left = statement.child_by_field_name("left")
     right = statement.child_by_field_name("right")
     is_allowed_target = left is not None and left.type == "identifier" and node_text(left) in ALLOWED_ASSIGNMENT_NAMES
-    return is_allowed_target and right is not None and right.type != "assignment"
+    return is_allowed_target and right is not None and _is_constant_literal(right)
 
 
 def _is_allowed_statement(node: Node, index: int) -> bool:

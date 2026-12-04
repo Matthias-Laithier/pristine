@@ -23,13 +23,17 @@ BARREL_SELF_SOURCES = frozenset({".", "./", "./index", "./index.ts", "./index.ts
 ROUTER_EXPORTS = frozenset(
     {"loader", "action", "clientLoader", "clientAction", "handle", "meta", "links", "headers", "shouldRevalidate"}
     | {"ErrorBoundary", "HydrateFallback", "Route", "metadata", "viewport", "generateMetadata", "generateViewport"}
-    | {"generateStaticParams", "dynamic", "revalidate", "runtime"}
+    | {"generateStaticParams", "dynamic", "revalidate", "runtime", "fetchCache", "preferredRegion", "maxDuration"}
 )
 COMPONENT_HOCS = frozenset({"memo", "forwardRef", "lazy", "observer", "styled"})
 DEFAULT_HOC_WRAPPERS = frozenset({"memo", "React.memo", "forwardRef", "React.forwardRef"})
 TYPE_DECL_KINDS = frozenset({"type_alias_declaration", "interface_declaration"})
 UNWRAP_EXPR_KINDS = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression"})
 MAX_REPORTED_EXPORTS = 3
+SUMMARY = (
+    "Mega-barrel namespace imports, root CJS monolith imports, barrel self-imports, and JSX/TSX Fast Refresh "
+    "hazards (anonymous default components or mixed exports). Framework route exports, tests, stories, and .d.ts are exempt."
+)
 
 
 def _finding(path: str, node: Node, severity: Severity, message: str) -> Finding:
@@ -82,6 +86,11 @@ def _is_component_class(node: Node) -> bool:
     return (body is not None and any(c.type in JSX_KINDS for c in all_nodes(body))) or "Component" in heritage
 
 
+def _is_component_call(node: Node) -> bool:
+    callee = callee_of(node) if node.type == "call_expression" else ""
+    return bool(callee) and (callee.rsplit(".", 1)[-1] in COMPONENT_HOCS or callee.startswith(("styled.", "styled(")))
+
+
 def _is_component_value(name: str, value: Node | None, bindings: dict[str, bool]) -> bool:
     if not name or not name[0].isupper() or value is None:
         return False
@@ -89,7 +98,7 @@ def _is_component_value(name: str, value: Node | None, bindings: dict[str, bool]
     if expr.type in {"arrow_function", "function_expression"}:
         return returns_jsx(expr) or any(ch.islower() for ch in name)
     if expr.type == "call_expression":
-        return callee_of(expr).rsplit(".", 1)[-1] in COMPONENT_HOCS or callee_of(expr).startswith("styled.")
+        return _is_component_call(expr)
     if expr.type == "class":
         return _is_component_class(expr)
     return bindings.get(node_text(expr) or "", False) if expr.type == "identifier" else False
@@ -103,14 +112,14 @@ def _declaration_entries(decl: Node, bindings: dict[str, bool]) -> list[tuple[No
         return [(decl, name, decl.type == "class_declaration" and name[0].isupper() and _is_component_class(decl))]
     if decl.type not in {"lexical_declaration", "variable_declaration"}:
         return []
-    entries: list[tuple[Node, str, bool]] = []
-    for item in decl.named_children:
-        target = item.child_by_field_name("name") if item.type == "variable_declarator" else None
-        if target is not None and target.type == "identifier" and (item_name := node_text(target) or ""):
-            entries.append(
-                (item, item_name, _is_component_value(item_name, item.child_by_field_name("value"), bindings))
-            )
-    return entries
+    return [
+        (item, item_name, _is_component_value(item_name, item.child_by_field_name("value"), bindings))
+        for item in decl.named_children
+        if item.type == "variable_declarator"
+        and (target := item.child_by_field_name("name")) is not None
+        and target.type == "identifier"
+        and (item_name := node_text(target) or "")
+    ]
 
 
 def _collect_local_bindings(root: Node) -> dict[str, bool]:
@@ -158,8 +167,8 @@ def _classify_export(stmt: Node, bindings: dict[str, bool]) -> list[tuple[Node, 
             name = node_text(inner) or ""
             return [(stmt, name, bindings[name])] if name in bindings and name not in ROUTER_EXPORTS else []
         is_fn = inner.type in {"arrow_function", "function_expression"}
-        comp = returns_jsx(inner) if is_fn else (inner.type == "class" and _is_component_class(inner))
-        return [(stmt, "default", comp)]
+        is_cls = inner.type == "class" and _is_component_class(inner)
+        return [(stmt, "default", returns_jsx(inner) if is_fn else (_is_component_call(inner) or is_cls))]
     return list(_export_clause_entries(stmt, bindings))
 
 
@@ -187,12 +196,4 @@ def check_bundle_hygiene(parsed: ParsedFile) -> list[Finding]:
     return [*_import_findings(parsed), *_fast_refresh_findings(parsed)]
 
 
-CHECK = FileCheck(
-    check_id=CHECK_ID,
-    title="Vite Fast Refresh and Bundle Tree-Shaking",
-    summary=(
-        "Mega-barrel namespace imports, root CJS monolith imports, barrel self-imports, and JSX/TSX Fast Refresh "
-        "hazards (anonymous default components or mixed exports). Framework route exports, tests, stories, and .d.ts are exempt."
-    ),
-    run=check_bundle_hygiene,
-)
+CHECK = FileCheck(CHECK_ID, "Vite Fast Refresh and Bundle Tree-Shaking", SUMMARY, check_bundle_hygiene)

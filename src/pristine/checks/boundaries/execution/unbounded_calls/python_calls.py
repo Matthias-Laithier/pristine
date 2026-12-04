@@ -12,7 +12,6 @@ from pristine.syntax.python_calls import (
     EXTERNAL_CALLS,
     HTTP_METHODS,
     KEYWORD_TIMEOUT,
-    has_bound,
     import_bindings,
     keyword_values,
     positional_arguments,
@@ -20,9 +19,16 @@ from pristine.syntax.python_calls import (
 )
 
 INTERACTIVE_PROGRAM = re.compile(r"\b(EDITOR|VISUAL|PAGER)\b|^[\"'](vi|vim|nvim|nano|emacs|less|more)[\"']$")
+URL_SOCKET_TIMEOUT = re.compile(r"[?&]socket_timeout=")
 OUTPUT_CAPTURE_KEYWORDS = frozenset({"capture_output", "stdout", "stderr"})
 HTTP_METHOD_SET = frozenset(HTTP_METHODS)
+HTTP_IMPORT_ROOTS = frozenset({"httpx", "requests", "aiohttp"})
+HTTP_RECEIVERS = frozenset({"client", "http_client", "session", "http", "httpx", "requests", "aiohttp"})
+HTTP_RECEIVER_SUFFIXES = ("_client", "_session")
 HTTPX_CALLS = frozenset({*(f"httpx.{method}" for method in HTTP_METHODS), "httpx.Client", "httpx.AsyncClient"})
+REDIS_URL_CALLS = frozenset(
+    {"redis.from_url", "redis.Redis.from_url", "redis.asyncio.from_url", "redis.asyncio.Redis.from_url"}
+)
 REDIS_TIMEOUT = BoundedCall(
     "socket_timeout", None, Severity.ERROR, "pass socket_timeout=<seconds> sized to the operation's latency budget"
 )
@@ -40,10 +46,10 @@ CLIENT_TIMEOUT_CALLS: dict[str, tuple[tuple[str, ...], BoundedCall]] = {
     "anthropic.AsyncAnthropic": (("timeout",), KEYWORD_TIMEOUT),
     "mistralai.Mistral": (("timeout", "timeout_ms"), KEYWORD_TIMEOUT),
     "mistralai.client.Mistral": (("timeout", "timeout_ms"), KEYWORD_TIMEOUT),
-    "redis.Redis": (("socket_timeout",), REDIS_TIMEOUT),
+    "redis.Redis": (("socket_timeout", "connection_pool"), REDIS_TIMEOUT),
     "redis.from_url": (("socket_timeout",), REDIS_TIMEOUT),
     "redis.Redis.from_url": (("socket_timeout",), REDIS_TIMEOUT),
-    "redis.asyncio.Redis": (("socket_timeout",), REDIS_TIMEOUT),
+    "redis.asyncio.Redis": (("socket_timeout", "connection_pool"), REDIS_TIMEOUT),
     "redis.asyncio.from_url": (("socket_timeout",), REDIS_TIMEOUT),
     "redis.asyncio.Redis.from_url": (("socket_timeout",), REDIS_TIMEOUT),
     "asyncpg.create_pool": (("timeout", "command_timeout"), ASYNCPG_TIMEOUT),
@@ -61,38 +67,78 @@ def is_interactive_launch(qualified: str, arguments: list[Node]) -> bool:
     return is_terminal_bound and INTERACTIVE_PROGRAM.search(program or "") is not None
 
 
-def _has_any_bound(arguments: list[Node], bounds: tuple[str, ...]) -> bool:
-    values = keyword_values(arguments)
+def _is_none_node(node: Node) -> bool:
+    return (node_text(node) or "").strip("() ") == "None"
+
+
+def _has_external_bound(arguments: list[Node], call: BoundedCall) -> bool:
+    args = [arg for arg in arguments if arg.type != "comment"]
+    bound = keyword_values(args).get(call.bound)
+    if bound is not None:
+        return not _is_none_node(bound)
+    positional = positional_arguments(args)
+    if call.position is not None and len(positional) > call.position:
+        return not _is_none_node(positional[call.position])
+    return has_unknown_argument(args)
+
+
+def _has_redis_url_timeout(qualified: str, arguments: list[Node]) -> bool:
+    if qualified not in REDIS_URL_CALLS:
+        return False
+    positional = positional_arguments(arguments)
+    url = positional[0] if positional else keyword_values(arguments).get("url")
+    if url is None or url.type != "string" or any(c.type == "interpolation" for c in url.named_children):
+        return False
+    return URL_SOCKET_TIMEOUT.search(node_text(url) or "") is not None
+
+
+def _has_any_bound(qualified: str, arguments: list[Node], bounds: tuple[str, ...]) -> bool:
+    args = [arg for arg in arguments if arg.type != "comment"]
+    values = keyword_values(args)
     provided = [values[name] for name in bounds if name in values]
     if provided:
-        return all(node_text(value) != "None" for value in provided)
-    return has_unknown_argument(arguments)
+        return all(not _is_none_node(value) for value in provided)
+    return _has_redis_url_timeout(qualified, args) or has_unknown_argument(args)
 
 
-def _has_explicit_none_timeout(callee: str, qualified: str, arguments: list[Node]) -> bool:
+def _is_http_receiver(callee: str) -> bool:
+    receiver = callee.rsplit(".", 1)[0].rsplit(".", 1)[-1].lower()
+    return receiver in HTTP_RECEIVERS or receiver.endswith(HTTP_RECEIVER_SUFFIXES)
+
+
+def _has_explicit_none_timeout(callee: str, qualified: str, arguments: list[Node], *, has_http_import: bool) -> bool:
     is_httpx = qualified in HTTPX_CALLS
-    is_client_method = "." in callee and callee.rsplit(".", 1)[-1] in HTTP_METHOD_SET
+    is_client_method = (
+        "." in callee
+        and callee.rsplit(".", 1)[-1] in HTTP_METHOD_SET
+        and (has_http_import or _is_http_receiver(callee))
+    )
     if not (is_httpx or is_client_method):
         return False
     timeout = keyword_values(arguments).get("timeout")
-    return timeout is not None and node_text(timeout) == "None"
+    return timeout is not None and _is_none_node(timeout)
 
 
-def _violation_for(node: Node, callee: str, qualified: str, arguments: list[Node]) -> Violation | None:
+def _violation_for(
+    node: Node, callee: str, qualified: str, arguments: list[Node], *, has_http_import: bool
+) -> Violation | None:
     if (call := EXTERNAL_CALLS.get(qualified)) is not None:
-        missing = not has_bound(arguments, call) and not is_interactive_launch(qualified, arguments)
+        missing = not _has_external_bound(arguments, call) and not is_interactive_launch(qualified, arguments)
         return Violation(node, callee, call) if missing else None
     if (client_spec := CLIENT_TIMEOUT_CALLS.get(qualified)) is not None:
         bounds, bounded_call = client_spec
-        return None if _has_any_bound(arguments, bounds) else Violation(node, callee, bounded_call)
-    if _has_explicit_none_timeout(callee, qualified, arguments):
+        return None if _has_any_bound(qualified, arguments, bounds) else Violation(node, callee, bounded_call)
+    if _has_explicit_none_timeout(callee, qualified, arguments, has_http_import=has_http_import):
         return Violation(node, callee, KEYWORD_TIMEOUT)
     return None
 
 
 def scan_python(parsed: ParsedFile) -> Iterator[Violation]:
     bindings = import_bindings(parsed)
+    has_http_import = any(target.partition(".")[0] in HTTP_IMPORT_ROOTS for target in bindings.values())
     for node, callee, arguments in calls_of(parsed, "call"):
         qualified = qualified_callee(callee, bindings) or ""
-        if (violation := _violation_for(node, callee, qualified, arguments)) is not None:
+        if (
+            violation := _violation_for(node, callee, qualified, arguments, has_http_import=has_http_import)
+        ) is not None:
             yield violation

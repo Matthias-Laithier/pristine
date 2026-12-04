@@ -145,3 +145,51 @@ def test_flags_router_search_params_form_entries_and_history_state_casts(run_pri
         (9, "error"),
         (11, "error"),
     ]
+
+
+def test_python_boundary_parsing_handles_qualified_types_depends_alias_and_mock_patch(
+    run_pristine: RunPristine,
+) -> None:
+    py_source = (
+        "import typing\n"
+        "from unittest import mock\n"
+        "from fastapi import APIRouter, Body, Depends as Dep\n"
+        "router = APIRouter()\n"
+        "@router.post('/x')\n"
+        "async def route(\n"
+        "    a: (dict | None),\n"
+        "    b: typing.Optional[dict[str, str]],\n"
+        "    c: typing.Annotated[dict[str, str], Body()],\n"
+        "    d: dict[str, str] = Dep(get_cfg),\n"
+        "    e: typing.Annotated[dict[str, str], Dep(get_cfg)] = None,\n"
+        ") -> object:\n"
+        "    return a, b, c, d, e\n"
+        "@mock.patch('mod.fn')\n"
+        "def patched(payload: dict[str, str]) -> dict[str, str]:\n"
+        "    return payload\n"
+    )
+    exit_code, report = run_pristine({"edge.py": py_source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-16") == [(7, "error"), (8, "error"), (9, "error")]
+
+
+def test_script_boundary_parsing_handles_aliases_chained_casts_and_response_json_with_args(
+    run_pristine: RunPristine,
+) -> None:
+    ts_source = (
+        "import { z as schema } from 'zod';\n"
+        "interface User { id: string }\n"
+        "export const Loose = schema . any();\n"
+        "export async function check(raw: string, data: User) {\n"
+        "  const ok = <unknown>JSON . parse(raw);\n"
+        "  const bad = JSON . parse(raw) as unknown as User;\n"
+        "  const out = NextResponse.json(data);\n"
+        "  const out2 = Response.json(data, { status: 200 });\n"
+        "  const S = schema.object({ id: schema.string() });\n"
+        "  S.parse (raw);\n"
+        "  return { ok, bad, out, out2 };\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"edge.ts": ts_source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-16") == [(3, "error"), (6, "error"), (10, "error")]

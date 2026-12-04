@@ -5,7 +5,7 @@ from pathlib import PurePath
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
+from pristine.checks.prefilters import requiring
 from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
@@ -14,9 +14,9 @@ from pristine.syntax.parsing import ParsedFile, line_of, node_text
 CHECK_ID = "STR-16"
 TS_LANGUAGES = ("typescript", "tsx")
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
-REQUIRED_TEXT = dict.fromkeys(TS_LANGUAGES, ("z.object",))
-ZOD_COUPLED_MARKERS = ("z.ZodType", "ZodType")
+ZOD_COUPLED_MARKERS = ("z.ZodType", "ZodType", "z.ZodSchema", "ZodSchema")
 ZOD_DERIVED_MARKERS = ("z.infer", "z.input", "z.output")
+NON_DATA_MEMBER_KINDS = frozenset({"method_signature", "call_signature", "index_signature"})
 KEY_PRESERVING_METHODS = frozenset(
     {"strict", "passthrough", "strip", "readonly", "nullable", "optional", "describe", "brand"}
     | {"refine", "superRefine", "default", "catch"}
@@ -44,44 +44,33 @@ def _normalize_stem(name: str) -> str:
 
 
 def _literal_key(node: Node | None) -> str | None:
-    if node is None:
+    if node is None or not (text := node_text(node) or ""):
         return None
-    text = node_text(node) or ""
     if node.type in LITERAL_KEY_KINDS:
-        return text or None
-    if node.type == "string":
-        return text.strip("\"'") or None
-    return None
+        return text
+    return (text.strip("\"'") or None) if node.type == "string" else None
 
 
 def _entry_key(child: Node) -> str | None:
-    if child.type == "pair":
-        return _literal_key(child.child_by_field_name("key"))
-    return _literal_key(child) if child.type == "shorthand_property_identifier" else None
+    return (
+        _literal_key(child.child_by_field_name("key"))
+        if child.type == "pair"
+        else (_literal_key(child) if child.type == "shorthand_property_identifier" else None)
+    )
 
 
 def _object_literal_keys(obj: Node) -> tuple[frozenset[str], bool]:
-    keys: set[str] = set()
-    has_spread = False
-    for child in obj.named_children:
-        if child.type == "spread_element":
-            has_spread = True
-        elif (key := _entry_key(child)) is not None:
-            keys.add(key)
-    return frozenset(keys), has_spread
+    keys = {k for c in obj.named_children if (k := _entry_key(c)) is not None}
+    return frozenset(keys), any(c.type == "spread_element" for c in obj.named_children)
 
 
 def _has_coupled_marker(node: Node | None) -> bool:
-    text = node_text(node) or ""
-    return any(marker in text for marker in ZOD_COUPLED_MARKERS)
+    return any(marker in (node_text(node) or "") for marker in ZOD_COUPLED_MARKERS)
 
 
 def _is_zod_coupled(decl: Node, value: Node) -> bool:
-    if _has_coupled_marker(decl.child_by_field_name("type")):
-        return True
-    if value.type == "satisfies_expression" and len(value.named_children) > 1:
-        return _has_coupled_marker(value.named_children[1])
-    return False
+    sat = value.named_children[1] if value.type == "satisfies_expression" and len(value.named_children) > 1 else None
+    return _has_coupled_marker(decl.child_by_field_name("type")) or _has_coupled_marker(sat)
 
 
 def _unwrap_zod_object(node: Node) -> Node | None:
@@ -129,34 +118,45 @@ def _schema_from_declarator(decl: Node) -> _ZodSchema | None:
 
 
 def _collect_schemas(parsed: ParsedFile) -> list[_ZodSchema]:
-    schemas: list[_ZodSchema] = []
-    for decl in parsed.nodes_of("variable_declarator"):
-        if (schema := _schema_from_declarator(decl)) is not None:
-            schemas.append(schema)
-    return schemas
+    return [s for decl in parsed.nodes_of("variable_declarator") if (s := _schema_from_declarator(decl)) is not None]
 
 
 def _type_property_keys(body: Node) -> frozenset[str]:
     keys: set[str] = set()
     for child in body.named_children:
+        if child.type in NON_DATA_MEMBER_KINDS:
+            return frozenset[str]()
         if child.type == "property_signature" and (key := _literal_key(child.child_by_field_name("name"))) is not None:
             keys.add(key)
     return frozenset(keys)
 
 
+def _has_extends(iface: Node) -> bool:
+    return any(child.type == "extends_type_clause" for child in iface.named_children)
+
+
 def _declared_type_shapes(parsed: ParsedFile) -> Iterator[tuple[Node, str, frozenset[str]]]:
     for iface in parsed.nodes_of("interface_declaration"):
-        name = node_text(iface.child_by_field_name("name")) or ""
-        body = iface.child_by_field_name("body")
-        if name and not name.endswith(PROPS_SUFFIX) and body is not None and (keys := _type_property_keys(body)):
+        name, body = node_text(iface.child_by_field_name("name")) or "", iface.child_by_field_name("body")
+        if (
+            name
+            and not name.endswith(PROPS_SUFFIX)
+            and body is not None
+            and not _has_extends(iface)
+            and (keys := _type_property_keys(body))
+        ):
             yield iface, name, keys
     for alias in parsed.nodes_of("type_alias_declaration"):
-        name = node_text(alias.child_by_field_name("name")) or ""
-        value = alias.child_by_field_name("value")
-        value_text = node_text(value) or ""
-        is_derived = any(marker in value_text for marker in ZOD_DERIVED_MARKERS)
-        is_object = value is not None and value.type == "object_type" and not is_derived
-        if name and not name.endswith(PROPS_SUFFIX) and is_object and (keys := _type_property_keys(value)):
+        name, value = node_text(alias.child_by_field_name("name")) or "", alias.child_by_field_name("value")
+        derived = any(marker in (node_text(value) or "") for marker in ZOD_DERIVED_MARKERS)
+        if (
+            name
+            and not name.endswith(PROPS_SUFFIX)
+            and value is not None
+            and value.type == "object_type"
+            and not derived
+            and (keys := _type_property_keys(value))
+        ):
             yield alias, name, keys
 
 
@@ -170,15 +170,14 @@ def _matching_schema(name: str, keys: frozenset[str], schemas: list[_ZodSchema])
     return None
 
 
+def _might_have_zod_drift(parsed: ParsedFile) -> bool:
+    t = parsed.text
+    return parsed.language in TS_LANGUAGES and "object" in t and "z" in t and ("interface" in t or "type" in t)
+
+
 def check_zod_type_drift(parsed: ParsedFile) -> list[Finding]:
-    if (
-        parsed.language not in TS_LANGUAGES
-        or parsed.path.endswith(DECLARATION_SUFFIXES)
-        or is_test_path(PurePath(parsed.path))
-    ):
-        return []
-    schemas = _collect_schemas(parsed)
-    if not schemas:
+    exempt = parsed.language not in TS_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES)
+    if exempt or is_test_path(PurePath(parsed.path)) or not (schemas := _collect_schemas(parsed)):
         return []
     findings: list[Finding] = []
     for node, name, keys in _declared_type_shapes(parsed):
@@ -193,8 +192,8 @@ CHECK = FileCheck(
     title="Zod and TypeScript Schema-Type Duplication",
     summary=(
         "TypeScript interfaces and object type aliases duplicating a same-file z.object() schema (matching normalized "
-        "name stem with 2+ shared keys, or exact 3+ key match). Schemas coupled via z.ZodType<...>, z.infer/input/"
-        "output aliases, *Props types, tests, and .d.ts files are exempt."
+        "name stem with 2+ shared keys, or exact 3+ key match). Schemas coupled via z.ZodType/z.ZodSchema, "
+        "z.infer/input/output aliases, *Props types, tests, and .d.ts files are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_zod_type_drift),
+    run=requiring(_might_have_zod_drift, check_zod_type_drift),
 )

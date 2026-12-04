@@ -2,7 +2,7 @@ import os
 from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 
-from pristine.contract import ContractError, RepoContract, load_contract
+from pristine.contract import ContractError, RepoContract, cwd_exclude_patterns, load_contract
 from pristine.files.discovery import discover_files, relative_to
 from pristine.files.path_roles import is_test_path
 from pristine.imports.cycles import cyclic_components
@@ -23,17 +23,9 @@ def load_safe_contract(anchor: Path) -> tuple[RepoContract | None, ContractError
 
 
 def contract_exclude_patterns(contract: RepoContract | None) -> list[str]:
-    if contract is None or not contract.exclude:
+    if contract is None:
         return []
-    if contract.root_dir is None:
-        return list(contract.exclude)
-    cwd = Path.cwd().resolve().as_posix()
-    in_root = cwd != contract.root_dir and cwd.startswith(f"{contract.root_dir}/")
-    prefix = f"{cwd.removeprefix(f'{contract.root_dir}/')}/" if in_root else ""
-    if not prefix:
-        return list(contract.exclude)
-    adjusted = [pattern.removeprefix(prefix) for pattern in contract.exclude if pattern.startswith(prefix)]
-    return [*contract.exclude, *adjusted]
+    return cwd_exclude_patterns(contract.exclude, contract.root_dir)
 
 
 def scope_relative(path: str, root: str) -> str:

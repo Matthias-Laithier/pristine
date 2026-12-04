@@ -140,3 +140,54 @@ def test_flags_uncancelled_fetch_in_query_fn_and_exempts_tests_and_dts() -> None
     assert _lines(findings) == [(4, Severity.WARNING), (10, Severity.WARNING)]
     assert _run(source, path="src/hooks/useFeed.test.ts", language="typescript") == []
     assert _run(source, path="src/hooks/useFeed.d.ts", language="typescript") == []
+
+
+def test_checks_expression_arrows_quoted_keys_and_hoc_suspense() -> None:
+    source = (
+        "import { memo } from 'react';\n"
+        "import { queryOptions, useQuery, useSuspenseQuery } from '@tanstack/react-query';\n"
+        "export const useUser = (id: string) =>\n"
+        "  useQuery({ 'queryKey': ['user'], 'queryFn': ({ signal }) => fetch(`/api/${id}`, { signal }) });\n"
+        "export const userOpts = (id: string) =>\n"
+        "  queryOptions({ queryKey: ['u'], queryFn: ({ signal }) => fetch(new Request(`/api/${id}`, { signal })) });\n"
+        "export function useCleanParams(err: string, item: string) {\n"
+        "  return useQuery({\n"
+        "    queryKey: ['items'],\n"
+        "    queryFn: async () => {\n"
+        "      try { return [1].map((item) => item); } catch (err) { return String(err); }\n"
+        "    },\n"
+        "  });\n"
+        "}\n"
+        "export default memo(() => {\n"
+        "  const a = useSuspenseQuery({ queryKey: ['a'], queryFn: () => fetch('/api/a') });\n"
+        "  const b = useSuspenseQuery({ queryKey: ['b'], queryFn: () => fetch('/api/b') });\n"
+        "  return <div>{String(Boolean(a && b))}</div>;\n"
+        "});\n"
+    )
+    findings = _run(source)
+    assert _lines(findings) == [(4, Severity.ERROR), (6, Severity.ERROR), (17, Severity.WARNING)]
+
+
+def test_checks_broad_invalidations_and_undefined_signal_edges() -> None:
+    source = (
+        "import { queryOptions } from '@tanstack/react-query';\n"
+        "export function cacheAndSignals(qc: any) {\n"
+        "  qc.invalidateQueries({ queryKey: undefined });\n"
+        "  qc.invalidateQueries({ queryKey: [] });\n"
+        "  qc.invalidateQueries({ queryKey: [], exact: true });\n"
+        "  return queryOptions({\n"
+        "    queryKey: ['sig'],\n"
+        "    queryFn: () => Promise.all([\n"
+        "      fetch('/api/x', { signal: undefined }),\n"
+        "      fetch(new Request('/api/y', { signal: undefined })),\n"
+        "    ]),\n"
+        "  });\n"
+        "}\n"
+    )
+    findings = _run(source)
+    assert _lines(findings) == [
+        (3, Severity.ERROR),
+        (4, Severity.ERROR),
+        (9, Severity.WARNING),
+        (10, Severity.WARNING),
+    ]

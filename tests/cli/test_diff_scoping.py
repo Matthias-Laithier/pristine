@@ -3,7 +3,12 @@ from pathlib import Path
 
 import pytest
 
+from pristine.cli.filters import _touches_function
 from pristine.cli.main import main
+from pristine.contract import cwd_exclude_patterns
+from pristine.reports.findings import Finding, Severity
+from pristine.services.git import _parse_unified_hunks
+from pristine.syntax.nodes import FunctionSpan
 from tests.conftest import json_object, run_git
 
 
@@ -73,3 +78,49 @@ def test_str9_crowded_directory_enforced_under_changed_and_diff_lines(
     assert any(
         json_object(item)["check_id"] == "STR-9" and json_object(item)["path"] == "pkg/mod_15.py" for item in findings
     )
+
+
+def test_cwd_exclude_patterns_handles_subdir_and_outside_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sub = tmp_path / "app"
+    sub.mkdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert cwd_exclude_patterns(("generated/**",), sub.resolve().as_posix()) == ["app/generated/**"]
+    monkeypatch.chdir(outside)
+    expected_root = sub.resolve().as_posix()
+    assert cwd_exclude_patterns(("generated/**",), expected_root) == [f"{expected_root}/generated/**"]
+
+
+def test_touches_function_handles_shared_line_and_str3_inside_span() -> None:
+    spans = [FunctionSpan("outer", 1, 20), FunctionSpan("f1", 5, 6), FunctionSpan("f2", 5, 12)]
+    assert _touches_function(Finding("a.py", 5, "STR-2", Severity.ERROR, "long"), {10}, spans) is True
+    assert _touches_function(Finding("a.py", 15, "STR-3", Severity.WARNING, "nested"), {2}, spans) is True
+    assert _touches_function(Finding("a.py", 15, "STR-3", Severity.WARNING, "nested"), {25}, spans) is False
+
+
+def test_parse_unified_hunks_ignores_hunk_body_headers_and_unescapes_paths(tmp_path: Path) -> None:
+    patch = (
+        "diff --git a/real.py b/real.py\n"
+        "--- a/real.py\n"
+        "+++ b/real.py\n"
+        "@@ -1,0 +2,2 @@\n"
+        "+++ b/hijack.py\n"
+        "+x = 1\n"
+        "diff --git a/my file.py b/my file.py\n"
+        "--- a/my file.py\t\n"
+        "+++ b/my file.py\t\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+        'diff --git "a/dir/\\303\\251.py" "b/dir/\\303\\251.py"\n'
+        '--- "a/dir/\\303\\251.py"\n'
+        '+++ "b/dir/\\303\\251.py"\n'
+        "@@ -0,0 +1,1 @@\n"
+        "+c\n"
+    )
+    parsed = _parse_unified_hunks(tmp_path, patch)
+    assert tmp_path / "hijack.py" not in parsed
+    assert parsed[tmp_path / "real.py"] == {2, 3}
+    assert parsed[tmp_path / "my file.py"] == {1}
+    assert parsed[tmp_path / "dir" / "é.py"] == {1}

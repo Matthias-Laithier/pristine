@@ -19,6 +19,9 @@ KEY_FIX = "use a stable unique identifier from the item instead of the array ind
 def _parameter_name(parameter: Node) -> str | None:
     if parameter.type == "identifier":
         return node_text(parameter)
+    if parameter.type == "assignment_pattern":
+        left = parameter.child_by_field_name("left")
+        return node_text(left) if left is not None and left.type == "identifier" else None
     if parameter.type in {"required_parameter", "optional_parameter"}:
         pattern = parameter.child_by_field_name("pattern")
         return node_text(pattern) if pattern is not None and pattern.type == "identifier" else None
@@ -80,7 +83,7 @@ def _index_key_findings(parsed: ParsedFile) -> Iterator[Finding]:
 
 
 def check_index_keys(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language not in JSX_LANGUAGES:
+    if parsed.language not in JSX_LANGUAGES or ".map" not in parsed.text or not parsed.nodes_of(*JSX_OPENING_KINDS):
         return []
     return list(_index_key_findings(parsed))
 

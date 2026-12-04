@@ -120,3 +120,24 @@ def test_allows_tanstack_router_root_route_import(tmp_path: Path, monkeypatch: p
         "src/router.tsx": "import { Route } from './routes/__root';\nexport const root = Route;\n",
     }
     assert _write_and_check_facades(tmp_path, monkeypatch, files) == []
+
+
+def test_keys_python_and_script_facades_independently_in_same_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/billing/__init__.py": "from pkg.billing.service import charge\n__all__ = ['charge']\n",
+        "pkg/billing/service.py": "def charge() -> int:\n    return 1\n",
+        "pkg/billing/secret_py.py": "VAL = 2\n",
+        "pkg/billing/index.ts": "export { pay } from './pay';\n",
+        "pkg/billing/pay.ts": "export const pay = 1;\n",
+        "pkg/billing/secret_ts.ts": "export const s = 2;\n",
+        "pkg/orders/bad.py": "from pkg.billing.secret_py import VAL\nX = VAL\n",
+        "pkg/orders/bad.ts": "import { s } from '../billing/secret_ts';\nexport const y = s;\n",
+    }
+    findings = _write_and_check_facades(tmp_path, monkeypatch, files)
+    assert [(f.path, f.severity) for f in findings] == [
+        ("pkg/orders/bad.py", Severity.ERROR),
+        ("pkg/orders/bad.ts", Severity.ERROR),
+    ]

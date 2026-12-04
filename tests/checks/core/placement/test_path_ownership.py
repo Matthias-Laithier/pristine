@@ -117,3 +117,20 @@ def test_exempts_contract_path_files(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert check_path_ownership(parse_file("src/config/locations.py", code, "python")) == []
     findings = check_path_ownership(parse_file("src/config/other.py", code, "python"))
     assert [(f.line, f.check_id, f.severity) for f in findings] == [(2, "STR-14", Severity.ERROR)]
+
+
+def test_ignores_array_path_join_without_import_and_flags_posix_win32_namespaces() -> None:
+    array_join = 'const path = ["a", "b"];\nconst joined = path.join("/");\n'
+    assert _scan("src/format.ts", array_join, "typescript") == []
+
+    namespaced = (
+        'import path from "node:path";\n'
+        'const a = path.posix.join("etc", "app.conf");\n'
+        'const b = path.win32.resolve("data/out.json");\n'
+        "const c = path.posix.join(base, name);\n"
+    )
+    findings = _scan("src/files.ts", namespaced, "typescript")
+    assert [(f.line, f.check_id, f.severity) for f in findings] == [
+        (2, "STR-14", Severity.ERROR),
+        (3, "STR-14", Severity.ERROR),
+    ]

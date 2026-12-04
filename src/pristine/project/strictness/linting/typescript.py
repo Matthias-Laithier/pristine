@@ -10,7 +10,7 @@ from pristine.project.strictness.linting.eslint_configurations import (
     read_config,
     unsupported_config,
 )
-from pristine.project.strictness.linting.eslint_flat_config import parse_flat_config
+from pristine.project.strictness.linting.eslint_flat import parse_flat_config
 from pristine.project.strictness.strictness import UnverifiedConfigError
 from pristine.reports.findings import Finding, FindingKind, Severity
 

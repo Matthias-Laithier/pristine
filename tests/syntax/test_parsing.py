@@ -1,3 +1,4 @@
+from pristine.imports.barrels import is_pure_barrel
 from pristine.syntax.calls import calls_of
 from pristine.syntax.parsing import all_nodes, parse_file
 from pristine.syntax.python_calls import import_bindings
@@ -71,3 +72,20 @@ def test_import_bindings_limit_subtrees_and_preserve_import_order() -> None:
         "nested": "pathlib",
         "urllib": "urllib",
     }
+
+
+def test_raise_lazy_from_is_not_corrupted_and_semicolon_lazy_import_parses() -> None:
+    source = "def fail(lazy, err):\n    raise lazy from err\nx = 1; lazy import json\n"
+    parsed = parse_file("orders.py", source, "python")
+    assert parsed.root.has_error is False
+    assert "raise lazy from err" in parsed.text
+    assert import_bindings(parsed) == {"json": "json"}
+    first = import_bindings(parsed)
+    first["mutated"] = "bad"
+    assert import_bindings(parsed) == {"json": "json"}
+
+
+def test_is_pure_barrel_handles_empty_and_invalid_sources() -> None:
+    assert is_pure_barrel("pkg/__init__.py", "   \n\t\n") is True
+    assert is_pure_barrel("pkg/__init__.py", "def broken(:\n") is False
+    assert is_pure_barrel("pkg/__init__.py", "x = '\x00'\n") is False

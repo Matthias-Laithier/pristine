@@ -4,7 +4,6 @@ type Token = tuple[str, str]
 type AliasBinding = tuple[str, str | None]
 
 DECLARATION_KEYWORDS = frozenset({"const", "let", "var"})
-TRAILING_KEYWORDS = frozenset({"as", "satisfies"})
 DEFAULT_ALIASES: dict[str, str] = {
     "tseslint": "tseslint",
     "js": "js",
@@ -45,8 +44,6 @@ TOKEN_PATTERN = re.compile(
     r"|(?P<OTHER>\S)"
 )
 STRING_KINDS = frozenset({"DSTR", "SSTR", "BSTR"})
-EXPORT_DEFAULT = [("ID", "export"), ("ID", "default")]
-MODULE_EXPORTS = [("ID", "module"), ("PUNCT", "."), ("ID", "exports"), ("PUNCT", "=")]
 DEFAULT_IMPORT_SPAN = 3
 STAR_IMPORT_SPAN = 5
 REQUIRE_SPAN = 6
@@ -143,35 +140,3 @@ def extract_aliases(tokens: list[Token], limit: int) -> dict[str, str]:
         if bindings:
             aliases = apply_bindings(aliases, bindings)
     return aliases
-
-
-def is_trailing_delimiter(token: Token | None) -> bool:
-    return token is None or token == ("PUNCT", ";") or (token[0] == "ID" and token[1] in TRAILING_KEYWORDS)
-
-
-def find_export_index(tokens: list[Token]) -> int | None:
-    default_len = len(EXPORT_DEFAULT)
-    cjs_len = len(MODULE_EXPORTS)
-    for index in range(len(tokens)):
-        if tokens[index : index + default_len] == EXPORT_DEFAULT:
-            return index + default_len
-        if tokens[index : index + cjs_len] == MODULE_EXPORTS:
-            return index + cjs_len
-    return None
-
-
-def resolve_local_binding(tokens: list[Token], export_index: int) -> int:
-    if export_index >= len(tokens) or tokens[export_index][0] != "ID":
-        return export_index
-    after = tokens[export_index + 1] if export_index + 1 < len(tokens) else None
-    if not is_trailing_delimiter(after):
-        return export_index
-    name = tokens[export_index][1]
-    for index in range(export_index - AS_SPAN):
-        if (
-            tokens[index][0] == "ID"
-            and tokens[index][1] in DECLARATION_KEYWORDS
-            and tokens[index + 1 : index + TAIL_SPAN] == [("ID", name), ("PUNCT", "=")]
-        ):
-            return index + TAIL_SPAN
-    return export_index

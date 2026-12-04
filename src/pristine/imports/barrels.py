@@ -22,9 +22,11 @@ def _is_docstring(statement: ast.stmt) -> bool:
 
 
 def _is_python_barrel(text: str) -> bool:
+    if not text.strip():
+        return True
     try:
         module = ast.parse(text)
-    except SyntaxError:
+    except SyntaxError, ValueError, RecursionError, MemoryError:
         return False
     return all(
         isinstance(statement, (ast.Import, ast.ImportFrom)) or _is_all_assignment(statement) or _is_docstring(statement)

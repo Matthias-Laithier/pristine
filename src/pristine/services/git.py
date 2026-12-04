@@ -20,7 +20,10 @@ EDITED_DIFF_OPTIONS = (
     "--diff-filter=M",
 )
 CHANGED_DIFF_OPTIONS = ("--name-only", "-z", "--diff-filter=ACMR")
-HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(?P<old>\d+))? \+(?P<start>\d+)(?:,(?P<new>\d+))? @@")
+OCTAL_BASE = 8
+_GIT_ESCAPES = {bytes([k]): bytes([v]) for k, v in zip(b'abfnrtv\\"', b'\a\b\f\n\r\t\v\\"', strict=True)}
+_GIT_ESCAPE_RE = re.compile(rb'\\([0-7]{3}|[abfnrtv\\"])')
 
 
 def git_output(directory: Path, *arguments: str) -> str | None:
@@ -119,17 +122,49 @@ def changed_files(directory: Path, base: str | None = None) -> list[Path] | None
     return [file for name in names if (file := root / name).is_file()]
 
 
+def _unescape_git_path(quoted: str) -> str:
+    def replace(match: re.Match[bytes]) -> bytes:
+        token = match.group(1)
+        return _GIT_ESCAPES[token] if token in _GIT_ESCAPES else bytes([int(token, OCTAL_BASE)])
+
+    return os.fsdecode(_GIT_ESCAPE_RE.sub(replace, os.fsencode(quoted)))
+
+
+def _record_diff_file(root: Path, line: str, lines_by_file: dict[Path, set[int]]) -> Path | None:
+    body = line.removeprefix("+++ ").rstrip("\t")
+    if len(body) > 1 and body.startswith('"') and body.endswith('"'):
+        body = _unescape_git_path(body[1:-1])
+    if not body.startswith("b/"):
+        return None
+    target = root / body.removeprefix("b/")
+    lines_by_file.setdefault(target, set())
+    return target
+
+
+def _record_hunk(match: re.Match[str], lines: set[int]) -> tuple[int, int]:
+    old_count = 1 if match.group("old") is None else int(match.group("old"))
+    start = int(match.group("start"))
+    new_count = 1 if match.group("new") is None else int(match.group("new"))
+    lines.update(range(start, start + new_count))
+    return old_count, new_count
+
+
 def _parse_unified_hunks(root: Path, patch: str) -> dict[Path, set[int]]:
     lines_by_file: dict[Path, set[int]] = {}
     current: Path | None = None
+    in_header, old_rem, new_rem = True, 0, 0
     for line in patch.splitlines():
-        if line.startswith("+++ b/"):
-            current = root / line.removeprefix("+++ b/")
-            lines_by_file.setdefault(current, set())
+        if line.startswith("diff --git "):
+            current, in_header, old_rem, new_rem = None, True, 0, 0
+        elif in_header and line.startswith("+++ "):
+            current = _record_diff_file(root, line, lines_by_file)
         elif current is not None and (match := HUNK_HEADER.match(line)) is not None:
-            start = int(match.group(1))
-            count = 1 if match.group(2) is None else int(match.group(2))
-            lines_by_file[current].update(range(start, start + count))
+            old_rem, new_rem = _record_hunk(match, lines_by_file[current])
+            in_header = old_rem == 0 and new_rem == 0
+        elif not in_header:
+            old_rem -= line.startswith(("-", " "))
+            new_rem -= line.startswith(("+", " "))
+            in_header = old_rem <= 0 and new_rem <= 0
     return lines_by_file
 
 

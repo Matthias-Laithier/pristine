@@ -9,6 +9,7 @@ from pristine.reports.findings import Finding, Severity
 def _run_cohesion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], checked: list[str] | None = None
 ) -> list[Finding]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(tmp_path)
     for rel_path, content in files.items():
         full = tmp_path / rel_path
@@ -133,3 +134,38 @@ def test_allows_overlapping_consumer_directories_and_small_modules(
         "src/beta/u.ts": "import { s2 } from '../shared/small';\nexport const b = s2;\n",
     }
     assert _run_cohesion(tmp_path, monkeypatch, files) == []
+
+
+def test_test_coimport_does_not_mask_production_split(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "src/__init__.py": "",
+        "src/shared/__init__.py": "",
+        "src/shared/mixed.py": (
+            "def a1() -> int:\n    return 1\n"
+            "def a2() -> int:\n    return a1()\n"
+            "def b1() -> int:\n    return 2\n"
+            "def b2() -> int:\n    return b1()\n"
+        ),
+        "src/auth/__init__.py": "",
+        "src/auth/use.py": "from src.shared.mixed import a2\nX = a2()\n",
+        "src/billing/__init__.py": "",
+        "src/billing/use.py": "from src.shared.mixed import b2\nY = b2()\n",
+        "tests/test_mixed.py": "from src.shared.mixed import a2, b2\nassert a2() + b2() == 3\n",
+    }
+    findings = _run_cohesion(tmp_path / "t1", monkeypatch, files)
+    assert [f.path for f in findings] == ["src/shared/mixed.py"]
+
+
+def test_template_interpolations_link_typescript_symbols(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "src/shared/fmt.ts": (
+            "const PREFIX = 'p';\n"
+            "export const a1 = () => `${PREFIX}:1`;\n"
+            "export const a2 = () => a1();\n"
+            "export const b1 = () => `${PREFIX}:2`;\n"
+            "export const b2 = () => b1();\n"
+        ),
+        "src/alpha/u.ts": "import { a2 } from '../shared/fmt';\nexport const x = a2();\n",
+        "src/beta/u.ts": "import { b2 } from '../shared/fmt';\nexport const y = b2();\n",
+    }
+    assert _run_cohesion(tmp_path / "t2", monkeypatch, files) == []

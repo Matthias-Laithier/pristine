@@ -69,13 +69,14 @@ def render_json(
     triage_order: str = "density",
     edges: Sequence[DependencyEdge] | None = None,
 ) -> str:
-    shown = report.findings[:limit]
+    ranked = ranked_files(report.findings, edges=edges, order=triage_order)
+    shown = [finding for file in ranked for finding in file.findings][:limit]
     lines_by_path: dict[str, list[str]] | None = {} if context else None
     document = {
         "verification_status": "incomplete" if report.verification_failed else "complete",
         "summary": json_summary(report, len(report.findings) - len(shown)),
         "findings": [_json_finding(finding, lines_by_path) for finding in shown],
-        "triage": [_triage_record(file) for file in ranked_files(report.findings, edges=edges, order=triage_order)],
+        "triage": [_triage_record(file) for file in ranked],
         "unchecked": [{"path": path, "reason": reason} for path, reason in report.unchecked.items()],
         "skipped": [{"path": path, "reason": reason} for path, reason in report.skipped.items()],
         "unsupported": list(report.unsupported),

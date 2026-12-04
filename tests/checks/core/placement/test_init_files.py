@@ -112,3 +112,14 @@ def test_exempts_tests_migrations_and_named_modules(tmp_path: Path, monkeypatch:
     code = "def helper() -> int:\n    return 1\n"
     for target in ("tests/pkg/__init__.py", "migrations/__init__.py", "alembic/__init__.py", "pkg/module.py"):
         assert _run_init_check(tmp_path, monkeypatch, {target: code}, target) == []
+
+
+def test_allows_concatenated_parenthesized_docstrings_and_rejects_dynamic_docstrings_and_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid = '(\n    "Package "\n    "facade."\n)\n__version__ = (1, 0, 0)\n__all__ = ("run",)\n'
+    assert _run_init_check(tmp_path, monkeypatch, {"pkg/__init__.py": valid}, "pkg/__init__.py") == []
+
+    invalid = 'f"{init()}"\n__version__ = open("VERSION").read()\n__all__ = list(exports)\n'
+    findings = _run_init_check(tmp_path, monkeypatch, {"pkg/__init__.py": invalid}, "pkg/__init__.py")
+    assert [finding.line for finding in findings] == [1, 2, 3]

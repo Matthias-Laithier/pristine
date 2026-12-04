@@ -10,28 +10,24 @@ from pristine.contract import ContractError, contract_relative, load_contract, m
 from pristine.files.discovery import relative_to
 from pristine.files.path_roles import holds_test_material, is_test_path
 from pristine.imports.edges import SourceFile
-from pristine.imports.repository import repository_root
+from pristine.imports.repository import project_scope_root, repository_root
 from pristine.imports.script_imports import candidate_paths
 
 PYTHON_INIT = "__init__.py"
 ROOT_FILE_NAMES = frozenset(
-    {
-        "conftest.py",
-        "__main__.py",
-        "main.py",
-        "app.py",
-        "cli.py",
-        "wsgi.py",
-        "asgi.py",
-        "index.tsx",
-        "main.tsx",
-        "main.ts",
-        "App.tsx",
-    }
+    {"conftest.py", "__main__.py", "main.py", "app.py", "cli.py", "wsgi.py", "asgi.py"}
+    | {"index.tsx", "index.jsx", "main.tsx", "main.jsx", "main.ts", "main.js", "App.tsx", "App.jsx"}
 )
+NEXT_APP_STEMS = frozenset(
+    {"page", "layout", "route", "loading", "error", "not-found", "template", "default"}
+    | {"global-error", "middleware", "instrumentation"}
+)
+NEXT_APP_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
 ROOT_DIRS = frozenset({"pages", "routes", "migrations", "alembic", "scripts"})
 BUILD_PREFIXES = ("dist/", "build/")
 EXTERNAL_PREFIXES = ("http://", "https://", "//", "data:")
+MAX_JSON_DEPTH = 64
+MAX_JSON_ITEMS = 4096
 MAIN_GUARD = re.compile(r"^if\s+__name__\s*==\s*['\"]__main__['\"]\s*:", re.MULTILINE)
 HTML_SCRIPT_SRC = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
@@ -41,13 +37,25 @@ def _table(value: object, key: str) -> dict[object, object]:
     return dict[object, object](entry) if isinstance(entry, dict) else {}
 
 
+def _walk_ancestors(start: Path, stop: Path, current: str, found: dict[Path, str]) -> None:
+    cur = start
+    while cur not in found:
+        rel = relative_to(cur.as_posix(), current)
+        found[cur] = "" if rel == "." else rel
+        if cur in {stop, cur.parent} or not cur.is_relative_to(stop):
+            break
+        cur = cur.parent
+
+
 def _manifest_dirs(paths: list[str], sources: dict[str, SourceFile]) -> list[tuple[Path, str]]:
     current = os.path.realpath(os.getcwd())
-    rel_dirs = {"."} | {str(PurePosixPath(p).parent) for p in (*paths, *sources)}
-    found = {Path(rel).resolve(): "" if rel == "." else rel for rel in sorted(rel_dirs)}
-    if (root := repository_root(Path(current))) is not None and root.resolve() not in found:
-        rel_root = relative_to(root.resolve().as_posix(), current)
-        found[root.resolve()] = "" if rel_root == "." else rel_root
+    current_path = Path(current)
+    starts = {current_path} | {Path(p).resolve().parent for p in (*paths, *sources)}
+    found: dict[Path, str] = {}
+    for start in sorted(starts):
+        scope = project_scope_root(start) or repository_root(start)
+        stop = scope.resolve() if scope is not None else current_path
+        _walk_ancestors(start, stop, current, found)
     return list(found.items())
 
 
@@ -64,18 +72,35 @@ def _pyproject_modules(directory: Path) -> set[str]:
 
 
 def _collect_strings(value: object) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return [item for el in value for item in _collect_strings(el)]
-    return [item for el in value.values() for item in _collect_strings(el)] if isinstance(value, dict) else []
+    result: list[str] = []
+    stack: list[tuple[object, int]] = [(value, 0)]
+    visited = 0
+    while stack and visited < MAX_JSON_ITEMS:
+        current, depth = stack.pop()
+        visited += 1
+        if isinstance(current, str):
+            result.append(current)
+            continue
+        if depth >= MAX_JSON_DEPTH:
+            continue
+        items = (
+            list(current) if isinstance(current, list) else list(current.values()) if isinstance(current, dict) else []
+        )
+        stack.extend((item, depth + 1) for item in reversed(items))
+    return result
+
+
+def _script_target_variants(raw: str, rel_dir: str) -> list[str]:
+    cleaned = posixpath.normpath(raw.split("?", 1)[0].split("#", 1)[0].lstrip("/"))
+    variants = [cleaned, *(f"src/{cleaned[len(p) :]}" for p in BUILD_PREFIXES if cleaned.startswith(p))]
+    return [posixpath.normpath(posixpath.join(rel_dir, v) if rel_dir else v) for v in variants]
 
 
 def _script_targets_in(directory: Path, rel_dir: str) -> list[str]:
     raw_targets: list[str] = []
     try:
         pkg = json.loads((directory / "package.json").read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, ValueError:
+    except OSError, UnicodeDecodeError, ValueError, RecursionError:
         pkg = None
     if isinstance(pkg, dict):
         raw_targets.extend(item for k in ("main", "module", "bin", "exports") for item in _collect_strings(pkg.get(k)))
@@ -85,13 +110,11 @@ def _script_targets_in(directory: Path, rel_dir: str) -> list[str]:
         html = ""
     raw_targets.extend(m.group(1).strip() for m in HTML_SCRIPT_SRC.finditer(html))
     local = (t for t in raw_targets if t and not t.startswith(EXTERNAL_PREFIXES))
-    stripped = (t.split("?", 1)[0].split("#", 1)[0].lstrip("/") for t in local)
-    return [posixpath.normpath(posixpath.join(rel_dir, t) if rel_dir else t) for t in stripped]
+    return [variant for t in local for variant in _script_target_variants(t, rel_dir)]
 
 
 def _resolve_script(target: str, known: set[str]) -> str | None:
-    variants = [target, *(f"src/{target[len(p) :]}" for p in BUILD_PREFIXES if target.startswith(p))]
-    return next((c for v in variants for c in candidate_paths(v) if c in known), None)
+    return next((c for c in candidate_paths(target) if c in known), None)
 
 
 def _defines_dunder_all(text: str) -> bool:
@@ -110,7 +133,8 @@ def _is_static_root(path: str, source: SourceFile, sources: dict[str, SourceFile
         return not any(holds_test_material(part) for part in pure.parts[:-1])
     if is_test_path(pure):
         return False
-    if pure.name in ROOT_FILE_NAMES or ".config." in pure.name.lower():
+    is_next_route = pure.stem in NEXT_APP_STEMS and pure.suffix in NEXT_APP_SUFFIXES
+    if pure.name in ROOT_FILE_NAMES or is_next_route or ".config." in pure.name.lower():
         return True
     if any(part.lower() in ROOT_DIRS for part in pure.parts[:-1]):
         return True

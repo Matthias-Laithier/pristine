@@ -32,8 +32,9 @@ def test_flags_sqlalchemy_select_and_session_get_in_for_loops() -> None:
 
 def test_flags_asyncpg_fetch_and_redis_reads_in_for_loops() -> None:
     source = (
+        "import asyncpg\n"
         "from redis.asyncio import Redis\n"
-        "async def hydrate(conn: object, r: Redis, ids: list[str]) -> None:\n"
+        "async def hydrate(conn: asyncpg.Connection, r: Redis, ids: list[str]) -> None:\n"
         "    client = Redis.from_url('redis://localhost')\n"
         "    for idx, user_id in enumerate(ids):\n"
         "        await conn.fetch('SELECT * FROM orders WHERE user_id = $1', user_id)\n"
@@ -46,7 +47,7 @@ def test_flags_asyncpg_fetch_and_redis_reads_in_for_loops() -> None:
         "        await client.smembers(f'roles:{user_id}')\n"
     )
     findings = _run(source)
-    assert [f.line for f in findings] == [5, 6, 7, 8, 9, 10, 11, 12]
+    assert [f.line for f in findings] == [6, 7, 8, 9, 10, 11, 12, 13]
     assert all(f.severity == Severity.ERROR for f in findings)
 
 
@@ -102,3 +103,22 @@ def test_skips_nested_functions_and_test_paths() -> None:
     assert _run(source) == []
     bad = "for uid in ids:\n    conn.fetch('SELECT 1', uid)\n"
     assert _run(bad, path="tests/test_repo.py") == []
+
+
+def test_loop_queries_handles_two_line_select_session_with_tab_for_non_db_fetch_and_comprehension_rebinding() -> None:
+    non_db = "def sync(repo, refs: list[str]) -> None:\n    for ref in refs:\n        repo.fetch(ref)\n"
+    assert _run(non_db) == []
+
+    sa_source = (
+        "from sqlalchemy import select\n"
+        "from sqlalchemy.orm import Session\n"
+        "def load(engine, ids: list[int], ys: list[int]) -> None:\n"
+        "    with Session(engine) as session:\n"
+        "        for\tuid in ids:\n"
+        "            stmt = select(User).where(User.id == uid)\n"
+        "            session.execute(stmt)\n"
+        "            session.get(User, uid)\n"
+        "            session.execute(select(User).where(User.id.in_([uid for uid in ys])))\n"
+    )
+    findings = _run(sa_source)
+    assert [(f.line, f.severity) for f in findings] == [(7, Severity.ERROR), (8, Severity.ERROR)]

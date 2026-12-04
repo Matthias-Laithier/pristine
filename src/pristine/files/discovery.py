@@ -2,7 +2,7 @@ import os
 from pathlib import Path, PurePath
 
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, is_cache, is_vendored
-from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_ranges, ls_files
+from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_ranges, ls_files, repository_root
 
 
 def _listed_repository_files(directory: Path) -> list[Path] | None:
@@ -67,7 +67,17 @@ def display_paths(files: list[Path]) -> list[str]:
 
 def is_excluded(shown_path: str, patterns: list[str]) -> bool:
     candidate = PurePath(shown_path)
-    return any(candidate.full_match(pattern) or candidate.full_match(f"{pattern}/**") for pattern in patterns)
+    cleaned = [stripped for pattern in patterns if (stripped := pattern.rstrip("/"))]
+    return any(candidate.full_match(pattern) or candidate.full_match(f"{pattern}/**") for pattern in cleaned)
+
+
+def _repo_relative(file: Path, root: Path | None) -> PurePath:
+    if root is None:
+        return file
+    try:
+        return file.relative_to(root)
+    except ValueError:
+        return file
 
 
 def missing_paths(paths: list[Path]) -> tuple[str, ...]:
@@ -84,7 +94,8 @@ def discover_changed_files(paths: list[Path], excludes: list[str], base: str | N
     changed = changed_files(anchor, base)
     if changed is None:
         return None
-    kept = [file for file in changed if not is_vendored(file) and not is_cache(file)]
+    root = repository_root(anchor)
+    kept = [file for file in changed if not is_vendored(rel := _repo_relative(file, root)) and not is_cache(rel)]
     shown = {path for path in display_paths(kept) if not is_excluded(path, excludes)}
     if paths:
         shown &= set(discover_files(paths, excludes))

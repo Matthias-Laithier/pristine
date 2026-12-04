@@ -81,3 +81,20 @@ def test_flags_sync_ai_db_redis_cloud_sdks_inside_async_def(run_pristine: RunPri
     )
     _, report = run_pristine({"services/sdks.py": source})
     assert rule_findings(report, CHECK_ID) == [(line, "error") for line in range(11, 21)]
+
+
+def test_script_generator_function_acts_as_sync_boundary_inside_async_function(run_pristine: RunPristine) -> None:
+    source = (
+        "import fs from 'node:fs';\n"
+        "export async function outer() {\n"
+        "  const syncGen = function* () {\n"
+        "    yield fs.readFileSync('a.txt', 'utf8');\n"
+        "  };\n"
+        "  const asyncGen = async function* () {\n"
+        "    yield fs.readFileSync('b.txt', 'utf8');\n"
+        "  };\n"
+        "  return [syncGen, asyncGen];\n"
+        "}\n"
+    )
+    _, report = run_pristine({"services/gen.ts": source})
+    assert rule_findings(report, CHECK_ID) == [(7, "error")]

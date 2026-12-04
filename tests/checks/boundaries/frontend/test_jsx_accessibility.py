@@ -24,3 +24,22 @@ def test_flags_non_semantic_clickable_elements_missing_alt_and_placeholder_links
     exit_code, report = run_pristine({"Toolbar.tsx": source})
     assert exit_code == 1
     assert rule_findings(report, "SAFE-22") == [(4, "error"), (5, "error"), (6, "error"), (7, "error")]
+
+
+def test_flags_nullish_a11y_attrs_and_ignores_comments_in_jsx_and_stop_propagation(run_pristine: RunPristine) -> None:
+    source = (
+        "export function Panel({ onRun }: { onRun: () => void }) {\n"
+        "  return (\n"
+        "    <section>\n"
+        "      <img /* comment */ src='/a.png' alt={undefined} />\n"
+        "      <a onClick={onRun} href={null}>Action</a>\n"
+        "      <div role='button' onClick={onRun} onKeyDown={undefined}>Click</div>\n"
+        "      <div onClick={(e) => { /* keep */ e.stopPropagation(); }}>Modal</div>\n"
+        "      <img /* comment */ src='/b.png' /* alt */ alt='' />\n"
+        "    </section>\n"
+        "  );\n"
+        "}\n"
+    )
+    exit_code, report = run_pristine({"Panel.tsx": source})
+    assert exit_code == 1
+    assert rule_findings(report, "SAFE-22") == [(4, "error"), (5, "error"), (6, "error")]

@@ -14,8 +14,7 @@ from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-8"
-PYTHON_INIT = "__init__.py"
-PYTHON_MAIN = "__main__.py"
+PYTHON_INIT, PYTHON_MAIN = "__init__.py", "__main__.py"
 ROOT_DIRS = frozenset({".", "src", "app", "packages", "apps"})
 INTERNAL_FOLDER_NAMES = frozenset({"internal", "_internal"})
 SCRIPT_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`", re.DOTALL)
@@ -23,6 +22,7 @@ SCRIPT_EXPORT = re.compile(r"\bexport\b")
 EMPTY_EXPORTS = frozenset[str]()
 
 type ImportCache = dict[str, dict[int, list[PythonImport]]]
+type FacadeMap = dict[tuple[str, bool], Facade]
 
 
 @dataclass(frozen=True)
@@ -136,18 +136,19 @@ def _uses_python_facade(
     )
 
 
-def _crossed_facade(source_dir: str, target: PurePosixPath, facades: dict[str, Facade]) -> tuple[str, Facade] | None:
+def _crossed_facade(source_dir: str, target: PurePosixPath, facades: FacadeMap) -> tuple[str, Facade] | None:
     target_path = str(target)
+    is_python = target_path.endswith(".py")
     for parent in reversed(target.parents):
         directory = str(parent)
-        facade = facades.get(directory)
+        facade = facades.get((directory, is_python))
         if facade is not None and target_path != facade.path and not _is_within(directory, source_dir):
             return directory, facade
     return None
 
 
 def _edge_finding(
-    edge: ImportEdge, facades: dict[str, Facade], sources: dict[str, SourceFile], cache: ImportCache
+    edge: ImportEdge, facades: FacadeMap, sources: dict[str, SourceFile], cache: ImportCache
 ) -> Finding | None:
     source_dir = str(PurePosixPath(edge.source).parent)
     target = PurePosixPath(edge.target)
@@ -175,7 +176,7 @@ def check_facade_boundaries(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
     facades = {
-        str(PurePosixPath(path).parent): facade
+        (str(PurePosixPath(path).parent), path.endswith(".py")): facade
         for path, source in sorted(sources.items())
         if (facade := _facade_for(path, source, sources)) is not None
     }
