@@ -73,7 +73,8 @@ def _assigned_functions(declaration: Node) -> list[Node]:
 
 def module_functions(parsed: ParsedFile) -> list[Node]:
     functions: list[Node] = []
-    for declaration in map(unwrapped, parsed.root.named_children):
+    for statement in parsed.root.named_children:
+        declaration = unwrapped(statement) if statement.type == "export_statement" else statement
         if declaration.type == "function_declaration":
             functions.append(declaration)
         elif declaration.type in {"lexical_declaration", "variable_declaration"}:
@@ -153,11 +154,13 @@ def callback_use(uses: dict[str, list[Node]], function: Node, name: str) -> bool
 def candidate_mutations(function: Node, parameters: dict[str, str]) -> dict[str, Node]:
     first: dict[str, Node] = {}
     binding_nodes: list[Node] = []
+    methods = {"array", "map"}.intersection(parameters.values())
+    kinds = MUTATION_KINDS if methods else MUTATION_KINDS - {"call_expression"}
     for node in own_nodes(function, SCOPES):
         kind = node.type
         if kind in BINDINGS:
             binding_nodes.append(node)
-        if kind in MUTATION_KINDS and (parameter := mutation(node, parameters)) is not None:
+        if kind in kinds and (parameter := mutation(node, parameters)) is not None:
             first.setdefault(parameter, node)
     if not first:
         return {}
@@ -168,13 +171,19 @@ def candidate_mutations(function: Node, parameters: dict[str, str]) -> dict[str,
 
 
 def check_parameter_mutation(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language not in SCRIPT_LANGUAGES or parsed.is_test:
+    kinds = parsed.nodes_by_type.keys()
+    if (
+        parsed.language not in SCRIPT_LANGUAGES
+        or parsed.is_test
+        or kinds.isdisjoint({"array_type", "tuple_type", "object_type", "generic_type"})
+        or kinds.isdisjoint(MUTATION_KINDS)
+    ):
         return []
     candidates = [
         (function, name, first)
         for function in module_functions(parsed)
-        if not (name := function_name(function)).startswith(("_", "test"))
-        and (parameters := typed_parameters(function, EMPTY_SHADOWED))
+        if (parameters := typed_parameters(function, EMPTY_SHADOWED))
+        and not (name := function_name(function)).startswith(("_", "test"))
         and (first := candidate_mutations(function, parameters))
     ]
     if not candidates:

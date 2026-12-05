@@ -99,19 +99,17 @@ def markup_injection(node: Node, parsed: ParsedFile) -> str | None:
 def evaluation_injection(node: Node, parsed: ParsedFile) -> str | None:
     if node.type not in {"call_expression", "new_expression"}:
         return None
-    args_node = node.child_by_field_name("arguments")
-    arguments = [] if args_node is None else args_node.named_children
     function = node.child_by_field_name("function") or node.child_by_field_name("constructor")
     name = parsed.text_of(function) or ""
     method = None if function is None else parsed.text_of(function.child_by_field_name("property"))
-    if (
-        node.type == "call_expression"
-        and method in RAW_UNSAFE_METHODS
-        and arguments
-        and not is_trusted(arguments[0], parsed)
-    ):
-        return f"'{method}' runs SQL built from non-literal values; {RAW_FIX}"
+    is_raw = node.type == "call_expression" and method in RAW_UNSAFE_METHODS
     is_evaluator = (node.type, name) in {("call_expression", "eval"), ("new_expression", "Function")}
+    if not (is_raw or is_evaluator):
+        return None
+    args_node = node.child_by_field_name("arguments")
+    arguments = [] if args_node is None else args_node.named_children
+    if is_raw and arguments and not is_trusted(arguments[0], parsed):
+        return f"'{method}' runs SQL built from non-literal values; {RAW_FIX}"
     return (
         f"'{name}' evaluates a non-literal value as code; {EVAL_FIX}"
         if is_evaluator and not all(is_trusted(arg, parsed) for arg in arguments)
@@ -134,5 +132,10 @@ def scan_script(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
     if not kinds:
         return
     for node in parsed.nodes_of(*kinds):
-        if (message := markup_injection(node, parsed) or evaluation_injection(node, parsed)) is not None:
+        message = (
+            evaluation_injection(node, parsed)
+            if node.type in {"call_expression", "new_expression"}
+            else markup_injection(node, parsed)
+        )
+        if message is not None:
             yield node, message

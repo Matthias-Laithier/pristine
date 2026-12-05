@@ -61,10 +61,13 @@ def _loop_owned_nodes(body: Node, *, check_pipeline: bool) -> Iterator[Node]:
     pending = list(reversed(body.named_children)) if body.named_child_count else []
     while pending:
         node = pending.pop()
-        if node.type in LOOP_STOP or (check_pipeline and node.type == "with_statement" and _is_pipeline_with(node)):
+        kind = node.type
+        if kind in LOOP_STOP or (check_pipeline and kind == "with_statement" and _is_pipeline_with(node)):
             continue
-        yield node
-        pending.extend(reversed(node.named_children))
+        if kind in {"assignment", "call"}:
+            yield node
+        if node.named_child_count:
+            pending.extend(reversed(node.named_children))
 
 
 def _contains_select(parsed: ParsedFile, node: Node) -> bool:
@@ -115,10 +118,13 @@ def _query_kind(
 def _call_finding(
     ctx: _ScanCtx, loop: Node, call: Node, select_vars: dict[str, bool], targets: frozenset[str]
 ) -> Finding | None:
-    func, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
-    if func is None or func.type != "attribute" or args is None or not args.named_children:
+    func = call.child_by_field_name("function")
+    if func is None or func.type != "attribute":
         return None
     if (method := ctx.parsed.text_of(func.child_by_field_name("attribute")) or "") not in ctx.active:
+        return None
+    args = call.child_by_field_name("arguments")
+    if args is None or not args.named_child_count:
         return None
     receiver = compact_text(func.child_by_field_name("object"))
     if (kind := _query_kind(ctx, loop, (receiver, method, args), select_vars, targets)) is None:
@@ -147,7 +153,7 @@ def _loop_findings(ctx: _ScanCtx, loop: Node) -> Iterator[Finding]:
 
 
 def check_loop_queries(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language != "python" or parsed.is_test or not (loops := parsed.nodes_of("for_statement")):
+    if parsed.language != "python" or not (loops := parsed.nodes_of("for_statement")) or parsed.is_test:
         return []
     text = parsed.text
     can_sa = "select" in text and ("execute" in text or "scalar" in text)

@@ -30,9 +30,12 @@ class Report:
         counts: dict[str, int] = {}
         error, warning, gap = Severity.ERROR, Severity.WARNING, FindingKind.VERIFICATION
         for finding in self.findings:
-            errors += finding.severity is error
-            warnings += finding.severity is warning
-            verification += finding.kind is gap
+            if finding.severity is error:
+                errors += 1
+            if finding.severity is warning:
+                warnings += 1
+            if finding.kind is gap:
+                verification += 1
             check = finding.check_id
             counts[check] = counts.get(check, 0) + 1
         return ReportTotals(errors, warnings, verification, _ordered_checks(counts))

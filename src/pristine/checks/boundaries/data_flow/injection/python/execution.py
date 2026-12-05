@@ -4,7 +4,7 @@ from collections.abc import Iterator
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.data_flow.injection.python.values import FlowCache, flow_cache, is_trusted
-from pristine.syntax.parsing import ParsedFile, node_text
+from pristine.syntax.parsing import ParsedFile, compact_text, node_text
 from pristine.syntax.python_calls import keyword_values, positional_arguments, qualified_callee
 from pristine.syntax.python_strings import STRING_KINDS, built_string
 
@@ -44,10 +44,18 @@ def is_built_sql(parsed: ParsedFile, node: Node) -> bool:
     return not all(is_trusted(value, cache) for value in built.values)
 
 
-def scan_sql(parsed: ParsedFile, calls: list[tuple[Node, str, list[Node]]]) -> Iterator[tuple[Node, str]]:
-    for node, callee, arguments in calls:
-        positional = positional_arguments(arguments)
-        if positional and callee.rsplit(".", 1)[-1] in SQL_FUNCTIONS and is_built_sql(parsed, positional[0]):
+def scan_sql(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    for node in parsed.nodes_of("call"):
+        fn = node.child_by_field_name("function")
+        tail = fn.child_by_field_name("attribute") if fn is not None and fn.type == "attribute" else fn
+        if node_text(tail) not in SQL_FUNCTIONS:
+            continue
+        callee = compact_text(fn)
+        if callee.rsplit(".", 1)[-1] not in SQL_FUNCTIONS:
+            continue
+        arguments = node.child_by_field_name("arguments")
+        positional = [] if arguments is None else positional_arguments(arguments.named_children)
+        if positional and is_built_sql(parsed, positional[0]):
             yield node, f"'{callee}' receives SQL built from non-literal values; {SQL_FIX}"
 
 
@@ -80,10 +88,23 @@ def call_injection(callee: str, qualified: str, arguments: list[Node], cache: Fl
     return None
 
 
-def scan_execution(parsed: ParsedFile, calls: list[tuple[Node, str, list[Node]]]) -> Iterator[tuple[Node, str]]:
+def scan_execution(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
     cache = flow_cache(parsed)
-    for node, callee, arguments in calls:
+    bindings = {
+        name: target
+        for name, target in cache.bindings.items()
+        if target.partition(".")[0] in {"os", "subprocess", "asyncio", "pickle", "yaml"}
+    }
+    if not bindings and "eval" not in parsed.text and "exec" not in parsed.text:
+        return
+    for node in parsed.nodes_of("call"):
+        callee = compact_text(node.child_by_field_name("function"))
+        qualified = qualified_callee(callee, bindings) or ""
+        if not qualified and (callee not in EVALUATING_BUILTINS or callee in cache.bindings):
+            continue
+        arguments = node.child_by_field_name("arguments")
         if (
-            message := call_injection(callee, qualified_callee(callee, cache.bindings) or "", arguments, cache)
-        ) is not None:
+            arguments is not None
+            and (message := call_injection(callee, qualified, arguments.named_children, cache)) is not None
+        ):
             yield node, message

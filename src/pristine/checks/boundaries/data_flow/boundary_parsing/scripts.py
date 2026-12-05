@@ -1,10 +1,13 @@
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
+from heapq import merge
 
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.data_flow.boundary_parsing.script_zod import (
+    SCRIPT_BOUNDARY_TOKENS,
+    discarded_parse_callee,
     discarded_zod_parse_finding,
     is_zod_chain,
     unwrap_script_expr,
@@ -14,6 +17,7 @@ from pristine.checks.boundaries.data_flow.boundary_parsing.script_zod import (
 from pristine.clients.script_calls import enclosing_function
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
+from pristine.syntax.nodes import SyntaxNode
 from pristine.syntax.parsing import ParsedFile, compact_text, line_of, node_text
 
 CHECK_ID = "SAFE-16"
@@ -45,7 +49,7 @@ ZOD_FIX = "parse external data through a Zod schema (Schema.parse(...)) instead 
 class _ScriptScanFlags:
     has_assertions: bool
     has_typed_json: bool
-    has_parse: bool
+    parse_callees: dict[SyntaxNode, SyntaxNode]
 
 
 def _has_arguments(call: Node) -> bool:
@@ -122,7 +126,7 @@ def _track_declarator(
         return
     if flags.has_assertions and (src := _boundary_source(value_node)) is not None:
         raw_vars[name] = src
-    if flags.has_parse:
+    if flags.parse_callees:
         if is_zod_chain(value_node, zod_vars, aliases):
             zod_vars.add(name)
         else:
@@ -140,7 +144,7 @@ def _scan_scope_nodes(
         elif node.type in {"as_expression", "type_assertion"}:
             finding = _assertion_finding(parsed, node, raw_vars)
         else:
-            finding = discarded_zod_parse_finding(parsed, node, zod_vars, aliases, CHECK_ID)
+            finding = discarded_zod_parse_finding(parsed, node, flags.parse_callees[node], zod_vars, aliases, CHECK_ID)
         if finding is not None:
             yield finding
 
@@ -149,11 +153,13 @@ def _scoped_boundary_findings(parsed: ParsedFile, aliases: set[str], flags: _Scr
     kinds = ["variable_declarator"]
     if flags.has_assertions:
         kinds.extend(("as_expression", "type_assertion"))
-    if flags.has_parse:
-        kinds.append("expression_statement")
     root = parsed.root
     by_scope: dict[Node, list[Node]] = defaultdict(list)
-    for node in parsed.nodes_of(*kinds):
+    nodes = parsed.nodes_of(*kinds)
+    ordered = (
+        merge(nodes, flags.parse_callees, key=lambda n: (n.start_byte, -n.end_byte)) if flags.parse_callees else nodes
+    )
+    for node in ordered:
         by_scope[enclosing_function(node) or root].append(node)
     module_zod: set[str] = set()
     if (root_nodes := by_scope.pop(root, None)) is not None:
@@ -168,20 +174,23 @@ def script_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
     text, by_type = parsed.text, parsed.nodes_by_type
     has_any = ".any" in text or (("zod" in text or "z." in text) and "any" in text)
     flags = _ScriptScanFlags(
-        has_assertions="as_expression" in by_type or "type_assertion" in by_type,
+        has_assertions=("as_expression" in by_type or "type_assertion" in by_type)
+        and any(token in text for token in SCRIPT_BOUNDARY_TOKENS),
         has_typed_json=("json" in text or "JSON" in text) and ":" in text and "variable_declarator" in by_type,
-        has_parse="parse" in text and "expression_statement" in by_type,
+        parse_callees={
+            node: callee
+            for node in (by_type.get("expression_statement", ()) if "parse" in text else ())
+            if (callee := discarded_parse_callee(node)) is not None
+        },
     )
-    aliases = zod_aliases(parsed) if has_any or flags.has_parse else set()
+    aliases = zod_aliases(parsed) if has_any or flags.parse_callees else set()
     if has_any:
         yield from zod_any_findings(parsed, aliases, CHECK_ID)
-    if not (flags.has_assertions or flags.has_typed_json or flags.has_parse):
-        return
-    if not flags.has_assertions and not flags.has_parse:
+    if flags.has_assertions or flags.parse_callees:
+        yield from _scoped_boundary_findings(parsed, aliases, flags)
+    elif flags.has_typed_json:
         yield from (
             finding
             for node in parsed.nodes_of("variable_declarator")
             if (finding := _annotated_variable_finding(parsed, node)) is not None
         )
-        return
-    yield from _scoped_boundary_findings(parsed, aliases, flags)

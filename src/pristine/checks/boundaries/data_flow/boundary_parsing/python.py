@@ -84,7 +84,7 @@ def _route_findings(
         name, annotation = parameter_name_and_type(param)
         if name and not is_dependency_param(param, annotation, bindings) and contains_raw_dict(annotation):
             yield _error(parsed.path, line_of(param), f"route parameter '{name}' accepts a raw dict; {ROUTE_DICT_FIX}")
-    if not check_json:
+    if not check_json or "json" not in (parsed.text_of(function) or ""):
         return
     json_calls: list[tuple[int, str]] = []
     for node in owned_nodes(function, SCOPE_BREAK_KINDS):

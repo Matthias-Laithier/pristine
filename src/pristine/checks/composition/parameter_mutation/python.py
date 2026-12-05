@@ -1,10 +1,11 @@
+from bisect import bisect_left
 from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
-from pristine.syntax.python_scopes import FUNCTION_KIND, named_parameters, own_nodes
+from pristine.syntax.python_scopes import FUNCTION_KIND, enclosing_scope, named_parameters, own_nodes
 
 CHECK_ID = "SAFE-11"
 RECEIVER_NAMES = frozenset({"self", "cls"})
@@ -103,7 +104,7 @@ def type_name(annotation: Node) -> str | None:
     return None
 
 
-def first_mutations(definition: Node) -> dict[str, Node]:
+def first_mutations(definition: Node, indexed: list[Node]) -> dict[str, Node]:
     declared = {name: group for name, group in named_parameters(definition).items() if name not in RECEIVER_NAMES}
     if not declared:
         return {}
@@ -112,18 +113,17 @@ def first_mutations(definition: Node) -> dict[str, Node]:
         for name, group in declared.items()
         if (ann := group.child_by_field_name("type")) is not None and type_name(ann) in MUTABLE_COLLECTIONS
     }
-    candidate_kinds = MUTATION_KINDS if collections else WRITE_AND_DELETE_KINDS
     first: dict[str, Node] = {}
-    binding_nodes: list[Node] = []
-    for node in own_nodes(definition):
-        kind = node.type
-        if kind in BINDING_NODE_KINDS:
-            binding_nodes.append(node)
-        if kind in candidate_kinds and (name := mutated_name(node, collections)) is not None and name in declared:
+    start = bisect_left(indexed, definition.start_byte, key=lambda node: node.start_byte)
+    end = bisect_left(indexed, definition.end_byte, lo=start, key=lambda node: node.start_byte)
+    for node in indexed[start:end]:
+        if node.type == "call" and not collections:
+            continue
+        if (name := mutated_name(node, collections)) in declared and enclosing_scope(node) == definition:
             first.setdefault(name, node)
     if not first:
         return {}
-    rebound = {name for node in binding_nodes for name in bound_names(node)}
+    rebound = {name for node in own_nodes(definition) if node.type in BINDING_NODE_KINDS for name in bound_names(node)}
     return {name: node for name, node in first.items() if name not in rebound}
 
 
@@ -140,13 +140,17 @@ def callback_names(parsed: ParsedFile) -> set[str]:
 def check_parameter_mutation(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python" or parsed.is_test:
         return []
-    candidates = [
-        (function, mutations)
+    functions = [
+        (node, name)
         for node in parsed.root.named_children
         if node.type == FUNCTION_KIND
-        and not (function := parsed.text_of(node.child_by_field_name("name")) or "").startswith(("test_", "_"))
-        and (mutations := first_mutations(node))
+        and not (name := parsed.text_of(node.child_by_field_name("name")) or "").startswith(("test_", "_"))
     ]
+    if not functions:
+        return []
+    kinds = MUTATION_KINDS if any(token in parsed.text for token in IN_PLACE_METHODS) else WRITE_AND_DELETE_KINDS
+    indexed = parsed.nodes_of(*kinds)
+    candidates = [(name, mutations) for node, name in functions if (mutations := first_mutations(node, indexed))]
     if not candidates:
         return []
     callbacks = callback_names(parsed)

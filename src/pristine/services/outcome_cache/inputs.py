@@ -27,7 +27,7 @@ class FileInputs:
         self.sources: dict[str, Signature | None] = {}
         self.reads: dict[str, Signature | None] = {}
         self.verified_reads: dict[str, Signature | None] = {}
-        self.resolver = PathResolver()
+        self.resolver = PathResolver(cache_ancestors=True)
         self.digests: dict[tuple[str, bool], str] = {}
         self.inputs_of: dict[str, tuple[str, ...]] = {}
 
@@ -48,8 +48,8 @@ class FileInputs:
         self.inputs_of[path] = (location,)
         return digest_of(KEY_VERSION, self.cwd, path, self.resolved(location), content).hex()
 
-    def lookup_key(self, path: str, entry: object, cutoff_ns: int) -> str | None:
-        if not isinstance(entry, dict) or cutoff_ns <= 0:
+    def lookup_key(self, path: str, entry: dict[str, object] | None, cutoff_ns: int) -> str | None:
+        if entry is None or cutoff_ns <= 0:
             return self.key(path)
         stored_key = entry.get("key")
         stored_sig = signature_from_record(entry.get("sig"))
@@ -106,8 +106,9 @@ class FileInputs:
     def reusable(self, outcome: Outcome, cutoff_ns: int = 0) -> bool:
         if not isinstance(outcome, Checked):
             return True
-        return outcome.reads is not None and all(
-            self.current(path, read, cutoff_ns) for path, read in outcome.reads.items()
+        reads = outcome.reads
+        return reads is not None and (
+            not reads or all(self.current(path, read, cutoff_ns) for path, read in reads.items())
         )
 
     def observed(self, path: str, outcome: Outcome, *, use_verified: bool = False) -> bool:
@@ -115,6 +116,8 @@ class FileInputs:
             return True
         if outcome.reads is None:
             return False
+        if not outcome.reads:
+            return True
         self.inputs_of[path] = (*self.inputs_of.get(path, ()), *outcome.reads)
         for read_path, read in outcome.reads.items():
             if use_verified:

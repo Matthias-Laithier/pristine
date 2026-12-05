@@ -63,13 +63,18 @@ def publish_once(target: Path, data: bytes, mode: int) -> None:
 
 
 def read_limited(path: Path, limit: int = STORE_LIMIT_IN_BYTES) -> bytes | None:
+    return read_limited_with_mtime(path, limit)[0]
+
+
+def read_limited_with_mtime(path: Path, limit: int = STORE_LIMIT_IN_BYTES) -> tuple[bytes | None, int]:
     try:
         with os.fdopen(os.open(path, READ_FLAGS), "rb") as source:
             metadata = os.fstat(source.fileno())
             is_bounded = stat.S_ISREG(metadata.st_mode) and metadata.st_size <= limit
-            return source.read(limit) if is_bounded else None
+            data = source.read(limit + 1) if is_bounded else b""
+            return (data, metadata.st_mtime_ns) if is_bounded and len(data) <= limit else (None, 0)
     except OSError:
-        return None
+        return None, 0
 
 
 def user_secret(directory: Path) -> bytes:

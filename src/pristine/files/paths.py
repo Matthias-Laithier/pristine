@@ -37,7 +37,8 @@ class PathResolver:
 
     def resolve(self, location: str, *, symlink: bool | None = None) -> str:
         directory, separator, name = location.rpartition("/")
-        candidate = os.path.join(self.resolve_dir(directory or separator), name)
+        base = self.resolve_dir(directory or separator)
+        candidate = location if base == directory and directory != separator else os.path.join(base, name)
         if symlink is None:
             symlink = os.path.islink(candidate)
         return os.path.realpath(candidate) if symlink else candidate

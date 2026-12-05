@@ -117,11 +117,19 @@ def _load_cached_script(path: str, cache: ImportCache, stats: StatMap) -> tuple[
     return source, specs
 
 
+def _suffix(path: str) -> str:
+    dot = path.rfind(".")
+    slash = path.rfind("/")
+    if dot <= slash + 1:
+        return ""
+    return os.path.splitext(path)[1] if path[slash + 1] == "." else path[dot:]
+
+
 def _build_cached_graph(expanded: list[str], cache: ImportCache, stats: StatMap) -> ImportGraph:
     sources, py_files, py_parsed = dict[str, SourceFile](), list[SourceFile](), dict[str, list[PythonImport]]()
     script_files, script_specs = list[SourceFile](), dict[str, list[ScriptSpec]]()
     for path in expanded:
-        ext = os.path.splitext(path)[1]
+        ext = _suffix(path)
         if ext == ".py" and (loaded := _load_cached_python(path, cache, stats)) is not None:
             sources[path], py_parsed[path] = loaded
             py_files.append(loaded[0])
@@ -144,7 +152,7 @@ def _build_import_graph(paths: list[str]) -> ImportGraph:
     by_reader: dict[ImportReader, list[SourceFile]] = defaultdict(list)
     sources: dict[str, SourceFile] = {}
     for path in expanded:
-        reader = FULL_GRAPH_READERS.get(os.path.splitext(path)[1])
+        reader = FULL_GRAPH_READERS.get(_suffix(path))
         source = None if reader is None else session_read_source(path)
         if reader is not None and source is not None:
             by_reader[reader].append(source)

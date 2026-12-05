@@ -4,7 +4,7 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
-from pristine.checks.testing.script_scopes import SCRIPT_TEST_SUFFIXES, ScriptResolution, script_tests
+from pristine.checks.testing import script_scopes as sc
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -17,7 +17,7 @@ CHECK_ID = "TEST-6"
 PYTHON_SKIP_DECORATORS = frozenset({"pytest.mark.skip", "unittest.skip"})
 PYTHON_SKIPIF_DECORATORS = frozenset({"pytest.mark.skipif", "unittest.skipIf"})
 PYTHON_SKIP_CALLS = frozenset({"pytest.skip", "self.skipTest"})
-SCRIPT_BASES = ("test", "it", "describe")
+SCRIPT_BASES, SCRIPT_BASE_SET = ("test", "it", "describe"), frozenset({"test", "it", "describe"})
 SCRIPT_SKIP_CALLEES = frozenset(
     {f"{b}{m}.skip{s}" for b in SCRIPT_BASES for m in ("", ".concurrent") for s in ("", ".each")}
     | {"test.todo", "it.todo", "xit", "xtest", "xdescribe"}
@@ -51,35 +51,25 @@ def _is_fixture_decorator(decorator: Node, bindings: dict[str, str]) -> bool:
     return (qualified_callee(raw, bindings) or raw) == "pytest.fixture"
 
 
-def _skipif_condition_is_true(call: Node) -> bool:
+def _skipif_true(call: Node) -> bool:
     args = call.child_by_field_name("arguments")
     children = () if args is None else args.named_children
     return bool(children) and (
         children[0].type == "true"
         or any(
-            arg.type == "keyword_argument"
-            and node_text(arg.child_by_field_name("name")) == "condition"
-            and (val := arg.child_by_field_name("value")) is not None
-            and val.type == "true"
-            for arg in children
+            a.type == "keyword_argument"
+            and node_text(a.child_by_field_name("name")) == "condition"
+            and (v := a.child_by_field_name("value")) is not None
+            and v.type == "true"
+            for a in children
         )
-    )
-
-
-def _has_fixture_decorator(function: Node, bindings: dict[str, str]) -> bool:
-    parent = function.parent
-    return (
-        parent is not None
-        and parent.type == "decorated_definition"
-        and any(_is_fixture_decorator(child, bindings) for child in parent.named_children)
     )
 
 
 def _mark_skip_name(node: Node, bindings: dict[str, str]) -> str | None:
     if node.type == "call":
-        raw = callee_of(node)
-        q = qualified_callee(raw, bindings) or raw
-        is_skip = q in PYTHON_SKIP_DECORATORS or (q in PYTHON_SKIPIF_DECORATORS and _skipif_condition_is_true(node))
+        q = qualified_callee(raw := callee_of(node), bindings) or raw
+        is_skip = q in PYTHON_SKIP_DECORATORS or (q in PYTHON_SKIPIF_DECORATORS and _skipif_true(node))
         return q if is_skip else None
     p = node.parent
     nested = p is not None and (
@@ -87,28 +77,8 @@ def _mark_skip_name(node: Node, bindings: dict[str, str]) -> str | None:
     )
     if node.type not in {"attribute", "identifier"} or nested:
         return None
-    raw = node_text(node) or ""
-    q = qualified_callee(raw, bindings) or raw
+    q = qualified_callee(raw := node_text(node) or "", bindings) or raw
     return q if q in PYTHON_SKIP_DECORATORS else None
-
-
-def _decorator_skip_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
-    for decorator in parsed.nodes_of("decorator"):
-        expr = decorator.named_children[0] if decorator.named_child_count else None
-        if expr is not None and (name := _mark_skip_name(expr, bindings)) is not None:
-            yield _err(parsed.path, decorator, f"unconditional '@{name}'; {SKIP_FIX}")
-
-
-def _pytestmark_skip_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
-    for assign in parsed.nodes_of("assignment"):
-        right = assign.child_by_field_name("right")
-        if right is None or parsed.text_of(assign.child_by_field_name("left")) != "pytestmark":
-            continue
-        yield from (
-            _err(parsed.path, n, f"module-level pytestmark '{q}'; {SKIP_FIX}")
-            for n in all_nodes(right)
-            if (q := _mark_skip_name(n, bindings)) is not None
-        )
 
 
 def _function_skip_findings(parsed: ParsedFile, function: Node, bindings: dict[str, str]) -> Iterator[Finding]:
@@ -126,32 +96,56 @@ def _python_skipped(parsed: ParsedFile) -> Iterator[Finding]:
     if not is_python_test_module(parsed):
         return
     bindings = import_bindings(parsed)
-    if "@" in parsed.text:
-        yield from _decorator_skip_findings(parsed, bindings)
-    if "pytestmark" in parsed.text:
-        yield from _pytestmark_skip_findings(parsed, bindings)
-    for function in parsed.nodes_of("function_definition"):
-        if is_test_definition(function) or _has_fixture_decorator(function, bindings):
-            yield from _function_skip_findings(parsed, function, bindings)
+    for dec in parsed.nodes_of("decorator") if "@" in parsed.text else ():
+        expr = dec.named_children[0] if dec.named_child_count else None
+        if expr is not None and (name := _mark_skip_name(expr, bindings)) is not None:
+            yield _err(parsed.path, dec, f"unconditional '@{name}'; {SKIP_FIX}")
+    for assign in parsed.nodes_of("assignment") if "pytestmark" in parsed.text else ():
+        right = assign.child_by_field_name("right")
+        if right is None or parsed.text_of(assign.child_by_field_name("left")) != "pytestmark":
+            continue
+        yield from (
+            _err(parsed.path, n, f"module-level pytestmark '{q}'; {SKIP_FIX}")
+            for n in all_nodes(right)
+            if (q := _mark_skip_name(n, bindings)) is not None
+        )
+    for fn in parsed.nodes_of("function_definition"):
+        p = fn.parent
+        is_fix = (
+            p is not None
+            and p.type == "decorated_definition"
+            and any(_is_fixture_decorator(c, bindings) for c in p.named_children)
+        )
+        if is_test_definition(fn) or is_fix:
+            yield from _function_skip_findings(parsed, fn, bindings)
 
 
-def _is_script_candidate(call: Node, parsed: ParsedFile, *, has_bare_import: bool) -> bool:
-    fn = call.child_by_field_name("function")
-    if fn is None:
-        return False
+def _framework_imports(parsed: ParsedFile) -> tuple[frozenset[str], frozenset[str]]:
+    if "vitest" not in parsed.text and "@jest/globals" not in parsed.text:
+        return SCRIPT_BARE_CALLEES, SCRIPT_BASE_SET
+    bare, roots = set(SCRIPT_BARE_CALLEES), set(SCRIPT_BASE_SET)
+    for stmt in parsed.nodes_by_type.get("import_statement", ()):
+        if (parsed.text_of(stmt.child_by_field_name("source")) or "").strip("'\"`") not in sc.FRAMEWORKS:
+            continue
+        for local, target in sc.imported_names(stmt).items():
+            name = target.split(".", 1)[1] if "." in target else target
+            bare.add(local) if name in SCRIPT_BARE_CALLEES else None
+            roots.add(local) if (target in sc.FRAMEWORKS or name in SCRIPT_BASE_SET) else None
+    return frozenset(bare), frozenset(roots)
+
+
+def _is_script_candidate(fn: Node, parsed: ParsedFile, bare_names: frozenset[str], root_names: frozenset[str]) -> bool:
     if fn.type != "member_expression":
-        return fn.type == "identifier" and (has_bare_import or parsed.text_of(fn) in SCRIPT_BARE_CALLEES)
+        return fn.type == "identifier" and (parsed.text_of(fn) or "") in bare_names
     prop = parsed.text_of(fn.child_by_field_name("property"))
+    obj = fn.child_by_field_name("object")
     if prop not in SCRIPT_MEMBER_PROPS:
         return False
-    if prop != "each":
-        return True
-    obj = fn.child_by_field_name("object")
-    return (
-        obj is not None
-        and obj.type == "member_expression"
-        and parsed.text_of(obj.child_by_field_name("property")) in {"skip", "only"}
-    )
+    if prop == "each" and (obj is None or parsed.text_of(obj.child_by_field_name("property")) not in {"skip", "only"}):
+        return False
+    while obj is not None and obj.type == "member_expression":
+        obj = obj.child_by_field_name("object")
+    return obj is not None and obj.type == "identifier" and (parsed.text_of(obj) or "") in root_names
 
 
 def _script_finding(path: str, call: Node, name: str) -> Finding | None:
@@ -161,22 +155,25 @@ def _script_finding(path: str, call: Node, name: str) -> Finding | None:
     is_skip = name in SCRIPT_SKIP_CALLEES or (
         args is not None and bool(args.named_child_count) and args.named_children[0].type == "true"
     )
-    if is_skip and not any(holder.type in SCRIPT_BRANCH_KINDS for holder in ancestors(call)):
-        return _err(path, call, f"skipped test '{name}(...)'; {SKIP_FIX}")
-    return None
+    if not is_skip or any(h.type in SCRIPT_BRANCH_KINDS for h in ancestors(call)):
+        return None
+    return _err(path, call, f"skipped test '{name}(...)'; {SKIP_FIX}")
 
 
 def _script_skipped(parsed: ParsedFile) -> Iterator[Finding]:
-    if not parsed.pure_path.name.endswith(SCRIPT_TEST_SUFFIXES):
+    if not parsed.pure_path.name.endswith(sc.SCRIPT_TEST_SUFFIXES):
         return
-    has_bare_import = "import" in parsed.text and any(b in parsed.text for b in SCRIPT_BARE_CALLEES)
-    resolution: ScriptResolution | None = None
+    bare_names, root_names = _framework_imports(parsed)
+    resolution: sc.ScriptResolution | None = None
     for call in parsed.nodes_of("call_expression"):
-        if not _is_script_candidate(call, parsed, has_bare_import=has_bare_import):
+        fn = call.child_by_field_name("function")
+        if fn is None or not _is_script_candidate(fn, parsed, bare_names, root_names):
             continue
-        resolution = resolution or script_tests(parsed).resolution
-        qualified = resolution.qualified(call)
-        name = qualified.split(".", 1)[1] if qualified.startswith(("vitest.", "@jest/globals.")) else qualified
+        if resolution is None:
+            cached = parsed.derived.get(sc.resolved_tests)
+            resolution = cached.resolution if isinstance(cached, sc.ScriptTests) else sc.ScriptResolution()
+        q = resolution.qualified(call)
+        name = q.split(".", 1)[1] if q.startswith(("vitest.", "@jest/globals.")) else q
         if (finding := _script_finding(parsed.path, call, name)) is not None:
             yield finding
 

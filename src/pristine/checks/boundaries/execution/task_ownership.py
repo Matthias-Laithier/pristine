@@ -5,7 +5,7 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
-from pristine.clients.script_calls import ScriptScopes, qualified_script_call, script_bindings, script_scopes
+from pristine.clients.script_calls import ScriptScopes, script_bindings, script_scopes
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -15,7 +15,6 @@ from pristine.syntax.python_calls import import_bindings, qualified_callee
 from pristine.syntax.python_scopes import ancestors, own_nodes
 
 CHECK_ID = "SAFE-5"
-SCRIPT_REQUIRED_TEXT = ("axios", "node-fetch", "undici", "promises")
 SCRIPT_ASYNC_PREFIXES = (
     "axios",
     "node-fetch",
@@ -42,7 +41,8 @@ ASYNC_TARGETS = (
 
 def dropped_tasks(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
     for call in parsed.nodes_of("call"):
-        if call.parent is None or call.parent.type not in {"module", "block"}:
+        parent = call.parent
+        if parent is None or parent.type not in {"module", "block"}:
             continue
         callee = callee_of(call)
         receiver, _, method = callee.rpartition(".")
@@ -87,15 +87,16 @@ def can_be_cancelled(clause: Node) -> bool:
 
 def catches_cancellation(clause: Node, bindings: dict[str, str]) -> bool:
     names = caught_names(clause)
-    earlier = (
-        () if clause.parent is None else clause.parent.named_children[: clause.parent.named_children.index(clause)]
+    if any(qualified_callee(name, bindings) in CANCELLED_ERRORS for name in names):
+        return can_be_cancelled(clause)
+    if (names and "BaseException" not in names) or not can_be_cancelled(clause):
+        return False
+    siblings = parent.named_children if (parent := clause.parent) is not None else [clause]
+    return not any(
+        qualified_callee(name, bindings) in CANCELLED_ERRORS
+        for node in siblings[: siblings.index(clause)]
+        for name in caught_names(node)
     )
-    earlier_cancel = any(
-        qualified_callee(name, bindings) in CANCELLED_ERRORS for node in earlier for name in caught_names(node)
-    )
-    is_broad = (not names or "BaseException" in names) and not earlier_cancel
-    is_direct = any(qualified_callee(name, bindings) in CANCELLED_ERRORS for name in names)
-    return (is_broad or is_direct) and can_be_cancelled(clause)
 
 
 def uses_caught_value(ref: Node) -> bool:
@@ -129,21 +130,23 @@ def swallowed_cancellations(parsed: ParsedFile, bindings: dict[str, str]) -> Ite
 
 
 def is_known_operation(call: Node, bindings: dict[str, str], scopes: ScriptScopes) -> bool:
-    target = qualified_script_call(call, bindings, scopes)
-    if target is None:
+    callee = node_text(call.child_by_field_name("function")) or ""
+    head, _, tail = callee.partition(".")
+    if (binding := bindings.get(head)) is None:
         return False
+    target = binding + ("/" + tail.replace(".", "/") if tail else "")
     normalized = target.replace("/default/", "/")
     return (
         normalized in ASYNC_TARGETS
         or target == "axios/default"
         or (normalized.startswith("axios/") and normalized.removeprefix("axios/") in HTTP_METHODS)
-    )
+    ) and not scopes.is_shadowed(call, head, include_imports=False)
 
 
 def dropped_operations(parsed: ParsedFile) -> list[Finding]:
-    bindings = script_bindings(parsed)
-    if not any(target.startswith(SCRIPT_ASYNC_PREFIXES) for target in bindings.values()):
-        return []
+    bindings = {
+        name: target for name, target in script_bindings(parsed).items() if target.startswith(SCRIPT_ASYNC_PREFIXES)
+    }
     scopes = script_scopes(parsed)
     return [
         Finding(
@@ -153,10 +156,9 @@ def dropped_operations(parsed: ParsedFile) -> list[Finding]:
             Severity.ERROR,
             f"'{callee_of(call)}(...)' drops a known asynchronous operation; await, return, or retain and handle its promise",
         )
-        for call in parsed.nodes_of("call_expression")
-        if call.parent is not None
-        and call.parent.type == "expression_statement"
-        and is_known_operation(call, bindings, scopes)
+        for statement in (parsed.nodes_of("expression_statement") if bindings else ())
+        for call in statement.named_children
+        if call.type == "call_expression" and is_known_operation(call, bindings, scopes)
     ]
 
 
@@ -164,7 +166,8 @@ def may_drop_task(parsed: ParsedFile) -> bool:
     text = parsed.text
     if parsed.language == "python":
         return "create_task" in text or "ensure_future" in text or ("async" in text and "except" in text)
-    return parsed.language in SCRIPT_LANGUAGES and any(token in text for token in SCRIPT_REQUIRED_TEXT)
+    candidate = "axios" in text or "node-fetch" in text or "undici" in text or "promises" in text
+    return parsed.language in SCRIPT_LANGUAGES and "import_statement" in parsed.nodes_by_type and candidate
 
 
 def check_task_ownership(parsed: ParsedFile) -> list[Finding]:

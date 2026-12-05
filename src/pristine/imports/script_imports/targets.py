@@ -17,10 +17,8 @@ def _norm(base_dir: str, relative: str) -> str:
 
 
 def _fast_dot_norm(directory: str, specifier: str) -> str | None:
-    if ".." in specifier:
-        return None
     tail = specifier[2:]
-    if not tail or "/./" in tail:
+    if not tail or ".." in specifier or "/./" in tail:
         return None
     if not directory or directory == ".":
         return tail
@@ -30,14 +28,14 @@ def _fast_dot_norm(directory: str, specifier: str) -> str | None:
 def _fast_parent_norm(directory: str, specifier: str) -> str | None:
     if not directory or directory[0] in ("/", ".") or "/./" in specifier:
         return None
-    cur_dir, cur_spec = directory, specifier
-    while cur_spec.startswith("../") and cur_dir:
-        slash = cur_dir.rfind("/")
-        cur_dir = cur_dir[:slash] if slash >= 0 else ""
-        cur_spec = cur_spec[3:]
-    if not cur_spec or ".." in cur_spec or cur_spec.startswith("./"):
+    pos, end = 0, len(directory)
+    while end > 0 and specifier.startswith("../", pos):
+        end = directory.rfind("/", 0, end)
+        pos += 3
+    tail = specifier[pos:]
+    if not tail or ".." in tail or tail.startswith("./"):
         return None
-    return f"{cur_dir}/{cur_spec}" if cur_dir else cur_spec
+    return f"{directory[:end]}/{tail}" if end > 0 else tail
 
 
 def fast_norm(directory: str, specifier: str) -> str:

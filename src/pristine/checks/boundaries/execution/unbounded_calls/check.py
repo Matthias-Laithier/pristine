@@ -1,4 +1,4 @@
-from pristine.checks.boundaries.execution.unbounded_calls.python_calls import PYTHON_KNOWN_ROOTS, scan_python
+from pristine.checks.boundaries.execution.unbounded_calls.python_calls import scan_python
 from pristine.checks.boundaries.execution.unbounded_calls.script_calls import scan_script
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
@@ -13,8 +13,15 @@ SCANNERS = dict.fromkeys(SCRIPT_LANGUAGES, scan_script) | {"python": scan_python
 def _may_call_unbounded(parsed: ParsedFile) -> bool:
     text = parsed.text
     if parsed.language == "python":
-        return any(root in text for root in PYTHON_KNOWN_ROOTS) or ("timeout" in text and "None" in text)
-    return parsed.language in SCRIPT_LANGUAGES and ("fetch" in text or "axios" in text)
+        kinds = parsed.nodes_by_type
+        return "call" in kinds and (
+            "import_statement" in kinds or "import_from_statement" in kinds or "timeout" in text
+        )
+    return (
+        parsed.language in SCRIPT_LANGUAGES
+        and "call_expression" in parsed.nodes_by_type
+        and ("fetch" in text or "axios" in text)
+    )
 
 
 def check_unbounded_calls(parsed: ParsedFile) -> list[Finding]:

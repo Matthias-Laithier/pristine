@@ -5,7 +5,7 @@ lazy from tree_sitter import Node
 
 from pristine.checks.prefilters import heads
 from pristine.reports.findings import Severity
-from pristine.syntax.calls import BoundedCall, calls_of, has_unknown_argument
+from pristine.syntax.calls import BoundedCall, callee_of, has_unknown_argument
 from pristine.syntax.parsing import ParsedFile, node_text
 from pristine.syntax.python_calls import (
     EXTERNAL_CALLS,
@@ -153,16 +153,25 @@ def scan_python(parsed: ParsedFile) -> Iterator[Violation]:
     if not check_none_timeout and roots.isdisjoint(PYTHON_KNOWN_ROOTS):
         return
     has_http_import = not roots.isdisjoint(HTTP_IMPORT_ROOTS)
-    for node, callee, arguments in calls_of(parsed, "call"):
-        qualified = qualified_callee(callee, bindings) or ""
-        if (
-            violation := _violation_for(
-                node,
-                callee,
-                qualified,
-                arguments,
-                has_http_import=has_http_import,
-                check_none_timeout=check_none_timeout,
-            )
-        ) is not None:
+    call_roots = PYTHON_KNOWN_ROOTS | {"httpx"} if check_none_timeout else PYTHON_KNOWN_ROOTS
+    known_bindings = {name: target for name, target in bindings.items() if target.partition(".")[0] in call_roots}
+    for node in parsed.nodes_of("call"):
+        callee = callee_of(node)
+        qualified = qualified_callee(callee, known_bindings) or ""
+        none_candidate = check_none_timeout and (
+            qualified in HTTPX_CALLS or ("." in callee and callee.rsplit(".", 1)[-1] in HTTP_METHOD_SET)
+        )
+        if qualified not in EXTERNAL_CALLS and qualified not in CLIENT_TIMEOUT_CALLS and not none_candidate:
+            continue
+        if (args := node.child_by_field_name("arguments")) is None:
+            continue
+        violation = _violation_for(
+            node,
+            callee,
+            qualified,
+            args.named_children,
+            has_http_import=has_http_import,
+            check_none_timeout=none_candidate,
+        )
+        if violation is not None:
             yield violation

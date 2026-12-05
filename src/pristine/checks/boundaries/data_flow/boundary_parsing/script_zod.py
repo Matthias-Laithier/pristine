@@ -6,6 +6,19 @@ from pristine.clients.script_calls import script_bindings
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, compact_text, line_of, node_text
 
+SCRIPT_BOUNDARY_TOKENS = (
+    "JSON",
+    "json",
+    "text",
+    "formData",
+    "Storage",
+    "searchParams",
+    "URLSearchParams",
+    "fromEntries",
+    "useLoaderData",
+    "useRouteLoaderData",
+    "history",
+)
 ZOD_PARSE_METHODS = frozenset({"parse", "parseAsync"})
 ZOD_ANY_FIX = "replace 'z.any()' with an explicit Zod schema or 'z.unknown()' and narrow it"
 ZOD_DISCARD_MESSAGE = (
@@ -65,18 +78,20 @@ def _is_zod_schema(node: Node | None, zod_vars: set[str], aliases: set[str]) -> 
     return is_zod_chain(expr, zod_vars, aliases)
 
 
-def discarded_zod_parse_finding(
-    parsed: ParsedFile, node: Node, zod_vars: set[str], aliases: set[str], check_id: str
-) -> Finding | None:
-    call = unwrap_script_expr(node.named_children[0]) if node.named_children else None
+def discarded_parse_callee(node: Node) -> Node | None:
+    call = unwrap_script_expr(node.named_child(0))
     callee_node = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
     if callee_node is None or callee_node.type != "member_expression":
         return None
-    if parsed.text_of(callee_node.child_by_field_name("property")) not in ZOD_PARSE_METHODS:
-        return None
-    if not _is_zod_schema(callee_node.child_by_field_name("object"), zod_vars, aliases):
-        return None
-    return Finding(parsed.path, line_of(node), check_id, Severity.ERROR, ZOD_DISCARD_MESSAGE)
+    return callee_node if node_text(callee_node.child_by_field_name("property")) in ZOD_PARSE_METHODS else None
+
+
+def discarded_zod_parse_finding(
+    parsed: ParsedFile, node: Node, callee: Node, zod_vars: set[str], aliases: set[str], check_id: str
+) -> Finding | None:
+    if _is_zod_schema(callee.child_by_field_name("object"), zod_vars, aliases):
+        return Finding(parsed.path, line_of(node), check_id, Severity.ERROR, ZOD_DISCARD_MESSAGE)
+    return None
 
 
 def zod_any_findings(parsed: ParsedFile, aliases: set[str], check_id: str) -> Iterator[Finding]:

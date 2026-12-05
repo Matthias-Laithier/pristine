@@ -6,40 +6,28 @@ lazy from tree_sitter import Node
 from pristine.checks.boundaries.data_flow.injection.python.execution import SQL_START, scan_execution, scan_sql
 from pristine.checks.boundaries.data_flow.injection.scripts.injection import scan_script
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
-from pristine.syntax.calls import calls_of
 from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "SAFE-6"
 QUOTED_SQL = re.compile(r"[\"']" + SQL_START.pattern, re.IGNORECASE)
-MENTIONS_INJECTION = mentions_any(
-    {
-        "python": ("eval", "exec", "system", "popen", "output", "shell", "pickle", "yaml"),
-        **dict.fromkeys(
-            SCRIPT_LANGUAGES, ("child_process", "innerHTML", "outerHTML", "InnerHTML", "RawUnsafe", "eval", "Function")
-        ),
-    }
-)
+PYTHON_EXECUTION_TOKENS = ("eval", "exec", "system", "popen", "output", "shell", "pickle", "yaml")
 
 
 def scan_python(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
-    has_execution = MENTIONS_INJECTION(parsed)
-    has_sql = QUOTED_SQL.search(parsed.text) is not None
-    if not has_execution and not has_sql:
+    if "call" not in parsed.nodes_by_type:
         return
-    calls = list(calls_of(parsed, "call"))
-    if has_sql:
-        yield from scan_sql(parsed, calls)
-    if has_execution:
-        yield from scan_execution(parsed, calls)
+    if QUOTED_SQL.search(parsed.text) is not None:
+        yield from scan_sql(parsed)
+    if any(token in parsed.text for token in PYTHON_EXECUTION_TOKENS):
+        yield from scan_execution(parsed)
 
 
 def check_injection(parsed: ParsedFile) -> list[Finding]:
     if parsed.language == "python":
         injections: Iterator[tuple[Node, str]] = scan_python(parsed)
-    elif parsed.language in SCRIPT_LANGUAGES and MENTIONS_INJECTION(parsed):
+    elif parsed.language in SCRIPT_LANGUAGES:
         injections = scan_script(parsed)
     else:
         return []

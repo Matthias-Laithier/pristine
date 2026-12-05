@@ -17,7 +17,6 @@ ENTRY_LIMIT, STORE_LIMIT_BYTES, RACY_WINDOW_NS = 200_000, 256 * 1024 * 1024, 2_0
 READ_FLAGS, WRITE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE, TEMP_TOKEN_BYTES, ENTRY_FIELDS, SIG_FIELDS, PY_FIELDS = 0o644, 4, 3, 5, 4
 _UNSET_STAT = object()
-
 type ScriptSpec = tuple[str, int]
 type Entries = dict[str, object]
 
@@ -30,8 +29,11 @@ def _read_store(path: Path) -> bytes | None:
     try:
         with os.fdopen(os.open(path, READ_FLAGS), "rb") as handle:
             meta = os.fstat(handle.fileno())
-            bounded = stat.S_ISREG(meta.st_mode) and meta.st_size <= STORE_LIMIT_BYTES
-            return handle.read(STORE_LIMIT_BYTES) if bounded else None
+            return (
+                handle.read(STORE_LIMIT_BYTES)
+                if stat.S_ISREG(meta.st_mode) and meta.st_size <= STORE_LIMIT_BYTES
+                else None
+            )
     except OSError:
         return None
 
@@ -57,14 +59,14 @@ def _regular_stat(path: str) -> os.stat_result | None:
     return meta if stat.S_ISREG(meta.st_mode) else None
 
 
-def _sig(meta: os.stat_result) -> FileSignature:
+def stat_signature(meta: os.stat_result) -> FileSignature:
     return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
 
 
 def read_with_stat(path: str) -> tuple[str, FileSignature] | None:
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.read(), _sig(os.fstat(handle.fileno()))
+            return handle.read(), stat_signature(os.fstat(handle.fileno()))
     except OSError:
         return None
 
@@ -94,7 +96,7 @@ def decode_script_specifiers(raw: object) -> list[ScriptSpec] | None:
     if not isinstance(raw, list) or len(raw) & 1:
         return None
     it = iter(raw)
-    out: list[ScriptSpec] = [(s, n) for s, n in zip(it, it, strict=True) if type(s) is str and type(n) is int]
+    out: list[ScriptSpec] = [(s, ln) for s, ln in zip(it, it, strict=True) if type(s) is str and type(ln) is int]
     return out if len(out) * 2 == len(raw) else None
 
 
@@ -114,51 +116,56 @@ def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
     return (dict[str, object](doc), cutoff_ns) if isinstance(doc, dict) else ({}, 0)
 
 
-def _sig_matches(raw: object, sig: FileSignature) -> bool:
-    if not isinstance(raw, list) or len(raw) != SIG_FIELDS:
+def _matches_meta(raw_sig: object, meta: os.stat_result) -> bool:
+    if not isinstance(raw_sig, list) or len(raw_sig) != SIG_FIELDS:
         return False
-    r0, r1, r2, r3, r4 = raw
-    if r3 != sig[3] or r2 != sig[2] or r4 != sig[4] or r1 != sig[1] or r0 != sig[0]:
-        return False
-    return type(r0) is int and type(r1) is int and type(r2) is int and type(r3) is int and type(r4) is int
+    r0, r1, r2, r3, r4 = raw_sig
+    same = (r3, r2, r4, r1, r0) == (meta.st_mtime_ns, meta.st_size, meta.st_ctime_ns, meta.st_ino, meta.st_dev)
+    return bool(same) and (type(r0) is int is type(r1) is type(r2) is type(r3) is type(r4))
+
+
+def _valid_payload(entry: object, meta: os.stat_result, cutoff_ns: int) -> tuple[bool, object] | None:
+    if cutoff_ns <= 0 or meta.st_mtime_ns >= cutoff_ns or meta.st_ctime_ns >= cutoff_ns:
+        return None
+    if not isinstance(entry, list) or len(entry) != ENTRY_FIELDS:
+        return None
+    raw_sig, generated, payload = entry
+    return (generated, payload) if type(generated) is bool and _matches_meta(raw_sig, meta) else None
 
 
 class ImportCache:
     def __init__(self, location: Path, secret: bytes) -> None:
         self._location, self._secret = location, secret
         self._stored, self._cutoff_ns = _load_entries(location, secret)
-        self._fresh, self._recorded = dict[str, object](), dict[str, FileSignature]()
-        self._seen, self._dirty = set[str](), False
+        self._hits, self._misses = set[str](), set[str]()
+        self._recorded: dict[str, tuple[FileSignature, list[object]]] = {}
 
     @classmethod
-    def open(cls) -> ImportCache | None:
+    def open(cls, name: str = CACHE_NAME) -> ImportCache | None:
         session = current_cache_session()
         if session is None or os.path.realpath(os.getcwd()) != os.path.realpath(session.cwd):
             return None
-        return None if (opened := session.open_data_store(CACHE_NAME)) is None else cls(*opened)
+        return None if (opened := session.open_data_store(name)) is None else cls(*opened)
+
+    def raw_hit(self, path: str, meta: os.stat_result | None) -> object | None:
+        if meta is None or (valid := _valid_payload(self._stored.get(path), meta, self._cutoff_ns)) is None:
+            return None
+        self._hits.add(path)
+        return valid[1]
 
     def lookup[T](
         self, path: str, decode: Callable[[object], list[T] | None], *, stat_result: object = _UNSET_STAT
     ) -> tuple[tuple[bool, list[T]] | None, FileSignature | None]:
-        self._seen.add(path)
         meta = _regular_stat(path) if stat_result is _UNSET_STAT else stat_result
         if not isinstance(meta, os.stat_result):
+            self._misses.add(path)
             return None, None
-        sig, entry = _sig(meta), self._stored.get(path)
-        if (
-            not isinstance(entry, list)
-            or len(entry) != ENTRY_FIELDS
-            or self._cutoff_ns <= 0
-            or meta.st_mtime_ns >= self._cutoff_ns
-            or meta.st_ctime_ns >= self._cutoff_ns
-            or type(entry[1]) is not bool
-            or not _sig_matches(entry[0], sig)
-        ):
-            return None, sig
-        if (decoded := [] if entry[1] else decode(entry[2])) is None:
-            return None, sig
-        self._fresh[path] = entry
-        return (entry[1], decoded), sig
+        valid = _valid_payload(self._stored.get(path), meta, self._cutoff_ns)
+        if valid is None or (decoded := [] if valid[0] else decode(valid[1])) is None:
+            self._misses.add(path)
+            return None, stat_signature(meta)
+        self._hits.add(path)
+        return (valid[0], decoded), stat_signature(meta)
 
     def record(
         self,
@@ -170,21 +177,21 @@ class ImportCache:
         encoded: list[object],
     ) -> None:
         if sig_before is not None and sig_read == sig_before:
-            self._fresh[path], self._recorded[path], self._dirty = [list(sig_read), generated, encoded], sig_read, True
+            self._recorded[path] = (sig_read, [list(sig_read), generated, encoded])
 
     def save(self) -> None:
-        if not self._dirty:
+        if not self._recorded:
             return
         kept: Entries = {
-            path: entry
-            for path, entry in self._fresh.items()
-            if (exp := self._recorded.get(path)) is None or ((m := _regular_stat(path)) is not None and _sig(m) == exp)
+            p: e
+            for p, (exp, e) in self._recorded.items()
+            if (m := _regular_stat(p)) is not None and stat_signature(m) == exp
         }
         for path, entry in self._stored.items():
             if len(kept) >= ENTRY_LIMIT:
                 break
-            valid = isinstance(entry, list) and len(entry) == ENTRY_FIELDS
-            if valid and path not in self._seen and os.path.lexists(path):
+            valid = path not in kept and isinstance(entry, list) and len(entry) == ENTRY_FIELDS
+            if valid and (path in self._hits or (path not in self._misses and os.path.lexists(path))):
                 kept[path] = entry
         if kept or self._stored:
             payload = json.dumps(kept, separators=(",", ":")).encode()

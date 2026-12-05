@@ -144,33 +144,35 @@ def _iter_eager(p: ParsedFile, act: dict[str, CompiledSpec], *, py: bool) -> Ite
     pending = list(reversed(p.root.named_children))
     while pending:
         node = pending.pop()
-        cond = node.child_by_field_name("condition") if guard and node.type == "if_statement" else None
+        kind = node.type
+        cond = node.child_by_field_name("condition") if guard and kind == "if_statement" else None
         if cond is not None and MAIN_GUARD.fullmatch(_compact_of(p, cond)):
             pending.extend(reversed(node.children_by_field_name("alternative")))
             continue
-        if (spec := act.get(node.type)) is not None:
+        if (spec := act.get(kind)) is not None:
             yield node, spec
-        if not (count := node.named_child_count) or node.type in stop:
+        if kind in stop or not (count := node.named_child_count):
             continue
-        if count == 1 and node.type not in special and (child := node.named_child(0)) is not None:
+        if count == 1 and kind not in special and (child := node.named_child(0)) is not None:
             pending.append(child)
         else:
-            pending.extend(reversed(fn(node) if node.type in special else node.named_children))
+            pending.extend(reversed(fn(node) if kind in special else node.named_children))
 
 
 def _match_work(p: ParsedFile, node: Node, compiled: CompiledSpec, binds: dict[str, str] | None) -> WorkSpec | None:
     kind = node.type
     if kind == "attribute" and p.text_of(node.child_by_field_name("attribute")) != "environ":
         return None
-    if kind == "variable_declarator" and _is_exempt_destructure(p, node):
-        return None
     subj = _compact_of(p, node if (f := SUBJECT_FIELDS.get(kind)) is None else node.child_by_field_name(f))
-    if kind in SCRIPT_ENV_KINDS and "process.env" not in subj:
+    if (kind in SCRIPT_ENV_KINDS and "process.env" not in subj) or (
+        kind == "variable_declarator" and _is_exempt_destructure(p, node)
+    ):
         return None
-    qual = qualified_callee(subj, binds) if binds is not None and binds and kind == "call" else None
+    qual = qualified_callee(subj, binds) if binds is not None and kind == "call" else None
+    pattern, specs = compiled
     targets = (subj, qual) if qual is not None and qual != subj else (subj,)
-    hits = [compiled[1][m.lastgroup] for t in targets if (m := compiled[0].fullmatch(t)) and m.lastgroup is not None]
-    return min(hits, key=lambda x: x[0])[1] if hits else None
+    hits = (specs[m.lastgroup] for t in targets if (m := pattern.fullmatch(t)) and m.lastgroup is not None)
+    return min(hits, key=lambda hit: hit[0], default=(0, None))[1]
 
 
 def check_import_time_work(parsed: ParsedFile) -> list[Finding]:

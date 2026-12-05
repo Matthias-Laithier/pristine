@@ -20,11 +20,8 @@ def counted(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def summary(report: Report) -> dict[str, int]:
-    return _summary(report, report.totals())
-
-
-def _summary(report: Report, totals: ReportTotals) -> dict[str, int]:
+def summary(report: Report, *, totals: ReportTotals | None = None) -> dict[str, int]:
+    totals = report.totals() if totals is None else totals
     return {
         "errors": totals.errors,
         "warnings": totals.warnings,
@@ -58,10 +55,9 @@ def _source_snippet(finding: Finding, lines_by_path: dict[str, list[str]]) -> st
     return (lines[finding.line - 1].strip() or None) if 1 <= finding.line <= len(lines) else None
 
 
-def _json_finding(finding: Finding, lines_by_path: dict[str, list[str]] | None) -> dict[str, object]:
+def _json_finding(finding: Finding, lines_by_path: dict[str, list[str]]) -> dict[str, object]:
     record = finding_record(finding)
-    snippet = None if lines_by_path is None else _source_snippet(finding, lines_by_path)
-    if snippet is not None:
+    if (snippet := _source_snippet(finding, lines_by_path)) is not None:
         record["snippet"] = snippet
     return record
 
@@ -78,12 +74,15 @@ def render_json(
     size = len(report.findings)
     stop = size if limit is None else len(range(size)[:limit])
     shown = islice(chain.from_iterable(file.findings for file in ranked), stop)
-    lines_by_path: dict[str, list[str]] | None = {} if context else None
+    lines_by_path: dict[str, list[str]] = {}
+    findings = (
+        [_json_finding(finding, lines_by_path) for finding in shown] if context else list(map(finding_record, shown))
+    )
     totals = report.totals()
     document = {
         "verification_status": "incomplete" if totals.verification_failures else "complete",
-        "summary": _json_summary(report, size - stop, totals),
-        "findings": [_json_finding(finding, lines_by_path) for finding in shown],
+        "summary": json_summary(report, size - stop, totals=totals),
+        "findings": findings,
         "triage": [triage_record(file) for file in ranked],
         "unchecked": [{"path": path, "reason": reason} for path, reason in report.unchecked.items()],
         "skipped": [{"path": path, "reason": reason} for path, reason in report.skipped.items()],
@@ -91,16 +90,13 @@ def render_json(
         "missing": report.missing,
         "next_step": NEXT_STEP,
     }
-    return json.dumps(document, indent=2)
+    return json.dumps(document, indent=2, check_circular=False)
 
 
-def json_summary(report: Report, omitted: int) -> dict[str, object]:
-    return _json_summary(report, omitted, report.totals())
-
-
-def _json_summary(report: Report, omitted: int, totals: ReportTotals) -> dict[str, object]:
+def json_summary(report: Report, omitted: int, *, totals: ReportTotals | None = None) -> dict[str, object]:
+    totals = report.totals() if totals is None else totals
     data: dict[str, object] = {
-        **_summary(report, totals),
+        **summary(report, totals=totals),
         "unsupported_files": len(report.unsupported),
         "verification_failures": totals.verification_failures,
         "by_check": totals.by_check,
@@ -122,10 +118,10 @@ def render_text(
     lines = _render_triage(report, limit, context=context, triage_order=triage_order, edges=edges)
     lines += [f"missing: {path}" for path in report.missing]
     lines += [f"unchecked: {path} ({reason})" for path, reason in report.unchecked.items()]
-    lines += [
+    lines.extend(
         f"skipped: {counted(count, 'file')}, {reason}"
         for reason, count in sorted(Counter(report.skipped.values()).items())
-    ]
+    )
     if lines:
         lines.append("")
     return "\n".join(lines + _render_summary(report))
@@ -133,7 +129,7 @@ def render_text(
 
 def _render_summary(report: Report) -> list[str]:
     totals = report.totals()
-    counts = _summary(report, totals)
+    counts = summary(report, totals=totals)
     groups = (
         ("summary", ("errors", "warnings")),
         ("files", ("checked_files", "unchecked_files", "skipped_files", "missing_paths")),

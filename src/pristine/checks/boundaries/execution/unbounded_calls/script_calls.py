@@ -4,7 +4,7 @@ lazy from tree_sitter import Node
 
 from pristine.clients.literals import string_content
 from pristine.reports.findings import Severity
-from pristine.syntax.calls import BoundedCall, calls_of, has_unknown_argument
+from pristine.syntax.calls import BoundedCall, callee_of, has_unknown_argument
 from pristine.syntax.parsing import ParsedFile, node_text
 
 type Violation = tuple[Node, str, BoundedCall]
@@ -79,12 +79,16 @@ def scan_script(parsed: ParsedFile) -> Iterator[Violation]:
     if is_browser_code(parsed):
         return
     has_axios_default = AXIOS_DEFAULT_TIMEOUT in parsed.text
-    for node, callee, raw_arguments in calls_of(parsed, "call_expression"):
-        if callee not in {"fetch", AXIOS} and not callee.startswith(AXIOS_PREFIX):
+    for node in parsed.nodes_of("call_expression"):
+        callee = callee_of(node)
+        if callee != AXIOS and callee not in SCRIPT_CALLS:
             continue
         if has_axios_default and (callee == AXIOS or callee.startswith(AXIOS_PREFIX)):
             continue
-        arguments = [arg for arg in raw_arguments if arg.type != COMMENT]
+        args = node.child_by_field_name("arguments")
+        if args is None:
+            continue
+        arguments = [arg for arg in args.named_children if arg.type != COMMENT]
         unknown_or_rel = (
             not arguments
             or has_unknown_argument(arguments)

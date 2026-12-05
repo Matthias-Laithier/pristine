@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterator
+from itertools import chain
 
 lazy from tree_sitter import Node
 
@@ -7,7 +8,7 @@ from pristine.checks.boundaries.data_flow.scattered_settings.composition_roots i
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
 from pristine.clients.literals import string_content
-from pristine.clients.script_calls import ScriptScopes, enclosing_function, script_scopes
+from pristine.clients.script_calls import enclosing_function, script_scopes
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -62,17 +63,21 @@ def defines_settings_class(parsed: ParsedFile, bindings: dict[str, str]) -> bool
 
 
 def read_key(node: Node, bindings: dict[str, str]) -> Node | None:
-    if node.type == "call" and qualified_callee(callee_of(node), bindings) in ENVIRONMENT_CALLS:
-        arguments = node.child_by_field_name("arguments")
-        return arguments.named_children[0] if arguments and arguments.named_children else None
+    if node.type == "call":
+        args = (
+            node.child_by_field_name("arguments")
+            if qualified_callee(callee_of(node), bindings) in ENVIRONMENT_CALLS
+            else None
+        )
+        return None if args is None else args.named_child(0)
     subject = node_text(node.child_by_field_name("value")) or ""
+    if qualified_callee(subject, bindings) != "os.environ":
+        return None
     parent = node.parent
     is_written = parent is not None and (
         parent.child_by_field_name(WRITE_TARGETS.get(parent.type, "")) == node or parent.type == "delete_statement"
     )
-    if node.type == "subscript" and qualified_callee(subject, bindings) == "os.environ" and not is_written:
-        return node.child_by_field_name("subscript")
-    return None
+    return None if is_written else node.child_by_field_name("subscript")
 
 
 def python_environment_reads(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Node]:
@@ -102,14 +107,16 @@ def python_read_lines(parsed: ParsedFile) -> list[int]:
     if parsed.is_test:
         return []
     bindings = import_bindings(parsed)
+    if not any(value == "os" or value.startswith("os.") for value in bindings.values()):
+        return []
     lines = sorted({line_of(node) for node in python_environment_reads(parsed, bindings)})
     if not lines or defines_settings_class(parsed, bindings) or is_composition_root(parsed, bindings):
         return []
     return lines
 
 
-def script_environment_key(node: Node, scopes: ScriptScopes) -> str | None:
-    if node_text(node.child_by_field_name("object")) != "process.env" or scopes.is_shadowed(node, "process"):
+def script_environment_key(node: Node) -> str | None:
+    if node_text(node.child_by_field_name("object")) != "process.env":
         return None
     key = node.child_by_field_name("property") or node.child_by_field_name("index")
     name = node_text(key) if node.type == "member_expression" else string_content(key)
@@ -127,8 +134,8 @@ def script_read_lines(parsed: ParsedFile) -> list[int]:
         return []
     scopes = script_scopes(parsed)
     lines: set[int] = set()
-    for node in parsed.nodes_of("member_expression", "subscript_expression"):
-        key = script_environment_key(node, scopes)
+    for node in chain(parsed.nodes_of("member_expression"), parsed.nodes_of("subscript_expression")):
+        key = script_environment_key(node)
         if (
             key is None
             or not is_app_setting(key)
@@ -137,7 +144,11 @@ def script_read_lines(parsed: ParsedFile) -> list[int]:
         ):
             continue
         function = enclosing_function(node)
-        if function is not None and function_name(function) not in STARTUP_NAMES:
+        if (
+            function is not None
+            and function_name(function) not in STARTUP_NAMES
+            and not scopes.is_shadowed(node, "process")
+        ):
             lines.add(line_of(node))
     return sorted(lines)
 

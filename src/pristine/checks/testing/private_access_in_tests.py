@@ -3,7 +3,7 @@ import re
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.checks.testing.script_scopes import ScriptResolution, nodes_in_spans, script_tests
+from pristine.checks.testing.script_scopes import SCRIPT_TEST_SUFFIXES, ScriptResolution, nodes_in_spans, script_tests
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -92,19 +92,34 @@ def is_script_exempt(node: Node, resolution: ScriptResolution) -> bool:
     return first.start_byte <= node.start_byte and node.end_byte <= first.end_byte
 
 
+def _is_private_member(node: Node, parsed: ParsedFile, field: str) -> bool:
+    name = parsed.text_of(node.child_by_field_name(field))
+    return name is not None and name.startswith("_") and PRIVATE_NAME.fullmatch(name) is not None
+
+
+def _script_private_accesses(parsed: ParsedFile) -> list[Node]:
+    if not parsed.pure_path.name.endswith(SCRIPT_TEST_SUFFIXES):
+        return []
+    private_members = [
+        node for node in parsed.nodes_of("member_expression") if _is_private_member(node, parsed, "property")
+    ]
+    if not private_members:
+        return []
+    tests = script_tests(parsed)
+    return [
+        node
+        for node in nodes_in_spans(private_members, tests.callbacks)
+        if not is_script_exempt(node, tests.resolution)
+    ]
+
+
 def check_private_access_in_tests(parsed: ParsedFile) -> list[Finding]:
     if not parsed.is_test or "_" not in parsed.text or "." not in parsed.text:
         return []
     if parsed.language == "python":
         accesses = python_private_accesses(parsed) if is_python_test_module(parsed) else []
     elif parsed.language in SCRIPT_LANGUAGES:
-        tests = script_tests(parsed)
-        candidates = nodes_in_spans(parsed.nodes_of("member_expression"), tests.callbacks)
-        accesses = [
-            node
-            for node in candidates
-            if is_private(node, "member_expression", "property") and not is_script_exempt(node, tests.resolution)
-        ]
+        accesses = _script_private_accesses(parsed)
     else:
         return []
     return [

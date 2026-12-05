@@ -36,15 +36,22 @@ def _is_python_barrel(path: str, text: str) -> bool:
     )
 
 
+def _basename(path: str) -> str:
+    if path.endswith("/"):
+        return posixpath.basename(path)
+    slash = path.rfind("/")
+    return path[slash + 1 :] if slash >= 0 else path
+
+
 def is_pure_barrel(path: str, text: str) -> bool:
-    name = posixpath.basename(path)
+    name = _basename(path)
     if name in SCRIPT_INDEX_NAMES:
         return True
     return name == "__init__.py" and _is_python_barrel(path, text)
 
 
 def is_pure_barrel_source(source: SourceFile) -> bool:
-    name = posixpath.basename(source.path)
+    name = _basename(source.path)
     if name in SCRIPT_INDEX_NAMES:
         return True
     return name == "__init__.py" and _is_python_barrel(source.path, source.text)

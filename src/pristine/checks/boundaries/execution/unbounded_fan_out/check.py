@@ -115,7 +115,9 @@ def check_unbounded_fan_out(parsed: ParsedFile) -> list[Finding]:
     bindings = import_bindings(parsed)
     if any(DURABLE_WORKFLOW_PACKAGE.match(module) for module in bindings.values()):
         return []
-    candidates = [*gathered_loops(parsed, bindings), *task_group_loops(parsed, bindings)]
+    has_gather = any(target in {"asyncio", "asyncio.gather"} for target in bindings.values())
+    candidates = list(gathered_loops(parsed, bindings)) if has_gather else []
+    candidates.extend(task_group_loops(parsed, bindings))
     if not candidates:
         return []
     limiters: Limiters | None = None

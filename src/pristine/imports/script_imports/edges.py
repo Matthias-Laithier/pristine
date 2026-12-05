@@ -37,8 +37,8 @@ class _EdgeResolver:
         self.current = current
         self.lookup = active_tsconfig_lookup()
         self.configs: dict[str, TsPathConfig | None] = {}
-        self.relative: dict[tuple[str, str], str | None] = {}
-        self.aliases: dict[tuple[TsPathConfig, str], str | None] = {}
+        self.relative: dict[str, dict[str, str | None]] = {}
+        self.aliases: dict[int, dict[str, str | None]] = {}
 
     def config_for(self, directory: str) -> TsPathConfig | None:
         cached = self.configs.get(directory, _MISS)
@@ -48,23 +48,41 @@ class _EdgeResolver:
         self.configs[directory] = found
         return found
 
-    def resolve_relative(self, directory: str, specifier: str) -> str | None:
-        key = (directory, specifier)
-        cached = self.relative.get(key, _MISS)
-        if cached is not _MISS:
-            return cached if isinstance(cached, str) else None
-        found = self.target_index.get(fast_norm(directory, specifier))
-        self.relative[key] = found
-        return found
+    def relative_for(self, directory: str) -> dict[str, str | None]:
+        cached = self.relative.get(directory)
+        if cached is None:
+            cached = {}
+            self.relative[directory] = cached
+        return cached
 
-    def resolve_alias(self, specifier: str, config: TsPathConfig) -> str | None:
-        alias_key = (config, specifier)
-        if (cached := self.aliases.get(alias_key, _MISS)) is not _MISS:
-            return cached if isinstance(cached, str) else None
-        targets = alias_targets(specifier, config, self.current)
-        found = next((hit for target in targets if (hit := self.target_index.get(target)) is not None), None)
-        self.aliases[alias_key] = found
-        return found
+    def aliases_for(self, config: TsPathConfig) -> dict[str, str | None]:
+        key = id(config)
+        cached = self.aliases.get(key)
+        if cached is None:
+            cached = {}
+            self.aliases[key] = cached
+        return cached
+
+    def resolve_relative(self, directory: str, specifier: str, rel_cache: dict[str, str | None]) -> str | None:
+        target = rel_cache.get(specifier)
+        if target is None and specifier not in rel_cache:
+            target = self.target_index.get(fast_norm(directory, specifier))
+            rel_cache[specifier] = target
+        return target
+
+    def resolve_alias(self, specifier: str, config: TsPathConfig, alias_cache: dict[str, str | None]) -> str | None:
+        target = alias_cache.get(specifier)
+        if target is None and specifier not in alias_cache:
+            targets = alias_targets(specifier, config, self.current)
+            target = next((hit for item in targets if (hit := self.target_index.get(item)) is not None), None)
+            alias_cache[specifier] = target
+        return target
+
+    def resolve_non_relative(self, directory: str, specifier: str) -> str | None:
+        config = self.config_for(directory)
+        if config is None:
+            return None
+        return self.resolve_alias(specifier, config, self.aliases_for(config))
 
 
 def _append_file_edges(
@@ -72,16 +90,16 @@ def _append_file_edges(
 ) -> None:
     slash = path.rfind("/")
     directory = path[:slash] if slash > 0 else ("/" if slash == 0 else "")
-    config = resolver.config_for(directory)
+    rel_cache: dict[str, str | None] | None = None
+    append_edge, edge_cls = edges.append, ImportEdge
     for specifier, line in specifiers:
         if specifier and specifier[0] == "." and (specifier.startswith(("./", "../")) or specifier in (".", "..")):
-            target = resolver.resolve_relative(directory, specifier)
-        elif config is not None:
-            target = resolver.resolve_alias(specifier, config)
+            rel_cache = resolver.relative_for(directory) if rel_cache is None else rel_cache
+            target = resolver.resolve_relative(directory, specifier, rel_cache)
         else:
-            continue
+            target = resolver.resolve_non_relative(directory, specifier)
         if target is not None:
-            edges.append(ImportEdge(path, target, line))
+            append_edge(edge_cls(path, target, line))
 
 
 def read_script_edges(

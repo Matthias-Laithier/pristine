@@ -7,6 +7,7 @@ from pristine.imports.script_imports.edges import (
     resolve_specifier,
     script_external_imports,
 )
+from pristine.imports.script_imports.specifiers import encode_script_named_imports, script_named_at
 from pristine.imports.script_imports.tsconfig import (
     TsPathConfig,
     TsPathRule,
@@ -20,6 +21,7 @@ __all__ = [
     "TsPathConfig",
     "TsPathRule",
     "candidate_paths",
+    "encode_script_named_imports",
     "enter_tsconfig_cache",
     "exit_tsconfig_cache",
     "find_ts_config",
@@ -28,4 +30,5 @@ __all__ = [
     "relative_specifiers",
     "resolve_specifier",
     "script_external_imports",
+    "script_named_at",
 ]

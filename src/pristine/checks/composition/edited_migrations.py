@@ -1,8 +1,10 @@
+import os
 import re
 from pathlib import Path, PurePath
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path, is_vendored
+from pristine.files.paths import PathResolver
 from pristine.reports.findings import Finding, Severity
 from pristine.services.git import edited_since_default_branch, repository_root
 
@@ -11,6 +13,7 @@ MIGRATIONS_FOLDER = "migrations"
 ALEMBIC_FOLDERS = (("alembic", "versions"), ("migrations", "versions"))
 NUMBERED_MIGRATION = re.compile(r"\d+_\w+\.py|\d+[_.-].*\.sql")
 PRISMA_MIGRATION_FOLDER = re.compile(r"\d+_.+")
+GIT_PATHSPEC = re.compile(r"^:|[*?\[\\]")
 MESSAGE = (
     "migration already merged on the default branch was edited; environments that ran it keep the old schema. "
     "Restore it and ship the change as a new migration"
@@ -33,24 +36,30 @@ def _may_be_migration(path: str) -> bool:
 
 
 def check_edited_migrations(paths: list[str]) -> list[Finding]:
-    migrations = {
-        path: Path(path).resolve() for path in paths if _may_be_migration(path) and is_migration(PurePath(path))
-    }
+    migrations = [path for path in paths if _may_be_migration(path) and is_migration(PurePath(path))]
     if not migrations:
         return []
-    roots = {folder: repository_root(folder) for folder in {location.parent for location in migrations.values()}}
-    by_root: dict[Path, list[str]] = {}
-    for location in migrations.values():
-        if (root := roots[location.parent]) is not None:
-            by_root.setdefault(root, []).append(location.relative_to(root).as_posix())
-    edited = {root: edited_since_default_branch(root, rel_paths) for root, rel_paths in by_root.items()}
+    resolver, cwd = PathResolver(cache_ancestors=True), os.getcwd()
+    roots, by_root = dict[str, Path | None](), dict[Path, dict[str, str]]()
+    for path in migrations:
+        location = resolver.resolve(os.path.join(cwd, path))
+        directory = os.path.dirname(location)
+        if directory not in roots:
+            roots[directory] = repository_root(Path(directory))
+        if (root := roots[directory]) is not None:
+            by_root.setdefault(root, {})[path] = os.path.relpath(location, root)
+    edited = {root: _edited_paths(root, list(names.values())) for root, names in by_root.items()}
+    reported = {path for root, names in by_root.items() for path, relative in names.items() if relative in edited[root]}
     return [
-        Finding(path, 1, CHECK_ID, Severity.ERROR, MESSAGE)
-        for path, location in migrations.items()
-        if (root := roots[location.parent]) is not None
-        and (names := edited.get(root)) is not None
-        and location.relative_to(root).as_posix() in names
+        Finding(path, 1, CHECK_ID, Severity.ERROR, MESSAGE) for path in dict.fromkeys(migrations) if path in reported
     ]
+
+
+def _edited_paths(root: Path, paths: list[str]) -> frozenset[str]:
+    if any(GIT_PATHSPEC.search(path) is not None for path in paths):
+        return edited_since_default_branch(root, paths) or frozenset[str]()
+    directories = sorted({os.path.dirname(path) or "." for path in paths})
+    return edited_since_default_branch(root, directories) or frozenset[str]()
 
 
 CHECK = PathCheck(

@@ -8,7 +8,7 @@ from pristine.clients.script_calls import (
     script_scopes,
 )
 from pristine.reports.findings import Finding, Severity
-from pristine.syntax.calls import callee_of, calls_of
+from pristine.syntax.calls import callee_of
 from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
 from pristine.syntax.python_scopes import own_nodes
@@ -95,7 +95,9 @@ def script_fan_out(parsed: ParsedFile) -> list[Finding]:
     if parsed.is_test:
         return []
     bindings = script_bindings(parsed)
-    if any(target.startswith(("@temporalio/", "@mistralai/workflows/")) for target in bindings.values()):
+    if not bindings or any(
+        target.startswith(("@temporalio/", "@mistralai/workflows/")) for target in bindings.values()
+    ):
         return []
     scopes = script_scopes(parsed)
     return [
@@ -106,10 +108,11 @@ def script_fan_out(parsed: ParsedFile) -> list[Finding]:
             Severity.WARNING,
             f"'{callee_of(call)}' fans out over '{mapped[1]}' with no concurrency bound; use a bounded concurrency limiter",
         )
-        for call, callee, arguments in calls_of(parsed, "call_expression")
-        if callee == "Promise.all"
+        for call in parsed.nodes_of("call_expression")
+        if callee_of(call) == "Promise.all"
+        and (args := call.child_by_field_name("arguments")) is not None
+        and (mapped := fanned_map(args.named_children)) is not None
         and not scopes.is_shadowed(call, "Promise")
-        and (mapped := fanned_map(arguments)) is not None
         and loaded_collection(mapped[0], mapped[1], bindings, scopes)
         and not callback_uses_limiter(parsed, mapped[0], bindings, scopes)
     ]

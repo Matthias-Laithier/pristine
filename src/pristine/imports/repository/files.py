@@ -4,11 +4,9 @@ from pathlib import Path
 
 from pristine.contract import ContractError, contract_relative, load_contract
 from pristine.files.discovery import IGNORED_DIRECTORY_NAMES, exclude_matcher
-from pristine.imports.repository.roots import project_scope_root
-from pristine.imports.repository.session import GRAPH_SESSION
+from pristine.imports.repository.roots import project_scope_root_str
+from pristine.imports.repository.session import GRAPH_SESSION, ExpandedFiles, ListedFiles, StatMap
 from pristine.services.git import UNIGNORED_FILES, ls_files
-
-type StatMap = dict[str, os.stat_result | None]
 
 
 def is_kept(name: str) -> bool:
@@ -42,13 +40,14 @@ def _probe_file(probe: str) -> tuple[bool, os.stat_result | None]:
     return (True, None) if stat.S_ISLNK(mode) and os.path.isfile(probe) else (False, None)
 
 
-def _list_repository_files(root: Path, current: str, stats: StatMap | None = None) -> tuple[str, ...]:
+def _list_repository_files(root: Path, current: str) -> ListedFiles:
     listed, resolved_root = root.as_posix(), root.resolve().as_posix()
     same_root = resolved_root == current
     use_rel_stat = same_root and listed == current
     prefix = current.rstrip("/") + "/"
     kept_dirs: dict[str, bool] = {}
     out: list[str] = []
+    stats: StatMap = {}
     for name in ls_files(root, *UNIGNORED_FILES) or ():
         if not _is_dir_kept(name, kept_dirs):
             continue
@@ -57,13 +56,12 @@ def _list_repository_files(root: Path, current: str, stats: StatMap | None = Non
             continue
         rel = name if same_root else _rel_path(name, resolved_root, current, prefix)
         out.append(rel)
-        if stats is not None:
-            stats[rel] = meta
-    return tuple(out)
+        stats[rel] = meta
+    return tuple(out), stats
 
 
 def repository_files(root: Path, current: str) -> tuple[str, ...]:
-    return GRAPH_SESSION.cached_files(root, current, lambda: _list_repository_files(root, current))
+    return GRAPH_SESSION.cached_files(root, current, lambda: _list_repository_files(root, current))[0]
 
 
 def _contract_excludes(paths: list[str]) -> tuple[list[str], str | None]:
@@ -75,21 +73,33 @@ def _contract_excludes(paths: list[str]) -> tuple[list[str], str | None]:
     return list(contract.exclude), contract.root_dir
 
 
-def expand_repository_files(paths: list[str], *, capture_stats: bool) -> tuple[list[str], StatMap]:
-    current = os.path.realpath(os.getcwd())
-    directories = {os.path.dirname(os.path.join(current, path)) for path in paths}
-    roots = {project_scope_root(Path(directory)) for directory in directories}
+def _unique_directories(paths: list[str], current: str) -> set[str]:
+    rel_dirs: set[str] = set()
+    for path in paths:
+        slash = path.rfind("/")
+        if slash > 0:
+            rel_dirs.add(path[:slash])
+        elif slash == 0:
+            rel_dirs.add("/")
+        else:
+            rel_dirs.add("")
+    base = current.rstrip("/")
+    return {current if not d else (d if d[0] == "/" else f"{base}/{d}") for d in rel_dirs}
+
+
+def _expand_uncached(paths: list[str], current: str) -> ExpandedFiles:
+    roots = {project_scope_root_str(directory) for directory in _unique_directories(paths, current)}
     stats: StatMap = {}
     expanded: list[str] = []
     for root in roots:
         if root is None:
             continue
-        files = (
-            GRAPH_SESSION.cached_files(root, current, lambda r=root: _list_repository_files(r, current, stats))
-            if capture_stats
-            else repository_files(root, current)
-        )
+        files, root_stats = GRAPH_SESSION.cached_files(root, current, lambda r=root: _list_repository_files(r, current))
         expanded.extend(files)
+        if not stats:
+            stats = dict(root_stats) if len(roots) > 1 else root_stats
+        else:
+            stats.update(root_stats)
     excludes, root_dir = _contract_excludes(paths)
     if excludes:
         matched = exclude_matcher(excludes)
@@ -97,6 +107,12 @@ def expand_repository_files(paths: list[str], *, capture_stats: bool) -> tuple[l
             file for file in expanded if not matched(file if root_dir is None else contract_relative(file, root_dir))
         ]
     return sorted({*paths, *expanded}), stats
+
+
+def expand_repository_files(paths: list[str], *, capture_stats: bool) -> tuple[list[str], StatMap]:
+    current = os.path.realpath(os.getcwd())
+    expanded, stats = GRAPH_SESSION.cached_expanded(current, tuple(paths), lambda: _expand_uncached(paths, current))
+    return list(expanded), (stats if capture_stats else {})
 
 
 def with_repository_files(paths: list[str]) -> list[str]:

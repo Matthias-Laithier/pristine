@@ -36,7 +36,7 @@ class FileTriage:
 
     def by_check(self, kind: FindingKind) -> dict[str, int]:
         counts = self._fix if kind is FindingKind.CODE else self._verify
-        return dict(sorted(counts.items()))
+        return counts.copy() if len(counts) <= 1 else dict(sorted(counts.items()))
 
     @property
     def distinct_checks(self) -> int:

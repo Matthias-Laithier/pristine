@@ -1,9 +1,9 @@
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.reports.findings import Finding, Limit
-from pristine.syntax.nodes import ParsedFile
-from pristine.syntax.parsing import line_of, node_text
+from pristine.reports.findings import Finding, Limit, Severity
+from pristine.syntax.nodes import FUNCTION_KINDS, ParsedFile
+from pristine.syntax.parsing import node_text
 
 CHECK_ID = "STR-2"
 FUNCTION_LINE_LIMIT = Limit(target=30, hard=50)
@@ -41,35 +41,58 @@ def is_exhaustive_match_function(node: Node) -> bool:
     )
 
 
-def _non_blank(lines: tuple[str, ...], start: int, end: int) -> int:
-    return sum(1 for line in lines[start - 1 : end] if line.strip())
+def _non_blank(lines: tuple[str, ...], start_row: int, end_row: int) -> int:
+    return sum(map(bool, map(str.strip, lines[start_row : end_row + 1])))
+
+
+def _function_name(parsed: ParsedFile, node: Node) -> str:
+    return (
+        parsed.text_of(node.child_by_field_name("name"))
+        or (None if node.parent is None else parsed.text_of(node.parent.child_by_field_name("name")))
+        or "<anonymous>"
+    )
+
+
+def _oversized_functions(parsed: ParsedFile) -> list[tuple[Node, int, Severity]]:
+    target = FUNCTION_LINE_LIMIT.target
+    if parsed.text.count("\n") < target:
+        return []
+    min_bytes = target * 2
+    by_type = parsed.nodes_by_type
+    lines: tuple[str, ...] | None = None
+    oversized: list[tuple[Node, int, Severity]] = []
+    for node in (n for kind in FUNCTION_KINDS for n in by_type.get(kind, ())):
+        if node.end_byte - node.start_byte < min_bytes:
+            continue
+        start_row, end_row = node.start_point.row, node.end_point.row
+        if end_row - start_row < target:
+            continue
+        if lines is None:
+            lines = parsed.lines
+        count = _non_blank(lines, start_row, end_row)
+        if (sev := FUNCTION_LINE_LIMIT.severity_for(count)) is not None:
+            oversized.append((node, count, sev))
+    return oversized
 
 
 def check_function_size(parsed: ParsedFile) -> list[Finding]:
-    lines = parsed.lines
-    oversized = [
-        (fn, count, sev)
-        for fn in parsed.functions
-        if (sev := FUNCTION_LINE_LIMIT.severity_for(count := _non_blank(lines, fn.start_line, fn.end_line))) is not None
-    ]
+    oversized = _oversized_functions(parsed)
     if not oversized:
         return []
-    exempt = (
-        {line_of(n) for n in parsed.nodes_of("function_definition") if is_exhaustive_match_function(n)}
-        if parsed.language == "python" and "match " in parsed.text
-        else set[int]()
-    )
+    if len(oversized) > 1:
+        oversized.sort(key=lambda item: (item[0].start_byte, -item[0].end_byte))
+    check_match = parsed.language == "python" and "match " in parsed.text
     return [
         Finding(
             parsed.path,
-            fn.start_line,
+            node.start_point.row + 1,
             CHECK_ID,
             sev,
-            f"function '{fn.name}' has {count} non-blank lines ({FUNCTION_LINE_LIMIT.describe()}); "
+            f"function '{_function_name(parsed, node)}' has {count} non-blank lines ({FUNCTION_LINE_LIMIT.describe()}); "
             "extract named helpers along real jobs",
         )
-        for fn, count, sev in oversized
-        if fn.start_line not in exempt
+        for node, count, sev in oversized
+        if not (check_match and node.type == "function_definition" and is_exhaustive_match_function(node))
     ]
 
 

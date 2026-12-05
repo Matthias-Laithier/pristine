@@ -1,4 +1,7 @@
+import re
 from pathlib import Path, PurePath
+
+lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import heads
@@ -7,7 +10,6 @@ from pristine.clients.tables import ClientTable, client_table, library_names
 from pristine.contract import ContractError, contract_relative, load_contract
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile
-from pristine.syntax.python_calls import import_bindings
 
 CHECK_ID = "STR-6"
 PYTHON_ALL_TARGETS = frozenset((*PYTHON_CLIENTS, *PYTHON_ENTRY_POINTS))
@@ -23,8 +25,12 @@ PYTHON_REQUIRED_TAILS = {
     )
     for prefix in PYTHON_TARGET_PREFIXES - PYTHON_ALL_TARGETS
 }
+PYTHON_CLIENT_HEAD_SET = frozenset(heads(PYTHON_ALL_TARGETS, "."))
 SCRIPT_CLIENT_HEADS = heads((*SCRIPT_CLIENTS, *SCRIPT_ENTRY_POINTS), "/")
 SCRIPT_CLIENT_HEAD_SET = frozenset(SCRIPT_CLIENT_HEADS)
+SCRIPT_CLIENT_SOURCE_RE = re.compile(
+    r"""['"`](?:""" + "|".join(re.escape(head) for head in SCRIPT_CLIENT_HEADS) + r""")['"`/]"""
+)
 SERVICES_DIRECTORY = "services"
 COMPOSITION_ROOT_NAMES = frozenset(
     {"main.py", "__main__.py", "app.py", "main.ts", "index.ts", "server.ts", "main.js", "index.js", "server.js"}
@@ -52,14 +58,15 @@ def is_in_service_dir(path: str) -> bool:
 
 
 def _is_locally_exempt(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return True
     location = parsed.pure_path
     name = location.name
     return (
-        parsed.is_test
-        or name in COMPOSITION_ROOT_NAMES
-        or SERVICES_DIRECTORY in location.parent.parts
+        name in COMPOSITION_ROOT_NAMES
         or name.endswith(".d.ts")
         or ".stories." in name
+        or (SERVICES_DIRECTORY in parsed.path and SERVICES_DIRECTORY in location.parent.parts)
     )
 
 
@@ -69,11 +76,40 @@ def _matches_python_binding(parsed: ParsedFile, value: str, table: ClientTable) 
     return value in PYTHON_ALL_TARGETS or table.package_of(value, PYTHON_ALL_TARGETS) is not None
 
 
+def _from_import_matches(parsed: ParsedFile, stmt: Node, table: ClientTable) -> bool:
+    module = stmt.child_by_field_name("module_name")
+    if module is None or module.type != "dotted_name":
+        return False
+    mod_text = parsed.text_of(module) or ""
+    if mod_text.partition(".")[0] not in PYTHON_CLIENT_HEAD_SET:
+        return False
+    if mod_text in PYTHON_ALL_TARGETS or table.package_of(mod_text, PYTHON_ALL_TARGETS) is not None:
+        return True
+    for name in stmt.children_by_field_name("name"):
+        raw = (
+            parsed.text_of(name.child_by_field_name("name")) if name.type == "aliased_import" else parsed.text_of(name)
+        )
+        if _matches_python_binding(parsed, f"{mod_text}.{raw or ''}", table):
+            return True
+    return False
+
+
+def _plain_import_matches(parsed: ParsedFile, stmt: Node, table: ClientTable) -> bool:
+    for name in stmt.children_by_field_name("name"):
+        if name.type == "aliased_import":
+            value = parsed.text_of(name.child_by_field_name("name")) or parsed.text_of(name) or ""
+        else:
+            value = (parsed.text_of(name) or "").partition(".")[0]
+        if value.partition(".")[0] in PYTHON_CLIENT_HEAD_SET and _matches_python_binding(parsed, value, table):
+            return True
+    return False
+
+
 def _may_import_python_client(parsed: ParsedFile, table: ClientTable) -> bool:
     by_type = parsed.nodes_by_type
-    if "import_statement" not in by_type and "import_from_statement" not in by_type:
-        return False
-    return any(_matches_python_binding(parsed, value, table) for value in import_bindings(parsed).values())
+    return any(_from_import_matches(parsed, stmt, table) for stmt in by_type.get("import_from_statement", ())) or any(
+        _plain_import_matches(parsed, stmt, table) for stmt in by_type.get("import_statement", ())
+    )
 
 
 def _may_import_script_client(parsed: ParsedFile) -> bool:
@@ -83,7 +119,7 @@ def _may_import_script_client(parsed: ParsedFile) -> bool:
         if module.split("/", 1)[0] in SCRIPT_CLIENT_HEAD_SET:
             return True
     if "import" in by_type or "require" in parsed.text:
-        return any(token in parsed.text for token in SCRIPT_CLIENT_HEADS)
+        return SCRIPT_CLIENT_SOURCE_RE.search(parsed.text) is not None
     return False
 
 

@@ -6,17 +6,23 @@ from functools import cached_property, partial
 lazy from tree_sitter import Node
 
 from pristine.checks.core.placement.global_placement import references as refs
+from pristine.checks.core.placement.global_placement.dependencies import (
+    Declaration,
+    all_covered,
+    dependency_suffix,
+    expand_related,
+)
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.nodes import ANONYMOUS_FUNCTION_KINDS, CALL_KINDS
-from pristine.syntax.parsing import ParsedFile, line_of, module_statements, node_text
+from pristine.syntax.parsing import ParsedFile, line_of, top_level_statements
 from pristine.syntax.python_calls import import_bindings
 
-CHECK_ID = "STR-5"
-PYTHON = "python"
+CHECK_ID, PYTHON = "STR-5", "python"
 REFERENCE_FIELDS = ("value", "right", "type")
 IMPORT_CALL_PREFIXES = ("require(", "import(", "await import(")
+IMPORT_PREFIX_LEN = max(len(prefix) for prefix in IMPORT_CALL_PREFIXES)
 SPECIAL_NAME = re.compile(r"_|__\w*")
 MESSAGE = "global '{names}' sits below a function or class; move it to the top of the file, right after the imports"
 
@@ -24,25 +30,18 @@ MESSAGE = "global '{names}' sits below a function or class; move it to the top o
 @dataclass(frozen=True)
 class LanguageSpec:
     binding_kinds: tuple[str, ...]
+    binding_containers: frozenset[str]
     start_kinds: tuple[str, ...]
 
 
 SCRIPT_SPEC = LanguageSpec(
-    ("variable_declarator",), ("function_declaration", "generator_function_declaration", "class_declaration")
+    ("variable_declarator",),
+    frozenset({"lexical_declaration", "variable_declaration"}),
+    ("function_declaration", "generator_function_declaration", "class_declaration"),
 )
 LANGUAGE_SPECS = dict.fromkeys(SCRIPT_LANGUAGES, SCRIPT_SPEC) | {
-    PYTHON: LanguageSpec(("assignment",), ("function_definition", "class_definition")),
+    PYTHON: LanguageSpec(("assignment",), frozenset(), ("function_definition", "class_definition")),
 }
-
-
-@dataclass
-class Declaration:
-    names: set[str]
-    read_references: Callable[[], set[str]]
-
-    @cached_property
-    def references(self) -> set[str]:
-        return self.read_references() - self.names
 
 
 @dataclass
@@ -50,6 +49,12 @@ class ModuleState:
     parsed: ParsedFile
     started: bool = False
     declarations: list[Declaration] = field(default_factory=list)
+    known_names: set[str] = field(default_factory=set)
+
+    def add_declaration(self, node: Node, names: set[str], reader: Callable[[], set[str]]) -> None:
+        src = self.parsed.text[node.start_byte : node.end_byte] if self.parsed.is_ascii else None
+        self.declarations.append(Declaration(names, reader, src))
+        self.known_names.update(names)
 
     @cached_property
     def imports(self) -> dict[str, str]:
@@ -57,9 +62,10 @@ class ModuleState:
 
 
 def bindings(node: Node, spec: LanguageSpec) -> list[Node]:
-    return (
-        [node] if node.type in spec.binding_kinds else [b for b in node.named_children if b.type in spec.binding_kinds]
-    )
+    ntype = node.type
+    if ntype in spec.binding_kinds:
+        return [node]
+    return [b for b in node.named_children if b.type in spec.binding_kinds] if ntype in spec.binding_containers else []
 
 
 def value_of(binding: Node) -> Node | None:
@@ -70,12 +76,15 @@ def value_of(binding: Node) -> Node | None:
 
 
 def is_function_valued(value: Node | None) -> bool:
-    arguments = value.child_by_field_name("arguments") if value is not None and value.type in CALL_KINDS else None
-    candidates = [value, *([] if arguments is None else arguments.named_children)]
-    return any(candidate is not None and candidate.type in ANONYMOUS_FUNCTION_KINDS for candidate in candidates)
+    if value is None:
+        return False
+    if value.type in ANONYMOUS_FUNCTION_KINDS:
+        return True
+    args = value.child_by_field_name("arguments") if value.type in CALL_KINDS else None
+    return args is not None and any(child.type in ANONYMOUS_FUNCTION_KINDS for child in args.named_children)
 
 
-def has_trailing_binding(statements: list[Node], spec: LanguageSpec) -> bool:
+def has_trailing_binding(statements: tuple[Node, ...], spec: LanguageSpec) -> bool:
     started = False
     for item in statements:
         started = started or item.type in spec.start_kinds
@@ -89,63 +98,47 @@ def has_trailing_binding(statements: list[Node], spec: LanguageSpec) -> bool:
 def is_exempt(binding: Node, names: set[str], state: ModuleState) -> bool:
     if all(SPECIAL_NAME.fullmatch(name) for name in names):
         return True
-    type_node = binding.child_by_field_name("type")
+    parsed, type_node = state.parsed, binding.child_by_field_name("type")
+    if type_node is not None and (parsed.text_of(type_node) or "").endswith("TypeAlias"):
+        return True
     value = value_of(binding)
-    return (
-        (node_text(type_node) or "").endswith("TypeAlias")
-        or (node_text(value) or "").startswith(IMPORT_CALL_PREFIXES)
-        or (type_node is None and refs.is_type_expression(value, state.imports))
+    prefix = (
+        ""
+        if value is None
+        else (
+            parsed.text[value.start_byte : value.start_byte + IMPORT_PREFIX_LEN]
+            if parsed.is_ascii
+            else (parsed.text_of(value) or "")
+        )
+    )
+    return prefix.startswith(IMPORT_CALL_PREFIXES) or (
+        type_node is None and refs.is_type_expression(value, state.imports, parsed.text_of)
     )
 
 
-def dependency_suffix(declarations: list[Declaration], dependencies: set[str]) -> list[Declaration] | None:
-    remaining = set(dependencies)
-    for index in range(len(declarations) - 1, -1, -1):
-        remaining -= declarations[index].names
-        if not remaining:
-            return declarations[index:]
-    return None
-
-
-def expand_related(
-    related: set[str], declarations: list[Declaration], known_names: set[str], suffix: list[Declaration]
-) -> set[str]:
-    while not all(related & d.names for d in suffix):
-        expanded = related | {
-            name
-            for declaration in declarations
-            if related & declaration.names or related & declaration.references
-            for name in declaration.names | (declaration.references & known_names)
-        }
-        if expanded == related:
-            break
-        related = expanded
-    return related
-
-
 def reads_adjacent_dependencies(binding: Node, state: ModuleState) -> bool:
+    read_text = state.parsed.text_of
     referenced = {
         name
         for field_name in REFERENCE_FIELDS
         for child in binding.children_by_field_name(field_name)
-        for name in refs.identifiers(child)
+        for name in refs.identifiers(child, read_text)
     }
-    known_names = {name for declaration in state.declarations for name in declaration.names}
+    known_names = state.known_names
     dependencies = referenced & known_names
     suffix = dependency_suffix(state.declarations, dependencies) if dependencies else None
     if suffix is None:
         return False
-    related = expand_related(dependencies | refs.bound_names(binding), suffix, known_names, suffix)
-    if all(related & d.names for d in suffix) or len(suffix) == len(state.declarations):
-        return all(related & d.names for d in suffix)
-    expanded = expand_related(related, state.declarations, known_names, suffix)
-    return all(expanded & d.names for d in suffix)
+    related = expand_related(dependencies | refs.bound_names(binding, read_text), suffix, known_names, suffix)
+    if all_covered(related, suffix) or len(suffix) == len(state.declarations):
+        return all_covered(related, suffix)
+    return all_covered(expand_related(related, state.declarations, known_names, suffix), suffix)
 
 
-def misplaced_bindings(item: Node, spec: LanguageSpec, state: ModuleState) -> Iterator[tuple[Node, set[str]]]:
-    for binding in bindings(item, spec):
-        names = refs.bound_names(binding)
-        is_definition = is_function_valued(value_of(binding))
+def misplaced_bindings(item_bindings: list[Node], state: ModuleState) -> Iterator[tuple[Node, set[str]]]:
+    read_text = state.parsed.text_of
+    for binding in item_bindings:
+        names, is_definition = refs.bound_names(binding, read_text), is_function_valued(value_of(binding))
         if (
             state.started
             and not is_definition
@@ -156,29 +149,30 @@ def misplaced_bindings(item: Node, spec: LanguageSpec, state: ModuleState) -> It
             yield binding, names
         state.started = state.started or is_definition
         if state.started and names:
-            state.declarations.append(Declaration(names, partial(refs.identifiers, binding)))
+            state.add_declaration(binding, names, partial(refs.identifiers, binding, read_text))
 
 
-def record_definition(item: Node, spec: LanguageSpec, state: ModuleState) -> None:
+def record_definition(item: Node, item_bindings: list[Node], spec: LanguageSpec, state: ModuleState) -> None:
     state.started = state.started or item.type in spec.start_kinds
-    if (
-        state.started
-        and not bindings(item, spec)
-        and (names := {name for holder in (item, *item.named_children) for name in refs.bound_names(holder)})
-    ):
+    if not state.started or item_bindings:
+        return
+    read_text = state.parsed.text_of
+    names = {name for holder in (item, *item.named_children) for name in refs.bound_names(holder, read_text)}
+    if names:
         read_references = refs.script_references if spec is SCRIPT_SPEC else refs.module_references
-        state.declarations.append(Declaration(names, partial(read_references, item)))
+        state.add_declaration(item, names, partial(read_references, item, read_text=read_text))
 
 
 def check_global_placement(parsed: ParsedFile) -> list[Finding]:
     spec = LANGUAGE_SPECS.get(parsed.language)
-    if spec is None or not has_trailing_binding(statements := list(module_statements(parsed.root)), spec):
+    if spec is None or not has_trailing_binding(statements := top_level_statements(parsed), spec):
         return []
     state = ModuleState(parsed)
     findings = []
     for item in statements:
-        record_definition(item, spec, state)
-        for binding, names in misplaced_bindings(item, spec, state):
+        item_bindings = bindings(item, spec)
+        record_definition(item, item_bindings, spec, state)
+        for binding, names in misplaced_bindings(item_bindings, state):
             message = MESSAGE.format(names=", ".join(sorted(names)))
             findings.append(Finding(parsed.path, line_of(binding), CHECK_ID, Severity.WARNING, message))
     return findings

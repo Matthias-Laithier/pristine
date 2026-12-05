@@ -28,7 +28,11 @@ def ancestors(node: Node) -> Iterator[Node]:
 
 
 def enclosing_functions(node: Node) -> Iterator[Node]:
-    return (ancestor for ancestor in ancestors(node) if ancestor.type == FUNCTION_KIND)
+    ancestor = node.parent
+    while ancestor is not None:
+        if ancestor.type == FUNCTION_KIND:
+            yield ancestor
+        ancestor = ancestor.parent
 
 
 def enclosing_scope(node: Node) -> Node:

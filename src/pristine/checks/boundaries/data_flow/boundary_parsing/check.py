@@ -1,7 +1,11 @@
 from collections.abc import Callable, Iterator
 
 from pristine.checks.boundaries.data_flow.boundary_parsing.python import CHECK_ID, python_boundary_parsing
-from pristine.checks.boundaries.data_flow.boundary_parsing.scripts import DECLARATION_SUFFIXES, script_boundary_parsing
+from pristine.checks.boundaries.data_flow.boundary_parsing.script_zod import SCRIPT_BOUNDARY_TOKENS
+from pristine.checks.boundaries.data_flow.boundary_parsing.scripts import (
+    DECLARATION_SUFFIXES,
+    script_boundary_parsing,
+)
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding
@@ -15,19 +19,6 @@ DETECTORS: dict[str, Detector] = {
     **dict.fromkeys(SCRIPT_LANGUAGES, script_boundary_parsing),
 }
 PYTHON_DICT_TOKENS = ("dict", "Dict", "Mapping")
-SCRIPT_BOUNDARY_TOKENS = (
-    "JSON",
-    "json",
-    "text",
-    "formData",
-    "Storage",
-    "searchParams",
-    "URLSearchParams",
-    "fromEntries",
-    "useLoaderData",
-    "useRouteLoaderData",
-    "history",
-)
 
 
 def _may_boundary_parse(parsed: ParsedFile) -> bool:
@@ -35,7 +26,11 @@ def _may_boundary_parse(parsed: ParsedFile) -> bool:
         return False
     text = parsed.text
     if parsed.language == "python":
-        return "json" in text or ("@" in text and any(token in text for token in PYTHON_DICT_TOKENS))
+        kinds = parsed.nodes_by_type
+        return "function_definition" in kinds and (
+            ("json" in text and ("assignment" in kinds or "decorated_definition" in kinds))
+            or ("decorated_definition" in kinds and any(token in text for token in PYTHON_DICT_TOKENS))
+        )
     if parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES):
         return False
     if "parse" in text or ".any" in text or (("zod" in text or "z." in text) and "any" in text):

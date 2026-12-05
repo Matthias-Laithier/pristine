@@ -12,18 +12,15 @@ from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_r
 IGNORED_DIRECTORY_NAMES = VENDORED_DIRECTORIES | CACHE_DIRECTORIES
 
 
-def _is_kept_name(name: str) -> bool:
-    return "/" not in name or IGNORED_DIRECTORY_NAMES.isdisjoint(name.split("/")[:-1])
-
-
-def _listed_file(path: str, resolver: PathResolver | None) -> str | None:
+def _listed_file(path: str, canonical: str | None) -> str | None:
     try:
         mode = os.lstat(path).st_mode
     except OSError:
         return None
-    symlink = stat.S_ISLNK(mode)
-    if stat.S_ISREG(mode) or (symlink and os.path.isfile(path)):
-        return path if resolver is None else resolver.resolve(path, symlink=symlink)
+    if stat.S_ISREG(mode):
+        return path if canonical is None else canonical
+    if stat.S_ISLNK(mode) and os.path.isfile(path):
+        return path if canonical is None else os.path.realpath(canonical)
     return None
 
 
@@ -33,10 +30,24 @@ def _listed_file_strings(
     names = ls_files(directory, *UNIGNORED_FILES, paths=targets)
     if names is None:
         return None
-    prefix = os.fspath(directory).rstrip("/") + "/"
-    return [
-        file for name in names if _is_kept_name(name) and (file := _listed_file(prefix + name, resolver)) is not None
-    ]
+    root = os.fspath(directory).rstrip("/")
+    prefixes: dict[str, str] = {}
+    files: list[str] = []
+    for name in names:
+        parent, separator, basename = name.rpartition("/")
+        prefix = prefixes.get(parent)
+        if prefix is None:
+            base = root + separator + parent or "/"
+            prefix = prefixes[parent] = _listed_prefix(base, parent, resolver)
+        if prefix and (file := _listed_file(f"{root}/{name}", prefix + basename if resolver else None)) is not None:
+            files.append(file)
+    return files
+
+
+def _listed_prefix(base: str, parent: str, resolver: PathResolver | None) -> str:
+    if not IGNORED_DIRECTORY_NAMES.isdisjoint(parent.split("/")):
+        return ""
+    return (base if resolver is None else resolver.resolve_dir(base)).rstrip("/") + "/"
 
 
 def _scan_directory(base: str, files: list[str], pending: list[str]) -> None:
@@ -69,10 +80,8 @@ def walked_files(directory: Path) -> list[Path]:
 def expand(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
-    if not path.is_dir():
-        return []
-    listed = _listed_file_strings(path)
-    return [Path(item) for item in (_walked_file_strings(path) if listed is None else listed)]
+    listed = _listed_file_strings(path) if path.is_dir() else []
+    return walked_files(path) if listed is None else list(map(Path, listed))
 
 
 def _partition_paths(paths: list[Path]) -> tuple[list[str], dict[Path, list[tuple[Path, str]]], list[Path]]:
@@ -147,12 +156,7 @@ def is_excluded(shown_path: str, patterns: Sequence[str]) -> bool:
 
 
 def _repo_relative(file: Path, root: Path | None) -> PurePath:
-    if root is None:
-        return file
-    try:
-        return file.relative_to(root)
-    except ValueError:
-        return file
+    return file.relative_to(root) if root is not None and file.is_relative_to(root) else file
 
 
 def missing_paths(paths: list[Path]) -> tuple[str, ...]:

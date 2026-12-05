@@ -27,7 +27,15 @@ def encoded_outcome(path: str, outcome: Outcome) -> str:
 def outcome_record(outcome: Outcome) -> dict[str, object]:
     if not isinstance(outcome, Checked):
         return {"kind": OUTCOME_KINDS[type(outcome)], "reason": outcome.reason}
-    record: dict[str, object] = {"kind": "checked", "findings": [finding_record(item) for item in outcome.findings]}
+    return {
+        "kind": "checked",
+        "findings": [finding_record(item) for item in outcome.findings],
+        **checked_metadata(outcome),
+    }
+
+
+def checked_metadata(outcome: Checked) -> dict[str, object]:
+    record: dict[str, object] = {}
     if outcome.reads is not None:
         record["reads"] = {
             path: {"listed": read.listed, "digest": read.digest, "signature": read.signature}

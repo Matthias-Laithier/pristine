@@ -3,6 +3,7 @@ import os
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pristine.files.classification import is_generated
@@ -11,6 +12,25 @@ from pristine.imports.python_statements import PythonImport, enter_import_cache,
 from pristine.imports.script_imports import enter_tsconfig_cache, exit_tsconfig_cache
 
 type ImportGraph = tuple[dict[str, SourceFile], list[ImportEdge]]
+type StatMap = dict[str, os.stat_result | None]
+type ListedFiles = tuple[tuple[str, ...], StatMap]
+type ExpandedFiles = tuple[list[str], StatMap]
+
+
+@dataclass(slots=True)
+class RootCaches:
+    git_roots: dict[str, str | None] = field(default_factory=dict)
+    markers: dict[str, bool] = field(default_factory=dict)
+    scope_roots: dict[str, Path | None] = field(default_factory=dict)
+    manifest_roots: dict[tuple[str, tuple[str, ...]], str] = field(default_factory=dict)
+    real_dirs: dict[str, str] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        self.git_roots.clear()
+        self.markers.clear()
+        self.scope_roots.clear()
+        self.manifest_roots.clear()
+        self.real_dirs.clear()
 
 
 def read_source_file(path: str) -> SourceFile | None:
@@ -27,7 +47,10 @@ class GraphSession:
         self._lock = threading.RLock()
         self._active = 0
         self._cache: dict[tuple[str, tuple[str, ...]], ImportGraph] = {}
-        self._files: dict[tuple[Path, str], tuple[str, ...]] = {}
+        self._files: dict[tuple[Path, str], ListedFiles] = {}
+        self._expanded: dict[tuple[str, tuple[str, ...]], ExpandedFiles] = {}
+        self._file_stats: StatMap = {}
+        self._roots = RootCaches()
         self._asts: dict[tuple[str, int, int], ast.Module | None] = {}
         self._sources: dict[str, SourceFile | None] = {}
         self._py_imports: dict[str, list[PythonImport]] = {}
@@ -47,6 +70,9 @@ class GraphSession:
             if self._active == 0:
                 self._cache.clear()
                 self._files.clear()
+                self._expanded.clear()
+                self._file_stats.clear()
+                self._roots.clear()
                 self._asts.clear()
                 self._sources.clear()
                 self._py_imports.clear()
@@ -68,8 +94,25 @@ class GraphSession:
                 store[key] = value
         return value
 
-    def cached_files(self, root: Path, current: str, compute: Callable[[], tuple[str, ...]]) -> tuple[str, ...]:
-        return self._cached(self._files, (root, current), compute, hold_lock=True)
+    def cached_files(self, root: Path, current: str, compute: Callable[[], ListedFiles]) -> ListedFiles:
+        result = self._cached(self._files, (root, current), compute, hold_lock=True)
+        with self._lock:
+            if self._active and result[1]:
+                self._file_stats.update(result[1])
+        return result
+
+    def cached_expanded(
+        self, current: str, paths: tuple[str, ...], compute: Callable[[], ExpandedFiles]
+    ) -> ExpandedFiles:
+        return self._cached(self._expanded, (current, paths), compute, hold_lock=True)
+
+    def file_stats(self) -> StatMap:
+        with self._lock:
+            return self._file_stats if self._active else {}
+
+    def root_caches(self) -> RootCaches | None:
+        with self._lock:
+            return self._roots if self._active else None
 
     def parsed_ast(self, path: str, text: str) -> ast.Module | None:
         return self._cached(self._asts, (path, len(text), hash(text)), lambda: parse_python_ast(text))
@@ -139,3 +182,7 @@ def session_python_imports(path: str) -> list[PythonImport] | None:
 
 def session_script_specifiers(path: str) -> list[tuple[str, int]] | None:
     return GRAPH_SESSION.cached_script_specifiers(path)
+
+
+def session_file_stats() -> StatMap:
+    return GRAPH_SESSION.file_stats()
