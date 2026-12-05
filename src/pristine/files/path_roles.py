@@ -1,4 +1,5 @@
 import re
+from functools import lru_cache
 from pathlib import PurePath
 
 VENDORED_DIRECTORIES = frozenset(
@@ -25,6 +26,7 @@ def is_test_folder(name: str) -> bool:
     return TEST_FOLDER.fullmatch(name.lower()) is not None
 
 
+@lru_cache(maxsize=4096)
 def holds_test_material(name: str) -> bool:
     return is_test_folder(name) or name.lower() in TEST_SUPPORT_FOLDERS
 

@@ -53,35 +53,37 @@ TAIL_SPAN = 3
 
 def tokenize(text: str) -> list[Token]:
     return [
-        ("STR", match.group()[1:-1]) if match.lastgroup in STRING_KINDS else (match.lastgroup, match.group())
+        ("STR", match.group()[1:-1]) if kind in STRING_KINDS else (kind, match.group())
         for match in TOKEN_PATTERN.finditer(text)
-        if match.lastgroup is not None
+        if (kind := match.lastgroup) is not None
     ]
 
 
-def named_import_bindings(body: list[Token], package: str) -> list[AliasBinding]:
+def _named_import_bindings(tokens: list[Token], start: int, end: int, package: str) -> list[AliasBinding]:
     bindings: list[AliasBinding] = []
-    index = 0
-    while index < len(body):
-        if body[index][0] != "ID":
-            index += 1
+    pos = start
+    while pos < end:
+        if tokens[pos][0] != "ID":
+            pos += 1
             continue
-        has_alias = index + AS_SPAN < len(body) and body[index + 1] == ("ID", "as") and body[index + AS_SPAN][0] == "ID"
-        local = body[index + AS_SPAN][1] if has_alias else body[index][1]
-        bindings.append((local, NAMED_ROLES.get((package, body[index][1]))))
-        index += TAIL_SPAN if has_alias else 1
+        has_alias = pos + AS_SPAN < end and tokens[pos + 1] == ("ID", "as") and tokens[pos + AS_SPAN][0] == "ID"
+        local = tokens[pos + AS_SPAN][1] if has_alias else tokens[pos][1]
+        bindings.append((local, NAMED_ROLES.get((package, tokens[pos][1]))))
+        pos += TAIL_SPAN if has_alias else 1
     return bindings
 
 
-def read_named_import(tokens: list[Token], index: int, limit: int) -> tuple[int, list[AliasBinding]]:
+def _read_named_import(tokens: list[Token], index: int, limit: int) -> tuple[int, list[AliasBinding]]:
     end = next((pos for pos in range(index, limit) if tokens[pos] == ("PUNCT", "}")), limit)
     if end + AS_SPAN < limit and tokens[end + 1] == ("ID", "from") and tokens[end + AS_SPAN][0] == "STR":
-        return end + TAIL_SPAN, named_import_bindings(tokens[index:end], tokens[end + AS_SPAN][1])
+        return end + TAIL_SPAN, _named_import_bindings(tokens, index, end, tokens[end + AS_SPAN][1])
     return end + 1, []
 
 
-def read_import(tokens: list[Token], index: int, limit: int) -> tuple[int, list[AliasBinding]]:
-    if index < limit and tokens[index] == ("ID", "type"):
+def _read_import(tokens: list[Token], index: int, limit: int) -> tuple[int, list[AliasBinding]]:
+    if index >= limit:
+        return index, []
+    if tokens[index] == ("ID", "type"):
         return index + 1, []
     if (
         index + DEFAULT_IMPORT_SPAN <= limit
@@ -92,23 +94,24 @@ def read_import(tokens: list[Token], index: int, limit: int) -> tuple[int, list[
         return index + DEFAULT_IMPORT_SPAN, [(tokens[index][1], PACKAGE_ROLES.get(tokens[index + AS_SPAN][1]))]
     if (
         index + STAR_IMPORT_SPAN <= limit
-        and tokens[index : index + AS_SPAN] == [("OTHER", "*"), ("ID", "as")]
+        and tokens[index] == ("OTHER", "*")
+        and tokens[index + 1] == ("ID", "as")
         and tokens[index + AS_SPAN][0] == "ID"
         and tokens[index + DEFAULT_IMPORT_SPAN] == ("ID", "from")
         and tokens[index + STAR_IMPORT_SPAN - 1][0] == "STR"
     ):
         binding = (tokens[index + AS_SPAN][1], PACKAGE_ROLES.get(tokens[index + STAR_IMPORT_SPAN - 1][1]))
         return index + STAR_IMPORT_SPAN, [binding]
-    if index < limit and tokens[index] == ("PUNCT", "{"):
-        return read_named_import(tokens, index + 1, limit)
-    return index, []
+    return _read_named_import(tokens, index + 1, limit) if tokens[index] == ("PUNCT", "{") else (index, [])
 
 
-def read_require(tokens: list[Token], index: int, limit: int) -> tuple[int, list[AliasBinding]]:
+def _read_require(tokens: list[Token], index: int, limit: int) -> tuple[int, list[AliasBinding]]:
     if (
         index + REQUIRE_SPAN <= limit
         and tokens[index][0] == "ID"
-        and tokens[index + 1 : index + STAR_IMPORT_SPAN - 1] == [("PUNCT", "="), ("ID", "require"), ("PUNCT", "(")]
+        and tokens[index + 1] == ("PUNCT", "=")
+        and tokens[index + AS_SPAN] == ("ID", "require")
+        and tokens[index + DEFAULT_IMPORT_SPAN] == ("PUNCT", "(")
         and tokens[index + STAR_IMPORT_SPAN - 1][0] == "STR"
         and tokens[index + STAR_IMPORT_SPAN] == ("PUNCT", ")")
     ):
@@ -116,27 +119,25 @@ def read_require(tokens: list[Token], index: int, limit: int) -> tuple[int, list
     return index, []
 
 
-def apply_bindings(aliases: dict[str, str], bindings: list[AliasBinding]) -> dict[str, str]:
-    updated = dict(aliases)
+def _apply_bindings(aliases: dict[str, str], bindings: list[AliasBinding]) -> None:
     for local, role in bindings:
         if role is not None:
-            updated[local] = role
+            aliases[local] = role
         else:
-            updated.pop(local, None)
-    return updated
+            aliases.pop(local, None)
 
 
 def extract_aliases(tokens: list[Token], limit: int) -> dict[str, str]:
     aliases = dict(DEFAULT_ALIASES)
     index = 0
     while index < limit:
-        token = tokens[index]
-        if token == ("ID", "import"):
-            index, bindings = read_import(tokens, index + 1, limit)
-        elif token[0] == "ID" and token[1] in DECLARATION_KEYWORDS:
-            index, bindings = read_require(tokens, index + 1, limit)
+        kind, value = tokens[index]
+        if kind == "ID" and value == "import":
+            index, bindings = _read_import(tokens, index + 1, limit)
+        elif kind == "ID" and value in DECLARATION_KEYWORDS:
+            index, bindings = _read_require(tokens, index + 1, limit)
         else:
             index, bindings = index + 1, []
         if bindings:
-            aliases = apply_bindings(aliases, bindings)
+            _apply_bindings(aliases, bindings)
     return aliases

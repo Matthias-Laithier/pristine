@@ -1,14 +1,80 @@
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import override
+
+type FileSignature = tuple[int, int, int, int, int]
 
 
-@dataclass(frozen=True)
+def _fstat_sig(fd: int) -> FileSignature:
+    meta = os.fstat(fd)
+    return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+def _read_text_with_sig(path: str, *, capture_sig: bool) -> tuple[str, FileSignature | None]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            sig = _fstat_sig(handle.fileno()) if capture_sig else None
+            return handle.read(), sig
+    except OSError:
+        return "", None
+
+
 class SourceFile:
-    path: str
-    text: str
+    __slots__ = ("_expected_sig", "_on_load", "_text", "path")
+
+    def __init__(
+        self,
+        path: str,
+        text: str | None = None,
+        *,
+        on_load: Callable[[str], None] | None = None,
+        expected_sig: FileSignature | None = None,
+    ) -> None:
+        self.path = path
+        self._text = text
+        self._on_load = on_load
+        self._expected_sig = expected_sig
+
+    @classmethod
+    def lazy(
+        cls,
+        path: str,
+        *,
+        on_load: Callable[[str], None] | None = None,
+        expected_sig: FileSignature | None = None,
+    ) -> SourceFile:
+        return cls(path, None, on_load=on_load, expected_sig=expected_sig)
+
+    @property
+    def text(self) -> str:
+        if self._text is not None:
+            return self._text
+        callback, expected = self._on_load, self._expected_sig
+        self._on_load = None
+        self._expected_sig = None
+        loaded, loaded_sig = _read_text_with_sig(self.path, capture_sig=callback is not None and expected is not None)
+        self._text = loaded
+        if callback is not None and (expected is None or loaded_sig == expected):
+            callback(loaded)
+        return loaded
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SourceFile):
+            return NotImplemented
+        return self.path == other.path and self.text == other.text
+
+    @override
+    def __hash__(self) -> int:
+        return hash((self.path, self.text))
+
+    @override
+    def __repr__(self) -> str:
+        return f"SourceFile(path={self.path!r}, text={self._text!r})"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ImportEdge:
     source: str
     target: str

@@ -1,49 +1,31 @@
+from bisect import bisect_left
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
-from pristine.checks.definitions import FileCheck
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
-from pristine.syntax.python_scopes import FUNCTION_KIND, named_parameters, own_nodes
+from pristine.syntax.python_scopes import FUNCTION_KIND, enclosing_scope, named_parameters, own_nodes
 
 CHECK_ID = "SAFE-11"
 RECEIVER_NAMES = frozenset({"self", "cls"})
-TEST_FUNCTION_PREFIX = "test_"
-PRIVATE_PREFIX = "_"
 IN_PLACE_METHODS = frozenset(
-    {
-        "append",
-        "extend",
-        "insert",
-        "pop",
-        "remove",
-        "clear",
-        "update",
-        "setdefault",
-        "add",
-        "discard",
-        "sort",
-        "reverse",
-    }
+    {"append", "extend", "insert", "pop", "remove", "clear", "update", "setdefault"}
+    | {"add", "discard", "sort", "reverse"}
 )
 MUTABLE_COLLECTIONS = frozenset(
     {"list", "dict", "set", "bytearray", "defaultdict", "OrderedDict", "deque"}
     | {"List", "Dict", "Set", "DefaultDict", "Deque", "MutableMapping", "MutableSequence", "MutableSet"}
 )
-OPTIONAL_WRAPPER = "Optional"
 WRITE_KINDS = frozenset({"assignment", "augmented_assignment"})
-BINDING_FIELDS = {
-    "assignment": "left",
-    "augmented_assignment": "left",
-    "for_statement": "left",
-    "for_in_clause": "left",
+WRITE_AND_DELETE_KINDS = WRITE_KINDS | {"delete_statement"}
+MUTATION_KINDS = WRITE_AND_DELETE_KINDS | {"call"}
+BINDING_FIELDS = dict.fromkeys(("assignment", "augmented_assignment", "for_statement", "for_in_clause"), "left") | {
     "named_expression": "name",
     "as_pattern": "alias",
 }
 SCOPE_DECLARATIONS = frozenset({"global_statement", "nonlocal_statement"})
+BINDING_NODE_KINDS = SCOPE_DECLARATIONS | BINDING_FIELDS.keys()
 PATTERN_KINDS = frozenset(
     {"pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern", "as_pattern_target", "tuple", "list"}
     | {"parenthesized_expression"}
@@ -52,6 +34,12 @@ MESSAGE = (
     "function '{function}' mutates its parameter '{parameter}' in place; return a new value, "
     "or move the change into a method of the object that owns this state"
 )
+
+
+def mutation_finding(path: str, node: Node, function: str, parameter: str) -> Finding:
+    return Finding(
+        path, line_of(node), CHECK_ID, Severity.WARNING, MESSAGE.format(function=function, parameter=parameter)
+    )
 
 
 def subscript_root(target: Node) -> str | None:
@@ -64,29 +52,29 @@ def subscript_root(target: Node) -> str | None:
 
 
 def write_targets(node: Node) -> list[Node]:
-    if node.type in WRITE_KINDS:
-        target = node.child_by_field_name("left")
-        return [] if target is None else [target, *target.named_children]
-    if node.type == "delete_statement" and node.named_children:
-        target = node.named_children[0]
-        return [target, *target.named_children]
-    return []
-
-
-def called_receiver(node: Node) -> str | None:
-    callee = node.child_by_field_name("function") if node.type == "call" else None
-    if callee is None or callee.type != "attribute":
-        return None
-    receiver = callee.child_by_field_name("object")
-    is_mutator = node_text(callee.child_by_field_name("attribute")) in IN_PLACE_METHODS
-    return node_text(receiver) if is_mutator and receiver is not None and receiver.type == "identifier" else None
+    target = (
+        node.child_by_field_name("left")
+        if node.type in WRITE_KINDS
+        else (node.named_children[0] if node.type == "delete_statement" and node.named_children else None)
+    )
+    return [] if target is None else [target, *target.named_children]
 
 
 def mutated_name(node: Node, collections: set[str]) -> str | None:
-    receiver = called_receiver(node)
-    if receiver in collections:
-        return receiver
-    return next(filter(None, map(subscript_root, write_targets(node))), None)
+    if node.type != "call":
+        return next(filter(None, map(subscript_root, write_targets(node))), None)
+    callee = node.child_by_field_name("function")
+    if callee is None or callee.type != "attribute":
+        return None
+    receiver = callee.child_by_field_name("object")
+    if (
+        receiver is None
+        or receiver.type != "identifier"
+        or node_text(callee.child_by_field_name("attribute")) not in IN_PLACE_METHODS
+    ):
+        return None
+    name = node_text(receiver)
+    return name if name in collections else None
 
 
 def bound_names(node: Node) -> Iterator[str]:
@@ -107,77 +95,68 @@ def type_name(annotation: Node) -> str | None:
         return type_name(annotation.named_children[0])
     if annotation.type in {"generic_type", "subscript"} and annotation.named_children:
         outer = type_name(annotation.named_children[0])
-        inner = annotation.named_children[-1] if outer == OPTIONAL_WRAPPER else None
-        return outer if inner is None else type_name(inner)
+        return type_name(annotation.named_children[-1]) if outer == "Optional" else outer
     if annotation.type == "union_type":
-        members = [type_name(member) for member in annotation.named_children]
-        named = {member for member in members if member != "None"}
+        named = {type_name(member) for member in annotation.named_children} - {"None"}
         return named.pop() if len(named) == 1 else None
     if annotation.type in {"identifier", "attribute", "none"}:
         return (node_text(annotation) or "").rsplit(".", 1)[-1]
     return None
 
 
-def is_mutable_collection(parameter: Node) -> bool:
-    annotation = parameter.child_by_field_name("type")
-    return annotation is not None and type_name(annotation) in MUTABLE_COLLECTIONS
-
-
-def first_mutations(definition: Node) -> dict[str, Node]:
+def first_mutations(definition: Node, indexed: list[Node]) -> dict[str, Node]:
     declared = {name: group for name, group in named_parameters(definition).items() if name not in RECEIVER_NAMES}
-    collections = {name for name, group in declared.items() if is_mutable_collection(group)}
-    body = list(own_nodes(definition))
-    rebound = {name for node in body for name in bound_names(node)}
-    mutations = ((mutated_name(node, collections), node) for node in reversed(body))
-    return {name: node for name, node in mutations if name in declared and name not in rebound}
-
-
-def is_called_name(name: Node) -> bool:
-    holder = name.parent
-    return holder is not None and holder.type == "call" and holder.child_by_field_name("function") == name
+    if not declared:
+        return {}
+    collections = {
+        name
+        for name, group in declared.items()
+        if (ann := group.child_by_field_name("type")) is not None and type_name(ann) in MUTABLE_COLLECTIONS
+    }
+    first: dict[str, Node] = {}
+    start = bisect_left(indexed, definition.start_byte, key=lambda node: node.start_byte)
+    end = bisect_left(indexed, definition.end_byte, lo=start, key=lambda node: node.start_byte)
+    for node in indexed[start:end]:
+        if node.type == "call" and not collections:
+            continue
+        if (name := mutated_name(node, collections)) in declared and enclosing_scope(node) == definition:
+            first.setdefault(name, node)
+    if not first:
+        return {}
+    rebound = {name for node in own_nodes(definition) if node.type in BINDING_NODE_KINDS for name in bound_names(node)}
+    return {name: node for name, node in first.items() if name not in rebound}
 
 
 def callback_names(parsed: ParsedFile) -> set[str]:
-    names = parsed.nodes_of("identifier")
     return {
-        node_text(name) or ""
-        for name in names
-        if name.parent is not None and name.parent.type != FUNCTION_KIND and not is_called_name(name)
+        parsed.text_of(name) or ""
+        for name in parsed.nodes_of("identifier")
+        if (holder := name.parent) is not None
+        and holder.type != FUNCTION_KIND
+        and not (holder.type == "call" and holder.child_by_field_name("function") == name)
     }
 
 
-def is_exempt(function: str, callbacks: set[str]) -> bool:
-    return function.startswith((TEST_FUNCTION_PREFIX, PRIVATE_PREFIX)) or function in callbacks
-
-
-def mutation_findings(path: str, definition: Node, callbacks: set[str]) -> list[Finding]:
-    function = node_text(definition.child_by_field_name("name")) or ""
-    if definition.type != FUNCTION_KIND or is_exempt(function, callbacks):
-        return []
-    mutations = sorted(first_mutations(definition).items(), key=lambda item: item[1].start_byte)
-    return [
-        Finding(path, line_of(node), CHECK_ID, Severity.WARNING, MESSAGE.format(function=function, parameter=name))
-        for name, node in mutations
-    ]
-
-
 def check_parameter_mutation(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language != "python" or is_test_path(PurePath(parsed.path)):
+    if parsed.language != "python" or parsed.is_test:
+        return []
+    functions = [
+        (node, name)
+        for node in parsed.root.named_children
+        if node.type == FUNCTION_KIND
+        and not (name := parsed.text_of(node.child_by_field_name("name")) or "").startswith(("test_", "_"))
+    ]
+    if not functions:
+        return []
+    kinds = MUTATION_KINDS if any(token in parsed.text for token in IN_PLACE_METHODS) else WRITE_AND_DELETE_KINDS
+    indexed = parsed.nodes_of(*kinds)
+    candidates = [(name, mutations) for node, name in functions if (mutations := first_mutations(node, indexed))]
+    if not candidates:
         return []
     callbacks = callback_names(parsed)
     return [
-        finding for node in parsed.root.named_children for finding in mutation_findings(parsed.path, node, callbacks)
+        mutation_finding(parsed.path, node, function, name)
+        for function, mutations in candidates
+        if function not in callbacks
+        for name, node in sorted(mutations.items(), key=lambda item: item[1].start_byte)
     ]
-
-
-CHECK = FileCheck(
-    check_id=CHECK_ID,
-    title="Parameter Mutation",
-    summary=(
-        "Public, undecorated Python module-level functions outside tests, never passed as a callback in their module, "
-        "that write or delete an item of one of their "
-        "parameters, or call an in-place method on a parameter annotated as a builtin mutable collection, "
-        "without rebinding it first."
-    ),
-    run=check_parameter_mutation,
-)

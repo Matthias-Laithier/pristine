@@ -1,13 +1,13 @@
-from collections import defaultdict, deque
-from pathlib import PurePosixPath
+from collections import defaultdict
 
-from pristine.checks.composition.architecture.dead_modules.entrypoint_roots import (
+from pristine.checks.composition.architecture.dead_modules.content_roots import (
     PYTHON_INIT,
-    discover_entrypoint_roots,
+    find_py_content_roots,
+    is_test_str,
 )
+from pristine.checks.composition.architecture.dead_modules.entrypoint_roots import discover_fast_roots
 from pristine.checks.definitions import PathCheck
-from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import is_pure_barrel
+from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
@@ -18,51 +18,125 @@ ZERO_MSG = "unreachable production module with zero importers; remove dead code 
 TEST_MSG = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
 
 
-def _reachability(
-    roots: set[str], sources: dict[str, SourceFile], edges: list[ImportEdge]
-) -> tuple[set[str], dict[str, set[str]]]:
-    outgoing, importers = defaultdict[str, set[str]](set), defaultdict[str, set[str]](set)
+def _dir_parent_inits(directory: str, inits: set[str], cache: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    if (cached := cache.get(directory)) is not None:
+        return cached
+    found, cur = list[str](), directory
+    while cur:
+        if (candidate := f"{cur}/{PYTHON_INIT}") in inits:
+            found.append(candidate)
+        cur = cur[:idx] if (idx := cur.rfind("/")) > 0 else ""
+    if PYTHON_INIT in inits:
+        found.append(PYTHON_INIT)
+    cache[directory] = result = tuple(found)
+    return result
+
+
+def _enqueue(targets: list[str] | tuple[str, ...], reachable: set[str], pending: list[str]) -> None:
+    reach_add, pend_app = reachable.add, pending.append
+    for nxt in targets:
+        if nxt not in reachable:
+            reach_add(nxt)
+            pend_app(nxt)
+
+
+def _expand_reachable(
+    starts: set[str],
+    outgoing: dict[str, list[str]],
+    inits: set[str],
+    reachable: set[str],
+    dir_inits: dict[str, tuple[str, ...]],
+) -> None:
+    fresh = starts - reachable
+    if not fresh:
+        return
+    reachable.update(fresh)
+    pending, out_get, has_inits = list(fresh), outgoing.get, bool(inits)
+    while pending:
+        cur = pending.pop()
+        if (nbrs := out_get(cur)) is not None:
+            _enqueue(nbrs, reachable, pending)
+        if has_inits and cur.endswith(".py"):
+            slash = cur.rfind("/")
+            _enqueue(_dir_parent_inits(cur[:slash] if slash > 0 else "", inits, dir_inits), reachable, pending)
+
+
+def _build_outgoing(edges: list[ImportEdge]) -> dict[str, list[str]]:
+    outgoing: dict[str, list[str]] = defaultdict(list)
     for edge in edges:
         if edge.source != edge.target:
-            outgoing[edge.source].add(edge.target)
-            importers[edge.target].add(edge.source)
-    reachable, queue = set(roots), deque(roots)
-    while queue:
-        cur = queue.popleft()
-        parents = PurePosixPath(cur).parents if cur.endswith(".py") else ()
-        unseen = (outgoing.get(cur, set()) | {i for p in parents if (i := str(p / PYTHON_INIT)) in sources}) - reachable
-        reachable.update(unseen)
-        queue.extend(unseen)
-    return reachable, importers
+            outgoing[edge.source].append(edge.target)
+    return outgoing
 
 
-def _unreachable_finding(path: str, incoming: set[str]) -> Finding | None:
-    if not incoming:
-        return Finding(path, 1, CHECK_ID, Severity.WARNING, ZERO_MSG)
-    return (
-        Finding(path, 1, CHECK_ID, Severity.WARNING, TEST_MSG)
-        if all(is_test_path(PurePosixPath(i)) for i in incoming)
-        else None
-    )
+def _importer_status(
+    edges: list[ImportEdge], targets: set[str], dir_tests: dict[str, bool], test_cache: dict[str, bool]
+) -> tuple[set[str], set[str]]:
+    has_any, has_prod = set[str](), set[str]()
+    for edge in edges:
+        dst = edge.target
+        if dst not in targets or edge.source == dst:
+            continue
+        has_any.add(dst)
+        if dst in has_prod:
+            continue
+        src = edge.source
+        is_t = test_cache[src] if src in test_cache else test_cache.setdefault(src, is_test_str(src, dir_tests))
+        if not is_t:
+            has_prod.add(dst)
+    return has_any, has_prod
+
+
+def _candidate_paths(
+    paths: list[str], sources: dict[str, SourceFile], dir_tests: dict[str, bool], test_cache: dict[str, bool]
+) -> list[str]:
+    candidates, seen, dir_get = list[str](), set[str](), dir_tests.get
+    for p in paths:
+        if p not in sources or p in seen:
+            continue
+        seen.add(p)
+        slash = p.rfind("/")
+        name = p[slash + 1 :] if slash >= 0 else p
+        if name in SCRIPT_INDEX_NAMES or (
+            name.endswith(("ts", "TS", "Ts", "tS")) and name.lower().endswith(DECLARATION_SUFFIXES)
+        ):
+            continue
+        if slash > 0 and "//" not in p and dir_get(p[:slash]) is True:
+            test_cache[p] = True
+            continue
+        is_t = test_cache[p] = is_test_str(p, dir_tests)
+        if not is_t:
+            candidates.append(p)
+    return candidates
 
 
 def check_dead_modules(paths: list[str]) -> list[Finding]:
-    sources, edges = repository_import_graph(paths)
-    if not (roots := discover_entrypoint_roots(paths, sources, has_edges=bool(edges))):
+    if not paths:
         return []
-    reachable, importers = _reachability(roots, sources, edges)
-    live = (
-        p
-        for p in sorted(set(paths))
-        if p in sources
-        and p not in reachable
-        and not p.lower().endswith(DECLARATION_SUFFIXES)
-        and not is_test_path(PurePosixPath(p))
-    )
+    sources, edges = repository_import_graph(paths)
+    dir_tests, test_cache = dict[str, bool](), dict[str, bool]()
+    if not (candidates := _candidate_paths(paths, sources, dir_tests, test_cache)):
+        return []
+    fast_roots, py_candidates = discover_fast_roots(paths, sources, dir_tests, test_cache, has_edges=bool(edges))
+    if not fast_roots and not py_candidates:
+        return []
+    outgoing = _build_outgoing(edges)
+    inits = {p for p in sources if p == PYTHON_INIT or p.endswith("/" + PYTHON_INIT)}
+    reachable, dir_inits = set[str](), dict[str, tuple[str, ...]]()
+    _expand_reachable(fast_roots, outgoing, inits, reachable, dir_inits)
+    content_roots = find_py_content_roots([p for p in py_candidates if p not in reachable], sources)
+    if not fast_roots and not content_roots:
+        return []
+    _expand_reachable(content_roots, outgoing, inits, reachable, dir_inits)
+    unreached = [p for p in candidates if p not in reachable]
+    if not unreached:
+        return []
+    has_any, has_prod = _importer_status(edges, set(unreached), dir_tests, test_cache)
     return [
-        f
-        for p in live
-        if not is_pure_barrel(p, sources[p].text) and (f := _unreachable_finding(p, importers.get(p, set())))
+        Finding(p, 1, CHECK_ID, Severity.WARNING, TEST_MSG if p in has_any else ZERO_MSG)
+        for p in sorted(unreached)
+        if p not in has_prod
+        and not ((p == PYTHON_INIT or p.endswith("/" + PYTHON_INIT)) and is_pure_barrel_source(sources[p]))
     ]
 
 

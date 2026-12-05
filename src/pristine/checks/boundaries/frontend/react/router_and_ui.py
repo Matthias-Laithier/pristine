@@ -1,31 +1,21 @@
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.frontend import jsx_nodes as jn
 from pristine.checks.core.placement.service_location import is_in_service_dir
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
-from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax import parsing as sp
-from pristine.syntax.calls import callee_of
 
 CHECK_ID = "SAFE-36"
-DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
-HOOK_PREFIX_LEN = 3
 MIN_MEGA_ROUTER_ROUTES = 6
-FETCH_CALLEES = frozenset({"fetch", "window.fetch", "globalThis.fetch"})
-NETWORK_CTORS = frozenset(
-    {f"{p}{c}" for p in ("", "window.", "globalThis.") for c in ("WebSocket", "EventSource", "XMLHttpRequest")}
-)
+NET_CTOR_NAMES = ("WebSocket", "EventSource", "XMLHttpRequest")
+NETWORK_CTORS = frozenset({f"{p}{c}" for p in ("", "window.", "globalThis.") for c in NET_CTOR_NAMES})
 REACT_ROUTER_MODULES = frozenset({"react-router", "react-router-dom"})
 ROUTER_FACTORIES = frozenset({"createBrowserRouter", "createHashRouter"})
 LAZY_CALLEES = frozenset({"lazy", "React.lazy"})
 STATIC_FILE_SUFFIXES = (".pdf", ".csv", ".zip", ".png", ".svg", ".json")
-REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("fetch", "WebSocket", "EventSource", "XMLHttpRequest", "react-router"))
 NETWORK_FIX = "move network calls to services/ or api/"
 LINK_FIX = 'use React Router <Link to="..."> instead of an internal <a href="..."> to avoid full page reloads'
 SPLIT_FIX = "code-split large route tables with lazy route modules or React.lazy"
@@ -35,91 +25,78 @@ def _finding(path: str, node: Node, severity: Severity, message: str) -> Finding
     return Finding(path, sp.line_of(node), CHECK_ID, severity, message)
 
 
-def _is_ui_fn(node: Node) -> bool:
-    if name := sp.script_function_name(node) or "":
-        is_comp = name[0].isupper() and any(ch.islower() for ch in name) and sp.returns_jsx(node)
-        is_hook = len(name) > HOOK_PREFIX_LEN and name.startswith("use") and name[HOOK_PREFIX_LEN].isupper()
-        return is_comp or is_hook
-    holder = jn.unwrap_hoc_holder(node)
-    return holder is not None and holder.type == "export_statement" and sp.returns_jsx(node)
+def _is_ui_fn(parsed: sp.ParsedFile, node: Node, cache: dict[int, bool]) -> bool:
+    if (is_ui := cache.get(node.id)) is None:
+        is_ui = cache[node.id] = jn.scope_role(parsed, node, require_jsx_for_named=True)[0] is not None
+    return is_ui
 
 
-def _in_ui_fn(node: Node, ui_fn_ids: set[int]) -> bool:
+def _in_ui_fn(parsed: sp.ParsedFile, node: Node, cache: dict[int, bool]) -> bool:
     holder = node.parent
     while holder is not None:
-        if holder.id in ui_fn_ids:
+        if holder.type in jn.SCRIPT_FN_KINDS and _is_ui_fn(parsed, holder, cache):
             return True
         holder = holder.parent
     return False
 
 
 def _network_findings(parsed: sp.ParsedFile) -> Iterator[Finding]:
-    pure = PurePath(parsed.path)
-    if "api" in pure.parent.parts or is_in_service_dir(parsed.path) or not parsed.nodes_of(*sp.JSX_KINDS):
+    if "api" in parsed.pure_path.parent.parts or is_in_service_dir(parsed.path) or not jn.has_jsx(parsed):
         return
-    fns = parsed.nodes_of("function_declaration", "arrow_function", "function_expression")
-    if not (ui_fns := {fn.id for fn in fns if _is_ui_fn(fn)}):
-        return
-    for call in parsed.nodes_of("call_expression"):
-        if (callee := callee_of(call)) in FETCH_CALLEES and _in_ui_fn(call, ui_fns):
+    text, cache = parsed.text, dict[int, bool]()
+    for call in parsed.nodes_of("call_expression") if "fetch" in text else ():
+        if (callee := jn.callee_text(parsed, call)) in jn.FETCH_CALLEES and _in_ui_fn(parsed, call, cache):
             yield _finding(parsed.path, call, Severity.ERROR, f"direct '{callee}()' in UI component; {NETWORK_FIX}")
-    for expr in parsed.nodes_of("new_expression"):
-        ctor = "".join((sp.node_text(expr.child_by_field_name("constructor")) or "").split())
-        if ctor in NETWORK_CTORS and _in_ui_fn(expr, ui_fns):
+    for expr in parsed.nodes_of("new_expression") if any(name in text for name in NET_CTOR_NAMES) else ():
+        ctor = jn.compact_of(parsed, expr.child_by_field_name("constructor"))
+        if ctor in NETWORK_CTORS and _in_ui_fn(parsed, expr, cache):
             yield _finding(parsed.path, expr, Severity.ERROR, f"direct 'new {ctor}()' in UI component; {NETWORK_FIX}")
 
 
-def _static_string_attr(value: Node | None) -> str | None:
+def _static_string_attr(parsed: sp.ParsedFile, value: Node | None) -> str | None:
     if value is None:
         return None
-    inner = value.named_children[0] if value.type == "jsx_expression" and len(value.named_children) == 1 else value
+    inner = value.named_child(0) if value.type == "jsx_expression" and value.named_child_count == 1 else value
+    if inner is None:
+        return None
     if inner.type == "string":
-        return (sp.node_text(inner) or "").strip("\"'")
-    if value.type == "jsx_expression" and inner.type == "template_string":
-        is_static = not any(c.type == "template_substitution" for c in inner.named_children)
-        return (sp.node_text(inner) or "").strip("`") if is_static else None
+        return (parsed.text_of(inner) or "").strip("\"'")
+    if value.type == "jsx_expression" and inner.type == "template_string" and jn.is_static_template(inner):
+        return (parsed.text_of(inner) or "").strip("`")
     return None
 
 
-def _flagged_href(attrs: dict[str, Node | None]) -> str | None:
-    href = _static_string_attr(attrs.get("href"))
+def _flagged_href(parsed: sp.ParsedFile, attrs: dict[str, Node | None]) -> str | None:
+    href = _static_string_attr(parsed, attrs.get("href"))
     if href is None or not href.startswith("/") or href.startswith(("//", "/api/")):
         return None
     if href.split("?", 1)[0].split("#", 1)[0].lower().endswith(STATIC_FILE_SUFFIXES) or "download" in attrs:
         return None
-    target = (_static_string_attr(attrs.get("target")) or "").strip().lower()
-    rel_tokens = (_static_string_attr(attrs.get("rel")) or "").lower().split()
+    target = (_static_string_attr(parsed, attrs.get("target")) or "").strip().lower()
+    rel_tokens = (_static_string_attr(parsed, attrs.get("rel")) or "").lower().split()
     return None if target == "_blank" or "external" in rel_tokens else href
 
 
 def _anchor_findings(parsed: sp.ParsedFile) -> Iterator[Finding]:
-    for elem in parsed.nodes_of(*jn.JSX_OPENING_KINDS):
-        if jn.tag_name(elem) == "a" and (href := _flagged_href(jn.jsx_attributes(elem))) is not None:
+    for elem in jn.jsx_openings(parsed):
+        if (
+            jn.tag_name(elem, parsed) == "a"
+            and (href := _flagged_href(parsed, jn.jsx_attributes(elem, parsed))) is not None
+        ):
             yield _finding(parsed.path, elem, Severity.ERROR, f"internal anchor href='{href}'; {LINK_FIX}")
 
 
-def _lazy_component_names(parsed: sp.ParsedFile) -> set[str]:
-    names: set[str] = set()
-    for decl in parsed.nodes_of("variable_declarator"):
-        t, v = decl.child_by_field_name("name"), decl.child_by_field_name("value")
-        if t is None or t.type != "identifier" or v is None or v.type != "call_expression":
-            continue
-        if callee_of(v) in LAZY_CALLEES and (name := sp.node_text(t)) is not None:
-            names.add(name)
-    return names
-
-
-def _references_lazy(node: Node, lazy_names: set[str]) -> bool:
+def _references_lazy(parsed: sp.ParsedFile, node: Node, lazy_names: set[str]) -> bool:
     return bool(lazy_names) and any(
-        c.type == "identifier" and sp.node_text(c) in lazy_names for c in sp.subtree_nodes(node)
+        c.type == "identifier" and parsed.text_of(c) in lazy_names for c in sp.subtree_nodes(node)
     )
 
 
-def _route_object_info(obj: Node, lazy_names: set[str]) -> tuple[bool, Node | None]:
-    is_lazy, children_array = _references_lazy(obj, lazy_names), None
+def _route_object_info(parsed: sp.ParsedFile, obj: Node, lazy_names: set[str]) -> tuple[bool, Node | None]:
+    is_lazy, children_array = _references_lazy(parsed, obj, lazy_names), None
     for child in obj.named_children:
         key_node = child.child_by_field_name("key") or child.child_by_field_name("name")
-        key = sp.node_text(key_node) if key_node is not None else sp.node_text(child)
+        key = parsed.text_of(key_node if key_node is not None else child)
         val = child.child_by_field_name("value") if child.type == "pair" else None
         if key == "lazy":
             is_lazy = True
@@ -128,58 +105,78 @@ def _route_object_info(obj: Node, lazy_names: set[str]) -> tuple[bool, Node | No
     return is_lazy, children_array
 
 
-def _count_router_array(array_node: Node, lazy_names: set[str]) -> tuple[int, bool]:
+def _count_router_array(parsed: sp.ParsedFile, array_node: Node, lazy_names: set[str]) -> tuple[int, bool]:
     total, has_lazy, pending = 0, False, [array_node]
     while pending:
-        infos = [_route_object_info(item, lazy_names) for item in pending.pop().named_children if item.type == "object"]
+        infos = [_route_object_info(parsed, i, lazy_names) for i in pending.pop().named_children if i.type == "object"]
         total += len(infos)
-        has_lazy = has_lazy or any(is_lazy for is_lazy, _ in infos)
+        has_lazy = has_lazy or any(lazy for lazy, _ in infos)
         pending.extend(children for _, children in infos if children is not None)
     return total, has_lazy
 
 
 def _router_call_findings(parsed: sp.ParsedFile, lazy_names: set[str]) -> Iterator[Finding]:
     for call in parsed.nodes_of("call_expression"):
-        callee, args = callee_of(call).rsplit(".", 1)[-1], call.child_by_field_name("arguments")
-        first = args.named_children[0] if callee in ROUTER_FACTORIES and args and args.named_children else None
+        callee = jn.callee_text(parsed, call).rsplit(".", 1)[-1]
+        args = call.child_by_field_name("arguments") if callee in ROUTER_FACTORIES else None
+        first = args.named_child(0) if args is not None and args.named_child_count else None
         if first is None or first.type != "array":
             continue
-        count, has_lazy = _count_router_array(first, lazy_names)
+        count, has_lazy = _count_router_array(parsed, first, lazy_names)
         if count >= MIN_MEGA_ROUTER_ROUTES and not has_lazy:
-            msg = f"{callee} defines {count} routes with no lazy loading; {SPLIT_FIX}"
-            yield _finding(parsed.path, call, Severity.WARNING, msg)
+            yield _finding(
+                parsed.path,
+                call,
+                Severity.WARNING,
+                f"{callee} defines {count} routes with no lazy loading; {SPLIT_FIX}",
+            )
 
 
 def _routes_jsx_findings(parsed: sp.ParsedFile, lazy_names: set[str]) -> Iterator[Finding]:
     for elem in parsed.nodes_of("jsx_element"):
         open_tag = elem.child_by_field_name("open_tag")
-        if open_tag is None or jn.tag_name(open_tag) != "Routes":
+        if open_tag is None or jn.tag_name(open_tag, parsed) != "Routes":
             continue
-        routes = [n for n in sp.subtree_nodes(elem) if n.type in jn.JSX_OPENING_KINDS and jn.tag_name(n) == "Route"]
-        has_lazy = any("lazy" in jn.jsx_attributes(r) or _references_lazy(r, lazy_names) for r in routes)
+        routes = [
+            n for n in sp.subtree_nodes(elem) if n.type in jn.JSX_OPENING_KINDS and jn.tag_name(n, parsed) == "Route"
+        ]
+        has_lazy = any(
+            "lazy" in jn.jsx_attributes(r, parsed) or _references_lazy(parsed, r, lazy_names) for r in routes
+        )
         if len(routes) >= MIN_MEGA_ROUTER_ROUTES and not has_lazy:
-            msg = f"<Routes> defines {len(routes)} routes with no lazy loading; {SPLIT_FIX}"
-            yield _finding(parsed.path, elem, Severity.WARNING, msg)
+            yield _finding(
+                parsed.path,
+                elem,
+                Severity.WARNING,
+                f"<Routes> defines {len(routes)} routes with no lazy loading; {SPLIT_FIX}",
+            )
 
 
 def check_router_and_ui(parsed: sp.ParsedFile) -> list[Finding]:
-    exempt = parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES)
-    if exempt or is_test_path(PurePath(parsed.path)):
+    if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET, skip_tests=True):
         return []
-    findings = list(_network_findings(parsed))
-    imports_router = any(
-        (sp.node_text(s.child_by_field_name("source")) or "").strip("\"'") in REACT_ROUTER_MODULES
+    text = parsed.text
+    has_net = "<" in text and ("fetch" in text or any(name in text for name in NET_CTOR_NAMES))
+    has_router = "react-router" in text
+    if not has_net and not has_router:
+        return []
+    findings = list(_network_findings(parsed)) if has_net else []
+    imports_router = has_router and any(
+        (parsed.text_of(s.child_by_field_name("source")) or "").strip("\"'") in REACT_ROUTER_MODULES
         for s in parsed.nodes_of("import_statement")
     )
     if not imports_router:
         return findings
-    lazy_names = _lazy_component_names(parsed)
-    return [
-        *findings,
-        *_anchor_findings(parsed),
-        *_router_call_findings(parsed, lazy_names),
-        *_routes_jsx_findings(parsed, lazy_names),
-    ]
+    has_jsx = "<" in text and jn.has_jsx(parsed)
+    if has_jsx and "href" in text:
+        findings.extend(_anchor_findings(parsed))
+    check_calls = "createBrowserRouter" in text or "createHashRouter" in text
+    check_routes = has_jsx and "Routes" in text and "Route" in text
+    if check_calls or check_routes:
+        lazy_names = jn.assigned_call_names(parsed, LAZY_CALLEES) if "lazy" in text else set()
+        findings.extend(_router_call_findings(parsed, lazy_names) if check_calls else ())
+        findings.extend(_routes_jsx_findings(parsed, lazy_names) if check_routes else ())
+    return findings
 
 
 CHECK = FileCheck(
@@ -191,5 +188,5 @@ CHECK = FileCheck(
         "and createBrowserRouter/createHashRouter/<Routes> definitions with 6+ routes and zero lazy routes. "
         "Tests and .d.ts are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_router_and_ui),
+    run=check_router_and_ui,
 )

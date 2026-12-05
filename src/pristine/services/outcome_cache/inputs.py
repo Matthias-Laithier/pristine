@@ -1,8 +1,12 @@
 import hashlib
 import os
+import stat
 from collections.abc import Iterable
 
-from pristine.engine.read_digests import link_signature, read_digest, signature_of
+from pristine.engine.read_digests import ABSENT as ABSENT_READ
+from pristine.engine.read_digests import file_signature, link_signature, read_digest, signature_of
+from pristine.files.paths import PathResolver
+from pristine.reports.outcome_lines import signature_from_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Signature
 
 KEY_VERSION = "file-key-2"
@@ -24,9 +28,17 @@ class FileInputs:
         self.sources: dict[str, Signature | None] = {}
         self.reads: dict[str, Signature | None] = {}
         self.verified_reads: dict[str, Signature | None] = {}
-        self.real_directories: dict[str, str] = {}
+        self.resolver = PathResolver(cache_ancestors=True)
         self.digests: dict[tuple[str, bool], str] = {}
         self.inputs_of: dict[str, tuple[str, ...]] = {}
+
+    def reset(self) -> None:
+        self.sources.clear()
+        self.reads.clear()
+        self.verified_reads.clear()
+        self.resolver = PathResolver(cache_ancestors=True)
+        self.digests.clear()
+        self.inputs_of.clear()
 
     def source_digest(self, path: str) -> bytes:
         try:
@@ -45,28 +57,75 @@ class FileInputs:
         self.inputs_of[path] = (location,)
         return digest_of(KEY_VERSION, self.cwd, path, self.resolved(location), content).hex()
 
-    def current(self, path: str, read: FileRead) -> bool:
-        digest = self.digests.get((path, read.listed))
-        if digest is None:
-            self.verified_reads.setdefault(path, link_signature(path))
-            digest = self.digests[path, read.listed] = read_digest(path, listed=read.listed)
+    def lookup_key(self, path: str, entry: dict[str, object] | None, cutoff_ns: int) -> str | None:
+        if entry is None or cutoff_ns <= 0:
+            return self.key(path)
+        stored_key = entry.get("key")
+        stored_sig = signature_from_record(entry.get("sig"))
+        stored_res = entry.get("res")
+        if not isinstance(stored_key, str) or stored_sig is None or not isinstance(stored_res, str):
+            return self.key(path)
+        location = os.path.join(self.cwd, path)
+        try:
+            metadata = os.lstat(location)
+        except OSError:
+            return self.key(path)
+        symlink = stat.S_ISLNK(metadata.st_mode)
+        sig = file_signature(location) if symlink else signature_of(metadata)
+        if (
+            sig is not None
+            and sig == stored_sig
+            and sig[3] < cutoff_ns
+            and sig[4] < cutoff_ns
+            and self.resolver.resolve(location, symlink=symlink) == stored_res
+        ):
+            self.sources[location] = sig
+            self.inputs_of[path] = (location,)
+            return stored_key
+        return self.key(path)
+
+    def source_metadata(self, path: str) -> tuple[Signature | None, str]:
+        location = os.path.join(self.cwd, path)
+        return self.sources.get(location), self.resolved(location)
+
+    def current(self, path: str, read: FileRead, cutoff_ns: int = 0) -> bool:
+        key = path, read.listed
+        if (digest := self.digests.get(key)) is None:
+            digest = self.digests[key] = self._current_digest(path, read, cutoff_ns)
         return digest == read.digest
 
-    def reusable(self, outcome: Outcome) -> bool:
-        if not isinstance(outcome, Checked):
-            return True
-        return outcome.reads is not None and all(self.current(path, read) for path, read in outcome.reads.items())
+    def _current_digest(self, path: str, read: FileRead, cutoff_ns: int) -> str:
+        try:
+            link = os.lstat(path)
+        except FileNotFoundError, NotADirectoryError:
+            self.verified_reads.setdefault(path, None)
+            return ABSENT_READ
+        except OSError:
+            link = None
+        signature = None if link is None else signature_of(link)
+        self.verified_reads.setdefault(path, signature)
+        if (
+            link is not None
+            and signature is not None
+            and signature == read.signature
+            and cutoff_ns > 0
+            and signature[3] < cutoff_ns
+            and signature[4] < cutoff_ns
+            and not stat.S_ISLNK(link.st_mode)
+        ):
+            return read.digest
+        return read_digest(path, listed=read.listed)
 
     def observed(self, path: str, outcome: Outcome, *, use_verified: bool = False) -> bool:
         if not isinstance(outcome, Checked):
             return True
         if outcome.reads is None:
             return False
+        if not outcome.reads:
+            return True
         self.inputs_of[path] = (*self.inputs_of.get(path, ()), *outcome.reads)
         for read_path, read in outcome.reads.items():
-            signature = (
-                self.verified_reads.get(read_path, link_signature(read_path)) if use_verified else read.signature
-            )
+            signature = self.verified_reads[read_path] if use_verified else read.signature
             self.reads.setdefault(read_path, signature)
         return True
 
@@ -74,7 +133,7 @@ class FileInputs:
         return os.path.lexists(os.path.join(self.cwd, path))
 
     def changed(self) -> set[str]:
-        sources = {path for path, signature in self.sources.items() if source_signature(path) != signature}
+        sources = {path for path, signature in self.sources.items() if file_signature(path) != signature}
         return sources | {path for path, signature in self.reads.items() if link_signature(path) != signature}
 
     def changed_paths(self, paths: Iterable[str]) -> frozenset[str]:
@@ -82,16 +141,4 @@ class FileInputs:
         return frozenset(path for path in paths if not changed.isdisjoint(self.inputs_of.get(path, (path,))))
 
     def resolved(self, location: str) -> str:
-        directory, name = os.path.split(location)
-        real = self.real_directories.get(directory)
-        if real is None:
-            real = self.real_directories[directory] = os.path.realpath(directory)
-        candidate = os.path.join(real, name)
-        return os.path.realpath(candidate) if os.path.islink(candidate) else candidate
-
-
-def source_signature(path: str) -> Signature | None:
-    try:
-        return signature_of(os.stat(path))
-    except OSError:
-        return None
+        return self.resolver.resolve(location)

@@ -3,7 +3,7 @@ from collections.abc import Iterator
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
+from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
@@ -22,18 +22,12 @@ V1_METHODS = {
     "update_forward_refs": "use 'model_rebuild()' in Pydantic v2",
 }
 MODEL_BASES = frozenset({"pydantic.BaseModel", "pydantic_settings.BaseSettings"})
-REQUIRED_TEXT = {
-    "python": (
-        "pydantic",
-        "BaseModel",
-        "BaseSettings",
-        "parse_obj",
-        "parse_raw",
-        "parse_file",
-        "from_orm",
-        "update_forward_refs",
-    ),
-}
+V1_TOKENS = ("pydantic.v1", "validator", "Config", *V1_METHODS)
+
+
+def _may_use_pydantic_v1(parsed: ParsedFile) -> bool:
+    text = parsed.text
+    return parsed.language == "python" and "pydantic" in text and any(token in text for token in V1_TOKENS)
 
 
 def _imports_pydantic(bindings: dict[str, str]) -> bool:
@@ -44,8 +38,7 @@ def _imports_pydantic(bindings: dict[str, str]) -> bool:
 
 def _v1_import_findings(parsed: ParsedFile) -> Iterator[Finding]:
     for node in parsed.nodes_of("import_from_statement", "import_statement"):
-        text = node_text(node) or ""
-        if "pydantic.v1" in text:
+        if "pydantic.v1" in (parsed.text_of(node) or ""):
             message = "imports deprecated 'pydantic.v1' compatibility layer; migrate directly to Pydantic v2"
             yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
 
@@ -55,7 +48,7 @@ def _decorator_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterato
         expr = decorator.named_children[0] if decorator.named_children else None
         if expr is None:
             continue
-        raw = callee_of(expr) if expr.type == "call" else (node_text(expr) or "")
+        raw = callee_of(expr) if expr.type == "call" else (parsed.text_of(expr) or "")
         qualified = qualified_callee(raw, bindings) or ""
         if qualified in V1_DECORATORS:
             message = f"deprecated Pydantic v1 decorator '@{raw}'; {V1_DECORATORS[qualified]}"
@@ -71,28 +64,25 @@ def _inherits_model(definition: Node, bindings: dict[str, str]) -> bool:
     )
 
 
-def _inner_config_nodes(definition: Node) -> Iterator[Node]:
-    body = definition.child_by_field_name("body")
-    for child in [] if body is None else body.named_children:
-        if child.type == "class_definition" and node_text(child.child_by_field_name("name")) == "Config":
-            yield child
-
-
 def _config_class_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
+    message = "deprecated Pydantic v1 inner 'class Config'; use 'model_config = ConfigDict(...)'"
     for definition in parsed.nodes_of("class_definition"):
         if not _inherits_model(definition, bindings):
             continue
-        for config in _inner_config_nodes(definition):
-            message = "deprecated Pydantic v1 inner 'class Config'; use 'model_config = ConfigDict(...)'"
-            yield Finding(parsed.path, line_of(config), CHECK_ID, Severity.ERROR, message)
+        body = definition.child_by_field_name("body")
+        yield from (
+            Finding(parsed.path, line_of(child), CHECK_ID, Severity.ERROR, message)
+            for child in (() if body is None else body.named_children)
+            if child.type == "class_definition" and parsed.text_of(child.child_by_field_name("name")) == "Config"
+        )
 
 
 def _v1_method_findings(parsed: ParsedFile) -> Iterator[Finding]:
     for call in parsed.nodes_of("call"):
-        callee = callee_of(call)
-        if "." not in callee:
+        fn = call.child_by_field_name("function")
+        if fn is None or fn.type != "attribute":
             continue
-        method = callee.rsplit(".", 1)[-1]
+        method = parsed.text_of(fn.child_by_field_name("attribute")) or ""
         if method in V1_METHODS:
             message = f"deprecated Pydantic v1 method '.{method}()'; {V1_METHODS[method]}"
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
@@ -101,11 +91,16 @@ def _v1_method_findings(parsed: ParsedFile) -> Iterator[Finding]:
 def check_pydantic_v1(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python":
         return []
+    text, by_type = parsed.text, parsed.nodes_by_type
+    findings = list(_v1_import_findings(parsed)) if "pydantic.v1" in text else []
     bindings = import_bindings(parsed)
-    findings = list(_v1_import_findings(parsed))
-    if _imports_pydantic(bindings):
+    if not _imports_pydantic(bindings):
+        return sorted(findings, key=lambda finding: finding.line)
+    if any(method in text for method in V1_METHODS):
         findings.extend(_v1_method_findings(parsed))
+    if "validator" in text and "decorator" in by_type:
         findings.extend(_decorator_findings(parsed, bindings))
+    if "Config" in text and "class_definition" in by_type:
         findings.extend(_config_class_findings(parsed, bindings))
     return sorted(findings, key=lambda finding: finding.line)
 
@@ -117,5 +112,5 @@ CHECK = FileCheck(
         "Deprecated Pydantic v1 imports (pydantic.v1), decorators (@validator, @root_validator), inner 'class Config' "
         "on BaseModel/BaseSettings subclasses, and v1 methods (.parse_obj, .parse_raw, .parse_file, .from_orm, .update_forward_refs)."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_pydantic_v1),
+    run=requiring(_may_use_pydantic_v1, check_pydantic_v1),
 )

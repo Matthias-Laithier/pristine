@@ -1,34 +1,20 @@
-import ast
 import json
 import os
 import posixpath
 import re
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from pristine.checks.composition.architecture.dead_modules.content_roots import is_path_root, match_py_modules
+from pristine.checks.composition.architecture.dead_modules.manifests import discover_manifest_entries
 from pristine.contract import ContractError, contract_relative, load_contract, matches_glob
-from pristine.files.discovery import relative_to
-from pristine.files.path_roles import holds_test_material, is_test_path
 from pristine.imports.edges import SourceFile
-from pristine.imports.repository import project_scope_root, repository_root
+from pristine.imports.import_cache import ImportCache, read_with_stat
 from pristine.imports.script_imports import candidate_paths
 
-PYTHON_INIT = "__init__.py"
-ROOT_FILE_NAMES = frozenset(
-    {"conftest.py", "__main__.py", "main.py", "app.py", "cli.py", "wsgi.py", "asgi.py"}
-    | {"index.tsx", "index.jsx", "main.tsx", "main.jsx", "main.ts", "main.js", "App.tsx", "App.jsx"}
-)
-NEXT_APP_STEMS = frozenset(
-    {"page", "layout", "route", "loading", "error", "not-found", "template", "default"}
-    | {"global-error", "middleware", "instrumentation"}
-)
-NEXT_APP_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
-ROOT_DIRS = frozenset({"pages", "routes", "migrations", "alembic", "scripts"})
-BUILD_PREFIXES = ("dist/", "build/")
-EXTERNAL_PREFIXES = ("http://", "https://", "//", "data:")
-MAX_JSON_DEPTH = 64
-MAX_JSON_ITEMS = 4096
-MAIN_GUARD = re.compile(r"^if\s+__name__\s*==\s*['\"]__main__['\"]\s*:", re.MULTILINE)
+MANIFEST_CACHE_NAME = "dead-modules-manifests-v1"
+BUILD_PREFIXES, EXTERNAL_PREFIXES = ("dist/", "build/"), ("http://", "https://", "//", "data:")
+MAX_JSON_DEPTH, MAX_JSON_ITEMS = 64, 4096
 HTML_SCRIPT_SRC = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 
@@ -37,140 +23,126 @@ def _table(value: object, key: str) -> dict[object, object]:
     return dict[object, object](entry) if isinstance(entry, dict) else {}
 
 
-def _walk_ancestors(start: Path, stop: Path, current: str, found: dict[Path, str]) -> None:
-    cur = start
-    while cur not in found:
-        rel = relative_to(cur.as_posix(), current)
-        found[cur] = "" if rel == "." else rel
-        if cur in {stop, cur.parent} or not cur.is_relative_to(stop):
-            break
-        cur = cur.parent
-
-
-def _manifest_dirs(paths: list[str], sources: dict[str, SourceFile]) -> list[tuple[Path, str]]:
-    current = os.path.realpath(os.getcwd())
-    current_path = Path(current)
-    starts = {current_path} | {Path(p).resolve().parent for p in (*paths, *sources)}
-    found: dict[Path, str] = {}
-    for start in sorted(starts):
-        scope = project_scope_root(start) or repository_root(start)
-        stop = scope.resolve() if scope is not None else current_path
-        _walk_ancestors(start, stop, current, found)
-    return list(found.items())
-
-
-def _pyproject_modules(directory: Path) -> set[str]:
+def _parse_pyproject(text: str) -> list[str]:
+    if "scripts" not in text and "entry-points" not in text:
+        return []
     try:
-        manifest = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, tomllib.TOMLDecodeError:
-        return set()
+        manifest = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return []
     project, poetry = _table(manifest, "project"), _table(_table(manifest, "tool"), "poetry")
     tables = [_table(project, "scripts"), _table(project, "gui-scripts"), _table(poetry, "scripts")]
     tables.extend(dict[object, object](g) for g in _table(project, "entry-points").values() if isinstance(g, dict))
-    targets = (t for entries in tables for t in entries.values() if isinstance(t, str))
-    return {t.partition(":")[0].strip() for t in targets if t.strip()}
+    return sorted({t.partition(":")[0].strip() for e in tables for t in e.values() if isinstance(t, str) and t.strip()})
 
 
 def _collect_strings(value: object) -> list[str]:
-    result: list[str] = []
-    stack: list[tuple[object, int]] = [(value, 0)]
-    visited = 0
+    result, stack, visited = list[str](), [(value, 0)], 0
     while stack and visited < MAX_JSON_ITEMS:
         current, depth = stack.pop()
         visited += 1
         if isinstance(current, str):
             result.append(current)
             continue
-        if depth >= MAX_JSON_DEPTH:
+        if depth >= MAX_JSON_DEPTH or not isinstance(current, (list, dict)):
             continue
-        items = (
-            list(current) if isinstance(current, list) else list(current.values()) if isinstance(current, dict) else []
-        )
+        items = list(current) if isinstance(current, list) else list(current.values())
         stack.extend((item, depth + 1) for item in reversed(items))
     return result
 
 
-def _script_target_variants(raw: str, rel_dir: str) -> list[str]:
-    cleaned = posixpath.normpath(raw.split("?", 1)[0].split("#", 1)[0].lstrip("/"))
-    variants = [cleaned, *(f"src/{cleaned[len(p) :]}" for p in BUILD_PREFIXES if cleaned.startswith(p))]
-    return [posixpath.normpath(posixpath.join(rel_dir, v) if rel_dir else v) for v in variants]
-
-
-def _script_targets_in(directory: Path, rel_dir: str) -> list[str]:
-    raw_targets: list[str] = []
+def _parse_script_manifest(text: str, name: str) -> list[str]:
+    if name != "package.json":
+        return [m.group(1).strip() for m in HTML_SCRIPT_SRC.finditer(text)] if "<script" in text.lower() else []
     try:
-        pkg = json.loads((directory / "package.json").read_text(encoding="utf-8"))
-    except OSError, UnicodeDecodeError, ValueError, RecursionError:
-        pkg = None
-    if isinstance(pkg, dict):
-        raw_targets.extend(item for k in ("main", "module", "bin", "exports") for item in _collect_strings(pkg.get(k)))
-    try:
-        html = (directory / "index.html").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        html = ""
-    raw_targets.extend(m.group(1).strip() for m in HTML_SCRIPT_SRC.finditer(html))
-    local = (t for t in raw_targets if t and not t.startswith(EXTERNAL_PREFIXES))
-    return [variant for t in local for variant in _script_target_variants(t, rel_dir)]
+        pkg = json.loads(text)
+    except ValueError, RecursionError:
+        return []
+    if not isinstance(pkg, dict):
+        return []
+    return [i for k in ("main", "module", "bin", "exports") for i in _collect_strings(pkg.get(k))]
 
 
-def _resolve_script(target: str, known: set[str]) -> str | None:
-    return next((c for c in candidate_paths(target) if c in known), None)
+def _decode_strings(raw: object) -> list[str] | None:
+    return [str(x) for x in raw] if isinstance(raw, list) and all(type(x) is str for x in raw) else None
 
 
-def _defines_dunder_all(text: str) -> bool:
-    try:
-        body = ast.parse(text).body
-    except SyntaxError, ValueError:
-        return False
-    assigns = [t for s in body if isinstance(s, ast.Assign) for t in s.targets]
-    ann_assigns = [s.target for s in body if isinstance(s, ast.AnnAssign)]
-    return any(isinstance(t, ast.Name) and t.id == "__all__" for t in (*assigns, *ann_assigns))
+def _cached_manifest_items(file_path: Path, name: str, cache: ImportCache | None) -> list[str]:
+    key, sig = str(file_path), None
+    if cache is not None:
+        hit, sig = cache.lookup(key, _decode_strings)
+        if hit is not None:
+            return hit[1]
+    if (loaded := read_with_stat(key)) is None:
+        return []
+    items = _parse_pyproject(loaded[0]) if name == "pyproject.toml" else _parse_script_manifest(loaded[0], name)
+    if cache is not None:
+        cache.record(key, sig, loaded[1], generated=False, encoded=list(items))
+    return items
 
 
-def _is_static_root(path: str, source: SourceFile, sources: dict[str, SourceFile]) -> bool:
-    pure = PurePosixPath(path)
-    if pure.name == "conftest.py":
-        return not any(holds_test_material(part) for part in pure.parts[:-1])
-    if is_test_path(pure):
-        return False
-    is_next_route = pure.stem in NEXT_APP_STEMS and pure.suffix in NEXT_APP_SUFFIXES
-    if pure.name in ROOT_FILE_NAMES or is_next_route or ".config." in pure.name.lower():
-        return True
-    if any(part.lower() in ROOT_DIRS for part in pure.parts[:-1]):
-        return True
-    if pure.suffix == ".py" and (source.text.startswith("#!") or MAIN_GUARD.search(source.text) is not None):
-        return True
-    return (
-        pure.name == PYTHON_INIT
-        and str(pure.parent.parent / PYTHON_INIT) not in sources
-        and _defines_dunder_all(source.text)
-    )
+def _expand_script_targets(raw_targets: list[str], rel_dir: str) -> list[str]:
+    out: list[str] = []
+    for target in raw_targets:
+        if not target or target.startswith(EXTERNAL_PREFIXES):
+            continue
+        cleaned = posixpath.normpath(target.split("?", 1)[0].split("#", 1)[0].lstrip("/"))
+        variants = [cleaned, *(f"src/{cleaned[len(p) :]}" for p in BUILD_PREFIXES if cleaned.startswith(p))]
+        out.extend(posixpath.normpath(posixpath.join(rel_dir, v) if rel_dir else v) for v in variants)
+    return out
 
 
 def _contract_roots(paths: list[str], sources: dict[str, SourceFile]) -> set[str]:
-    anchor = next((Path(p) for p in paths if Path(p).exists()), Path("."))
     try:
-        contract = load_contract(anchor)
+        c = load_contract(next((Path(p) for p in paths if os.path.exists(p)), Path(".")))
     except ContractError:
         return set()
-    globs = contract.entrypoints
-    return {p for p in sources if any(matches_glob(contract_relative(p, contract.root_dir), g) for g in globs)}
+    return (
+        {p for p in sources if any(matches_glob(contract_relative(p, c.root_dir), g) for g in c.entrypoints)}
+        if c.entrypoints
+        else set()
+    )
 
 
-def _matches_py(path: str, suffixes: list[tuple[str, ...]]) -> bool:
-    parts = PurePosixPath(path).with_suffix("").parts
-    clean = parts[:-1] if parts and parts[-1] == "__init__" else parts
-    return path.endswith(".py") and any(clean[-len(s) :] == s for s in suffixes)
+def _first_known(target: str, known: set[str]) -> str | None:
+    return next((c for c in candidate_paths(target) if c in known), None)
 
 
-def discover_entrypoint_roots(paths: list[str], sources: dict[str, SourceFile], *, has_edges: bool) -> set[str]:
-    known, py_mods, js_targets = set(sources), set[str](), list[str]()
-    for directory, rel_dir in _manifest_dirs(paths, sources):
-        py_mods.update(_pyproject_modules(directory))
-        js_targets.extend(_script_targets_in(directory, rel_dir))
-    suffixes = [tuple(d.split(".")) for d in py_mods]
-    manifest = _contract_roots(paths, sources) | {p for p in sources if _matches_py(p, suffixes)}
-    manifest.update(res for t in js_targets if (res := _resolve_script(t, known)) is not None)
+def _manifest_roots(paths: list[str], sources: dict[str, SourceFile]) -> set[str]:
+    known, py_mods, js_targets, mcache = set(sources), set[str](), list[str](), ImportCache.open(MANIFEST_CACHE_NAME)
+    for file_path, name, rel_dir in discover_manifest_entries(paths, sources):
+        if not (items := _cached_manifest_items(file_path, name, mcache)):
+            continue
+        if name == "pyproject.toml":
+            py_mods.update(items)
+        else:
+            js_targets.extend(_expand_script_targets(items, rel_dir))
+    if mcache is not None:
+        mcache.save()
+    manifest = _contract_roots(paths, sources)
+    if py_mods:
+        manifest.update(match_py_modules(sources, py_mods))
+    manifest.update(res for t in js_targets if (res := _first_known(t, known)) is not None)
+    return manifest
+
+
+def discover_fast_roots(
+    paths: list[str],
+    sources: dict[str, SourceFile],
+    dir_tests: dict[str, bool],
+    test_cache: dict[str, bool],
+    *,
+    has_edges: bool,
+) -> tuple[set[str], list[str]]:
+    manifest = _manifest_roots(paths, sources)
     if not has_edges and not manifest:
-        return set()
-    return manifest | {p for p, src in sources.items() if _is_static_root(p, src, sources)}
+        return set(), []
+    path_roots, py_candidates = set(manifest), list[str]()
+    for path in sources:
+        if path in path_roots:
+            continue
+        if (status := is_path_root(path, dir_tests, known_test=test_cache.get(path))) is True:
+            path_roots.add(path)
+        elif status is False and path.endswith(".py"):
+            py_candidates.append(path)
+    return path_roots, py_candidates

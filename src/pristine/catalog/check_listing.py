@@ -1,9 +1,14 @@
-import json
+lazy import json
 
-from pristine.checks.registry import file_checks, path_checks
-from pristine.project.inspection import CHECK_GROUPS
+lazy from pristine.checks.registry import file_checks, path_checks
 
 GROUP_ORDER = ("STR", "DEP", "SAFE", "TEST", "PROJ")
+PROJECT_CHECKS = (
+    ("PROJ-1", "Makefile Contract", "Root Makefile targets and component Makefile locations."),
+    ("PROJ-2", "Verification Gates", "The complete gate includes the fast gate."),
+    ("PROJ-3", "Static Analysis", "Supported formatter, lint, type-checker configuration and gate commands."),
+    ("PROJ-4", "Reproducible Dependencies", "Supported lockfiles, frozen installs and runtime declarations."),
+)
 
 
 def check_order(entry: dict[str, str]) -> tuple[int, int]:
@@ -14,11 +19,11 @@ def check_order(entry: dict[str, str]) -> tuple[int, int]:
 def check_entries() -> list[dict[str, str]]:
     entries = [
         {"check_id": check.check_id, "title": check.title, "checked_by": "check", "summary": check.summary}
-        for check in [*file_checks(), *path_checks()]
+        for check in (*file_checks(), *path_checks())
     ]
     entries.extend(
         {"check_id": check_id, "title": title, "checked_by": "project", "summary": summary}
-        for check_id, title, summary, _ in CHECK_GROUPS
+        for check_id, title, summary in PROJECT_CHECKS
     )
     return sorted(entries, key=check_order)
 
@@ -32,8 +37,17 @@ def select_entries(filters: list[str]) -> tuple[list[dict[str, str]], list[str]]
     entries = check_entries()
     if not filters:
         return entries, []
-    unknown = [item for item in filters if not any(matches_selector(entry["check_id"], item) for entry in entries)]
-    matched = [entry for entry in entries if any(matches_selector(entry["check_id"], item) for item in filters)]
+    normalized = [(item, item.upper(), f"{item.upper()}-") for item in filters]
+    unknown = [
+        item
+        for item, exact, prefix in normalized
+        if not any(entry["check_id"] == exact or entry["check_id"].startswith(prefix) for entry in entries)
+    ]
+    matched = [
+        entry
+        for entry in entries
+        if any(entry["check_id"] == exact or entry["check_id"].startswith(prefix) for _, exact, prefix in normalized)
+    ]
     return matched, unknown
 
 

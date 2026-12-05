@@ -20,48 +20,43 @@ class WorkerSendError(Exception):
 
 
 class WorkerOutputError(Exception):
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+    pass
 
 
 class WorkerProcess:
-    def __init__(
-        self,
-        process: subprocess.Popen[bytes],
-        clock: Callable[[], float] = monotonic,
-    ) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], clock: Callable[[], float] = monotonic) -> None:
         self.process = process
         self.active_path: str | None = None
         self.buffer = bytearray()
         self.reached_eof = False
         self.deadline = 0.0
         self.clock = clock
-        if process.stdout is not None:
-            os.set_blocking(process.stdout.fileno(), False)
+        self.stdout_fd = process.stdout.fileno() if process.stdout is not None else None
+        self.write_stdin = process.stdin.write if process.stdin is not None else None
+        self.flush_stdin = process.stdin.flush if process.stdin is not None else None
+        if self.stdout_fd is not None:
+            os.set_blocking(self.stdout_fd, False)
 
     def assign(self, path: str, deadline: float) -> None:
-        stdin = self.process.stdin
-        if stdin is None:
+        write, flush = self.write_stdin, self.flush_stdin
+        if write is None or flush is None:
             raise WorkerSendError("the worker stdin pipe was not opened")
         request = (json.dumps(path) + "\n").encode()
         try:
-            stdin.write(request)
-            stdin.flush()
+            write(request)
+            flush()
         except OSError as error:
             raise WorkerSendError(str(error)) from error
         self.active_path = path
         self.deadline = deadline
 
     def read_outcome(self, read_deadline: float) -> tuple[str, Outcome] | None:
-        while True:
-            newline = self.buffer.find(b"\n")
-            if newline >= 0:
-                return self.outcome_at(newline)
-            if self.reached_eof:
-                return None
+        fd = self.stdout_fd
+        if fd is None:
+            raise WorkerOutputError(f"{LOST_FILE_REASON}: the worker stdout pipe was not opened")
+        while not self.reached_eof:
             try:
-                chunk = os.read(self.output_fd(), READ_CHUNK_BYTES)
+                chunk = os.read(fd, READ_CHUNK_BYTES)
             except BlockingIOError:
                 return None
             except OSError as error:
@@ -69,12 +64,13 @@ class WorkerProcess:
             if not chunk:
                 self.reached_eof = True
                 return None
+            offset = len(self.buffer)
             self.buffer.extend(chunk)
-            newline = self.buffer.find(b"\n")
-            if newline >= 0:
-                return self.outcome_at(newline)
+            if (newline := chunk.find(b"\n")) >= 0:
+                return self.outcome_at(offset + newline)
             if self.clock() >= read_deadline:
                 return None
+        return None
 
     def take_active_path(self) -> str | None:
         path = self.active_path
@@ -99,12 +95,6 @@ class WorkerProcess:
         self.buffer.clear()
         return active_path, outcome
 
-    def output_fd(self) -> int:
-        stdout = self.process.stdout
-        if stdout is None:
-            raise WorkerOutputError(f"{LOST_FILE_REASON}: the worker stdout pipe was not opened")
-        return stdout.fileno()
-
     def exit_failure_reason(self) -> str:
         try:
             return_code = self.process.wait(timeout=EXIT_STATUS_WAIT_SECONDS)
@@ -115,6 +105,11 @@ class WorkerProcess:
         if return_code is None:
             return f"{LOST_FILE_REASON}: the worker closed stdout without exiting"
         return f"{LOST_FILE_REASON}: worker exit status {return_code}"
+
+    def close_input(self) -> None:
+        if self.process.stdin is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
 
     def close(self) -> None:
         for stream in (self.process.stdin, self.process.stdout):

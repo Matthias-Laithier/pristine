@@ -1,5 +1,3 @@
-from collections.abc import Iterator
-
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.frontend import unwrap_hoc_holder
@@ -12,6 +10,7 @@ from pristine.syntax.parsing import JSX_KINDS, ParsedFile, line_of, returns_jsx,
 CHECK_ID = "STR-13"
 JSX_LANGUAGES = ("tsx", "javascript")
 REQUIRED_TEXT = dict.fromkeys(JSX_LANGUAGES, ("<",))
+MIN_NESTED_FUNCTIONS = 2
 FIX = "move the inner component to module scope so React does not remount it and lose state on every render"
 
 
@@ -19,43 +18,57 @@ def _is_component_name(name: str | None) -> bool:
     return bool(name) and name[0].isupper() and any(character.islower() for character in name)
 
 
-def _component_name_if_rendered(node: Node) -> str | None:
+def _component_name(node: Node, cache: dict[int, str | None]) -> str | None:
+    if (key := node.id) in cache:
+        return cache[key]
     if node.type not in FUNCTION_KINDS:
+        cache[key] = None
         return None
     name = script_function_name(node)
     if _is_component_name(name) and returns_jsx(node):
-        return name
-    holder = unwrap_hoc_holder(node)
-    if holder is not None and holder.type == "export_statement" and returns_jsx(node):
-        return "default"
-    return None
+        result: str | None = name
+    elif (holder := unwrap_hoc_holder(node)) is not None and holder.type == "export_statement" and returns_jsx(node):
+        result = "default"
+    else:
+        result = None
+    cache[key] = result
+    return result
 
 
-def _enclosing_component_name(node: Node) -> str | None:
+def _enclosing_component_name(node: Node, cache: dict[int, str | None]) -> str | None:
     holder = node.parent
     while holder is not None:
-        name = _component_name_if_rendered(holder)
-        if name is not None:
+        if holder.type in FUNCTION_KINDS and (name := _component_name(holder, cache)) is not None:
             return name
         holder = holder.parent
     return None
 
 
-def _nested_components(parsed: ParsedFile) -> Iterator[Finding]:
-    for node in parsed.nodes_of("function_declaration", "arrow_function", "function_expression"):
+def check_nested_components(parsed: ParsedFile) -> list[Finding]:
+    by_type = parsed.nodes_by_type
+    if parsed.language not in JSX_LANGUAGES or not any(by_type.get(kind) for kind in JSX_KINDS):
+        return []
+    functions = parsed.nodes_of("function_declaration", "arrow_function", "function_expression")
+    if len(functions) < MIN_NESTED_FUNCTIONS:
+        return []
+    cache: dict[int, str | None] = {}
+    findings: list[Finding] = []
+    for node in functions:
         name = script_function_name(node)
         if not _is_component_name(name) or not returns_jsx(node):
             continue
-        parent_name = _enclosing_component_name(node)
-        if parent_name is not None:
-            message = f"component '{name}' is defined inside '{parent_name}'; {FIX}"
-            yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, message)
-
-
-def check_nested_components(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language not in JSX_LANGUAGES or not parsed.nodes_of(*JSX_KINDS):
-        return []
-    return list(_nested_components(parsed))
+        cache[node.id] = name
+        if (parent_name := _enclosing_component_name(node, cache)) is not None:
+            findings.append(
+                Finding(
+                    parsed.path,
+                    line_of(node),
+                    CHECK_ID,
+                    Severity.ERROR,
+                    f"component '{name}' is defined inside '{parent_name}'; {FIX}",
+                )
+            )
+    return findings
 
 
 CHECK = FileCheck(

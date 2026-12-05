@@ -1,11 +1,13 @@
 from collections.abc import Callable, Iterator
-from pathlib import PurePath
 
 from pristine.checks.boundaries.data_flow.boundary_parsing.python import CHECK_ID, python_boundary_parsing
-from pristine.checks.boundaries.data_flow.boundary_parsing.scripts import script_boundary_parsing
+from pristine.checks.boundaries.data_flow.boundary_parsing.script_zod import SCRIPT_BOUNDARY_TOKENS
+from pristine.checks.boundaries.data_flow.boundary_parsing.scripts import (
+    DECLARATION_SUFFIXES,
+    script_boundary_parsing,
+)
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
+from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.parsing import ParsedFile
@@ -16,33 +18,32 @@ DETECTORS: dict[str, Detector] = {
     "python": python_boundary_parsing,
     **dict.fromkeys(SCRIPT_LANGUAGES, script_boundary_parsing),
 }
-REQUIRED_TEXT = {
-    "python": ("json", "loads", "dict", "Dict", "Mapping"),
-    **dict.fromkeys(
-        SCRIPT_LANGUAGES,
-        (
-            "JSON",
-            "json",
-            "text",
-            "formData",
-            "Storage",
-            "any",
-            "parse",
-            "parseAsync",
-            "searchParams",
-            "URLSearchParams",
-            "fromEntries",
-            "useLoaderData",
-            "useRouteLoaderData",
-            "history",
-        ),
-    ),
-}
+PYTHON_DICT_TOKENS = ("dict", "Dict", "Mapping")
+
+
+def _may_boundary_parse(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return False
+    text = parsed.text
+    if parsed.language == "python":
+        kinds = parsed.nodes_by_type
+        return "function_definition" in kinds and (
+            ("json" in text and ("assignment" in kinds or "decorated_definition" in kinds))
+            or ("decorated_definition" in kinds and any(token in text for token in PYTHON_DICT_TOKENS))
+        )
+    if parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES):
+        return False
+    if "parse" in text or ".any" in text or (("zod" in text or "z." in text) and "any" in text):
+        return True
+    by_type = parsed.nodes_by_type
+    if ("json" in text or "JSON" in text) and ":" in text and "variable_declarator" in by_type:
+        return True
+    return ("as_expression" in by_type or "type_assertion" in by_type) and any(
+        token in text for token in SCRIPT_BOUNDARY_TOKENS
+    )
 
 
 def check_boundary_parsing(parsed: ParsedFile) -> list[Finding]:
-    if is_test_path(PurePath(parsed.path)):
-        return []
     detector = DETECTORS.get(parsed.language)
     return [] if detector is None else list(detector(parsed))
 
@@ -59,5 +60,5 @@ CHECK = FileCheck(
         "without Pydantic validation, and functions hand-parsing decoded JSON via chained .get().get() or 3+ "
         "manual key lookups (use Pydantic BaseModel). Tests and .d.ts are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_boundary_parsing),
+    run=requiring(_may_boundary_parse, check_boundary_parsing),
 )

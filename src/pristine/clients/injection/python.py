@@ -20,16 +20,24 @@ WRAPPER_KINDS = frozenset({"type", "binary_operator", "union_type", "parenthesiz
 GENERIC_KIND = "generic_type"
 OPTIONAL_OR_UNION = frozenset({"typing.Optional", "typing.Union"})
 CLASS_STOP = frozenset({CLASS_KIND})
+PYTHON_ENTRY_PREFIXES = frozenset(
+    ".".join(parts[:end])
+    for entry in PYTHON_ENTRY_POINTS
+    for parts in (entry.split("."),)
+    for end in range(1, len(parts) + 1)
+)
 
 
 class PythonInjections:
     def __init__(self, source: Node | ParsedFile) -> None:
         self.bindings = import_bindings(source)
+        self.has_candidates = not PYTHON_ENTRY_PREFIXES.isdisjoint(self.bindings.values())
 
     def _generic_args(self, node: Node) -> list[Node] | None:
-        if node.type == GENERIC_KIND and node.named_children:
-            head = qualified_callee(node_text(node.named_children[0]) or "", self.bindings)
-            return list(node.named_children[1:]) if head in OPTIONAL_OR_UNION else None
+        if node.type == GENERIC_KIND and node.named_child_count:
+            children = node.named_children
+            head = qualified_callee(node_text(children[0]) or "", self.bindings)
+            return children[1:] if head in OPTIONAL_OR_UNION else None
         if node.type == "subscript":
             head = qualified_callee(node_text(node.child_by_field_name("value")) or "", self.bindings)
             return list(node.children_by_field_name("subscript")) if head in OPTIONAL_OR_UNION else None
@@ -49,32 +57,40 @@ class PythonInjections:
         return found
 
     def entry_point(self, annotation: Node | None) -> str | None:
-        members = [] if annotation is None else self.members(annotation)
-        names = (qualified_callee(node_text(member) or "", self.bindings) for member in members)
+        if annotation is None:
+            return None
+        names = (qualified_callee(node_text(member) or "", self.bindings) for member in self.members(annotation))
         return next((name for name in names if name in PYTHON_ENTRY_POINTS), None)
 
     def parameters(self, parameter: Node) -> Iterator[InjectedClient]:
+        entry_point = self.entry_point(parameter.child_by_field_name("type"))
+        if entry_point is None:
+            return
         name = parameter.child_by_field_name("name") or next(iter(parameter.named_children), None)
         function = parameter.parent.parent if parameter.parent is not None else None
-        entry_point = self.entry_point(parameter.child_by_field_name("type"))
-        if entry_point is None or function is None or name is None or name.type != "identifier":
+        if function is None or name is None or name.type != "identifier":
             return
-        yield InjectedClient(function, (node_text(name) or "",), entry_point, line_of(parameter))
+        param_name = node_text(name) or ""
+        yield InjectedClient(function, (param_name,), entry_point, line_of(parameter))
         stores = receiver_stores(function)
-        stored = ((owner, attribute) for owner, attribute, value in stores if node_text(value) == node_text(name))
+        stored = ((owner, attribute) for owner, attribute, value in stores if node_text(value) == param_name)
         yield from (InjectedClient(owner, (RECEIVER, attr), entry_point, line_of(parameter)) for owner, attr in stored)
 
     def attributes(self, assignment: Node) -> Iterator[InjectedClient]:
         entry_point = self.entry_point(assignment.child_by_field_name("type"))
+        if entry_point is None:
+            return
         attribute = attribute_target(assignment)
-        if entry_point is not None and attribute is not None:
+        if attribute is not None:
             yield InjectedClient(attribute[0], (RECEIVER, attribute[1]), entry_point, line_of(assignment))
 
     def injections(self, source: Node | ParsedFile) -> Iterator[InjectedClient]:
+        if not self.has_candidates:
+            return
         for node in typed_nodes(source, *PARAMETER_KINDS, "assignment"):
             if node.type in PARAMETER_KINDS:
                 yield from self.parameters(node)
-            elif node.type == "assignment":
+            else:
                 yield from self.attributes(node)
 
 
@@ -113,17 +129,17 @@ def attribute_target(assignment: Node) -> tuple[Node, str] | None:
     return (owner, node_text(left) or "") if is_field else None
 
 
-def _memoized_receiver(function: Node | None, cache: dict[Node, str | None]) -> str | None:
+def _memoized_receiver(function: Node | None, cache: dict[int, str | None]) -> str | None:
     if function is None:
         return None
-    if function not in cache:
-        cache[function] = receiver_name(function)
-    return cache[function]
+    if function.id not in cache:
+        cache[function.id] = receiver_name(function)
+    return cache[function.id]
 
 
 def callee_paths(scope: Node) -> set[tuple[str, ...]]:
     paths: set[tuple[str, ...]] = set()
-    receivers: dict[Node, str | None] = {}
+    receivers: dict[int, str | None] = {}
     for node in owned_nodes(scope, CLASS_STOP):
         if node.type != "call":
             continue

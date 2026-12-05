@@ -1,16 +1,15 @@
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import JSX_KINDS, ParsedFile, all_nodes, line_of, node_text, returns_jsx
 
 CHECK_ID = "DEP-11"
+SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 JSX_SUFFIXES = frozenset({".tsx", ".jsx"})
 MEGA_BARREL_PACKAGES = frozenset(
@@ -20,6 +19,7 @@ MEGA_BARREL_PACKAGES = frozenset(
 MEGA_BARREL_PREFIXES = ("react-icons/", "@heroicons/")
 CJS_MONOLITH_PACKAGES = frozenset({"lodash", "moment"})
 BARREL_SELF_SOURCES = frozenset({".", "./", "./index", "./index.ts", "./index.tsx", "./index.js", "./index.jsx"})
+IMPORT_PREFILTER = ('"."', "'.'", '"./', "'./", "moment", *MEGA_BARREL_PACKAGES, *MEGA_BARREL_PREFIXES)
 ROUTER_EXPORTS = frozenset(
     {"loader", "action", "clientLoader", "clientAction", "handle", "meta", "links", "headers", "shouldRevalidate"}
     | {"ErrorBoundary", "HydrateFallback", "Route", "metadata", "viewport", "generateMetadata", "generateViewport"}
@@ -36,10 +36,6 @@ SUMMARY = (
 )
 
 
-def _finding(path: str, node: Node, severity: Severity, message: str) -> Finding:
-    return Finding(path, line_of(node), CHECK_ID, severity, message)
-
-
 def _has_token(node: Node, token: str) -> bool:
     return any(child.type == token for child in node.children)
 
@@ -54,18 +50,27 @@ def _is_type_only_import(statement: Node) -> bool:
     return bool(specs) and all(_has_token(spec, "type") for spec in specs)
 
 
-def _import_findings(parsed: ParsedFile) -> Iterator[Finding]:
-    for stmt in parsed.nodes_of("import_statement"):
-        if _is_type_only_import(stmt):
-            continue
-        src = (node_text(stmt.child_by_field_name("source")) or "").strip("\"'")
-        has_ns = any(node.type == "namespace_import" for node in all_nodes(stmt))
-        if src in BARREL_SELF_SOURCES:
-            yield _finding(parsed.path, stmt, Severity.ERROR, f"barrel self-import '{src}'; import the target directly")
-        elif has_ns and (src in MEGA_BARREL_PACKAGES or src.startswith(MEGA_BARREL_PREFIXES)):
-            yield _finding(parsed.path, stmt, Severity.ERROR, f"namespace import from '{src}'; use named imports")
-        elif src in CJS_MONOLITH_PACKAGES:
-            yield _finding(parsed.path, stmt, Severity.ERROR, f"root CJS import from '{src}'; use subpath/ESM imports")
+def _import_finding(parsed: ParsedFile, stmt: Node) -> Finding | None:
+    if _is_type_only_import(stmt):
+        return None
+    src = (parsed.text_of(stmt.child_by_field_name("source")) or "").strip("\"'")
+    if src in BARREL_SELF_SOURCES:
+        msg = f"barrel self-import '{src}'; import the target directly"
+    elif (src in MEGA_BARREL_PACKAGES or src.startswith(MEGA_BARREL_PREFIXES)) and any(
+        node.type == "namespace_import" for node in all_nodes(stmt)
+    ):
+        msg = f"namespace import from '{src}'; use named imports"
+    elif src in CJS_MONOLITH_PACKAGES:
+        msg = f"root CJS import from '{src}'; use subpath/ESM imports"
+    else:
+        return None
+    return Finding(parsed.path, line_of(stmt), CHECK_ID, Severity.ERROR, msg)
+
+
+def _import_findings(parsed: ParsedFile) -> list[Finding]:
+    if "import" not in parsed.text or not any(tok in parsed.text for tok in IMPORT_PREFILTER):
+        return []
+    return [f for stmt in parsed.nodes_of("import_statement") if (f := _import_finding(parsed, stmt)) is not None]
 
 
 def _unwrap_expr(node: Node, *, unwrap_hocs: bool = False) -> Node:
@@ -83,7 +88,7 @@ def _unwrap_expr(node: Node, *, unwrap_hocs: bool = False) -> Node:
 def _is_component_class(node: Node) -> bool:
     body = node.child_by_field_name("body")
     heritage = node_text(next((c for c in node.named_children if c.type == "class_heritage"), None)) or ""
-    return (body is not None and any(c.type in JSX_KINDS for c in all_nodes(body))) or "Component" in heritage
+    return "Component" in heritage or (body is not None and any(c.type in JSX_KINDS for c in all_nodes(body)))
 
 
 def _is_component_call(node: Node) -> bool:
@@ -128,8 +133,7 @@ def _collect_local_bindings(root: Node) -> dict[str, bool]:
         decl = stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
         if decl is None:
             continue
-        for _, name, is_comp in _declaration_entries(decl, bindings):
-            bindings[name] = is_comp
+        bindings.update((name, is_comp) for _, name, is_comp in _declaration_entries(decl, bindings))
     return bindings
 
 
@@ -137,22 +141,11 @@ def _anonymous_default_finding(path: str, stmt: Node) -> Finding | None:
     if not _has_token(stmt, "default") or (value := stmt.child_by_field_name("value")) is None:
         return None
     inner = _unwrap_expr(value, unwrap_hocs=True)
-    is_fn = inner.type == "arrow_function" or (
+    is_anon = inner.type == "arrow_function" or (
         inner.type == "function_expression" and not inner.child_by_field_name("name")
     )
     msg = "anonymous default-exported React component breaks Vite Fast Refresh; use a named component"
-    return _finding(path, stmt, Severity.WARNING, msg) if is_fn and returns_jsx(inner) else None
-
-
-def _export_clause_entries(statement: Node, bindings: dict[str, bool]) -> Iterator[tuple[Node, str, bool]]:
-    clause = next((child for child in statement.named_children if child.type == "export_clause"), None)
-    for spec in () if clause is None else clause.named_children:
-        if spec.type != "export_specifier" or _has_token(spec, "type"):
-            continue
-        local = node_text(spec.child_by_field_name("name")) or ""
-        exported = node_text(spec.child_by_field_name("alias")) or local
-        if local in bindings and exported not in ROUTER_EXPORTS:
-            yield spec, exported, bindings[local]
+    return Finding(path, line_of(stmt), CHECK_ID, Severity.WARNING, msg) if is_anon and returns_jsx(inner) else None
 
 
 def _classify_export(stmt: Node, bindings: dict[str, bool]) -> list[tuple[Node, str, bool]]:
@@ -169,14 +162,24 @@ def _classify_export(stmt: Node, bindings: dict[str, bool]) -> list[tuple[Node, 
         is_fn = inner.type in {"arrow_function", "function_expression"}
         is_cls = inner.type == "class" and _is_component_class(inner)
         return [(stmt, "default", returns_jsx(inner) if is_fn else (_is_component_call(inner) or is_cls))]
-    return list(_export_clause_entries(stmt, bindings))
+    clause = next((child for child in stmt.named_children if child.type == "export_clause"), None)
+    return [
+        (spec, exported, bindings[local])
+        for spec in (() if clause is None else clause.named_children)
+        if spec.type == "export_specifier"
+        and not _has_token(spec, "type")
+        and (local := node_text(spec.child_by_field_name("name")) or "") in bindings
+        and (exported := node_text(spec.child_by_field_name("alias")) or local) not in ROUTER_EXPORTS
+    ]
 
 
 def _fast_refresh_findings(parsed: ParsedFile) -> Iterator[Finding]:
-    if PurePath(parsed.path).suffix.lower() not in JSX_SUFFIXES:
+    if parsed.pure_path.suffix.lower() not in JSX_SUFFIXES or "export" not in parsed.text:
+        return
+    if not (exports := [s for s in parsed.root.named_children if s.type == "export_statement"]):
         return
     bindings, components, non_components = _collect_local_bindings(parsed.root), [], []
-    for stmt in (s for s in parsed.root.named_children if s.type == "export_statement"):
+    for stmt in exports:
         if (anon := _anonymous_default_finding(parsed.path, stmt)) is not None:
             yield anon
         for node, name, is_comp in _classify_export(stmt, bindings):
@@ -184,14 +187,12 @@ def _fast_refresh_findings(parsed: ParsedFile) -> Iterator[Finding]:
     if components and non_components:
         names = ", ".join(name for _, name in non_components[:MAX_REPORTED_EXPORTS])
         msg = f"exports non-component value(s) ({names}) alongside React components, breaking Vite Fast Refresh"
-        yield _finding(parsed.path, non_components[0][0], Severity.WARNING, msg)
+        yield Finding(parsed.path, line_of(non_components[0][0]), CHECK_ID, Severity.WARNING, msg)
 
 
 def check_bundle_hygiene(parsed: ParsedFile) -> list[Finding]:
-    pure = PurePath(parsed.path)
-    if parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES):
-        return []
-    if ".stories." in pure.name.lower() or is_test_path(pure):
+    skip = parsed.language not in SCRIPT_LANGUAGE_SET or parsed.is_test or parsed.path.endswith(DECLARATION_SUFFIXES)
+    if skip or ".stories." in parsed.pure_path.name.lower():
         return []
     return [*_import_findings(parsed), *_fast_refresh_findings(parsed)]
 

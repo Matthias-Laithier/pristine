@@ -10,13 +10,9 @@ REASON_OUTCOMES: dict[str, type[ReasonOutcome]] = {
     "unsupported": Unsupported,
     "skipped": Skipped,
 }
-OUTCOME_KINDS: dict[type[ReasonOutcome], str] = {
-    Unchecked: "unchecked",
-    Unsupported: "unsupported",
-    Skipped: "skipped",
-}
-FINDING_TEXT_FIELDS = ("path", "check_id", "message")
-SEVERITIES = frozenset(Severity)
+OUTCOME_KINDS: dict[type[ReasonOutcome], str] = {kind: name for name, kind in REASON_OUTCOMES.items()}
+_SEVERITY_BY_VALUE = {severity.value: severity for severity in Severity}
+_KIND_BY_VALUE = {kind.value: kind for kind in FindingKind}
 SIGNATURE_FIELDS = 5
 
 
@@ -28,41 +24,63 @@ def encoded_outcome(path: str, outcome: Outcome) -> str:
     return json.dumps({"path": path, **outcome_record(outcome)}) + "\n"
 
 
-def checked_record(outcome: Checked) -> dict[str, object]:
-    record: dict[str, object] = {"kind": "checked", "findings": [finding_record(item) for item in outcome.findings]}
+def outcome_record(outcome: Outcome) -> dict[str, object]:
+    if not isinstance(outcome, Checked):
+        return {"kind": OUTCOME_KINDS[type(outcome)], "reason": outcome.reason}
+    return {
+        "kind": "checked",
+        "findings": [finding_record(item) for item in outcome.findings],
+        **checked_metadata(outcome),
+    }
+
+
+def checked_metadata(outcome: Checked) -> dict[str, object]:
+    record: dict[str, object] = {}
     if outcome.reads is not None:
-        record["reads"] = {path: read_record(read) for path, read in outcome.reads.items()}
+        record["reads"] = {
+            path: {"listed": read.listed, "digest": read.digest, "signature": read.signature}
+            for path, read in outcome.reads.items()
+        }
     if outcome.suppressed:
         record["suppressed"] = outcome.suppressed
     return record
 
 
-def outcome_record(outcome: Outcome) -> dict[str, object]:
-    if isinstance(outcome, Checked):
-        return checked_record(outcome)
-    return {"kind": OUTCOME_KINDS[type(outcome)], "reason": outcome.reason}
-
-
-def read_record(read: FileRead) -> dict[str, object]:
-    return {"listed": read.listed, "digest": read.digest, "signature": read.signature}
+def signature_from_record(value: object) -> Signature | None:
+    if not isinstance(value, list) or len(value) != SIGNATURE_FIELDS:
+        return None
+    device, inode, size, modified, changed = value
+    if (
+        type(device) is int
+        and type(inode) is int
+        and type(size) is int
+        and type(modified) is int
+        and type(changed) is int
+    ):
+        return device, inode, size, modified, changed
+    return None
 
 
 def decoded_signature(value: object) -> Signature | None:
-    if value is None:
-        return None
-    items: list[object] = list(value) if isinstance(value, list) else []
-    numbers = [item for item in items if isinstance(item, int) and not isinstance(item, bool)]
-    if len(items) != SIGNATURE_FIELDS or len(numbers) != SIGNATURE_FIELDS:
+    signature = signature_from_record(value)
+    if signature is None and value is not None:
         raise MalformedOutcomeLine("a file read signature is not five integers")
-    device, inode, size, modified, changed = numbers
-    return device, inode, size, modified, changed
+    return signature
 
 
-def decoded_read(entry: object) -> FileRead:
+def decoded_read(entry: object, previous: FileRead | None = None) -> FileRead:
     listed, digest = (entry.get("listed"), entry.get("digest")) if isinstance(entry, dict) else (None, None)
     if not isinstance(entry, dict) or not isinstance(listed, bool) or not isinstance(digest, str):
         raise MalformedOutcomeLine("a file read lacks its listing flag or digest")
-    return FileRead(listed, digest, decoded_signature(entry.get("signature")))
+    signature = decoded_signature(entry.get("signature"))
+    if (
+        previous is not None
+        and previous.listed is listed
+        and previous.digest == digest
+        and previous.signature == signature
+    ):
+        return previous
+    return FileRead(listed, digest, signature)
 
 
 def decoded_reads(reads: object) -> dict[str, FileRead] | None:
@@ -76,21 +94,21 @@ def decoded_reads(reads: object) -> dict[str, FileRead] | None:
 def decoded_finding(entry: object) -> Finding:
     if not isinstance(entry, dict):
         raise MalformedOutcomeLine("a finding is not an object")
-    path, check_id, message = (entry.get(field) for field in FINDING_TEXT_FIELDS)
-    line, severity = entry.get("line"), entry.get("severity")
-    kind = entry.get("kind", FindingKind.CODE)
+    path, check_id, message = entry.get("path"), entry.get("check_id"), entry.get("message")
+    line, severity_value = entry.get("line"), entry.get("severity")
+    kind_value = entry.get("kind", "code")
+    severity = _SEVERITY_BY_VALUE.get(severity_value) if isinstance(severity_value, str) else None
+    kind = _KIND_BY_VALUE.get(kind_value) if isinstance(kind_value, str) else None
     has_texts = isinstance(path, str) and isinstance(check_id, str) and isinstance(message, str)
-    has_line = isinstance(line, int) and not isinstance(line, bool)
-    has_severity = isinstance(severity, str) and severity in SEVERITIES
-    if not has_texts or not has_line or not has_severity or kind not in FindingKind:
+    if not has_texts or type(line) is not int or severity is None or kind is None:
         raise MalformedOutcomeLine("a finding lacks a path, line, check ID, severity, message, or kind")
-    return Finding(path, line, check_id, Severity(severity), message, FindingKind(kind))
+    return Finding.from_fields(path, line, check_id, severity, message, kind)
 
 
 def decoded_suppressed(value: object) -> int:
     if value is None:
         return 0
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if type(value) is not int or value < 0:
         raise MalformedOutcomeLine("suppressed count must be a non-negative integer")
     return value
 
@@ -98,14 +116,14 @@ def decoded_suppressed(value: object) -> int:
 def decoded_body(document: dict[str, object]) -> Outcome:
     kind, reason, findings = document.get("kind"), document.get("reason"), document.get("findings")
     if kind == "checked" and isinstance(findings, list):
-        return Checked(
-            [decoded_finding(entry) for entry in findings],
-            decoded_reads(document.get("reads")),
-            decoded_suppressed(document.get("suppressed")),
-        )
-    if isinstance(kind, str) and kind in REASON_OUTCOMES and isinstance(reason, str):
-        return REASON_OUTCOMES[kind](reason)
+        return decoded_checked(findings, decoded_reads(document.get("reads")), document.get("suppressed"))
+    if isinstance(kind, str) and isinstance(reason, str) and (outcome := REASON_OUTCOMES.get(kind)) is not None:
+        return outcome(reason)
     raise MalformedOutcomeLine("the outcome has no known kind with its fields")
+
+
+def decoded_checked(findings: list[object], reads: dict[str, FileRead] | None, suppressed: object) -> Checked:
+    return Checked([decoded_finding(entry) for entry in findings], reads, decoded_suppressed(suppressed))
 
 
 def decoded_outcome(line: str) -> tuple[str, Outcome]:

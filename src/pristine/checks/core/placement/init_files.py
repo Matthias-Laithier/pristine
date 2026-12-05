@@ -1,17 +1,17 @@
-from pathlib import Path, PurePath
+from pathlib import Path
 
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
 from pristine.contract import ContractError, load_contract
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of, node_text
 from pristine.syntax.python_strings import STRING_KINDS, is_constant_string
 
 CHECK_ID = "STR-20"
 PACKAGE_INIT = "__init__.py"
+INIT_SUFFIXES = ("/__init__.py", "\\__init__.py")
 PYTHON_LANGUAGE = "python"
 MIGRATION_FOLDER_MARKER = "migration"
 MIGRATION_FOLDER_NAMES = frozenset({"alembic", "migrate"})
@@ -28,16 +28,16 @@ EMPTY_MESSAGE = "__init__.py must be empty (empty_init_files = true in pristine.
 
 
 def _is_python_init(parsed: ParsedFile) -> bool:
-    return parsed.language == PYTHON_LANGUAGE and PurePath(parsed.path).name == PACKAGE_INIT
+    return parsed.language == PYTHON_LANGUAGE and (parsed.path == PACKAGE_INIT or parsed.path.endswith(INIT_SUFFIXES))
 
 
-def _is_exempt(path: str) -> bool:
-    location = PurePath(path)
-    is_migration = any(
-        part.lower() in MIGRATION_FOLDER_NAMES or MIGRATION_FOLDER_MARKER in part.lower()
-        for part in location.parent.parts
+def _is_exempt(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return True
+    return any(
+        (low := part.lower()) in MIGRATION_FOLDER_NAMES or MIGRATION_FOLDER_MARKER in low
+        for part in parsed.pure_path.parent.parts
     )
-    return is_test_path(location) or is_migration
 
 
 def _requires_empty_init(path: str) -> bool:
@@ -47,39 +47,31 @@ def _requires_empty_init(path: str) -> bool:
         return False
 
 
-def _unwrap_expression(node: Node) -> Node:
-    if node.type == "expression_statement" and len(node.named_children) == 1:
-        return node.named_children[0]
+def _unwrap(node: Node, *, include_parens: bool = False) -> Node:
+    if node.type == "expression_statement" and node.named_child_count == 1:
+        node = node.named_children[0]
+    while include_parens and node.type == "parenthesized_expression" and node.named_child_count == 1:
+        node = node.named_children[0]
     return node
-
-
-def _unwrap_parens(node: Node) -> Node:
-    current = node
-    while current.type == "parenthesized_expression" and len(current.named_children) == 1:
-        current = current.named_children[0]
-    return current
-
-
-def _is_module_docstring(node: Node, index: int) -> bool:
-    return index == 0 and is_constant_string(_unwrap_parens(_unwrap_expression(node)))
 
 
 def _expand_literal_children(node: Node) -> list[Node] | None:
     if node.type in CONTAINER_LITERAL_KINDS:
         return [child for child in node.named_children if child.type != "comment"]
     if node.type == "unary_operator":
-        op = node_text(node.child_by_field_name("operator"))
-        arg = node.child_by_field_name("argument")
+        op, arg = node_text(node.child_by_field_name("operator")), node.child_by_field_name("argument")
         return [arg] if op in UNARY_LITERAL_OPS and arg is not None else None
     if node.type != "dictionary":
         return None
-    entries = [child for child in node.named_children if child.type != "comment"]
-    if any(entry.type != "pair" for entry in entries):
-        return None
     children: list[Node] = []
-    for entry in entries:
-        key, val = entry.child_by_field_name("key"), entry.child_by_field_name("value")
-        if key is None or val is None:
+    for entry in node.named_children:
+        if entry.type == "comment":
+            continue
+        if (
+            entry.type != "pair"
+            or (key := entry.child_by_field_name("key")) is None
+            or (val := entry.child_by_field_name("value")) is None
+        ):
             return None
         children.extend((key, val))
     return children
@@ -91,31 +83,30 @@ def _is_constant_literal(node: Node) -> bool:
         current = stack.pop()
         if current.type in SCALAR_LITERAL_KINDS or is_constant_string(current):
             continue
-        if current.type in STRING_KINDS:
-            return False
-        children = _expand_literal_children(current)
-        if children is None:
+        if current.type in STRING_KINDS or (children := _expand_literal_children(current)) is None:
             return False
         stack.extend(children)
     return True
 
 
-def _is_allowed_assignment(node: Node) -> bool:
-    statement = _unwrap_expression(node)
-    if statement.type != "assignment":
-        return False
-    left = statement.child_by_field_name("left")
-    right = statement.child_by_field_name("right")
-    is_allowed_target = left is not None and left.type == "identifier" and node_text(left) in ALLOWED_ASSIGNMENT_NAMES
-    return is_allowed_target and right is not None and _is_constant_literal(right)
-
-
 def _is_allowed_statement(node: Node, index: int) -> bool:
-    return node.type in ALLOWED_IMPORT_KINDS or _is_module_docstring(node, index) or _is_allowed_assignment(node)
+    if node.type in ALLOWED_IMPORT_KINDS or (index == 0 and is_constant_string(_unwrap(node, include_parens=True))):
+        return True
+    stmt = _unwrap(node)
+    if stmt.type != "assignment":
+        return False
+    left, right = stmt.child_by_field_name("left"), stmt.child_by_field_name("right")
+    return (
+        left is not None
+        and left.type == "identifier"
+        and node_text(left) in ALLOWED_ASSIGNMENT_NAMES
+        and right is not None
+        and _is_constant_literal(right)
+    )
 
 
 def check_init_files(parsed: ParsedFile) -> list[Finding]:
-    if not _is_python_init(parsed) or _is_exempt(parsed.path):
+    if not _is_python_init(parsed) or _is_exempt(parsed):
         return []
     statements = [node for node in parsed.root.named_children if node.type != "comment"]
     if not statements:

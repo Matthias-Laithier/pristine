@@ -1,15 +1,16 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.execution.unbounded_fan_out.sizes import passes_size
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import all_nodes, node_text
+from pristine.syntax.nodes import COMPREHENSION_KINDS
+from pristine.syntax.parsing import ParsedFile, all_nodes, node_text
 from pristine.syntax.python_calls import import_bindings, imported_names, qualified_callee
 from pristine.syntax.python_scopes import (
     assigned_values,
     enclosing_functions,
     module_root,
+    named_parameters,
     parameter_names,
     receiver_name,
 )
@@ -17,105 +18,140 @@ from pristine.syntax.python_scopes import (
 TRANSPARENT_WRAPPERS = frozenset({"enumerate", "sorted", "reversed", "list", "tuple", "set"})
 LOOP_CLAUSE_KINDS = frozenset({"for_statement", "for_in_clause"})
 MAPPING_VIEWS = frozenset({"items", "keys", "values"})
-GATHER = "asyncio.gather"
+TIMEOUT_ARGUMENTS = frozenset(
+    {"timeout", "deadline", "connect_timeout", "read_timeout", "write_timeout", "pool_timeout"}
+)
+
+
+def is_size_type(annotation: Node | None) -> bool:
+    declared = annotation.named_children[0] if annotation and annotation.named_children else None
+    if declared is None or declared.type != "generic_type":
+        return declared is not None and node_text(declared) == "int"
+    holder = declared.named_children[0] if declared.named_children else None
+    args = declared.named_children[-1].named_children if len(declared.named_children) > 1 else ()
+    return (
+        holder is not None
+        and node_text(holder) in {"Annotated", "typing.Annotated"}
+        and bool(args)
+        and is_size_type(args[0])
+    )
+
+
+def is_size(value: Node) -> bool:
+    if value.type == "integer":
+        return True
+    if value.type == "call":
+        return callee_of(value) in {"min", "max"} and passes_size(value)
+    if value.type != "identifier":
+        return False
+    name = node_text(value) or ""
+    param = next((p[name] for fn in enclosing_functions(value) if name in (p := named_parameters(fn))), None)
+    if param is not None:
+        default = param.child_by_field_name("value")
+        return is_size_type(param.child_by_field_name("type")) or (default is not None and default.type == "integer")
+    module_values = assigned_values(module_root(value), name)
+    return bool(module_values) and all(item.type == "integer" for item in module_values)
+
+
+def passes_size(call: Node) -> bool:
+    args = call.child_by_field_name("arguments")
+    return args is not None and any(
+        is_size(v.child_by_field_name("value") or v)
+        for v in args.named_children
+        if node_text(v.child_by_field_name("name")) not in TIMEOUT_ARGUMENTS
+    )
 
 
 def collection_of(iterable: Node) -> Node:
     if iterable.type != "call" or callee_of(iterable) not in TRANSPARENT_WRAPPERS:
         return iterable
-    arguments = iterable.child_by_field_name("arguments")
-    inner = None if arguments is None or not arguments.named_children else arguments.named_children[0]
-    return iterable if inner is None else collection_of(inner)
+    args = iterable.child_by_field_name("arguments")
+    return collection_of(args.named_children[0]) if args and args.named_children else iterable
 
 
 def loop_iterables(loop: Node) -> list[Node]:
     if loop.type == "call":
-        arguments = loop.child_by_field_name("arguments")
-        return [] if arguments is None else arguments.named_children[1:]
+        args = loop.child_by_field_name("arguments")
+        return [] if args is None else args.named_children[1:]
     clauses = [loop] if loop.type == "for_statement" else loop.named_children
-    found = (clause.child_by_field_name("right") for clause in clauses if clause.type in LOOP_CLAUSE_KINDS)
-    return [iterable for iterable in found if iterable is not None]
+    return [it for c in clauses if c.type in LOOP_CLAUSE_KINDS and (it := c.child_by_field_name("right")) is not None]
 
 
 def loop_variables(loop: Node) -> set[str]:
     clauses = [loop] if loop.type == "for_statement" else loop.named_children
-    targets = (clause.child_by_field_name("left") for clause in clauses if clause.type in LOOP_CLAUSE_KINDS)
-    return {node_text(name) or "" for target in targets if target is not None for name in identifiers(target)}
+    return {
+        node_text(child) or ""
+        for c in clauses
+        if c.type in LOOP_CLAUSE_KINDS and (target := c.child_by_field_name("left")) is not None
+        for child in all_nodes(target)
+        if child.type == "identifier"
+    }
 
 
-def identifiers(node: Node) -> Iterator[Node]:
-    return (child for child in all_nodes(node) if child.type == "identifier")
+def is_data(node: Node | None, parsed: ParsedFile) -> bool:
+    collection = None if node is None else collection_of(node)
+    rule = None if collection is None else _DATA_RULES.get(collection.type)
+    return collection is not None and rule is not None and rule(collection, parsed)
 
 
-def is_data(node: Node | None) -> bool:
-    rule = None if node is None else _DATA_RULES.get(collection_of(node).type)
-    return node is not None and rule is not None and rule(collection_of(node))
-
-
-def is_awaited_load(node: Node) -> bool:
+def is_awaited_load(node: Node, parsed: ParsedFile) -> bool:
     awaited = node.named_children[0] if node.named_children else None
     if awaited is None or awaited.type != "call":
         return False
-    if qualified_callee(callee_of(awaited), import_bindings(module_root(node))) == GATHER:
-        return is_gathered_data(awaited)
-    return is_external_call(awaited) and not passes_size(awaited)
-
-
-def is_external_call(call: Node) -> bool:
-    function = call.child_by_field_name("function")
-    if function is not None and function.type == "identifier":
-        return node_text(function) in imported_names(module_root(call))
-    receiver = None if function is None or function.type != "attribute" else function.child_by_field_name("object")
-    return receiver is not None and not is_own_receiver(receiver)
-
-
-def is_own_receiver(receiver: Node) -> bool:
-    name = node_text(receiver) if receiver.type == "identifier" else None
-    return name is not None and any(receiver_name(function) == name for function in enclosing_functions(receiver))
-
-
-def is_gathered_data(gather: Node) -> bool:
-    arguments = gather.child_by_field_name("arguments")
-    spreads = [] if arguments is None else [node for node in arguments.named_children if node.type == "list_splat"]
-    loops = (spread.named_children[0] for spread in spreads if spread.named_children)
-    return any(is_data(iterable) for loop in loops for iterable in loop_iterables(loop))
-
-
-def is_mapping_view(node: Node) -> bool:
-    function = node.child_by_field_name("function")
-    if function is None or function.type != "attribute":
+    if qualified_callee(callee_of(awaited), import_bindings(parsed)) == "asyncio.gather":
+        args = awaited.child_by_field_name("arguments")
+        loops = (
+            s.named_children[0]
+            for s in (() if args is None else args.named_children)
+            if s.type == "list_splat" and s.named_children
+        )
+        return any(is_data(it, parsed) for loop in loops for it in loop_iterables(loop))
+    fn = awaited.child_by_field_name("function")
+    if fn is not None and fn.type == "identifier":
+        return parsed.text_of(fn) in imported_names(parsed) and not passes_size(awaited)
+    recv = fn.child_by_field_name("object") if fn and fn.type == "attribute" else None
+    if recv is None:
         return False
-    return node_text(function.child_by_field_name("attribute")) in MAPPING_VIEWS and is_data(
-        function.child_by_field_name("object")
+    name = parsed.text_of(recv) if recv.type == "identifier" else None
+    return (name is None or not any(receiver_name(f) == name for f in enclosing_functions(recv))) and not passes_size(
+        awaited
     )
 
 
-def is_derived_collection(node: Node) -> bool:
-    clauses = (clause for clause in node.named_children if clause.type == "for_in_clause")
-    return any(is_data(clause.child_by_field_name("right")) for clause in clauses)
+def is_mapping_view(node: Node, parsed: ParsedFile) -> bool:
+    fn = node.child_by_field_name("function")
+    return (
+        fn is not None
+        and fn.type == "attribute"
+        and parsed.text_of(fn.child_by_field_name("attribute")) in MAPPING_VIEWS
+        and is_data(fn.child_by_field_name("object"), parsed)
+    )
 
 
-def is_data_name(node: Node) -> bool:
-    name = node_text(node) or ""
+def is_data_name(node: Node, parsed: ParsedFile) -> bool:
+    name = parsed.text_of(node) or ""
+    earlier: list[Node] = []
     for function in enclosing_functions(node):
         if name in parameter_names(function):
             return False
         earlier = [value for value in assigned_values(function, name) if value.end_byte < node.start_byte]
         if earlier:
-            return all(map(is_data, earlier))
-    return False
+            break
+    return bool(earlier) and all(is_data(value, parsed) for value in earlier)
 
 
-_DATA_RULES: dict[str, Callable[[Node], bool]] = {
+_DATA_RULES: dict[str, Callable[[Node, ParsedFile], bool]] = {
     "await": is_awaited_load,
     "call": is_mapping_view,
-    "list_comprehension": is_derived_collection,
-    "set_comprehension": is_derived_collection,
-    "dictionary_comprehension": is_derived_collection,
-    "generator_expression": is_derived_collection,
+    **dict.fromkeys(
+        COMPREHENSION_KINDS,
+        lambda n, p: any(
+            is_data(c.child_by_field_name("right"), p) for c in n.named_children if c.type == "for_in_clause"
+        ),
+    ),
     "identifier": is_data_name,
 }
 
 
-def unbounded_collection(loop: Node) -> Node | None:
-    return next((iterable for iterable in loop_iterables(loop) if is_data(iterable)), None)
+def unbounded_collection(loop: Node, parsed: ParsedFile) -> Node | None:
+    return next((iterable for iterable in loop_iterables(loop) if is_data(iterable, parsed)), None)

@@ -5,7 +5,7 @@ lazy from tree_sitter import Node
 from pristine.clients.injection.matching import RECEIVER, InjectedClient, called_injections, dotted_path
 from pristine.clients.libraries import SCRIPT_ENTRY_POINTS
 from pristine.clients.literals import string_content
-from pristine.clients.script_imports import bound_name, import_bindings
+from pristine.clients.script_imports import binding_targets, import_bindings
 from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes, typed_nodes
 from pristine.syntax.python_scopes import ancestors
 
@@ -17,26 +17,21 @@ WRAPPER_KINDS = frozenset({"type_annotation", "union_type", "parenthesized_type"
 GENERIC_KIND = "generic_type"
 FIELD_KIND = "public_field_definition"
 THIS = "this"
-
-
-def binding_targets(binding: Node, source: str) -> Iterator[tuple[str, str]]:
-    if binding.type == "named_imports":
-        for specifier in binding.named_children:
-            name = node_text(specifier.child_by_field_name("name")) or ""
-            yield node_text(specifier.child_by_field_name("alias")) or name, f"{source}/{name}"
-    elif binding.type == "namespace_import":
-        yield bound_name(binding), source
-    else:
-        yield bound_name(binding), f"{source}/default"
+SCRIPT_ENTRY_PREFIXES = frozenset(
+    "/".join(parts[:end])
+    for entry in SCRIPT_ENTRY_POINTS
+    for parts in (entry.split("/"),)
+    for end in range(1, len(parts) + 1)
+)
 
 
 def type_bindings(source: Node | ParsedFile) -> dict[str, str]:
     statements = typed_nodes(source, "import_statement")
     sources = ((statement, string_content(statement.child_by_field_name("source"))) for statement in statements)
     pairs = (
-        binding_targets(binding, source)
-        for statement, source in sources
-        if source is not None
+        binding_targets(binding, module)
+        for statement, module in sources
+        if module is not None
         for binding in import_bindings(statement)
     )
     return {local: target for targets in pairs for local, target in targets}
@@ -49,9 +44,8 @@ def type_names(annotation: Node) -> list[str]:
         current = pending.pop()
         if current.type in WRAPPER_KINDS:
             pending.extend(reversed(current.named_children))
-        elif current.type == GENERIC_KIND:
-            name = current.child_by_field_name("name")
-            pending.extend([] if name is None else [name])
+        elif current.type == GENERIC_KIND and (name := current.child_by_field_name("name")) is not None:
+            pending.append(name)
         elif current.type in TYPE_NAME_KINDS:
             names.append(node_text(current) or "")
     return names
@@ -64,8 +58,9 @@ def qualified_type(name: str, bindings: dict[str, str]) -> str | None:
 
 
 def entry_point(annotation: Node | None, bindings: dict[str, str]) -> str | None:
-    names = [] if annotation is None else type_names(annotation)
-    qualified = (qualified_type(name, bindings) for name in names)
+    if annotation is None:
+        return None
+    qualified = (qualified_type(name, bindings) for name in type_names(annotation))
     return next((name for name in qualified if name in SCRIPT_ENTRY_POINTS), None)
 
 
@@ -78,10 +73,11 @@ def parameter_injections(parameter: Node, client: str) -> Iterator[InjectedClien
     function = parameter.parent.parent if parameter.parent is not None else None
     if name is None or name.type != "identifier" or function is None:
         return
-    yield InjectedClient(function, (node_text(name) or "",), client, line_of(parameter))
+    param_name = node_text(name) or ""
+    yield InjectedClient(function, (param_name,), client, line_of(parameter))
     owner = owning_class(function)
     if owner is not None and any(child.type in PROPERTY_MODIFIERS for child in parameter.children):
-        yield InjectedClient(owner, (RECEIVER, node_text(name) or ""), client, line_of(parameter))
+        yield InjectedClient(owner, (RECEIVER, param_name), client, line_of(parameter))
 
 
 def field_injections(field: Node, client: str) -> Iterator[InjectedClient]:
@@ -93,11 +89,15 @@ def field_injections(field: Node, client: str) -> Iterator[InjectedClient]:
 
 def script_injections(source: Node | ParsedFile) -> Iterator[InjectedClient]:
     bindings = type_bindings(source)
+    if SCRIPT_ENTRY_PREFIXES.isdisjoint(bindings.values()):
+        return
     for node in typed_nodes(source, *PARAMETER_KINDS, FIELD_KIND):
         client = entry_point(node.child_by_field_name("type"), bindings)
-        if client is not None and node.type in PARAMETER_KINDS:
+        if client is None:
+            continue
+        if node.type in PARAMETER_KINDS:
             yield from parameter_injections(node, client)
-        elif client is not None and node.type == FIELD_KIND:
+        else:
             yield from field_injections(node, client)
 
 
