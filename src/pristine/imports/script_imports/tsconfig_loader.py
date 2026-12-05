@@ -1,7 +1,7 @@
 import json
 import os
 import posixpath
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pristine.project.strictness.jsonc import parse_jsonc
@@ -15,6 +15,20 @@ class TsPathRule:
     pattern: str
     base_dir: str
     targets: tuple[str, ...]
+    has_wildcard: bool = field(init=False, compare=False, repr=False)
+    prefix: str = field(init=False, compare=False, repr=False)
+    suffix: str = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if "*" in self.pattern:
+            prefix, suffix = self.pattern.split("*", 1)
+            object.__setattr__(self, "has_wildcard", True)
+            object.__setattr__(self, "prefix", prefix)
+            object.__setattr__(self, "suffix", suffix)
+        else:
+            object.__setattr__(self, "has_wildcard", False)
+            object.__setattr__(self, "prefix", self.pattern)
+            object.__setattr__(self, "suffix", "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +171,11 @@ def _load_single(
     return effective_base, _merge_configs(parts)
 
 
-def dir_ts_config(directory: Path) -> TsPathConfig | None:
-    base = os.fspath(directory)
-    loaded = (_load_single(directory / name)[1] for name in TSCONFIG_NAMES if os.path.isfile(f"{base}/{name}"))
-    return _merge_configs([cfg for cfg in loaded if cfg is not None])
+def dir_ts_config(directory: Path | str) -> TsPathConfig | None:
+    base = directory if isinstance(directory, str) else os.fspath(directory)
+    found: list[TsPathConfig] = []
+    for name in TSCONFIG_NAMES:
+        candidate = f"{base}/{name}"
+        if os.path.isfile(candidate) and (cfg := _load_single(Path(candidate))[1]) is not None:
+            found.append(cfg)
+    return _merge_configs(found) if found else None

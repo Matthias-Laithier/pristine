@@ -1,18 +1,13 @@
 import os
-from collections import defaultdict
-from pathlib import PurePath
+from functools import lru_cache
+from pathlib import PurePosixPath
 
-from pristine.checks.core.readability.function_clones.bodies import (
-    MINIMUM_STATEMENTS,
-    FunctionBody,
-    function_bodies,
-    repeated_blocks,
-    text_blocks,
-)
+from pristine.checks.core.readability.function_clones.bodies import MINIMUM_STATEMENTS, FunctionBody
+from pristine.checks.core.readability.function_clones.python_clones import clone_groups
 from pristine.checks.core.readability.function_clones.scripts import SCRIPT_SUFFIXES, ScriptBody, script_groups
 from pristine.checks.definitions import PathCheck
-from pristine.files.path_roles import is_test_path, is_vendored
-from pristine.imports.repository import session_read_source, with_repository_files
+from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, VENDORED_DIRECTORIES, holds_test_material
+from pristine.imports.repository import with_repository_files
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "STR-10"
@@ -22,39 +17,40 @@ EXEMPT_FOLDER_NAMES = frozenset({"alembic", "template", "templates"})
 EXTRACTION_ADVICE = "extract the shared behavior into one function or method that every caller uses"
 
 
-def is_compared(path: str) -> bool:
-    if os.path.splitext(path)[1] not in COMPARED_SUFFIXES:
-        return False
-    pure = PurePath(path)
-    exempt = any(
-        (low := name.lower()) in EXEMPT_FOLDER_NAMES or "migration" in low or low.endswith("generated")
-        for name in pure.parts[:-1]
+@lru_cache(maxsize=8192)
+def is_test_directory(directory: str) -> bool:
+    return any(holds_test_material(part) for part in directory.split("/"))
+
+
+def is_test_name(name: str) -> bool:
+    return name == PYTEST_CONFTEST or TEST_FILE_NAME.fullmatch(name) is not None
+
+
+def source_path(path: str) -> str:
+    if "//" in path or "/./" in path or path.startswith("./") or path.endswith(("/", "/.")):
+        return str(PurePosixPath(path))
+    return path or "."
+
+
+@lru_cache(maxsize=8192)
+def _compares_directory(directory: str) -> bool:
+    parts = directory.split("/")
+    return (
+        VENDORED_DIRECTORIES.isdisjoint(parts)
+        and not is_test_directory(directory)
+        and not any(
+            (low := name.lower()) in EXEMPT_FOLDER_NAMES or "migration" in low or low.endswith("generated")
+            for name in parts
+        )
     )
-    return not (is_test_path(pure) or is_vendored(pure) or exempt)
 
 
-def clone_groups(paths: list[str]) -> list[list[FunctionBody]]:
-    sources: dict[str, str] = {}
-    blocks = []
-    for path in paths:
-        if (
-            path.endswith(PYTHON_SUFFIX)
-            and (source := session_read_source(path)) is not None
-            and (found := list(text_blocks(path, source.text)))
-        ):
-            sources[path] = source.text
-            blocks.extend(found)
-    keys = {(block.path, block.line): block.key for block in repeated_blocks(blocks)}
-    if not keys:
-        return []
-    lines: dict[str, set[int]] = defaultdict(set)
-    for path, line in keys:
-        lines[path].add(line)
-    groups: dict[tuple[str, str], list[FunctionBody]] = defaultdict(list)
-    for path in sorted(lines):
-        for body in function_bodies(path, sources[path], lines[path]):
-            groups[keys[body.path, body.line], body.shape].append(body)
-    return [sorted(group, key=lambda body: (body.path, body.line)) for group in groups.values() if len(group) > 1]
+def _compared_suffix(path: str) -> str:
+    folder, _, name = path.rpartition("/")
+    suffix = os.path.splitext(name)[1]
+    if suffix in COMPARED_SUFFIXES and not is_test_name(name) and _compares_directory(folder):
+        return suffix
+    return ""
 
 
 def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str]) -> Finding | None:
@@ -68,14 +64,19 @@ def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str
 
 def check_function_clones(paths: list[str]) -> list[Finding]:
     checked = set(paths)
-    checked_python = any(path.endswith(PYTHON_SUFFIX) and is_compared(path) for path in paths)
-    checked_scripts = any(os.path.splitext(path)[1] in SCRIPT_SUFFIXES and is_compared(path) for path in paths)
-    if not checked_python and not checked_scripts:
+    suffixes = {_compared_suffix(path) for path in paths}
+    if not suffixes.intersection(COMPARED_SUFFIXES):
         return []
-    compared = [path for path in with_repository_files(paths) if is_compared(path)]
-    scripts = [path for path in compared if os.path.splitext(path)[1] in SCRIPT_SUFFIXES] if checked_scripts else []
+    python, scripts = [], []
+    checked_scripts = not SCRIPT_SUFFIXES.isdisjoint(suffixes)
+    for path in with_repository_files(paths):
+        suffix = _compared_suffix(path)
+        if suffix == PYTHON_SUFFIX and PYTHON_SUFFIX in suffixes:
+            python.append(path)
+        elif checked_scripts and suffix in SCRIPT_SUFFIXES:
+            scripts.append(path)
     groups, failures = script_groups(scripts)
-    python_groups = clone_groups(compared) if checked_python else []
+    python_groups = clone_groups(python)
     findings = (clone_finding(group, checked) for group in [*python_groups, *groups])
     return [finding for finding in findings if finding is not None] + failures
 

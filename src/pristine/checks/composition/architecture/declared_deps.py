@@ -6,7 +6,8 @@ from typing import NamedTuple
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import is_test_path
-from pristine.imports.repository import session_read_source
+from pristine.files.paths import PathResolver
+from pristine.imports import repository
 from pristine.imports.script_imports import (
     SCRIPT_SUFFIXES,
     TsPathConfig,
@@ -71,36 +72,24 @@ def _load_package_json(path: Path) -> _PackageDeps | None:
     return _PackageDeps(name, frozenset(runtime), frozenset(_dep_keys(data, "devDependencies")))
 
 
-def _find_package_deps(
-    directory: Path,
-    cache: dict[Path, _PackageDeps | None],
-    manifest_cache: dict[Path, _PackageDeps | None],
-    chain_cache: dict[Path, tuple[_PackageDeps, ...]],
-) -> _PackageDeps | None:
-    if directory in cache:
-        return cache[directory]
-    trail, cur, tail = list[Path](), directory, ()
+def _find_package_deps(directory: str, chain_cache: dict[str, tuple[_PackageDeps, ...]]) -> _PackageDeps | None:
+    trail, cur, chain = list[str](), directory, ()
     while cur not in chain_cache:
         trail.append(cur)
-        if (cur / GIT_ENTRY).exists() or cur.parent == cur:
+        if (parent := posixpath.dirname(cur)) == cur or os.path.exists(posixpath.join(cur, GIT_ENTRY)):
             break
-        cur = cur.parent
+        cur = parent
     else:
-        tail = chain_cache[cur]
-    chain: tuple[_PackageDeps, ...] = tail
+        chain = chain_cache[cur]
     for node in reversed(trail):
-        manifest = node / PACKAGE_JSON
-        if manifest not in manifest_cache:
-            manifest_cache[manifest] = _load_package_json(manifest) if manifest.is_file() else None
-        if (loaded := manifest_cache[manifest]) is not None:
+        manifest = posixpath.join(node, PACKAGE_JSON)
+        if os.path.isfile(manifest) and (loaded := _load_package_json(Path(manifest))) is not None:
             chain = (loaded,) + chain
         chain_cache[node] = chain
     if not chain:
-        cache[directory] = None
         return None
     dev = chain[0].dev - chain[0].runtime
-    cache[directory] = _PackageDeps(chain[0].name, frozenset[str]().union(*(item.runtime for item in chain)) - dev, dev)
-    return cache[directory]
+    return _PackageDeps(chain[0].name, frozenset[str]().union(*(item.runtime for item in chain)) - dev, dev)
 
 
 def _matches_ts_rule(specifier: str, rule: TsPathRule) -> bool:
@@ -108,7 +97,7 @@ def _matches_ts_rule(specifier: str, rule: TsPathRule) -> bool:
         targets = (
             posixpath.normpath(posixpath.join(rule.base_dir, t.replace("*", specifier, 1))) for t in rule.targets
         )
-        return any(Path(cand).is_file() for target in targets for cand in candidate_paths(target))
+        return any(os.path.isfile(cand) for target in targets for cand in candidate_paths(target))
     if "*" not in rule.pattern:
         return specifier == rule.pattern
     prefix, suffix = rule.pattern.split("*", 1)
@@ -122,7 +111,7 @@ def _is_ts_alias(specifier: str, config: TsPathConfig | None, alias_cache: dict[
     if (cached := alias_cache.get(key)) is not None:
         return cached
     matched = any(_matches_ts_rule(specifier, rule) for rule in config.rules) or any(
-        Path(cand).is_file()
+        os.path.isfile(cand)
         for base_dir in config.base_dirs
         for cand in candidate_paths(posixpath.normpath(posixpath.join(base_dir, specifier)))
     )
@@ -143,15 +132,21 @@ def _package_name(specifier: str) -> str | None:
     return bare.split("/", 1)[0]
 
 
+def _unchecked_package(specifier: str, deps: _PackageDeps) -> str | None:
+    pkg = _package_name(specifier)
+    return (
+        pkg if pkg is not None and pkg not in NODE_BUILTINS and pkg != deps.name and pkg not in deps.runtime else None
+    )
+
+
 def _file_findings(
     path: str, deps: _PackageDeps, ts_config: TsPathConfig | None, alias_cache: dict[tuple[int, str], bool]
 ) -> list[Finding]:
-    if (source := session_read_source(path)) is None:
+    if (source := repository.session_read_source(path)) is None:
         return []
     seen, findings = set[str](), list[Finding]()
     for specifier, line in script_external_imports(source.text, runtime_only=True):
-        pkg = _package_name(specifier)
-        if pkg is None or pkg in seen or pkg in NODE_BUILTINS or pkg == deps.name or pkg in deps.runtime:
+        if (pkg := _unchecked_package(specifier, deps)) is None or pkg in seen:
             continue
         if _is_ts_alias(specifier, ts_config, alias_cache):
             continue
@@ -165,23 +160,33 @@ def _file_findings(
     return findings
 
 
+def _may_report(
+    specs: list[tuple[str, int]], deps: _PackageDeps, cfg: TsPathConfig | None, aliases: dict[tuple[int, str], bool]
+) -> bool:
+    external = (s for s, _ in specs if s.partition("/")[0] not in {".", ".."})
+    return any(_unchecked_package(s, deps) is not None and not _is_ts_alias(s, cfg, aliases) for s in external)
+
+
 def check_declared_deps(paths: list[str]) -> list[Finding]:
-    eligible = [path for path in sorted(set(paths)) if _is_eligible(path)]
-    if not eligible:
-        return []
-    pkg_cache: dict[Path, _PackageDeps | None] = {}
-    manifest_cache: dict[Path, _PackageDeps | None] = {}
-    chain_cache: dict[Path, tuple[_PackageDeps, ...]] = {}
-    dir_cache: dict[str, Path] = {}
-    ts_cache: dict[str, TsPathConfig | None] = {}
+    chain_cache: dict[str, tuple[_PackageDeps, ...]] = {}
+    dirs: dict[str, tuple[_PackageDeps | None, TsPathConfig | None]] = {}
     alias_cache: dict[tuple[int, str], bool] = {}
+    resolver, cwd = PathResolver(cache_ancestors=True), os.getcwd()
     findings: list[Finding] = []
-    for path in eligible:
-        rel_dir = posixpath.dirname(path)
-        resolved = dir_cache.get(rel_dir) or dir_cache.setdefault(rel_dir, Path(path).resolve().parent)
-        if (deps := _find_package_deps(resolved, pkg_cache, manifest_cache, chain_cache)) is None:
+    for path in sorted(set(paths)):
+        if not _is_eligible(path):
             continue
-        ts_cfg = ts_cache[rel_dir] if rel_dir in ts_cache else ts_cache.setdefault(rel_dir, find_ts_config(rel_dir))
+        rel_dir = posixpath.dirname(path)
+        specs = repository.session_script_specifiers(path)
+        if rel_dir not in dirs:
+            resolved = posixpath.dirname(resolver.resolve(posixpath.join(cwd, path)))
+            deps = _find_package_deps(resolved, chain_cache)
+            dirs[rel_dir] = (deps, None if deps is None else find_ts_config(posixpath.join(cwd, rel_dir)))
+        deps, ts_cfg = dirs[rel_dir]
+        if deps is None:
+            continue
+        if specs is not None and not _may_report(specs, deps, ts_cfg, alias_cache):
+            continue
         findings.extend(_file_findings(path, deps, ts_cfg, alias_cache))
     return findings
 

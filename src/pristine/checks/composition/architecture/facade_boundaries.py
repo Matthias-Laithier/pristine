@@ -2,186 +2,199 @@ import ast
 import posixpath
 import re
 from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from pristine.checks.composition.directory_direction import is_ancestor
 from pristine.checks.definitions import PathCheck
-from pristine.files.path_roles import is_test_path
+from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.python_statements import PythonImport, python_imports
-from pristine.imports.repository import parsed_ast, repository_import_graph
+from pristine.imports.repository import parsed_ast, repository_import_graph, session_python_imports
 from pristine.reports.findings import Finding, Severity
 
-CHECK_ID = "DEP-8"
-PYTHON_INIT, PYTHON_MAIN = "__init__.py", "__main__.py"
-FACADE_NAMES = SCRIPT_INDEX_NAMES | {PYTHON_INIT}
-ROOT_DIRS = frozenset({".", "src", "app", "packages", "apps"})
-INTERNAL_FOLDER_NAMES = frozenset({"internal", "_internal"})
+CHECK_ID, PYTHON_INIT, PYTHON_MAIN = "DEP-8", "__init__.py", "__main__.py"
+FACADE_NAMES, EMPTY_EXPORTS = SCRIPT_INDEX_NAMES | {PYTHON_INIT}, frozenset[str]()
+ROOT_DIRS, INTERNAL_FOLDERS = frozenset({".", "src", "app", "packages", "apps"}), frozenset({"internal", "_internal"})
 SCRIPT_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`", re.DOTALL)
-SCRIPT_EXPORT = re.compile(r"\bexport\b")
-EMPTY_EXPORTS = frozenset[str]()
+SCRIPT_EXPORT, SCRIPT_LINE_EXPORT = re.compile(r"\bexport\b"), re.compile(r"(?m)^[ \t]*export\b")
+PRIVATE_MSG = "imports private internal module '{}' across directory boundaries; expose a public contract instead"
+BYPASS_MSG = "bypasses facade '{}' by importing internal module '{}'; import from the directory facade instead"
 SUMMARY = (
     "Cross-directory imports that bypass a directory's public facade (index.{ts,tsx,js,jsx} with exports "
     "or a Python subpackage __init__.py re-exporting submodules in __all__) or import private modules "
     "(leading underscore files or internal/_internal directories). Tests are exempt."
 )
 
+type Facade = tuple[str, frozenset[str]]
+type PotentialMap = dict[tuple[str, bool], list[str]]
+type ResolvedMap = dict[tuple[str, bool], Facade | None]
 type ImportCache = dict[str, dict[int, list[PythonImport]]]
-type FacadeMap = dict[tuple[str, bool], Facade]
 
 
-@dataclass(frozen=True)
-class Facade:
-    path: str
-    exports: frozenset[str]
+def _is_test(path: str, dcache: dict[str, bool]) -> bool:
+    if "//" in path or path.endswith("/"):
+        return is_test_path(PurePosixPath(path))
+    slash, name = path.rfind("/"), path[path.rfind("/") + 1 :]
+    if name == PYTEST_CONFTEST or (("test" in name or ".spec." in name) and TEST_FILE_NAME.fullmatch(name) is not None):
+        return True
+    if slash <= 0:
+        return False
+    parent = path[:slash]
+    if parent not in dcache:
+        dcache[parent] = any(holds_test_material(p) for p in parent.split("/") if p != ".")
+    return dcache[parent]
 
 
-def _all_value_node(statement: ast.stmt) -> ast.expr | None:
-    if isinstance(statement, ast.Assign):
-        return (
-            statement.value if any(isinstance(t, ast.Name) and t.id == "__all__" for t in statement.targets) else None
-        )
-    if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
-        return statement.value if statement.target.id == "__all__" else None
-    return None
+def _dir_of(path: str) -> str:
+    if "//" in path:
+        return posixpath.dirname(path) or "."
+    return "." if (s := path.rfind("/")) < 0 else ("/" if s == 0 else path[:s])
 
 
-def _python_facade_exports(path: str, text: str, package_name: str) -> frozenset[str]:
-    if "__all__" not in text or (module := parsed_ast(path, text)) is None:
+def _py_exports(path: str, text: str, pkg: str) -> frozenset[str]:
+    if "__all__" not in text or (mod := parsed_ast(path, text)) is None:
         return EMPTY_EXPORTS
-    exports = {
-        item.value
-        for statement in module.body
-        if isinstance(value := _all_value_node(statement), (ast.List, ast.Tuple))
-        for item in value.elts
-        if isinstance(item, ast.Constant) and isinstance(item.value, str)
-    }
+    exports: set[str] = set()
+    for s in mod.body:
+        is_all = (
+            isinstance(s, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in s.targets)
+        ) or (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id == "__all__")
+        if not is_all or not isinstance(s.value, (ast.List, ast.Tuple)):
+            continue
+        exports.update(i.value for i in s.value.elts if isinstance(i, ast.Constant) and isinstance(i.value, str))
     if not exports:
         return EMPTY_EXPORTS
-    reexported = {
-        alias.asname or alias.name
-        for stmt in module.body
-        if isinstance(stmt, ast.ImportFrom)
-        and (stmt.level == 1 or (stmt.level == 0 and bool(stmt.module) and package_name in stmt.module.split(".")))
-        for alias in stmt.names
+    reexp = {
+        a.asname or a.name
+        for s in mod.body
+        if isinstance(s, ast.ImportFrom)
+        and (s.level == 1 or (s.level == 0 and bool(s.module) and pkg in s.module.split(".")))
+        for a in s.names
     }
-    return frozenset(exports) if exports & reexported else EMPTY_EXPORTS
+    return frozenset(exports) if exports & reexp else EMPTY_EXPORTS
 
 
-def _facade_for(path: str, source: SourceFile, sources: dict[str, SourceFile]) -> tuple[str, Facade] | None:
-    if (name := posixpath.basename(path)) not in FACADE_NAMES:
-        return None
-    parent_dir = posixpath.dirname(path) or "."
-    if parent_dir in ROOT_DIRS or is_test_path(PurePosixPath(path)):
-        return None
-    if name in SCRIPT_INDEX_NAMES:
-        has_export = "export" in source.text and SCRIPT_EXPORT.search(SCRIPT_NOISE.sub(" ", source.text)) is not None
-        return (parent_dir, Facade(path, EMPTY_EXPORTS)) if has_export else None
-    grandparent = posixpath.dirname(parent_dir)
-    parent_init = f"{grandparent}/{PYTHON_INIT}" if grandparent else PYTHON_INIT
-    if parent_dir == "." or parent_init not in sources:
-        return None
-    exports = _python_facade_exports(path, source.text, posixpath.basename(parent_dir))
-    return (parent_dir, Facade(path, exports)) if exports else None
-
-
-def _is_within(directory: str, candidate_dir: str) -> bool:
-    return candidate_dir == directory or is_ancestor(directory, candidate_dir)
-
-
-def _private_owner(target: PurePosixPath) -> str | None:
-    is_dunder = target.stem.startswith("__") and target.stem.endswith("__")
-    if (
-        target.stem.startswith("_")
-        and not is_dunder
-        and target.stem != "__root"
-        and target.name not in {PYTHON_INIT, PYTHON_MAIN}
-    ):
-        return str(target.parent)
-    parts = target.parent.parts
-    if not (indices := [index for index, part in enumerate(parts) if part in INTERNAL_FOLDER_NAMES]):
-        return None
-    index = indices[-1]
-    owner = PurePosixPath(*parts[:index]) if index > 0 else PurePosixPath(".")
-    return str(PurePosixPath(*parts[: index + 1])) if str(owner) in ROOT_DIRS else str(owner)
-
-
-def _direct_child_name(facade_dir: str, target: PurePosixPath) -> str | None:
-    if str(target.parent) == facade_dir:
-        return target.stem
-    return target.parent.name if target.name == PYTHON_INIT and str(target.parent.parent) == facade_dir else None
-
-
-def _statements_by_line(
-    source_path: str, sources: dict[str, SourceFile], cache: ImportCache
-) -> dict[int, list[PythonImport]]:
-    if source_path not in cache:
-        grouped: dict[int, list[PythonImport]] = defaultdict(list)
-        text = sources[source_path].text
-        for statement in python_imports(text, tree=parsed_ast(source_path, text)):
-            grouped[statement.line].append(statement)
-        cache[source_path] = grouped
-    return cache[source_path]
-
-
-def _uses_python_facade(
-    edge: ImportEdge, facade_dir: str, facade: Facade, sources: dict[str, SourceFile], cache: ImportCache
-) -> bool:
-    if not edge.source.endswith(".py") or not facade.exports:
-        return False
-    child_name = _direct_child_name(facade_dir, PurePosixPath(edge.target))
-    if child_name is None or child_name not in facade.exports:
-        return False
-    pkg = posixpath.basename(facade_dir)
-    statements = _statements_by_line(edge.source, sources, cache).get(edge.line, ())
-    return any(
-        child_name in stmt.names and (stmt.module == pkg or stmt.module.endswith(f".{pkg}")) for stmt in statements
-    )
-
-
-def _crossed_facade(source_dir: str, target: PurePosixPath, facades: FacadeMap) -> tuple[str, Facade] | None:
-    target_path, is_python = str(target), str(target).endswith(".py")
-    for parent in reversed(target.parents):
-        directory = str(parent)
-        facade = facades.get((directory, is_python))
-        if facade is not None and target_path != facade.path and not _is_within(directory, source_dir):
-            return directory, facade
+def _resolve(key: tuple[str, bool], pot: PotentialMap, res: ResolvedMap, srcs: dict[str, SourceFile]) -> Facade | None:
+    if key in res:
+        return res[key]
+    pdir, is_py = key
+    for path in reversed(sorted(pot[key]) if len(pot[key]) > 1 else pot[key]):
+        text = srcs[path].text
+        if is_py and (exports := _py_exports(path, text, posixpath.basename(pdir))):
+            return res.setdefault(key, (path, exports))
+        if not is_py and "export" in text and "/*" not in text and "`" not in text and SCRIPT_LINE_EXPORT.search(text):
+            return res.setdefault(key, (path, EMPTY_EXPORTS))
+        if not is_py and "export" in text and SCRIPT_EXPORT.search(SCRIPT_NOISE.sub(" ", text)):
+            return res.setdefault(key, (path, EMPTY_EXPORTS))
+    res[key] = None
     return None
 
 
-def _edge_finding(
-    edge: ImportEdge, facades: FacadeMap, sources: dict[str, SourceFile], cache: ImportCache
-) -> Finding | None:
-    source_dir, target = posixpath.dirname(edge.source) or ".", PurePosixPath(edge.target)
-    owner = _private_owner(target)
-    if owner is not None and not _is_within(owner, source_dir):
-        msg = f"imports private internal module '{edge.target}' across directory boundaries; expose a public contract instead"
-        return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, msg)
-    crossed = _crossed_facade(source_dir, target, facades)
-    if crossed is None or _uses_python_facade(edge, crossed[0], crossed[1], sources, cache):
+def _private_owner(path: str) -> str | None:
+    if not (parts := [p for p in path.split("/") if p and p != "."]):
         return None
-    msg = f"bypasses facade '{crossed[1].path}' by importing internal module '{edge.target}'; import from the directory facade instead"
-    return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, msg)
+    name, dot, pfx = parts[-1], parts[-1].rfind("."), "/" if path.startswith("/") else ""
+    stem = name[:dot] if 0 < dot < len(name) - 1 else name
+    priv = stem.startswith("_") and not (stem.startswith("__") and stem.endswith("__")) and stem != "__root"
+    if priv and name not in {PYTHON_INIT, PYTHON_MAIN}:
+        return f"{pfx}{'/'.join(parts[:-1])}" if len(parts) > 1 else (pfx or ".")
+    if "internal" not in path or not (indices := [i for i, p in enumerate(parts[:-1]) if p in INTERNAL_FOLDERS]):
+        return None
+    idx, parents = indices[-1], parts[:-1]
+    owner = f"{pfx}{'/'.join(parents[:idx])}" if idx > 0 else (pfx or ".")
+    return f"{pfx}{'/'.join(parents[: idx + 1])}" if owner in ROOT_DIRS else owner
+
+
+def _target_dirs(target: str, pot: PotentialMap) -> tuple[str, ...]:
+    is_py = target.endswith(".py")
+    if "//" in target or target.startswith(("/", "./")):
+        return tuple(d for p in reversed(PurePosixPath(target).parents) if ((d := str(p)), is_py) in pot)
+    dirs, idx = list[str](), target.find("/")
+    while idx != -1:
+        dirs.extend((d,) if ((d := target[:idx]), is_py) in pot else ())
+        idx = target.find("/", idx + 1)
+    return tuple(dirs)
+
+
+def _uses_py(edge: ImportEdge, fdir: str, exports: frozenset[str], srcs: dict[str, SourceFile], c: ImportCache) -> bool:
+    if not edge.source.endswith(".py") or not exports:
+        return False
+    tdir, tname = _dir_of(edge.target), edge.target[edge.target.rfind("/") + 1 :]
+    dot = tname.rfind(".")
+    child = (tname[:dot] if 0 < dot < len(tname) - 1 else tname) if tdir == fdir else ""
+    if tdir != fdir and tname == PYTHON_INIT and _dir_of(tdir) == fdir:
+        child = tdir[tdir.rfind("/") + 1 :]
+    if not child or child not in exports:
+        return False
+    if edge.source not in c:
+        grouped: dict[int, list[PythonImport]] = defaultdict(list)
+        if (stmts := session_python_imports(edge.source)) is None:
+            stmts = python_imports(srcs[edge.source].text, tree=parsed_ast(edge.source, srcs[edge.source].text))
+        for s in stmts:
+            grouped[s.line].append(s)
+        c[edge.source] = grouped
+    pkg, line_stmts = fdir[fdir.rfind("/") + 1 :], c[edge.source].get(edge.line, ())
+    return any(child in s.names and (s.module == pkg or s.module.endswith(f".{pkg}")) for s in line_stmts)
+
+
+def _potential_facades(sources: dict[str, SourceFile], checked: set[str], dir_tests: dict[str, bool]) -> PotentialMap:
+    pot: PotentialMap = defaultdict(list)
+    for path in sources:
+        if (name := path[path.rfind("/") + 1 :]) not in FACADE_NAMES:
+            continue
+        pdir = _dir_of(path)
+        if pdir in ROOT_DIRS or (path not in checked and _is_test(path, dir_tests)):
+            continue
+        gp = posixpath.dirname(pdir) if name == PYTHON_INIT else ""
+        if name == PYTHON_INIT and (f"{gp}/{PYTHON_INIT}" if gp else PYTHON_INIT) not in sources:
+            continue
+        pot[pdir, name == PYTHON_INIT].append(path)
+    return pot
+
+
+def _crossed(
+    sdir: str, dst: str, dirs: tuple[str, ...], pot: PotentialMap, res: ResolvedMap, srcs: dict[str, SourceFile]
+) -> tuple[str, Facade] | None:
+    is_py, weird = dst.endswith(".py"), "//" in sdir or sdir.startswith("./") or "//" in dst or dst.startswith("./")
+    for d in dirs:
+        if sdir == d or (sdir.startswith(d) and len(sdir) > len(d) and sdir[len(d)] == "/"):
+            continue
+        if (len(pot[d, is_py]) == 1 and pot[d, is_py][0] == dst) or (weird and is_ancestor(d, sdir)):
+            continue
+        if (facade := _resolve((d, is_py), pot, res, srcs)) is not None and dst != facade[0]:
+            return d, facade
+    return None
 
 
 def check_facade_boundaries(paths: list[str]) -> list[Finding]:
-    checked = {path for path in paths if not is_test_path(PurePosixPath(path))}
-    if not checked:
+    dir_tests: dict[str, bool] = {}
+    if not (checked := {path for path in paths if not _is_test(path, dir_tests)}):
         return []
-    sources, edges = repository_import_graph(paths)
-    facades = {
-        (found[0], path.endswith(".py")): found[1]
-        for path, source in sorted(sources.items())
-        if (found := _facade_for(path, source, sources)) is not None
-    }
-    checked_edges = [e for e in edges if e.source in checked and e.source != e.target]
-    test_targets = {t for t in {e.target for e in checked_edges} if is_test_path(PurePosixPath(t))}
-    unique = {(e.source, e.line, e.target): e for e in checked_edges if e.target not in test_targets}
-    import_cache: ImportCache = {}
-    findings = (_edge_finding(unique[key], facades, sources, import_cache) for key in sorted(unique))
-    return [finding for finding in findings if finding is not None]
+    srcs, edges = repository_import_graph(paths)
+    pot = _potential_facades(srcs, checked, dir_tests)
+    res: ResolvedMap = {}
+    imps: ImportCache = {}
+    owners, pdirs, tests = dict[str, str | None](), dict[str, tuple[str, ...]](), dict[str, bool]()
+    seen, tagged = set[tuple[str, int, str]](), list[tuple[tuple[str, int, str], Finding]]()
+    for edge in edges:
+        src, dst = edge.source, edge.target
+        if src == dst or src not in checked or (sdir := _dir_of(src)) == _dir_of(dst):
+            continue
+        if dst not in checked and (tests[dst] if dst in tests else tests.setdefault(dst, _is_test(dst, dir_tests))):
+            continue
+        if (key := (src, edge.line, dst)) in seen:
+            continue
+        seen.add(key)
+        owner = owners[dst] if dst in owners else owners.setdefault(dst, _private_owner(dst))
+        if owner is not None and sdir != owner and not is_ancestor(owner, sdir):
+            tagged.append((key, Finding(src, edge.line, CHECK_ID, Severity.ERROR, PRIVATE_MSG.format(dst))))
+            continue
+        cdirs = pdirs[dst] if dst in pdirs else pdirs.setdefault(dst, _target_dirs(dst, pot))
+        c = _crossed(sdir, dst, cdirs, pot, res, srcs)
+        if c is not None and not _uses_py(edge, c[0], c[1][1], srcs, imps):
+            tagged.append((key, Finding(src, edge.line, CHECK_ID, Severity.ERROR, BYPASS_MSG.format(c[1][0], dst))))
+    return [f for _, f in sorted(tagged, key=lambda item: item[0])]
 
 
 CHECK = PathCheck(CHECK_ID, "Public Facade and Private Internal Boundaries", SUMMARY, check_facade_boundaries)

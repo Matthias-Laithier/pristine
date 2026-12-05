@@ -11,8 +11,8 @@ REASON_OUTCOMES: dict[str, type[ReasonOutcome]] = {
     "skipped": Skipped,
 }
 OUTCOME_KINDS: dict[type[ReasonOutcome], str] = {kind: name for name, kind in REASON_OUTCOMES.items()}
-SEVERITIES = frozenset(Severity)
-FINDING_KINDS = frozenset(FindingKind)
+_SEVERITY_BY_VALUE = {severity.value: severity for severity in Severity}
+_KIND_BY_VALUE = {kind.value: kind for kind in FindingKind}
 SIGNATURE_FIELDS = 5
 
 
@@ -38,16 +38,26 @@ def outcome_record(outcome: Outcome) -> dict[str, object]:
     return record
 
 
-def decoded_signature(value: object) -> Signature | None:
-    if value is None:
-        return None
+def signature_from_record(value: object) -> Signature | None:
     if not isinstance(value, list) or len(value) != SIGNATURE_FIELDS:
+        return None
+    device, inode, size, modified, changed = value
+    if (
+        type(device) is int
+        and type(inode) is int
+        and type(size) is int
+        and type(modified) is int
+        and type(changed) is int
+    ):
+        return device, inode, size, modified, changed
+    return None
+
+
+def decoded_signature(value: object) -> Signature | None:
+    signature = signature_from_record(value)
+    if signature is None and value is not None:
         raise MalformedOutcomeLine("a file read signature is not five integers")
-    numbers = [item for item in value if isinstance(item, int) and not isinstance(item, bool)]
-    if len(numbers) != SIGNATURE_FIELDS:
-        raise MalformedOutcomeLine("a file read signature is not five integers")
-    device, inode, size, modified, changed = numbers
-    return device, inode, size, modified, changed
+    return signature
 
 
 def decoded_read(entry: object) -> FileRead:
@@ -69,21 +79,20 @@ def decoded_finding(entry: object) -> Finding:
     if not isinstance(entry, dict):
         raise MalformedOutcomeLine("a finding is not an object")
     path, check_id, message = entry.get("path"), entry.get("check_id"), entry.get("message")
-    line, severity = entry.get("line"), entry.get("severity")
-    kind = entry.get("kind", FindingKind.CODE)
+    line, severity_value = entry.get("line"), entry.get("severity")
+    kind_value = entry.get("kind", "code")
+    severity = _SEVERITY_BY_VALUE.get(severity_value) if isinstance(severity_value, str) else None
+    kind = _KIND_BY_VALUE.get(kind_value) if isinstance(kind_value, str) else None
     has_texts = isinstance(path, str) and isinstance(check_id, str) and isinstance(message, str)
-    has_line = isinstance(line, int) and not isinstance(line, bool)
-    has_severity = isinstance(severity, str) and severity in SEVERITIES
-    has_kind = isinstance(kind, str) and kind in FINDING_KINDS
-    if not has_texts or not has_line or not has_severity or not has_kind:
+    if not has_texts or type(line) is not int or severity is None or kind is None:
         raise MalformedOutcomeLine("a finding lacks a path, line, check ID, severity, message, or kind")
-    return Finding(path, line, check_id, Severity(severity), message, FindingKind(kind))
+    return Finding(path, line, check_id, severity, message, kind)
 
 
 def decoded_suppressed(value: object) -> int:
     if value is None:
         return 0
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if type(value) is not int or value < 0:
         raise MalformedOutcomeLine("suppressed count must be a non-negative integer")
     return value
 
@@ -96,8 +105,8 @@ def decoded_body(document: dict[str, object]) -> Outcome:
             decoded_reads(document.get("reads")),
             decoded_suppressed(document.get("suppressed")),
         )
-    if isinstance(kind, str) and kind in REASON_OUTCOMES and isinstance(reason, str):
-        return REASON_OUTCOMES[kind](reason)
+    if isinstance(kind, str) and isinstance(reason, str) and (outcome := REASON_OUTCOMES.get(kind)) is not None:
+        return outcome(reason)
     raise MalformedOutcomeLine("the outcome has no known kind with its fields")
 
 

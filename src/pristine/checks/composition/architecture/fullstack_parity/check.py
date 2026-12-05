@@ -1,6 +1,6 @@
-import os
 import re
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import PurePosixPath
 
 from pristine.checks.composition.architecture.fullstack_parity.python_facts import (
@@ -18,7 +18,7 @@ from pristine.imports.repository import nearest_manifest_root, parsed_ast, repos
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-14"
-SCRIPT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
+SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
 JS_NOISE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`|(//[^\n]*|/\*[\s\S]*?\*/)')
 FETCH_API_RE = re.compile(
     r"""\bfetch\s*\(\s*(?:(['"])(?P<lit>/api/[^'"?\s]+)(?:\?[^'"]*)?\1|"""
@@ -31,19 +31,20 @@ SUMMARY = "Unregistered APIRouters, duplicate FastAPI routes, mismatched /api/ f
 
 
 def _is_script(path: str) -> bool:
-    return not path.endswith(".d.ts") and os.path.splitext(path)[1].lower() in SCRIPT_SUFFIXES
-
-
-def _is_eligible_target(path: str) -> bool:
-    return (path.endswith(".py") or _is_script(path)) and not is_test_path(PurePosixPath(path))
+    name = path.rsplit("/", 1)[-1]
+    return not name.endswith(".d.ts") and name.lstrip(".").lower().endswith(SCRIPT_SUFFIXES)
 
 
 def _mount_prefixes(
     facts: dict[str, PyFacts], edges: list[ImportEdge], barrels: set[str]
 ) -> dict[tuple[str, str], set[str]]:
+    apps = {p for p, info in facts.items() if info.mounts}
+    if not apps:
+        return {}
     by_line, barrel_out = defaultdict[tuple[str, int], set[str]](set), defaultdict[str, set[str]](set)
     for edge in edges:
-        by_line[(edge.source, edge.line)].add(edge.target)
+        if edge.source in apps:
+            by_line[(edge.source, edge.line)].add(edge.target)
         if edge.source in barrels:
             barrel_out[edge.source].add(edge.target)
     mounted: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -101,7 +102,7 @@ def _matches_backend(norm: str, backend_paths: set[str]) -> bool:
 
 
 def _file_fetch_mismatches(path: str, text: str, backend_paths: set[str]) -> list[Finding]:
-    if "fetch" not in text or "/api/" not in text:
+    if "fetch" not in text or "/api/" not in text or is_test_path(PurePosixPath(path)):
         return []
     has_comments = "//" in text or "/*" in text
     cleaned = (
@@ -119,10 +120,8 @@ def _file_fetch_mismatches(path: str, text: str, backend_paths: set[str]) -> lis
 
 
 def _unregistered_routers(
-    facts: dict[str, PyFacts], edges: list[ImportEdge], barrels: set[str], roots: dict[str, str], checked: set[str]
+    facts: dict[str, PyFacts], reg: set[str], roots: dict[str, str], checked: set[str]
 ) -> list[Finding]:
-    reg = {e.target for e in edges if e.source in facts and facts[e.source].has_include}
-    reg.update(e.target for e in edges if e.source in barrels and e.source in reg)
     static_apps = {roots[p] for p, info in facts.items() if info.has_include}
     return [
         Finding(p, ln, CHECK_ID, Severity.ERROR, UNREG_MSG.format(v))
@@ -151,45 +150,50 @@ def _duplicate_settings(facts: dict[str, PyFacts], roots: dict[str, str], checke
     ]
 
 
-def _has_checked_signal(checked: set[str], sources: dict[str, SourceFile]) -> bool:
-    for p in checked:
-        if (src := sources.get(p)) is None or is_test_path(PurePosixPath(p)):
-            continue
-        if (p.endswith(".py") and has_py_signal(src.text)) or (
-            _is_script(p) and "fetch" in src.text and "/api/" in src.text
-        ):
-            return True
-    return False
+def _registered_modules(
+    facts: dict[str, PyFacts], sources: dict[str, SourceFile], edges: list[ImportEdge]
+) -> tuple[set[str], set[str]]:
+    apps = {p for p, info in facts.items() if info.has_include}
+    if not apps:
+        return set(), set()
+    reg = {e.target for e in edges if e.source in apps}
+
+    @lru_cache(maxsize=512)
+    def is_barrel(path: str) -> bool:
+        return path.endswith("__init__.py") and is_pure_barrel(path, sources[path].text)
+
+    for edge in edges:
+        if edge.source in reg and is_barrel(edge.source):
+            reg.add(edge.target)
+    return reg, {p for p in reg if is_barrel(p)}
 
 
 def check_fullstack_parity(paths: list[str]) -> list[Finding]:
-    if not any(_is_eligible_target(p) for p in paths):
+    if not any(p.endswith(".py") or _is_script(p) for p in paths):
         return []
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
-    if not _has_checked_signal(checked, sources):
-        return []
     facts = {
         p: f
         for p, src in sources.items()
         if p.endswith(".py")
-        and not is_test_path(PurePosixPath(p))
         and has_py_signal(src.text)
+        and not is_test_path(PurePosixPath(p))
         and (f := analyze_python(src.text, tree=parsed_ast(p, src.text))) is not None
+        and (f.routes or f.has_include or f.settings)
     }
     if not facts:
         return []
-    barrels = {p for p, src in sources.items() if p.endswith("__init__.py") and is_pure_barrel(p, src.text)}
+    reg, barrels = _registered_modules(facts, sources, edges)
     roots = {p: nearest_manifest_root(p) for p in facts}
     dup_routes, backend_paths = _route_findings(facts, _mount_prefixes(facts, edges, barrels), roots, checked)
     findings = [
-        *_unregistered_routers(facts, edges, barrels, roots, checked),
+        *_unregistered_routers(facts, reg, roots, checked),
         *_duplicate_settings(facts, roots, checked),
         *dup_routes,
     ]
-    if backend_paths:
-        scripts = (p for p in sorted(checked) if p in sources and _is_script(p) and not is_test_path(PurePosixPath(p)))
-        findings.extend(f for p in scripts for f in _file_fetch_mismatches(p, sources[p].text, backend_paths))
+    scripts = (p for p in checked if p in sources and _is_script(p)) if backend_paths else ()
+    findings.extend(f for p in scripts for f in _file_fetch_mismatches(p, sources[p].text, backend_paths))
     return sorted(findings, key=lambda f: (f.path, f.line, f.check_id, f.message))
 
 

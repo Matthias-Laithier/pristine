@@ -1,10 +1,12 @@
 import glob
 import os
 import re
+import stat
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePath
 
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, is_cache, is_vendored
+from pristine.files.paths import PathResolver
 from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_ranges, ls_files, repository_root
 
 IGNORED_DIRECTORY_NAMES = VENDORED_DIRECTORIES | CACHE_DIRECTORIES
@@ -14,12 +16,27 @@ def _is_kept_name(name: str) -> bool:
     return "/" not in name or IGNORED_DIRECTORY_NAMES.isdisjoint(name.split("/")[:-1])
 
 
-def _listed_file_strings(directory: Path, targets: Sequence[str] = ()) -> list[str] | None:
+def _listed_file(path: str, resolver: PathResolver | None) -> str | None:
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return None
+    symlink = stat.S_ISLNK(mode)
+    if stat.S_ISREG(mode) or (symlink and os.path.isfile(path)):
+        return path if resolver is None else resolver.resolve(path, symlink=symlink)
+    return None
+
+
+def _listed_file_strings(
+    directory: Path, targets: Sequence[str] = (), *, resolver: PathResolver | None = None
+) -> list[str] | None:
     names = ls_files(directory, *UNIGNORED_FILES, paths=targets)
     if names is None:
         return None
-    root_text = os.fspath(directory)
-    return [joined for name in names if _is_kept_name(name) and os.path.isfile(joined := f"{root_text}/{name}")]
+    prefix = os.fspath(directory).rstrip("/") + "/"
+    return [
+        file for name in names if _is_kept_name(name) and (file := _listed_file(prefix + name, resolver)) is not None
+    ]
 
 
 def _scan_directory(base: str, files: list[str], pending: list[str]) -> None:
@@ -78,17 +95,21 @@ def _partition_paths(paths: list[Path]) -> tuple[list[str], dict[Path, list[tupl
     return files, grouped, ungrouped
 
 
-def _expand_all(paths: list[Path]) -> list[str]:
+def _expand_all(paths: list[Path], current: str) -> list[str]:
     files, grouped, ungrouped = _partition_paths(paths)
+    resolver = PathResolver(cache_ancestors=True)
+    resolved: list[str] = []
     for root, entries in grouped.items():
         targets = () if any(rel == "." for _, rel in entries) else tuple(dict.fromkeys(rel for _, rel in entries))
-        listed = _listed_file_strings(root, targets)
-        files.extend(
-            listed if listed is not None else [file for path, _ in entries for file in _walked_file_strings(path)]
-        )
+        listed = _listed_file_strings(root, targets, resolver=resolver)
+        if listed is not None:
+            resolved.extend(listed)
+            continue
+        ungrouped.extend(path for path, _ in entries)
     for directory in ungrouped:
         files.extend(_walked_file_strings(directory))
-    return files
+    resolved.extend(resolver.resolve(os.path.join(current, file)) for file in files)
+    return resolved
 
 
 def relative_to(resolved: str, current: str) -> str:
@@ -97,19 +118,6 @@ def relative_to(resolved: str, current: str) -> str:
 
 def display_path(path: Path) -> str:
     return relative_to(path.resolve().as_posix(), os.getcwd())
-
-
-class PathResolver:
-    def __init__(self) -> None:
-        self.directories: dict[str, str] = {}
-
-    def resolve(self, location: str) -> str:
-        directory, name = os.path.split(location)
-        real = self.directories.get(directory)
-        if real is None:
-            real = self.directories[directory] = os.path.realpath(directory)
-        candidate = os.path.join(real, name)
-        return os.path.realpath(candidate) if os.path.islink(candidate) else candidate
 
 
 def display_paths(files: Sequence[str | Path]) -> list[str]:
@@ -152,7 +160,9 @@ def missing_paths(paths: list[Path]) -> tuple[str, ...]:
 
 
 def discover_files(paths: list[Path], excludes: list[str]) -> list[str]:
-    shown = set(display_paths(_expand_all(paths)))
+    current = os.getcwd()
+    prefix = current.rstrip("/") + "/"
+    shown = {"." if file == current else file.removeprefix(prefix) for file in _expand_all(paths, current)}
     if not excludes:
         return sorted(shown)
     matched = exclude_matcher(excludes)

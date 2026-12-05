@@ -36,11 +36,7 @@ class FunctionBody:
     path: str
     line: int
     name: str
-    statements: list[ast.stmt]
-
-    @property
-    def shape(self) -> str:
-        return "\n".join(ast.dump(statement) for statement in self.statements)
+    shape: str
 
 
 def text_blocks(path: str, text: str) -> Iterator[TextBlock]:
@@ -93,7 +89,7 @@ def clone_candidate(path: str, function: FunctionNode) -> FunctionBody | None:
     statements = function.body[1:] if ast.get_docstring(function, clean=False) is not None else function.body
     if statement_count(list[ast.AST](statements)) < MINIMUM_STATEMENTS:
         return None
-    return FunctionBody(path, function.lineno, function.name, statements)
+    return FunctionBody(path, function.lineno, function.name, "\n".join(map(ast.dump, statements)))
 
 
 def function_bodies(path: str, text: str, lines: set[int]) -> list[FunctionBody]:

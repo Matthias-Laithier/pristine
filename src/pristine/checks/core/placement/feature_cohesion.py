@@ -1,8 +1,9 @@
 import os
 from collections import defaultdict
-from pathlib import PurePosixPath
+from collections.abc import Iterator
 
 from pristine.checks.core.placement.directory_grouping import holds_generated_code, is_grouped_code
+from pristine.checks.core.readability.function_clones import ExtractionCache
 from pristine.checks.definitions import PathCheck
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel, pure_barrels
 from pristine.imports.edges import ImportEdge
@@ -45,33 +46,36 @@ def _active_neighbors(
     active = _bfs_in_prefix(files, outgoing, prefix) & _bfs_in_prefix(files, incoming, prefix)
     neighbors: dict[str, set[str]] = defaultdict(set)
     for node in active:
-        for target in outgoing[node] & active:
+        for target in outgoing.get(node, set()) & active:
             neighbors[node].add(target)
             neighbors[target].add(node)
     return neighbors
 
 
-def _walk_component(start: str, neighbors: dict[str, set[str]], seen: set[str], direct: set[str]) -> list[str]:
-    component, pending = list[str](), [start]
-    seen.add(start)
+def _walk_component(start: str, neighbors: dict[str, set[str]]) -> set[str]:
+    component, pending = {start}, [start]
     while pending:
-        current = pending.pop()
-        if current in direct:
-            component.append(current)
-        next_nodes = neighbors[current] - seen
-        seen.update(next_nodes)
+        next_nodes = neighbors.get(pending.pop(), set()) - component
+        component.update(next_nodes)
         pending.extend(next_nodes)
-    return sorted(component)
+    return component
 
 
-def _connected_clusters(files: list[str], neighbors: dict[str, set[str]]) -> list[list[str]]:
-    direct, seen, clusters = set(files), set[str](), list[list[str]]()
-    for file in sorted(files):
-        if file in seen:
-            continue
-        if len(component := _walk_component(file, neighbors, seen, direct)) >= MIN_CLUSTER_SIZE:
-            clusters.append(component)
-    return clusters
+def connected_clusters(direct: set[str], neighbors: dict[str, set[str]]) -> Iterator[set[str]]:
+    seen: set[str] = set()
+    for file in sorted(direct):
+        if file not in seen:
+            component = _walk_component(file, neighbors) & direct
+            seen.update(component)
+            yield component
+
+
+def disjoint_group_count(groups: Iterator[set[str]]) -> int:
+    merged: list[set[str]] = []
+    for group in groups:
+        touching = [other for other in merged if not other.isdisjoint(group)]
+        merged = [other for other in merged if other.isdisjoint(group)] + [group.union(*touching)]
+    return len(merged)
 
 
 def _directory_finding(
@@ -80,13 +84,15 @@ def _directory_finding(
     outgoing: dict[str, set[str]],
     incoming: dict[str, set[str]],
     checked: set[str],
+    cache: ExtractionCache | None,
 ) -> Finding | None:
     if len(files) < MIN_CLUSTER_SIZE * MIN_CLUSTERS or not (
         checked_files := [path for path in files if path in checked]
     ):
         return None
-    clusters = _connected_clusters(files, _active_neighbors(files, outgoing, incoming, directory))
-    if len(clusters) < MIN_CLUSTERS or holds_generated_code([PurePosixPath(path) for path in files]):
+    neighbors = _active_neighbors(files, outgoing, incoming, directory)
+    clusters = [sorted(c) for c in connected_clusters(set(files), neighbors) if len(c) >= MIN_CLUSTER_SIZE]
+    if len(clusters) < MIN_CLUSTERS or holds_generated_code(files, cache):
         return None
     groups = ", ".join(f"({', '.join(os.path.basename(path) for path in cluster)})" for cluster in clusters)
     severity = Severity.ERROR if len(clusters) >= ERROR_CLUSTERS else Severity.WARNING
@@ -101,25 +107,32 @@ def check_feature_cohesion(paths: list[str]) -> list[Finding]:
     checked = set(paths)
     sources, edges = repository_import_graph(paths)
     barrels = pure_barrels(sources)
-    checked_dirs = {
-        os.path.dirname(path) or "."
-        for path in checked
-        if path in sources and path not in barrels and is_grouped_code(PurePosixPath(path))
-    }
+    eligible = {path for path in checked if path in sources and path not in barrels and is_grouped_code(path)}
+    checked_dirs = {os.path.dirname(path) or "." for path in eligible}
     if not checked_dirs:
         return []
     by_dir: dict[str, list[str]] = defaultdict(list)
     for path in sources:
         parent = os.path.dirname(path) or "."
-        if parent in checked_dirs and path not in barrels and is_grouped_code(PurePosixPath(path)):
+        if path in eligible or (
+            path not in checked and parent in checked_dirs and path not in barrels and is_grouped_code(path)
+        ):
             by_dir[parent].append(path)
-    if not any(len(files) >= MIN_CLUSTER_SIZE * MIN_CLUSTERS for files in by_dir.values()):
+    candidates = {
+        directory: files for directory, files in by_dir.items() if len(files) >= MIN_CLUSTER_SIZE * MIN_CLUSTERS
+    }
+    if not candidates:
         return []
     outgoing, incoming = _global_graphs(edges, barrels)
+    cache = ExtractionCache.open("feature-generated-headers-v1")
     findings = (
-        _directory_finding(directory, files, outgoing, incoming, checked) for directory, files in sorted(by_dir.items())
+        _directory_finding(directory, files, outgoing, incoming, checked, cache)
+        for directory, files in sorted(candidates.items())
     )
-    return [finding for finding in findings if finding is not None]
+    result = [finding for finding in findings if finding is not None]
+    if cache is not None:
+        cache.save()
+    return result
 
 
 CHECK = PathCheck(

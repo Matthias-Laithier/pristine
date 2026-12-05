@@ -5,6 +5,7 @@ import os
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import TypeGuard
 
 from pristine.reports.outcome_lines import decoded_body, outcome_record
 from pristine.reports.outcomes import Checked, Outcome, Skipped, Unsupported
@@ -17,6 +18,10 @@ ENTRY_LIMIT = 200_000
 RACY_WINDOW_NS = 2_000_000_000
 
 type Entries = dict[str, dict[str, object]]
+
+
+def _has_valid_entries(document: dict[str, object]) -> TypeGuard[Entries]:
+    return all(isinstance(entry, dict) for entry in document.values())
 
 
 def valid_outcome(entry: object, path: str, key: str) -> Outcome | None:
@@ -61,10 +66,9 @@ class OutcomeCache:
             return {}, 0
         if not isinstance(document, dict):
             return {}, 0
-        entries: Entries = {
-            path: entry for path, entry in document.items() if isinstance(path, str) and isinstance(entry, dict)
-        }
-        return entries, cutoff_ns
+        if _has_valid_entries(document):
+            return document, cutoff_ns
+        return {path: entry for path, entry in document.items() if isinstance(entry, dict)}, cutoff_ns
 
     def lookup(self, paths: list[str]) -> tuple[dict[str, Outcome], list[str]]:
         self.stored, cutoff_ns = self.load()

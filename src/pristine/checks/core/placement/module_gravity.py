@@ -1,11 +1,12 @@
 import os
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 from pristine.checks.composition.directory_direction import is_ancestor
+from pristine.checks.core.readability.function_clones import is_test_directory, is_test_name
 from pristine.checks.definitions import PathCheck
 from pristine.contract import ContractError, RepoContract, contract_relative, load_contract, matches_glob
-from pristine.files.path_roles import is_test_path
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, pure_barrels
 from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
@@ -58,8 +59,8 @@ def _build_adjacency(edges: list[ImportEdge], test_paths: set[str]) -> tuple[dic
     return incoming, outgoing
 
 
-def _production_importers(target: str, incoming: dict[str, set[str]], barrels: set[str]) -> set[str]:
-    result, visited, pending = set[str](), {target}, list(incoming.get(target, ()))
+def _production_importers(target: str, incoming: dict[str, set[str]], barrels: set[str]) -> Iterator[str]:
+    visited, pending = {target}, list(incoming.get(target, ()))
     while pending:
         current = pending.pop()
         if current in visited:
@@ -68,27 +69,28 @@ def _production_importers(target: str, incoming: dict[str, set[str]], barrels: s
         if current in barrels:
             pending.extend(incoming.get(current, ()))
         else:
-            result.add(current)
-    return result
+            yield current
 
 
-def _single_foreign_consumer(file_dir: str, importers: set[str]) -> str | None:
-    if not importers:
+def _single_foreign_consumer(file_dir: str, importers: Iterator[str]) -> str | None:
+    first = next(importers, None)
+    if first is None:
         return None
-    consumer_dirs = {os.path.dirname(importer) or "." for importer in importers}
-    if len(consumer_dirs) != 1:
-        return None
-    consumer_dir = next(iter(consumer_dirs))
+    consumer_dir = os.path.dirname(first) or "."
     if (
         consumer_dir in ROOT_DIRS
         or file_dir == consumer_dir
         or is_ancestor(file_dir, consumer_dir)
         or is_ancestor(consumer_dir, file_dir)
         or os.path.basename(consumer_dir).lower() in ENTRYPOINT_DIR_NAMES
-        or all(os.path.basename(importer) in COMPOSITION_ROOT_NAMES for importer in importers)
     ):
         return None
-    return consumer_dir
+    has_feature = os.path.basename(first) not in COMPOSITION_ROOT_NAMES
+    for importer in importers:
+        if (os.path.dirname(importer) or ".") != consumer_dir:
+            return None
+        has_feature = has_feature or os.path.basename(importer) not in COMPOSITION_ROOT_NAMES
+    return consumer_dir if has_feature else None
 
 
 def _module_finding(
@@ -123,7 +125,9 @@ def check_module_gravity(paths: list[str]) -> list[Finding]:
     if not edges:
         return []
     barrels = pure_barrels(sources)
-    test_paths = {path for path in sources if is_test_path(PurePosixPath(path))}
+    test_paths = {
+        path for path in sources if is_test_name(os.path.basename(path)) or is_test_directory(os.path.dirname(path))
+    }
     incoming, outgoing = _build_adjacency(edges, test_paths)
     contract = _load_optional_contract(paths)
     findings = (

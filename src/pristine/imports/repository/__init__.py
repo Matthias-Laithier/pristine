@@ -12,6 +12,7 @@ from pristine.imports.repository.session import (
     parsed_ast,
     session_python_imports,
     session_read_source,
+    session_script_specifiers,
 )
 
 __all__ = [
@@ -27,5 +28,6 @@ __all__ = [
     "repository_root",
     "session_python_imports",
     "session_read_source",
+    "session_script_specifiers",
     "with_repository_files",
 ]

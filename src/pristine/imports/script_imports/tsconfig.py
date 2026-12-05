@@ -1,7 +1,7 @@
 import os
+import stat
 import threading
 from collections.abc import Iterator
-from pathlib import Path
 
 from pristine.imports.script_imports.tsconfig_loader import TsPathConfig, TsPathRule, dir_ts_config, norm_path
 
@@ -9,12 +9,48 @@ from pristine.imports.script_imports.tsconfig_loader import TsPathConfig, TsPath
 class TsConfigLookup:
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._cache: dict[Path, TsPathConfig | None] = {}
+        self._cache: dict[str, TsPathConfig | None] = {}
+        self._resolved: dict[str, str] = {}
 
-    def _walk_config(self, start: Path) -> TsPathConfig | None:
-        visited: list[Path] = []
+    def _resolve_abs(self, path: str) -> str:
+        cached = self._resolved.get(path)
+        if cached is not None:
+            return cached
+        if path == "/":
+            self._resolved["/"] = "/"
+            return "/"
+        if "//" in path or "/./" in path or "/../" in path or path.endswith(("/.", "/..", "/")):
+            resolved = os.path.realpath(path)
+            self._resolved[path] = resolved
+            return resolved
+        parent, _, leaf = path.rpartition("/")
+        resolved_parent = self._resolve_abs(parent or "/")
+        candidate = f"/{leaf}" if resolved_parent == "/" else f"{resolved_parent}/{leaf}"
+        try:
+            meta = os.lstat(candidate)
+        except OSError:
+            resolved = os.path.realpath(candidate)
+        else:
+            resolved = os.path.realpath(candidate) if stat.S_ISLNK(meta.st_mode) else candidate
+        self._resolved[path] = resolved
+        return resolved
+
+    def _resolve_dir(self, directory: str, base_dir: str | None) -> str:
+        if not directory or directory == ".":
+            resolved = os.path.realpath(os.getcwd()) if base_dir is None else base_dir
+            self._resolved[resolved] = resolved
+            return resolved
+        if directory.startswith("/"):
+            return self._resolve_abs(directory)
+        root = os.path.realpath(os.getcwd()) if base_dir is None else base_dir
+        self._resolved[root] = root
+        return self._resolve_abs(f"/{directory}" if root == "/" else f"{root}/{directory}")
+
+    def _walk_config(self, start: str) -> TsPathConfig | None:
+        visited: list[str] = []
         found: TsPathConfig | None = None
-        for candidate in (start, *start.parents):
+        candidate = start
+        while True:
             if candidate in self._cache:
                 found = self._cache[candidate]
                 break
@@ -22,13 +58,17 @@ class TsConfigLookup:
             found = dir_ts_config(candidate)
             if found is not None or os.path.exists(f"{candidate}/.git"):
                 break
+            parent = os.path.dirname(candidate)
+            if parent == candidate:
+                break
+            candidate = parent
         for directory_path in visited:
             self._cache[directory_path] = found
         return found
 
-    def find(self, directory: str) -> TsPathConfig | None:
-        start = Path(directory or ".").resolve()
+    def find(self, directory: str, *, base_dir: str | None = None) -> TsPathConfig | None:
         with self._lock:
+            start = self._resolve_dir(directory, base_dir)
             return self._cache[start] if start in self._cache else self._walk_config(start)
 
 
@@ -74,17 +114,19 @@ def find_ts_config(directory: str) -> TsPathConfig | None:
     return _TSCONFIG_SESSION.lookup().find(directory)
 
 
-def _match_rule(specifier: str, rule: TsPathRule) -> Iterator[str]:
-    if "*" not in rule.pattern:
+def _rule_targets(specifier: str, rule: TsPathRule) -> Iterator[str]:
+    if not rule.has_wildcard:
         return (
-            iter(norm_path(rule.base_dir, target) for target in rule.targets) if specifier == rule.pattern else iter(())
+            iter(norm_path(rule.base_dir, target) for target in rule.targets) if specifier == rule.prefix else iter(())
         )
-    prefix, suffix = rule.pattern.split("*", 1)
+    rprefix, rsuffix = rule.prefix, rule.suffix
     if not (
-        specifier.startswith(prefix) and specifier.endswith(suffix) and len(specifier) >= len(prefix) + len(suffix)
+        specifier.startswith(rprefix)
+        and (not rsuffix or specifier.endswith(rsuffix))
+        and len(specifier) >= len(rprefix) + len(rsuffix)
     ):
         return iter(())
-    matched = specifier[len(prefix) : len(specifier) - len(suffix) if suffix else None]
+    matched = specifier[len(rprefix) : len(specifier) - len(rsuffix) if rsuffix else None]
     return iter(norm_path(rule.base_dir, target.replace("*", matched, 1)) for target in rule.targets)
 
 
@@ -92,7 +134,7 @@ def alias_targets(specifier: str, config: TsPathConfig, current: str | None = No
     cwd = os.path.realpath(os.getcwd()) if current is None else current
     prefix = cwd.rstrip("/") + "/"
     for rule in config.rules:
-        for resolved in _match_rule(specifier, rule):
+        for resolved in _rule_targets(specifier, rule):
             yield "." if resolved == cwd else resolved.removeprefix(prefix)
     for base_dir in config.base_dirs:
         resolved = norm_path(base_dir, specifier)

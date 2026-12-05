@@ -3,6 +3,7 @@ import sys
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from math import ceil
+from operator import itemgetter
 
 from pristine.reports.outcomes import Outcome
 from pristine.services.worker_pool import WorkerPool
@@ -10,6 +11,7 @@ from pristine.services.worker_pool import WorkerPool
 WORKER_COMMAND = (sys.executable, "-m", "pristine.engine.worker")
 FILES_PER_WORKER = 150
 BYTES_PER_WORKER = 550_000
+_SIZE = itemgetter(0)
 
 
 def default_jobs() -> int:
@@ -42,9 +44,9 @@ def worker_outcomes(
     paths: list[str], jobs: int, command: tuple[str, ...] = WORKER_COMMAND
 ) -> Generator[Iterator[tuple[str, Outcome]]]:
     sized = [(file_size(path), path) for path in paths]
-    sized.sort(key=lambda item: item[0], reverse=True)
+    sized.sort(key=_SIZE, reverse=True)
     ordered = [path for _, path in sized]
-    effective_jobs = worker_budget(len(ordered), sum(size for size, _ in sized), jobs, command)
+    effective_jobs = worker_budget(len(ordered), sum(map(_SIZE, sized)), jobs, command)
     pool = WorkerPool(ordered, effective_jobs, command)
     try:
         yield pool.outcomes()

@@ -1,15 +1,18 @@
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 lazy from tree_sitter import Node
 
 from pristine.checks.core.readability.function_clones.bodies import MINIMUM_STATEMENTS
+from pristine.checks.core.readability.function_clones.scripts import SYNTAX_RECOVERY_REASON
+from pristine.engine.read_digests import signature_of
 from pristine.files.classification import is_generated
 from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcome_lines import encoded_outcome
-from pristine.reports.outcomes import Checked, Outcome, Unchecked
+from pristine.reports.outcomes import Checked, FileRead, Outcome, Unchecked
 from pristine.services.grammars import SCRIPT_LANGUAGES, GrammarError, language_for, parser_for
 from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import function_name, line_of, subtree_nodes
@@ -58,16 +61,21 @@ def candidate(path: str, function: Node, content: bytes) -> Finding | None:
 def inspect(path: str) -> Outcome:
     try:
         file_path = Path(path)
-        raw = file_path.read_bytes()
+        with file_path.open("rb") as source:
+            before = signature_of(os.fstat(source.fileno()))
+            raw = source.read()
+            after = signature_of(os.fstat(source.fileno()))
+        digest = "file:" + hashlib.sha256(raw).hexdigest()
+        reads = {path: FileRead(listed=False, digest=digest, signature=before)} if before == after else None
         if not raw:
-            return Checked([], {})
+            return Checked([], reads)
         try:
             text, content = raw.decode(), raw
         except UnicodeDecodeError:
             text = raw.decode(errors="replace")
             content = text.encode()
         if is_generated(text):
-            return Checked([], {})
+            return Checked([], reads)
         language = language_for(file_path)
         if language not in _SCRIPT_LANGUAGE_SET:
             return Unchecked("clone extraction has no JS/TS grammar for this path")
@@ -75,9 +83,9 @@ def inspect(path: str) -> Outcome:
     except (OSError, GrammarError, RecursionError) as error:
         return Unchecked(f"clone extraction failed: {error}")
     if tree.root_node.has_error:
-        return Unchecked("clone extraction could not parse JS/TS without syntax recovery")
+        return Checked([Finding(path, 1, "STR-10", Severity.ERROR, SYNTAX_RECOVERY_REASON)], reads)
     records = (candidate(path, node, content) for node in subtree_nodes(tree.root_node) if node.type in FUNCTIONS)
-    return Checked([record for record in records if record is not None], {})
+    return Checked([record for record in records if record is not None], reads)
 
 
 def main() -> None:

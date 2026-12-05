@@ -4,12 +4,12 @@ import stat
 from collections.abc import Iterable
 
 from pristine.engine.read_digests import file_signature, link_signature, read_digest, signature_of
-from pristine.files.discovery import PathResolver
+from pristine.files.paths import PathResolver
+from pristine.reports.outcome_lines import signature_from_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Signature
 
 KEY_VERSION = "file-key-2"
 ABSENT = b"absent"
-SIGNATURE_FIELDS = 5
 
 
 def digest_of(*fields: bytes | str) -> bytes:
@@ -19,16 +19,6 @@ def digest_of(*fields: bytes | str) -> bytes:
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     return digest.digest()
-
-
-def _stored_signature(value: object) -> Signature | None:
-    if not isinstance(value, list) or len(value) != SIGNATURE_FIELDS:
-        return None
-    numbers = [item for item in value if isinstance(item, int) and not isinstance(item, bool)]
-    if len(numbers) != SIGNATURE_FIELDS:
-        return None
-    device, inode, size, modified, changed = numbers
-    return device, inode, size, modified, changed
 
 
 class FileInputs:
@@ -62,18 +52,23 @@ class FileInputs:
         if not isinstance(entry, dict) or cutoff_ns <= 0:
             return self.key(path)
         stored_key = entry.get("key")
-        stored_sig = _stored_signature(entry.get("sig"))
+        stored_sig = signature_from_record(entry.get("sig"))
         stored_res = entry.get("res")
         if not isinstance(stored_key, str) or stored_sig is None or not isinstance(stored_res, str):
             return self.key(path)
         location = os.path.join(self.cwd, path)
-        sig = file_signature(location)
+        try:
+            metadata = os.lstat(location)
+        except OSError:
+            return self.key(path)
+        symlink = stat.S_ISLNK(metadata.st_mode)
+        sig = file_signature(location) if symlink else signature_of(metadata)
         if (
             sig is not None
             and sig == stored_sig
             and sig[3] < cutoff_ns
             and sig[4] < cutoff_ns
-            and self.resolved(location) == stored_res
+            and self.resolver.resolve(location, symlink=symlink) == stored_res
         ):
             self.sources[location] = sig
             self.inputs_of[path] = (location,)

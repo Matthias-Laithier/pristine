@@ -21,6 +21,7 @@ _BODY_ONLY_NODES = (
 )
 _BODY_ORELSE_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While)
 _TRY_NODES = (ast.Try, ast.TryStar)
+_CONTAINER_TYPES: frozenset[type[ast.AST]] = frozenset((*_BODY_ONLY_NODES, *_BODY_ORELSE_NODES, *_TRY_NODES, ast.Match))
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,16 +131,23 @@ def _push_nested(node: ast.AST, pending: list[ast.AST]) -> None:
         pending.extend(node.cases)
 
 
+def _from_import(node: ast.ImportFrom) -> PythonImport:
+    names = tuple(alias.name for alias in node.names if alias.name != WILDCARD)
+    return PythonImport(node.lineno, node.level, node.module or "", names)
+
+
 def _extract_statement_imports(tree: ast.AST) -> list[PythonImport]:
     found: list[PythonImport] = []
     pending: list[ast.AST] = [tree]
+    containers = _CONTAINER_TYPES
     while pending:
         node = pending.pop()
-        if isinstance(node, ast.Import):
+        node_type = type(node)
+        if node_type is ast.ImportFrom and isinstance(node, ast.ImportFrom):
+            found.append(_from_import(node))
+        elif node_type is ast.Import and isinstance(node, ast.Import):
             found.extend(read_import(node))
-        elif isinstance(node, ast.ImportFrom):
-            found.extend(read_import_from(node))
-        else:
+        elif node_type in containers:
             _push_nested(node, pending)
     return found
 

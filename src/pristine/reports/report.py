@@ -1,8 +1,11 @@
 from collections import Counter
 from dataclasses import dataclass, field
+from operator import attrgetter
 
 from pristine.reports.findings import Finding, FindingKind, Severity
 from pristine.reports.outcomes import Checked, Outcome, Unchecked, Unsupported
+
+_FINDING_ORDER = attrgetter("path", "line", "check_id")
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,14 +22,28 @@ class Report:
         return sum(1 for finding in self.findings if finding.severity is severity)
 
     def by_check(self) -> dict[str, int]:
-        counts = Counter(finding.check_id for finding in self.findings)
-        return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+        return _ordered_checks(Counter(finding.check_id for finding in self.findings))
+
+    def totals(self) -> ReportTotals:
+        errors = warnings = 0
+        verification = self._unchecked_failures()
+        counts: dict[str, int] = {}
+        error, warning, gap = Severity.ERROR, Severity.WARNING, FindingKind.VERIFICATION
+        for finding in self.findings:
+            errors += finding.severity is error
+            warnings += finding.severity is warning
+            verification += finding.kind is gap
+            check = finding.check_id
+            counts[check] = counts.get(check, 0) + 1
+        return ReportTotals(errors, warnings, verification, _ordered_checks(counts))
 
     @property
     def verification_failures(self) -> int:
-        genuine_unchecked = sum(path not in self.unsupported for path in self.unchecked)
         verification_findings = sum(finding.kind is FindingKind.VERIFICATION for finding in self.findings)
-        return genuine_unchecked + verification_findings
+        return self._unchecked_failures() + verification_findings
+
+    def _unchecked_failures(self) -> int:
+        return sum(path not in self.unsupported for path in self.unchecked)
 
     @property
     def verification_failed(self) -> bool:
@@ -37,13 +54,25 @@ class Report:
             raise ValueError("every unsupported path must also be unchecked")
 
 
+@dataclass(frozen=True, slots=True)
+class ReportTotals:
+    errors: int
+    warnings: int
+    verification_failures: int
+    by_check: dict[str, int]
+
+
+def _ordered_checks(counts: dict[str, int]) -> dict[str, int]:
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+
 def build_report(outcomes: dict[str, Outcome], path_findings: list[Finding], missing: tuple[str, ...] = ()) -> Report:
     findings: list[Finding] = []
     unchecked: dict[str, str] = {}
     unsupported: dict[str, str] = {}
     skipped: dict[str, str] = {}
     suppressed = 0
-    for path, outcome in sorted(outcomes.items()):
+    for path, outcome in outcomes.items():
         if isinstance(outcome, Checked):
             findings.extend(outcome.findings)
             suppressed += outcome.suppressed
@@ -55,6 +84,14 @@ def build_report(outcomes: dict[str, Outcome], path_findings: list[Finding], mis
         else:
             skipped[path] = outcome.reason
     findings.extend(path_findings)
-    findings.sort(key=lambda finding: (finding.path, finding.line, finding.check_id))
+    findings.sort(key=_FINDING_ORDER)
     checked_files = len(outcomes) - len(unchecked) - len(skipped)
-    return Report(findings, unchecked, skipped, checked_files, missing, unsupported, suppressed)
+    return Report(
+        findings,
+        dict(sorted(unchecked.items())),
+        dict(sorted(skipped.items())),
+        checked_files,
+        missing,
+        dict(sorted(unsupported.items())),
+        suppressed,
+    )

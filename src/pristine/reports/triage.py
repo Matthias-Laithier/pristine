@@ -1,6 +1,6 @@
-from collections import Counter, deque
+from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from pristine.reports.findings import Finding, FindingKind
@@ -20,20 +20,43 @@ class DependencyEdge(Protocol):
 class FileTriage:
     path: str
     findings: tuple[Finding, ...]
+    _fix: dict[str, int] = field(init=False, repr=False, compare=False)
+    _verify: dict[str, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        fix: dict[str, int] = {}
+        verify: dict[str, int] = {}
+        code = FindingKind.CODE
+        for finding in self.findings:
+            counts = fix if finding.kind is code else verify
+            check = finding.check_id
+            counts[check] = counts.get(check, 0) + 1
+        object.__setattr__(self, "_fix", fix)
+        object.__setattr__(self, "_verify", verify)
 
     def by_check(self, kind: FindingKind) -> dict[str, int]:
-        counts = Counter(finding.check_id for finding in self.findings if finding.kind is kind)
+        counts = self._fix if kind is FindingKind.CODE else self._verify
         return dict(sorted(counts.items()))
 
     @property
     def distinct_checks(self) -> int:
-        return len({finding.check_id for finding in self.findings if finding.kind is FindingKind.CODE})
+        return len(self._fix)
+
+
+def triage_record(file: FileTriage) -> dict[str, object]:
+    return {
+        "path": file.path,
+        "distinct_checks": file.distinct_checks,
+        "findings": len(file.findings),
+        "fix": file.by_check(FindingKind.CODE),
+        "verify": file.by_check(FindingKind.VERIFICATION),
+    }
 
 
 def _group_findings(findings: list[Finding]) -> list[FileTriage]:
-    grouped: dict[str, list[Finding]] = {}
+    grouped: defaultdict[str, list[Finding]] = defaultdict(list)
     for finding in findings:
-        grouped.setdefault(finding.path, []).append(finding)
+        grouped[finding.path].append(finding)
     return [FileTriage(path, tuple(entries)) for path, entries in grouped.items()]
 
 

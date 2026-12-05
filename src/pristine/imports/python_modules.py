@@ -12,6 +12,21 @@ TEST_ROOT_NAMES = frozenset({"tests", "test"})
 EMPTY_ROOTS: frozenset[str] = frozenset[str]()
 
 
+def _split_path(path: str) -> tuple[str, str]:
+    slash = path.rfind("/")
+    if slash <= 0:
+        return ("/", path[1:]) if slash == 0 else ("", path)
+    return (path[:slash], path[slash + 1 :]) if path[slash - 1] != "/" else posixpath.split(path)
+
+
+def _join_loc(base: str, rel: str) -> str:
+    if not rel:
+        return base
+    if "//" in rel:
+        return posixpath.normpath(posixpath.join(base, rel))
+    return rel if base == "." else (f"/{rel}" if base == "/" else f"{base}/{rel}")
+
+
 @dataclass(frozen=True, slots=True)
 class PythonModule:
     path: str
@@ -20,16 +35,13 @@ class PythonModule:
     directory: str = field(init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "directory", posixpath.dirname(self.path))
+        object.__setattr__(self, "directory", _split_path(self.path)[0])
 
 
 def dotted_prefixes(imports: list[PythonImport]) -> set[str]:
     prefixes: set[str] = set()
     for statement in imports:
-        if statement.level != 0:
-            continue
-        module = statement.module
-        if not module:
+        if statement.level != 0 or not (module := statement.module):
             continue
         for name in statement.names:
             prefixes.add(f"{module}.{name}")
@@ -42,10 +54,10 @@ def dotted_prefixes(imports: list[PythonImport]) -> set[str]:
 
 
 def package_chain(path: str, package_directories: set[str]) -> tuple[str, list[str]]:
-    directory, base = posixpath.split(path)
+    directory, base = _split_path(path)
     parts = [] if base == PACKAGE_INIT else [base[: -len(PYTHON_SUFFIX)]]
     while directory and directory in package_directories:
-        directory, name = posixpath.split(directory)
+        directory, name = _split_path(directory)
         parts.append(name)
     parts.reverse()
     return directory, parts
@@ -56,7 +68,7 @@ def enclosing_namespaces(root: str, top_level: str, imported_prefixes: set[str])
     namespaces: list[str] = []
     directory = root
     for _ in range(MAX_NAMESPACE_DEPTH):
-        directory, name = posixpath.split(directory)
+        directory, name = _split_path(directory)
         if not name:
             break
         names.insert(0, name)
@@ -71,15 +83,13 @@ def python_module(path: str, package_directories: set[str], imported_prefixes: s
         return None
     namespaces = enclosing_namespaces(root, parts[0], imported_prefixes)
     for _ in namespaces:
-        root = posixpath.dirname(root)
+        root = _split_path(root)[0]
     return PythonModule(path, ".".join([*namespaces, *parts]), root)
 
 
 def module_location(path: str) -> str:
-    directory, base = posixpath.split(path)
-    if base == PACKAGE_INIT:
-        return posixpath.normpath(directory)
-    return path[: -len(PYTHON_SUFFIX)]
+    directory, base = _split_path(path)
+    return posixpath.normpath(directory) if base == PACKAGE_INIT else path[: -len(PYTHON_SUFFIX)]
 
 
 def shared_depth(first: str, second: str) -> int:
@@ -112,11 +122,16 @@ class ModuleIndex:
                 stripped = module.name.removeprefix("src.")
                 self.by_name.setdefault(stripped, []).append(PythonModule(module.path, stripped, src_root))
         self.by_location = {module_location(module.path): module.path for module in modules}
+        self._parent_modules = {name.rsplit(".", 1)[0] for name in self.by_name if "." in name}
+        self._location_parents = {loc.rsplit("/", 1)[0] if "/" in loc else "." for loc in self.by_location}
+        self._rel_base: dict[tuple[str, int], str] = {}
 
     def absolute(self, importer: PythonModule, name: str) -> str | None:
         candidates = self.by_name.get(name)
         if candidates is None:
             return None
+        if len(candidates) == 1 and candidates[0].root == importer.root:
+            return candidates[0].path
         alt_root = (
             (posixpath.join(importer.root, "src") if importer.root else "src")
             if importer.name.startswith("src.")
@@ -133,39 +148,52 @@ class ModuleIndex:
             return None
         depths = sorted((shared_depth(importer.path, candidate.path), candidate.path) for candidate in candidates)
         closest_depth, closest_path = depths[-1]
-        is_unique = len(depths) == 1 or depths[-2][0] < closest_depth
-        return closest_path if is_unique else None
+        return closest_path if len(depths) == 1 or depths[-2][0] < closest_depth else None
+
+    def _relative_base(self, directory: str, level: int) -> str:
+        key = (directory, level)
+        if (base := self._rel_base.get(key)) is None:
+            package = directory if level == 1 else posixpath.join(directory, *[PARENT_DIRECTORY] * (level - 1))
+            base = posixpath.normpath(package)
+            self._rel_base[key] = base
+        return base
 
     def relative(self, importer: PythonModule, level: int, name: str) -> str | None:
-        package = (
-            importer.directory if level == 1 else posixpath.join(importer.directory, *[PARENT_DIRECTORY] * (level - 1))
-        )
-        joined = posixpath.join(package, name.replace(".", "/")) if name else package
-        return self.by_location.get(posixpath.normpath(joined))
+        base = self._relative_base(importer.directory, level)
+        return self.by_location.get(_join_loc(base, name.replace(".", "/")) if name else base)
 
     def resolve(self, importer: PythonModule, level: int, name: str) -> str | None:
-        if level == 0:
-            return self.absolute(importer, name)
-        return self.relative(importer, level, name)
+        return self.absolute(importer, name) if level == 0 else self.relative(importer, level, name)
 
-    def targets(self, importer: PythonModule, statement: PythonImport) -> list[str]:
-        module = statement.module
-        level = statement.level
-        if not statement.names:
-            target = self.resolve(importer, level, module)
-            return [] if target is None else [target]
-        fallback = self.resolve(importer, level, module)
+    def _collect(
+        self, importer: PythonModule, names: tuple[str, ...], module: str, fallback: str | None, mod_loc: str | None
+    ) -> list[str]:
         resolved: list[str] = []
         seen: set[str] = set()
-        for name in statement.names:
-            sub = f"{module}.{name}" if module else name
-            hit = (
-                (self.absolute(importer, sub) if sub in self.by_name else None)
-                if level == 0
-                else self.relative(importer, level, sub)
-            )
-            target = hit or fallback
-            if target is not None and target not in seen:
+        for name in names:
+            if mod_loc is not None:
+                hit = self.by_location.get(_join_loc(mod_loc, name.replace(".", "/") if "." in name else name))
+            else:
+                sub = f"{module}.{name}" if module else name
+                hit = self.absolute(importer, sub) if sub in self.by_name else None
+            if (target := hit or fallback) is not None and target not in seen:
                 seen.add(target)
                 resolved.append(target)
         return resolved
+
+    def targets(self, importer: PythonModule, statement: PythonImport) -> list[str]:
+        module, level, names = statement.module, statement.level, statement.names
+        if not names:
+            target = self.resolve(importer, level, module)
+            return [] if target is None else [target]
+        if level == 0:
+            fallback = self.absolute(importer, module)
+            if module and module not in self._parent_modules:
+                return [] if fallback is None else [fallback]
+            return self._collect(importer, names, module, fallback, None)
+        base = self._relative_base(importer.directory, level)
+        mod_loc = _join_loc(base, module.replace(".", "/")) if module else base
+        fallback = self.by_location.get(mod_loc)
+        if mod_loc not in self._location_parents:
+            return [] if fallback is None else [fallback]
+        return self._collect(importer, names, module, fallback, mod_loc)

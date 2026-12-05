@@ -31,32 +31,30 @@ class WorkerProcess:
         self.reached_eof = False
         self.deadline = 0.0
         self.clock = clock
-        if process.stdout is not None:
-            os.set_blocking(process.stdout.fileno(), False)
+        self.stdout_fd = process.stdout.fileno() if process.stdout is not None else None
+        self.write_stdin = process.stdin.write if process.stdin is not None else None
+        self.flush_stdin = process.stdin.flush if process.stdin is not None else None
+        if self.stdout_fd is not None:
+            os.set_blocking(self.stdout_fd, False)
 
     def assign(self, path: str, deadline: float) -> None:
-        stdin = self.process.stdin
-        if stdin is None:
+        write, flush = self.write_stdin, self.flush_stdin
+        if write is None or flush is None:
             raise WorkerSendError("the worker stdin pipe was not opened")
         request = (json.dumps(path) + "\n").encode()
         try:
-            stdin.write(request)
-            stdin.flush()
+            write(request)
+            flush()
         except OSError as error:
             raise WorkerSendError(str(error)) from error
         self.active_path = path
         self.deadline = deadline
 
     def read_outcome(self, read_deadline: float) -> tuple[str, Outcome] | None:
-        stdout = self.process.stdout
-        if stdout is None:
+        fd = self.stdout_fd
+        if fd is None:
             raise WorkerOutputError(f"{LOST_FILE_REASON}: the worker stdout pipe was not opened")
-        fd = stdout.fileno()
-        while True:
-            if (newline := self.buffer.find(b"\n")) >= 0:
-                return self.outcome_at(newline)
-            if self.reached_eof:
-                return None
+        while not self.reached_eof:
             try:
                 chunk = os.read(fd, READ_CHUNK_BYTES)
             except BlockingIOError:
@@ -66,9 +64,13 @@ class WorkerProcess:
             if not chunk:
                 self.reached_eof = True
                 return None
+            offset = len(self.buffer)
             self.buffer.extend(chunk)
-            if self.clock() >= read_deadline and b"\n" not in self.buffer:
+            if (newline := chunk.find(b"\n")) >= 0:
+                return self.outcome_at(offset + newline)
+            if self.clock() >= read_deadline:
                 return None
+        return None
 
     def take_active_path(self) -> str | None:
         path = self.active_path

@@ -1,11 +1,12 @@
 from collections import Counter
 from collections.abc import Sequence
+from itertools import chain, islice
 lazy import json
 lazy from pathlib import Path
 
 from pristine.reports.findings import Finding, FindingKind, Severity, finding_record
-from pristine.reports.report import Report
-from pristine.reports.triage import DependencyEdge, FileTriage, ranked_files
+from pristine.reports.report import Report, ReportTotals
+from pristine.reports.triage import DependencyEdge, FileTriage, ranked_files, triage_record
 
 _FILE_LEVEL_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "SAFE-12", "PROJ-1"})
 _FILE_LEVEL_FIRST_LINE_CHECKS = frozenset({"PROJ-3", "PROJ-4"})
@@ -20,9 +21,13 @@ def counted(count: int, noun: str) -> str:
 
 
 def summary(report: Report) -> dict[str, int]:
+    return _summary(report, report.totals())
+
+
+def _summary(report: Report, totals: ReportTotals) -> dict[str, int]:
     return {
-        "errors": report.count(Severity.ERROR),
-        "warnings": report.count(Severity.WARNING),
+        "errors": totals.errors,
+        "warnings": totals.warnings,
         "checked_files": report.checked_files,
         "unchecked_files": len(report.unchecked),
         "skipped_files": len(report.skipped),
@@ -70,13 +75,16 @@ def render_json(
     edges: Sequence[DependencyEdge] | None = None,
 ) -> str:
     ranked = ranked_files(report.findings, edges=edges, order=triage_order)
-    shown = [finding for file in ranked for finding in file.findings][:limit]
+    size = len(report.findings)
+    stop = size if limit is None else len(range(size)[:limit])
+    shown = islice(chain.from_iterable(file.findings for file in ranked), stop)
     lines_by_path: dict[str, list[str]] | None = {} if context else None
+    totals = report.totals()
     document = {
-        "verification_status": "incomplete" if report.verification_failed else "complete",
-        "summary": json_summary(report, len(report.findings) - len(shown)),
+        "verification_status": "incomplete" if totals.verification_failures else "complete",
+        "summary": _json_summary(report, size - stop, totals),
         "findings": [_json_finding(finding, lines_by_path) for finding in shown],
-        "triage": [_triage_record(file) for file in ranked],
+        "triage": [triage_record(file) for file in ranked],
         "unchecked": [{"path": path, "reason": reason} for path, reason in report.unchecked.items()],
         "skipped": [{"path": path, "reason": reason} for path, reason in report.skipped.items()],
         "unsupported": list(report.unsupported),
@@ -87,11 +95,15 @@ def render_json(
 
 
 def json_summary(report: Report, omitted: int) -> dict[str, object]:
+    return _json_summary(report, omitted, report.totals())
+
+
+def _json_summary(report: Report, omitted: int, totals: ReportTotals) -> dict[str, object]:
     data: dict[str, object] = {
-        **summary(report),
+        **_summary(report, totals),
         "unsupported_files": len(report.unsupported),
-        "verification_failures": report.verification_failures,
-        "by_check": report.by_check(),
+        "verification_failures": totals.verification_failures,
+        "by_check": totals.by_check,
         "omitted": omitted,
     }
     if report.suppressed:
@@ -120,7 +132,8 @@ def render_text(
 
 
 def _render_summary(report: Report) -> list[str]:
-    counts = summary(report)
+    totals = report.totals()
+    counts = _summary(report, totals)
     groups = (
         ("summary", ("errors", "warnings")),
         ("files", ("checked_files", "unchecked_files", "skipped_files", "missing_paths")),
@@ -130,22 +143,12 @@ def _render_summary(report: Report) -> list[str]:
         for label, keys in groups
     ]
     if report.findings:
-        lines.append("by check: " + ", ".join(f"{cid} {n}" for cid, n in report.by_check().items()))
+        lines.append("by check: " + ", ".join(f"{cid} {n}" for cid, n in totals.by_check.items()))
     if report.suppressed:
         lines.append(f"suppressed: {counted(report.suppressed, 'finding')}")
-    status = "incomplete" if report.verification_failed else "complete"
-    lines.append(f"verification: {status}, {report.verification_failures} failures")
+    status = "incomplete" if totals.verification_failures else "complete"
+    lines.append(f"verification: {status}, {totals.verification_failures} failures")
     return lines
-
-
-def _triage_record(file: FileTriage) -> dict[str, object]:
-    return {
-        "path": file.path,
-        "distinct_checks": file.distinct_checks,
-        "findings": len(file.findings),
-        "fix": file.by_check(FindingKind.CODE),
-        "verify": file.by_check(FindingKind.VERIFICATION),
-    }
 
 
 def _file_overview(file: FileTriage) -> str:
