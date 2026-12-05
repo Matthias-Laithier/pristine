@@ -54,9 +54,13 @@ def _esm_imports(node: Node) -> Iterator[tuple[str, tuple[str, str]]]:
 
 
 def _compute_script_imports(parsed: ParsedFile) -> dict[str, tuple[str, str]]:
+    by_type = parsed.nodes_by_type
     imports: dict[str, tuple[str, str]] = {}
-    for node in parsed.nodes_of("import_statement", "variable_declarator"):
-        imports.update(_required_imports(node) if node.type == "variable_declarator" else _esm_imports(node))
+    for node in by_type.get("import_statement", ()):
+        imports.update(_esm_imports(node))
+    if "require" in parsed.text:
+        for node in by_type.get("variable_declarator", ()):
+            imports.update(_required_imports(node))
     return imports
 
 

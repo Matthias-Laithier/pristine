@@ -14,7 +14,8 @@ from pristine.services.outcome_cache import current_cache_session
 
 CACHE_NAME, SEAL_SEPARATOR = "imports-v2", b"\n"
 ENTRY_LIMIT, STORE_LIMIT_BYTES, RACY_WINDOW_NS = 200_000, 256 * 1024 * 1024, 2_000_000_000
-READ_FLAGS, WRITE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE, TEMP_TOKEN_BYTES, ENTRY_FIELDS, SIG_FIELDS, PY_FIELDS = 0o644, 4, 3, 5, 4
 _UNSET_STAT = object()
 type ScriptSpec = tuple[str, int]
@@ -25,17 +26,12 @@ def _seal(secret: bytes, payload: bytes) -> bytes:
     return hmac.digest(secret, payload, hashlib.sha256).hex().encode()
 
 
-def _read_store(path: Path) -> bytes | None:
-    try:
-        with os.fdopen(os.open(path, READ_FLAGS), "rb") as handle:
-            meta = os.fstat(handle.fileno())
-            return (
-                handle.read(STORE_LIMIT_BYTES)
-                if stat.S_ISREG(meta.st_mode) and meta.st_size <= STORE_LIMIT_BYTES
-                else None
-            )
-    except OSError:
-        return None
+def _read_store(path: Path) -> tuple[bytes, int]:
+    with os.fdopen(os.open(path, READ_FLAGS), "rb") as handle:
+        meta = os.fstat(handle.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > STORE_LIMIT_BYTES:
+            return b"", 0
+        return handle.read(STORE_LIMIT_BYTES), meta.st_mtime_ns - RACY_WINDOW_NS
 
 
 def _write_store(target: Path, data: bytes) -> None:
@@ -81,13 +77,17 @@ def _decode_python_item(item: object) -> PythonImport | None:
     line, level, module, raw_names = item
     if type(line) is not int or type(level) is not int or type(module) is not str or not isinstance(raw_names, list):
         return None
-    names = tuple(name for name in raw_names if type(name) is str) if raw_names else ()
-    return PythonImport(line, level, module, names) if len(names) == len(raw_names) else None
+    if not raw_names:
+        return PythonImport(line, level, module, ())
+    names = tuple(name for name in raw_names if type(name) is str)
+    return None if len(names) != len(raw_names) else PythonImport(line, level, module, names)
 
 
 def decode_python_imports(raw: object) -> list[PythonImport] | None:
     if not isinstance(raw, list):
         return None
+    if not raw:
+        return []
     out = [decoded for item in raw if (decoded := _decode_python_item(item)) is not None]
     return out if len(out) == len(raw) else None
 
@@ -95,6 +95,8 @@ def decode_python_imports(raw: object) -> list[PythonImport] | None:
 def decode_script_specifiers(raw: object) -> list[ScriptSpec] | None:
     if not isinstance(raw, list) or len(raw) & 1:
         return None
+    if not raw:
+        return []
     it = iter(raw)
     out: list[ScriptSpec] = [(s, ln) for s, ln in zip(it, it, strict=True) if type(s) is str and type(ln) is int]
     return out if len(out) * 2 == len(raw) else None
@@ -102,16 +104,12 @@ def decode_script_specifiers(raw: object) -> list[ScriptSpec] | None:
 
 def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
     try:
-        cutoff_ns = os.lstat(location).st_mtime_ns - RACY_WINDOW_NS
-    except OSError:
-        return {}, 0
-    data = _read_store(location)
-    seal, sep, payload = (b"", b"", b"") if data is None else data.partition(SEAL_SEPARATOR)
-    if not sep or not hmac.compare_digest(seal, _seal(secret, payload)):
-        return {}, 0
-    try:
-        doc = json.loads(payload)
-    except ValueError:
+        data, cutoff_ns = _read_store(location)
+        seal, sep, payload = data.partition(SEAL_SEPARATOR)
+        if not sep or not hmac.compare_digest(seal, _seal(secret, payload)):
+            return {}, 0
+        doc: object = json.loads(payload)
+    except OSError, ValueError, RecursionError:
         return {}, 0
     return (dict[str, object](doc), cutoff_ns) if isinstance(doc, dict) else ({}, 0)
 

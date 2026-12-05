@@ -9,6 +9,7 @@ from tempfile import mkstemp
 
 from pristine.engine.read_digests import signature_of
 from pristine.imports.edges import SourceFile
+from pristine.imports.repository import StatMap
 from pristine.reports.outcomes import Signature
 from pristine.services.outcome_cache import current_cache_session
 
@@ -85,25 +86,21 @@ def _read_header(path: str, sig: Signature, size: int) -> bytes | None:
         return None
 
 
-def _entries_from_json(payload: bytes) -> dict[str, object]:
-    entries: object = json.loads(payload)
-    return {k: v for k, v in entries.items() if isinstance(k, str)} if isinstance(entries, dict) else {}
-
-
 class ExtractionCache:
-    def __init__(self, location: Path, secret: bytes) -> None:
+    def __init__(self, location: Path, secret: bytes, stats: StatMap) -> None:
         self._location = location
         self._secret = secret
+        self._stats = stats
         self._entries, self._cutoff = self._load()
         self._fresh: dict[str, tuple[Signature, list[object]]] = {}
 
     @classmethod
-    def open(cls, name: str) -> ExtractionCache | None:
+    def open(cls, name: str, stats: StatMap | None = None) -> ExtractionCache | None:
         session = current_cache_session()
         if session is None or session.cwd != os.getcwd():
             return None
         opened = session.open_data_store(name)
-        return None if opened is None else cls(*opened)
+        return None if opened is None else cls(*opened, {} if stats is None else stats)
 
     def _seal(self, payload: bytes) -> bytes:
         return (
@@ -116,16 +113,19 @@ class ExtractionCache:
             seal, separator, payload = data.partition(SEAL_SEPARATOR)
             if not separator or not hmac.compare_digest(seal, self._seal(payload)):
                 return {}, 0
-            return _entries_from_json(payload), cutoff
+            entries: object = json.loads(payload)
+            return dict[str, object](entries) if isinstance(entries, dict) else {}, cutoff
         except OSError, ValueError, RecursionError:
             return {}, 0
 
     def lookup[T](self, path: str, decode: Callable[[list[object]], T | None]) -> tuple[T | None, Signature | None]:
-        sig = _regular_signature(path)
+        meta = self._stats.get(path)
+        sig = signature_of(meta) if meta is not None else _regular_signature(path)
         entry = self._entries.get(path)
         if (
             sig is not None
-            and max(sig[3:]) < self._cutoff
+            and sig[3] < self._cutoff
+            and sig[4] < self._cutoff
             and isinstance(entry, list)
             and entry
             and entry[0] == list(sig)

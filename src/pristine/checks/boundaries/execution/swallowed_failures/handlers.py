@@ -4,7 +4,7 @@ lazy from tree_sitter import Node
 
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.nodes import CALL_KINDS, COMMENT_KINDS
-from pristine.syntax.parsing import ParsedFile, compact_text, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "SAFE-4"
 PROPAGATE_HINT = "handle it, translate it while keeping the cause, or let it propagate"
@@ -30,46 +30,67 @@ def swallow(parsed: ParsedFile, node: Node, severity: Severity, message: str) ->
     return Finding(parsed.path, line_of(node), CHECK_ID, severity, message)
 
 
-def normalized(node: Node) -> str:
-    return " ".join((node_text(node) or "").split()).rstrip(";")
+def compact_of(parsed: ParsedFile, node: Node | None) -> str:
+    text = parsed.text_of(node) or ""
+    return "".join(text.split()) if (" " in text or "\n" in text or "\t" in text or "\r" in text) else text
+
+
+def normalized(parsed: ParsedFile, node: Node) -> str:
+    return " ".join((parsed.text_of(node) or "").split()).rstrip(";")
 
 
 def statements_of(body: Node) -> list[Node]:
     return [child for child in body.named_children if child.type not in COMMENT_KINDS]
 
 
-def body_text(body: Node) -> str | None:
-    statements = statements_of(body)
-    return None if len(statements) > 1 else (normalized(statements[0]) if statements else "")
+def body_text(parsed: ParsedFile, statements: list[Node]) -> str | None:
+    return None if len(statements) > 1 else (normalized(parsed, statements[0]) if statements else "")
 
 
-def is_logging_call(statement: Node, scope: HandlerScope) -> bool:
+def call_function(statement: Node) -> Node | None:
     expressions = statement.named_children if statement.type == EXPRESSION_STATEMENT else [statement]
     if len(expressions) != 1 or expressions[0].type not in CALL_KINDS:
-        return False
-    function = expressions[0].child_by_field_name("function")
-    return function is not None and compact_text(function) in scope.logging_callees
+        return None
+    return expressions[0].child_by_field_name("function")
+
+
+def is_default_return_candidate(parsed: ParsedFile, last: Node, defaults: frozenset[str]) -> str | None:
+    if last.type != "return_statement":
+        return None
+    result = normalized(parsed, last)
+    if result in defaults:
+        return result
+    if last.named_child_count == 1 and (child := last.named_child(0)) is not None and child.type == "identifier":
+        return result
+    return None
 
 
 def returned_values(defaults: frozenset[str]) -> frozenset[str]:
     return frozenset(d.removeprefix(RETURN_KEYWORD) for d in defaults if d.startswith(RETURN_KEYWORD))
 
 
-def logged_default(body: Node, defaults: frozenset[str], scope: HandlerScope) -> str | None:
-    *logs, last = statements_of(body) or [body]
-    if not logs or not all(is_logging_call(log, scope) for log in logs):
+def logged_default(
+    parsed: ParsedFile,
+    log_fns: list[Node],
+    result: str,
+    defaults: frozenset[str],
+    scope: HandlerScope,
+) -> str | None:
+    if not all(compact_of(parsed, fn) in scope.logging_callees for fn in log_fns):
         return None
-    result = normalized(last)
     returned = result.removeprefix(RETURN_KEYWORD)
     is_default = result in defaults or (returned != result and returned in scope.default_constants)
     return result if is_default else None
 
 
-def asserts_failure(clause: Node, names: frozenset[str]) -> bool:
+def asserts_failure(parsed: ParsedFile, clause: Node, names: frozenset[str]) -> bool:
+    if names & ASSERTION_CATCHERS:
+        return False
     attempt = clause.parent
     bodies = [] if attempt is None else [child for child in attempt.named_children if child.type == "block"]
     statements = statements_of(bodies[0]) if bodies else []
     last = statements[-1] if statements else None
     call = last.named_children[0] if last is not None and last.type == EXPRESSION_STATEMENT else last
-    is_fail = call is not None and call.type in CALL_KINDS and normalized(call).split("(", 1)[0] in FAILING_ASSERTIONS
-    return is_fail and not (names & ASSERTION_CATCHERS)
+    return (
+        call is not None and call.type in CALL_KINDS and normalized(parsed, call).split("(", 1)[0] in FAILING_ASSERTIONS
+    )

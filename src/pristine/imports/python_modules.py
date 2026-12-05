@@ -130,7 +130,7 @@ class ModuleIndex:
         candidates = self.by_name.get(name)
         if candidates is None:
             return None
-        if len(candidates) == 1 and candidates[0].root == importer.root:
+        if len(candidates) == 1 and (candidates[0].root == importer.root or "." in name):
             return candidates[0].path
         alt_root = (
             (posixpath.join(importer.root, "src") if importer.root else "src")

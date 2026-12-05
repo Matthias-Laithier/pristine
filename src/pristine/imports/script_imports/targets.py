@@ -12,40 +12,11 @@ _COMPILED_SOURCE_PAIRS = tuple(
 )
 
 
-def _norm(base_dir: str, relative: str) -> str:
-    return posixpath.normpath(posixpath.join(base_dir, relative))
-
-
-def _fast_dot_norm(directory: str, specifier: str) -> str | None:
-    tail = specifier[2:]
-    if not tail or ".." in specifier or "/./" in tail:
-        return None
-    if not directory or directory == ".":
-        return tail
-    return None if directory.endswith("/") else f"{directory}/{tail}"
-
-
-def _fast_parent_norm(directory: str, specifier: str) -> str | None:
-    if not directory or directory[0] in ("/", ".") or "/./" in specifier:
-        return None
-    pos, end = 0, len(directory)
-    while end > 0 and specifier.startswith("../", pos):
-        end = directory.rfind("/", 0, end)
-        pos += 3
-    tail = specifier[pos:]
-    if not tail or ".." in tail or tail.startswith("./"):
-        return None
-    return f"{directory[:end]}/{tail}" if end > 0 else tail
-
-
 def fast_norm(directory: str, specifier: str) -> str:
-    if "//" in specifier or specifier.endswith(("/", "/.")):
-        return _norm(directory, specifier)
-    if specifier.startswith("./") and (resolved := _fast_dot_norm(directory, specifier)) is not None:
-        return resolved
-    if specifier.startswith("../") and (resolved := _fast_parent_norm(directory, specifier)) is not None:
-        return resolved
-    return _norm(directory, specifier)
+    if not directory or specifier.startswith("/"):
+        return posixpath.normpath(specifier)
+    prefix = directory if directory.endswith("/") else f"{directory}/"
+    return posixpath.normpath(prefix + specifier)
 
 
 def candidate_paths(target: str) -> Iterator[str]:

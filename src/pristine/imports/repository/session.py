@@ -47,8 +47,8 @@ class GraphSession:
         self._lock = threading.RLock()
         self._active = 0
         self._cache: dict[tuple[str, tuple[str, ...]], ImportGraph] = {}
-        self._files: dict[tuple[Path, str], ListedFiles] = {}
-        self._expanded: dict[tuple[str, tuple[str, ...]], ExpandedFiles] = {}
+        self._files: dict[tuple[Path, str, frozenset[str] | None], ListedFiles] = {}
+        self._expanded: dict[tuple[str, tuple[str, ...], frozenset[str] | None], ExpandedFiles] = {}
         self._file_stats: StatMap = {}
         self._roots = RootCaches()
         self._asts: dict[tuple[str, int, int], ast.Module | None] = {}
@@ -94,17 +94,28 @@ class GraphSession:
                 store[key] = value
         return value
 
-    def cached_files(self, root: Path, current: str, compute: Callable[[], ListedFiles]) -> ListedFiles:
-        result = self._cached(self._files, (root, current), compute, hold_lock=True)
-        with self._lock:
-            if self._active and result[1]:
-                self._file_stats.update(result[1])
-        return result
+    def cached_files(
+        self, root: Path, current: str, suffixes: frozenset[str] | None, compute: Callable[[], ListedFiles]
+    ) -> ListedFiles:
+        def load() -> ListedFiles:
+            files, stats = compute()
+            if self._active:
+                self._file_stats.update(stats)
+            return files, stats
+
+        return self._cached(self._files, (root, current, suffixes), load, hold_lock=True)
+
+    def listed_files(self, root: Path, current: str) -> ListedFiles | None:
+        return self._files.get((root, current, None))
 
     def cached_expanded(
-        self, current: str, paths: tuple[str, ...], compute: Callable[[], ExpandedFiles]
+        self,
+        current: str,
+        paths: tuple[str, ...],
+        suffixes: frozenset[str] | None,
+        compute: Callable[[], ExpandedFiles],
     ) -> ExpandedFiles:
-        return self._cached(self._expanded, (current, paths), compute, hold_lock=True)
+        return self._cached(self._expanded, (current, paths, suffixes), compute, hold_lock=True)
 
     def file_stats(self) -> StatMap:
         with self._lock:
@@ -128,15 +139,16 @@ class GraphSession:
         with self._lock:
             return self._sources.get(path) if self._active else None
 
+    def remember_imports(self, py: dict[str, list[PythonImport]], js: dict[str, list[tuple[str, int]]]) -> None:
+        with self._lock:
+            if self._active:
+                self._py_imports.update(py)
+                self._script_specs.update(js)
+
     def remember_source(self, path: str, source: SourceFile | None) -> None:
         with self._lock:
             if self._active:
                 self._sources[path] = source
-
-    def remember_python_imports(self, path: str, imports: list[PythonImport]) -> None:
-        with self._lock:
-            if self._active:
-                self._py_imports[path] = imports
 
     def cached_python_imports(self, path: str) -> list[PythonImport] | None:
         with self._lock:

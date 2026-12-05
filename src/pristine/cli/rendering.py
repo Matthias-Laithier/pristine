@@ -6,7 +6,7 @@ lazy from pathlib import Path
 
 from pristine.reports.findings import Finding, FindingKind, Severity, finding_record
 from pristine.reports.report import Report, ReportTotals
-from pristine.reports.triage import DependencyEdge, FileTriage, ranked_files, triage_record
+from pristine.reports.triage import DependencyEdge, FileTriage, ranked_files
 
 _FILE_LEVEL_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "SAFE-12", "PROJ-1"})
 _FILE_LEVEL_FIRST_LINE_CHECKS = frozenset({"PROJ-3", "PROJ-4"})
@@ -72,7 +72,7 @@ def render_json(
 ) -> str:
     ranked = ranked_files(report.findings, edges=edges, order=triage_order)
     size = len(report.findings)
-    stop = size if limit is None else len(range(size)[:limit])
+    stop = len(range(size)[:limit])
     shown = islice(chain.from_iterable(file.findings for file in ranked), stop)
     lines_by_path: dict[str, list[str]] = {}
     findings = (
@@ -83,7 +83,7 @@ def render_json(
         "verification_status": "incomplete" if totals.verification_failures else "complete",
         "summary": json_summary(report, size - stop, totals=totals),
         "findings": findings,
-        "triage": [triage_record(file) for file in ranked],
+        "triage": list(map(FileTriage.record, ranked)),
         "unchecked": [{"path": path, "reason": reason} for path, reason in report.unchecked.items()],
         "skipped": [{"path": path, "reason": reason} for path, reason in report.skipped.items()],
         "unsupported": list(report.unsupported),

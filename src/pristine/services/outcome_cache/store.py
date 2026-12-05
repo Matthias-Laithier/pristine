@@ -6,16 +6,19 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TypeGuard
 
-from pristine.reports.outcome_lines import decoded_body, outcome_record
-from pristine.reports.outcomes import Checked, Outcome, Skipped, Unsupported
+from pristine.reports.outcome_lines import decoded_body, decoded_checked, outcome_record
+from pristine.reports.outcomes import Checked, FileRead, Outcome, Skipped, Unsupported
 from pristine.services.outcome_cache.compact import compact_record, decode_compact
 from pristine.services.outcome_cache.files import read_limited_with_mtime, write_atomically
 from pristine.services.outcome_cache.inputs import FileInputs
+from pristine.services.outcome_cache.reads import ReadIndex, StoredReads
 
 CACHEABLE = (Checked, Skipped, Unsupported)
 SEAL_SEPARATOR = b"\n"
 ENTRY_LIMIT = 200_000
 RACY_WINDOW_NS = 2_000_000_000
+STORE_FORMAT = "indexed-reads-1"
+STORE_FIELDS = 3
 
 type Entries = dict[str, dict[str, object]]
 
@@ -24,20 +27,31 @@ def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
     return isinstance(value, dict)
 
 
-def valid_outcome(entry: object, path: str, key: str) -> Outcome | None:
-    if not isinstance(entry, dict) or entry.get("key") != key:
+def _is_json_array(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _valid_outcome(entry: dict[str, object], path: str, key: str, stored_reads: StoredReads) -> Outcome | None:
+    if entry.get("key") != key:
         return None
     try:
-        if entry.get("kind") == "checked" and "cf" in entry:
-            return decode_compact(path, entry)
-        outcome = decoded_body(entry)
+        if entry.get("kind") != "checked":
+            outcome = decoded_body(entry)
+            return outcome if isinstance(outcome, CACHEABLE) else None
+        reads = (
+            stored_reads.compact(entry["co"])
+            if "co" in entry
+            else stored_reads.verbose(entry.get("reads", entry.get("observed")), observed="reads" not in entry)
+        )
+        if reads is None:
+            return None
+        if "cf" in entry:
+            return decode_compact(path, entry, reads)
+        findings = entry.get("findings")
+        checked = decoded_checked(findings, reads, entry.get("suppressed")) if _is_json_array(findings) else None
+        return checked if checked is not None and all(finding.path == path for finding in checked.findings) else None
     except KeyError, ValueError:
         return None
-    if not isinstance(outcome, CACHEABLE):
-        return None
-    if isinstance(outcome, Checked) and any(finding.path != path for finding in outcome.findings):
-        return None
-    return outcome
 
 
 class OutcomeCache:
@@ -46,28 +60,41 @@ class OutcomeCache:
         self.inputs = inputs
         self.secret = secret
         self.stored: dict[str, object] = {}
+        self.stored_reads: list[object] = []
         self.fresh: Entries = {}
+        self.written_reads: dict[str, dict[str, FileRead]] = {}
         self.keys: dict[str, str] = {}
         self.dirty = False
 
     def seal(self, payload: bytes) -> bytes:
         return hmac.digest(self.secret, payload, hashlib.sha256).hex().encode()
 
-    def load(self) -> tuple[dict[str, object], int]:
+    def load(self) -> tuple[dict[str, object], list[object], int]:
         data, modified_ns = read_limited_with_mtime(self.location)
         seal, separator, payload = (b"", b"", b"") if data is None else data.partition(SEAL_SEPARATOR)
         if not separator or not hmac.compare_digest(seal, self.seal(payload)):
-            return {}, 0
+            return {}, [], 0
         try:
             document: object = json.loads(payload)
         except ValueError:
-            return {}, 0
-        if not _is_json_object(document):
-            return {}, 0
-        return document, modified_ns - RACY_WINDOW_NS
+            return {}, [], 0
+        cutoff_ns = modified_ns - RACY_WINDOW_NS
+        if _is_json_object(document):
+            return document, [], cutoff_ns
+        if _is_json_array(document) and len(document) == STORE_FIELDS:
+            version, entries, rows = document
+            if version == STORE_FORMAT and _is_json_object(entries) and _is_json_array(rows):
+                return entries, rows, cutoff_ns
+        return {}, [], 0
 
     def lookup(self, paths: list[str]) -> tuple[dict[str, Outcome], list[str]]:
-        self.stored, cutoff_ns = self.load()
+        self.inputs.reset()
+        self.fresh.clear()
+        self.written_reads.clear()
+        self.keys.clear()
+        self.dirty = False
+        self.stored, self.stored_reads, cutoff_ns = self.load()
+        stored_reads = StoredReads(self.stored_reads, self.inputs, cutoff_ns)
         hits: dict[str, Outcome] = {}
         misses = []
         for path in paths:
@@ -78,8 +105,8 @@ class OutcomeCache:
                 misses.append(path)
                 continue
             self.keys[path] = key
-            outcome = valid_outcome(entry, path, key)
-            if outcome is not None and entry is not None and self.inputs.reusable(outcome, cutoff_ns):
+            outcome = None if entry is None else _valid_outcome(entry, path, key, stored_reads)
+            if outcome is not None and entry is not None:
                 hits[path] = outcome
                 self.inputs.observed(path, outcome, use_verified=True)
                 self.fresh[path] = entry
@@ -88,9 +115,15 @@ class OutcomeCache:
         return hits, misses
 
     def _fresh_entry(self, path: str, key: str, outcome: Outcome) -> dict[str, object]:
-        if isinstance(outcome, Checked) and all(finding.path == path for finding in outcome.findings):
+        if (
+            isinstance(outcome, Checked)
+            and outcome.reads is not None
+            and all(finding.path == path for finding in outcome.findings)
+        ):
+            self.written_reads[path] = outcome.reads.copy()
             entry = {"key": key, **compact_record(outcome)}
         else:
+            self.written_reads.pop(path, None)
             entry = {"key": key, **outcome_record(outcome)}
         sig, resolved = self.inputs.source_metadata(path)
         if sig is not None:
@@ -121,8 +154,15 @@ class OutcomeCache:
             if len(kept) >= ENTRY_LIMIT:
                 break
             kept[path] = entry
-        if kept == self.stored:
+        if not self.written_reads and kept == self.stored:
             return
-        payload = json.dumps(kept, separators=(",", ":")).encode()
+        index = ReadIndex()
+        entries = {
+            path: index.encode(entry, reads)
+            if (reads := self.written_reads.get(path)) is not None
+            else index.relocate(entry, self.stored_reads)
+            for path, entry in kept.items()
+        }
+        payload = json.dumps([STORE_FORMAT, entries, index.rows], separators=(",", ":")).encode()
         with suppress(OSError):
             write_atomically(self.location, self.seal(payload) + SEAL_SEPARATOR + payload)

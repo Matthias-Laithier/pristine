@@ -3,8 +3,10 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from math import ceil
+from operator import itemgetter
 
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache
+from pristine.imports.repository import StatMap
 from pristine.reports.findings import Finding, FindingKind, Severity
 from pristine.reports.outcomes import Checked, Outcome, Signature
 from pristine.services.isolated_inspection import default_jobs, inspect_in_workers
@@ -35,6 +37,8 @@ def _decode_script(entry: list[object]) -> ScriptResult | None:
         return records
     if not isinstance(records, list):
         return None
+    if not records:
+        return []
     decoded: list[BodyRecord] = [
         (line, name, shape)
         for row in records
@@ -60,8 +64,8 @@ def _read_signature(path: str, outcome: Outcome) -> Signature | None:
     return None
 
 
-def _script_results(paths: list[str]) -> dict[str, ScriptResult]:
-    cache = ExtractionCache.open("clones-js-v1")
+def _script_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResult]:
+    cache = ExtractionCache.open("clones-js-v1", stats)
     results: dict[str, ScriptResult] = {}
     pending: dict[str, Signature | None] = {}
     for path in paths:
@@ -85,16 +89,21 @@ def _script_results(paths: list[str]) -> dict[str, ScriptResult]:
     return results
 
 
-def script_groups(paths: list[str]) -> tuple[list[list[ScriptBody]], list[Finding]]:
+def _ordered_group(group: list[tuple[str, int, str]], shape: str) -> list[ScriptBody]:
+    return [ScriptBody(path, line, name, shape) for path, line, name in sorted(group, key=itemgetter(0, 1))]
+
+
+def script_groups(paths: list[str], stats: StatMap) -> tuple[list[list[ScriptBody]], list[Finding]]:
     if not paths:
         return [], []
-    groups: dict[str, list[ScriptBody]] = defaultdict(list)
+    groups: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
     failures: list[Finding] = []
-    for path, result in sorted(_script_results(paths).items()):
+    results = _script_results(paths, stats)
+    for path, result in sorted(results.items()):
         if isinstance(result, str):
             failures.append(Finding(path, 1, "STR-10", Severity.ERROR, result, FindingKind.VERIFICATION))
             continue
         for line, name, shape in result:
-            groups[shape].append(ScriptBody(path, line, name, shape))
-    repeated = [sorted(group, key=lambda body: (body.path, body.line)) for group in groups.values() if len(group) > 1]
+            groups[shape].append((path, line, name))
+    repeated = [_ordered_group(group, shape) for shape, group in groups.items() if len(group) > 1]
     return repeated, failures

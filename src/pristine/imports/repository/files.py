@@ -13,6 +13,14 @@ def is_kept(name: str) -> bool:
     return "/" not in name or IGNORED_DIRECTORY_NAMES.isdisjoint(name.split("/")[:-1])
 
 
+def path_suffix(path: str) -> str:
+    dot = path.rfind(".")
+    slash = path.rfind("/")
+    if dot <= slash + 1:
+        return ""
+    return os.path.splitext(path)[1] if path[slash + 1] == "." else path[dot:]
+
+
 def _rel_path(name: str, resolved_root: str, current: str, prefix: str) -> str:
     resolved = f"{resolved_root}/{name}"
     return "." if resolved == current else resolved.removeprefix(prefix)
@@ -40,7 +48,7 @@ def _probe_file(probe: str) -> tuple[bool, os.stat_result | None]:
     return (True, None) if stat.S_ISLNK(mode) and os.path.isfile(probe) else (False, None)
 
 
-def _list_repository_files(root: Path, current: str) -> ListedFiles:
+def _list_repository_files(root: Path, current: str, suffixes: frozenset[str] | None) -> ListedFiles:
     listed, resolved_root = root.as_posix(), root.resolve().as_posix()
     same_root = resolved_root == current
     use_rel_stat = same_root and listed == current
@@ -49,19 +57,30 @@ def _list_repository_files(root: Path, current: str) -> ListedFiles:
     out: list[str] = []
     stats: StatMap = {}
     for name in ls_files(root, *UNIGNORED_FILES) or ():
-        if not _is_dir_kept(name, kept_dirs):
+        if (suffixes is not None and path_suffix(name) not in suffixes) or not _is_dir_kept(name, kept_dirs):
             continue
+        rel = name if same_root else _rel_path(name, resolved_root, current, prefix)
         ok, meta = _probe_file(name if use_rel_stat else f"{listed}/{name}")
         if not ok:
             continue
-        rel = name if same_root else _rel_path(name, resolved_root, current, prefix)
         out.append(rel)
         stats[rel] = meta
     return tuple(out), stats
 
 
+def _repository_listing(root: Path, current: str, suffixes: frozenset[str] | None) -> ListedFiles:
+    def load() -> ListedFiles:
+        all_files = GRAPH_SESSION.listed_files(root, current)
+        if all_files is None or suffixes is None:
+            return _list_repository_files(root, current, suffixes)
+        files = tuple(path for path in all_files[0] if path_suffix(path) in suffixes)
+        return files, {path: all_files[1][path] for path in files}
+
+    return GRAPH_SESSION.cached_files(root, current, suffixes, load)
+
+
 def repository_files(root: Path, current: str) -> tuple[str, ...]:
-    return GRAPH_SESSION.cached_files(root, current, lambda: _list_repository_files(root, current))[0]
+    return _repository_listing(root, current, None)[0]
 
 
 def _contract_excludes(paths: list[str]) -> tuple[list[str], str | None]:
@@ -87,14 +106,14 @@ def _unique_directories(paths: list[str], current: str) -> set[str]:
     return {current if not d else (d if d[0] == "/" else f"{base}/{d}") for d in rel_dirs}
 
 
-def _expand_uncached(paths: list[str], current: str) -> ExpandedFiles:
+def _expand_uncached(paths: list[str], current: str, suffixes: frozenset[str] | None) -> ExpandedFiles:
     roots = {project_scope_root_str(directory) for directory in _unique_directories(paths, current)}
     stats: StatMap = {}
     expanded: list[str] = []
     for root in roots:
         if root is None:
             continue
-        files, root_stats = GRAPH_SESSION.cached_files(root, current, lambda r=root: _list_repository_files(r, current))
+        files, root_stats = _repository_listing(root, current, suffixes)
         expanded.extend(files)
         if not stats:
             stats = dict(root_stats) if len(roots) > 1 else root_stats
@@ -106,12 +125,17 @@ def _expand_uncached(paths: list[str], current: str) -> ExpandedFiles:
         expanded = [
             file for file in expanded if not matched(file if root_dir is None else contract_relative(file, root_dir))
         ]
-    return sorted({*paths, *expanded}), stats
+    checked = paths if suffixes is None else [path for path in paths if path_suffix(path) in suffixes]
+    return sorted({*checked, *expanded}), stats
 
 
-def expand_repository_files(paths: list[str], *, capture_stats: bool) -> tuple[list[str], StatMap]:
+def expand_repository_files(
+    paths: list[str], *, capture_stats: bool, suffixes: frozenset[str] | None = None
+) -> tuple[list[str], StatMap]:
     current = os.path.realpath(os.getcwd())
-    expanded, stats = GRAPH_SESSION.cached_expanded(current, tuple(paths), lambda: _expand_uncached(paths, current))
+    expanded, stats = GRAPH_SESSION.cached_expanded(
+        current, tuple(paths), suffixes, lambda: _expand_uncached(paths, current, suffixes)
+    )
     return list(expanded), (stats if capture_stats else {})
 
 

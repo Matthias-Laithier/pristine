@@ -1,11 +1,14 @@
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
+from operator import attrgetter
 from typing import Protocol
 
 from pristine.reports.findings import Finding, FindingKind
 
 __all__ = ["DependencyEdge", "FileTriage", "ranked_files", "ranked_files_topological"]
+_FINDING_PATH = attrgetter("path")
 
 
 class DependencyEdge(Protocol):
@@ -36,27 +39,30 @@ class FileTriage:
 
     def by_check(self, kind: FindingKind) -> dict[str, int]:
         counts = self._fix if kind is FindingKind.CODE else self._verify
-        return counts.copy() if len(counts) <= 1 else dict(sorted(counts.items()))
+        return _ordered(counts)
+
+    def record(self) -> dict[str, object]:
+        return {
+            "path": self.path,
+            "distinct_checks": len(self._fix),
+            "findings": len(self.findings),
+            "fix": _ordered(self._fix),
+            "verify": _ordered(self._verify),
+        }
 
     @property
     def distinct_checks(self) -> int:
         return len(self._fix)
 
 
-def triage_record(file: FileTriage) -> dict[str, object]:
-    return {
-        "path": file.path,
-        "distinct_checks": file.distinct_checks,
-        "findings": len(file.findings),
-        "fix": file.by_check(FindingKind.CODE),
-        "verify": file.by_check(FindingKind.VERIFICATION),
-    }
+def _ordered(counts: dict[str, int]) -> dict[str, int]:
+    return counts.copy() if len(counts) <= 1 else dict(sorted(counts.items()))
 
 
 def _group_findings(findings: list[Finding]) -> list[FileTriage]:
     grouped: defaultdict[str, list[Finding]] = defaultdict(list)
-    for finding in findings:
-        grouped[finding.path].append(finding)
+    for path, entries in groupby(findings, key=_FINDING_PATH):
+        grouped[path].extend(entries)
     return [FileTriage(path, tuple(entries)) for path, entries in grouped.items()]
 
 

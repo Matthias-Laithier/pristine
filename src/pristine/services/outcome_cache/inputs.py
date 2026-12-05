@@ -3,6 +3,7 @@ import os
 import stat
 from collections.abc import Iterable
 
+from pristine.engine.read_digests import ABSENT as ABSENT_READ
 from pristine.engine.read_digests import file_signature, link_signature, read_digest, signature_of
 from pristine.files.paths import PathResolver
 from pristine.reports.outcome_lines import signature_from_record
@@ -30,6 +31,14 @@ class FileInputs:
         self.resolver = PathResolver(cache_ancestors=True)
         self.digests: dict[tuple[str, bool], str] = {}
         self.inputs_of: dict[str, tuple[str, ...]] = {}
+
+    def reset(self) -> None:
+        self.sources.clear()
+        self.reads.clear()
+        self.verified_reads.clear()
+        self.resolver = PathResolver(cache_ancestors=True)
+        self.digests.clear()
+        self.inputs_of.clear()
 
     def source_digest(self, path: str) -> bytes:
         try:
@@ -80,36 +89,32 @@ class FileInputs:
         return self.sources.get(location), self.resolved(location)
 
     def current(self, path: str, read: FileRead, cutoff_ns: int = 0) -> bool:
-        digest = self.digests.get((path, read.listed))
-        if digest is not None:
-            return digest == read.digest
-        if (
-            read.signature is not None
-            and cutoff_ns > 0
-            and read.signature[3] < cutoff_ns
-            and read.signature[4] < cutoff_ns
-        ):
-            try:
-                link = os.lstat(path)
-            except OSError:
-                link = None
-            if link is not None and not stat.S_ISLNK(link.st_mode) and signature_of(link) == read.signature:
-                self.verified_reads.setdefault(path, read.signature)
-                self.digests[path, read.listed] = read.digest
-                return True
-            self.verified_reads.setdefault(path, None if link is None else signature_of(link))
-        else:
-            self.verified_reads.setdefault(path, link_signature(path))
-        digest = self.digests[path, read.listed] = read_digest(path, listed=read.listed)
+        key = path, read.listed
+        if (digest := self.digests.get(key)) is None:
+            digest = self.digests[key] = self._current_digest(path, read, cutoff_ns)
         return digest == read.digest
 
-    def reusable(self, outcome: Outcome, cutoff_ns: int = 0) -> bool:
-        if not isinstance(outcome, Checked):
-            return True
-        reads = outcome.reads
-        return reads is not None and (
-            not reads or all(self.current(path, read, cutoff_ns) for path, read in reads.items())
-        )
+    def _current_digest(self, path: str, read: FileRead, cutoff_ns: int) -> str:
+        try:
+            link = os.lstat(path)
+        except FileNotFoundError, NotADirectoryError:
+            self.verified_reads.setdefault(path, None)
+            return ABSENT_READ
+        except OSError:
+            link = None
+        signature = None if link is None else signature_of(link)
+        self.verified_reads.setdefault(path, signature)
+        if (
+            link is not None
+            and signature is not None
+            and signature == read.signature
+            and cutoff_ns > 0
+            and signature[3] < cutoff_ns
+            and signature[4] < cutoff_ns
+            and not stat.S_ISLNK(link.st_mode)
+        ):
+            return read.digest
+        return read_digest(path, listed=read.listed)
 
     def observed(self, path: str, outcome: Outcome, *, use_verified: bool = False) -> bool:
         if not isinstance(outcome, Checked):
@@ -120,12 +125,7 @@ class FileInputs:
             return True
         self.inputs_of[path] = (*self.inputs_of.get(path, ()), *outcome.reads)
         for read_path, read in outcome.reads.items():
-            if use_verified:
-                signature = (
-                    self.verified_reads[read_path] if read_path in self.verified_reads else link_signature(read_path)
-                )
-            else:
-                signature = read.signature
+            signature = self.verified_reads[read_path] if use_verified else read.signature
             self.reads.setdefault(read_path, signature)
         return True
 

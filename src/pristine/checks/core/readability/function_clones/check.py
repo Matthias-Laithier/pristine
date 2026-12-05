@@ -1,4 +1,3 @@
-import os
 from functools import lru_cache
 from pathlib import PurePosixPath
 
@@ -7,7 +6,7 @@ from pristine.checks.core.readability.function_clones.python_clones import clone
 from pristine.checks.core.readability.function_clones.scripts import SCRIPT_SUFFIXES, ScriptBody, script_groups
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, VENDORED_DIRECTORIES, holds_test_material
-from pristine.imports.repository import with_repository_files
+from pristine.imports.repository import expand_repository_files, path_suffix
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "STR-10"
@@ -45,12 +44,9 @@ def _compares_directory(directory: str) -> bool:
     )
 
 
-def _compared_suffix(path: str) -> str:
+def _compared(path: str) -> bool:
     folder, _, name = path.rpartition("/")
-    suffix = os.path.splitext(name)[1]
-    if suffix in COMPARED_SUFFIXES and not is_test_name(name) and _compares_directory(folder):
-        return suffix
-    return ""
+    return _compares_directory(folder) and not is_test_name(name)
 
 
 def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str]) -> Finding | None:
@@ -63,20 +59,22 @@ def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str
 
 
 def check_function_clones(paths: list[str]) -> list[Finding]:
-    checked = set(paths)
-    suffixes = {_compared_suffix(path) for path in paths}
-    if not suffixes.intersection(COMPARED_SUFFIXES):
+    has_python = any(path_suffix(path) == PYTHON_SUFFIX and _compared(path) for path in paths)
+    has_scripts = any(path_suffix(path) in SCRIPT_SUFFIXES and _compared(path) for path in paths)
+    if not (has_python or has_scripts):
         return []
+    checked = set(paths)
+    expanded, stats = expand_repository_files(paths, capture_stats=True, suffixes=COMPARED_SUFFIXES)
     python, scripts = [], []
-    checked_scripts = not SCRIPT_SUFFIXES.isdisjoint(suffixes)
-    for path in with_repository_files(paths):
-        suffix = _compared_suffix(path)
-        if suffix == PYTHON_SUFFIX and PYTHON_SUFFIX in suffixes:
+    for path in expanded:
+        if not _compared(path):
+            continue
+        if path.endswith(PYTHON_SUFFIX):
             python.append(path)
-        elif checked_scripts and suffix in SCRIPT_SUFFIXES:
+        else:
             scripts.append(path)
-    groups, failures = script_groups(scripts)
-    python_groups = clone_groups(python)
+    groups, failures = script_groups(scripts if has_scripts else [], stats)
+    python_groups = clone_groups(python if has_python else [], stats)
     findings = (clone_finding(group, checked) for group in [*python_groups, *groups])
     return [finding for finding in findings if finding is not None] + failures
 

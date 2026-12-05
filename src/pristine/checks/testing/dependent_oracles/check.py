@@ -4,7 +4,7 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.testing.dependent_oracles.typescript import typescript_dependent_assertions
-from pristine.checks.testing.script_scopes import nodes_in_spans
+from pristine.checks.testing.script_scopes import SCRIPT_TEST_SUFFIXES, nodes_in_spans
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -138,14 +138,21 @@ def dependent_assertions(source: ParsedFile) -> Iterator[tuple[Node, str]]:
             yield node, f"both sides of the assertion are the same expression '{left_text}'"
 
 
-def check_dependent_oracles(parsed: ParsedFile) -> list[Finding]:
-    if not parsed.is_test:
-        return []
+def _assertions_for(parsed: ParsedFile) -> Iterator[tuple[Node, str]] | None:
     if parsed.language == "python":
-        assertions = dependent_assertions(parsed) if is_python_test_module(parsed) else iter(())
-    elif parsed.language in SCRIPT_LANGUAGES and any(marker in parsed.text for marker in SCRIPT_ASSERT_MARKERS):
-        assertions = typescript_dependent_assertions(parsed)
-    else:
+        if "assert" not in parsed.text or not parsed.is_test or not is_python_test_module(parsed):
+            return None
+        return dependent_assertions(parsed)
+    if parsed.language not in SCRIPT_LANGUAGES or not parsed.path.endswith(SCRIPT_TEST_SUFFIXES):
+        return None
+    if not any(marker in parsed.text for marker in SCRIPT_ASSERT_MARKERS) or not parsed.is_test:
+        return None
+    return typescript_dependent_assertions(parsed)
+
+
+def check_dependent_oracles(parsed: ParsedFile) -> list[Finding]:
+    assertions = _assertions_for(parsed)
+    if assertions is None:
         return []
     return [
         Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, f"{problem}, so it cannot fail; {FIX}")

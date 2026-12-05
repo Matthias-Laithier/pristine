@@ -9,11 +9,11 @@ from pristine.checks.boundaries.data_flow.injection.scripts.values import (
     is_trusted,
     script_imports,
 )
-from pristine.syntax.calls import calls_of
 from pristine.syntax.parsing import ParsedFile, node_text
 
+EVAL_LENGTH = 4
 MARKUP_PROPERTIES = frozenset({"innerHTML", "outerHTML"})
-ASSIGNMENT_KINDS = frozenset({"assignment_expression", "augmented_assignment_expression"})
+ASSIGNMENT_KINDS = ("assignment_expression", "augmented_assignment_expression")
 DANGEROUS_ATTRIBUTE = "dangerouslySetInnerHTML"
 RAW_UNSAFE_METHODS = frozenset({"$queryRawUnsafe", "$executeRawUnsafe"})
 CHILD_PROCESS_MODULES = frozenset({"child_process", "node:child_process"})
@@ -31,9 +31,9 @@ def child_process_bindings(parsed: ParsedFile) -> dict[str, str]:
         for local, (source, member) in script_imports(parsed).items()
         if source in CHILD_PROCESS_MODULES
     }
-    if not bindings:
-        return {}
-    for node in parsed.nodes_of("variable_declarator"):
+    if not bindings or "promisify" not in parsed.text:
+        return bindings
+    for node in parsed.nodes_by_type.get("variable_declarator", ()):
         value = node.child_by_field_name("value")
         if (
             value is None
@@ -48,17 +48,32 @@ def child_process_bindings(parsed: ParsedFile) -> dict[str, str]:
     return bindings
 
 
+def _first_arg(node: Node) -> Node | None:
+    args = node.child_by_field_name("arguments")
+    return args.named_child(0) if args is not None and args.named_child_count else None
+
+
 def scan_processes(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
-    if "child_process" not in parsed.text or not (bindings := child_process_bindings(parsed)):
+    text = parsed.text
+    if "child_process" not in text or "exec" not in text or not (bindings := child_process_bindings(parsed)):
         return
-    for node, callee, arguments in calls_of(parsed, "call_expression"):
+    is_ascii, text_of = parsed.is_ascii, parsed.text_of
+    first_chars = {k[0] for k in bindings if k}
+    for node in parsed.nodes_by_type.get("call_expression", ()):
+        if is_ascii and text[node.start_byte] not in first_chars:
+            continue
+        fn = node.named_child(0)
+        if fn is None:
+            continue
+        raw = text_of(fn) or ""
+        callee = "".join(raw.split()) if (" " in raw or "\n" in raw or "\t" in raw or "\r" in raw) else raw
         receiver, _, member = callee.rpartition(".")
         is_shell = (
             bindings.get(receiver) == NAMESPACE and member in SHELL_EXECUTORS
             if receiver
             else bindings.get(callee) in SHELL_EXECUTORS
         )
-        if arguments and is_shell and is_built(arguments[0], parsed):
+        if is_shell and (first := _first_arg(node)) is not None and is_built(first, parsed):
             yield node, f"'{callee}' runs a shell command built from non-literal values; {SHELL_FIX}"
 
 
@@ -74,68 +89,88 @@ def html_values(attribute: Node) -> list[Node]:
     ]
 
 
-def markup_injection(node: Node, parsed: ParsedFile) -> str | None:
+def _all_trusted(parsed: ParsedFile, nodes: list[Node]) -> bool:
+    return all(is_trusted(value, parsed) for value in nodes)
+
+
+def _scan_jsx_markup(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    text_of = parsed.text_of
+    for node in parsed.nodes_by_type.get("jsx_attribute", ()):
+        first = node.named_child(0)
+        if first is None or text_of(first) != DANGEROUS_ATTRIBUTE:
+            continue
+        if not _all_trusted(parsed, html_values(node)):
+            yield node, f"'{DANGEROUS_ATTRIBUTE}' renders non-literal markup; {MARKUP_FIX}"
+
+
+def _scan_assignment_markup(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    by_type, text_of = parsed.nodes_by_type, parsed.text_of
+    for node in [n for kind in ASSIGNMENT_KINDS for n in by_type.get(kind, ())]:
+        left = node.child_by_field_name("left")
+        if left is None or left.type != "member_expression":
+            continue
+        prop = text_of(left.child_by_field_name("property"))
+        if (
+            prop in MARKUP_PROPERTIES
+            and (right := node.child_by_field_name("right")) is not None
+            and not is_trusted(right, parsed)
+        ):
+            yield node, f"'{prop}' receives non-literal markup; {MARKUP_FIX}"
+
+
+def _eval_or_raw_message(parsed: ParsedFile, node: Node, *, has_raw: bool, has_eval: bool) -> str | None:
+    fn = node.named_child(0)
+    if fn is None:
+        return None
+    text, is_ascii, text_of = parsed.text, parsed.is_ascii, parsed.text_of
+    if has_eval and fn.type == "identifier" and (not is_ascii or fn.end_byte - fn.start_byte == EVAL_LENGTH):
+        args_node = node.child_by_field_name("arguments") if text_of(fn) == "eval" else None
+        ok = args_node is None or _all_trusted(parsed, args_node.named_children)
+        return None if ok else f"'eval' evaluates a non-literal value as code; {EVAL_FIX}"
     if (
-        node.type == "jsx_attribute"
-        and node.named_children
-        and parsed.text_of(node.named_children[0]) == DANGEROUS_ATTRIBUTE
+        not has_raw
+        or fn.type != "member_expression"
+        or (is_ascii and not text.endswith("RawUnsafe", fn.start_byte, fn.end_byte))
     ):
-        return (
-            f"'{DANGEROUS_ATTRIBUTE}' renders non-literal markup; {MARKUP_FIX}"
-            if not all(is_trusted(value, parsed) for value in html_values(node))
-            else None
-        )
-    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
-    if node.type not in ASSIGNMENT_KINDS or left is None or right is None or left.type != "member_expression":
         return None
-    prop = parsed.text_of(left.child_by_field_name("property"))
-    return (
-        f"'{prop}' receives non-literal markup; {MARKUP_FIX}"
-        if prop in MARKUP_PROPERTIES and not is_trusted(right, parsed)
-        else None
-    )
-
-
-def evaluation_injection(node: Node, parsed: ParsedFile) -> str | None:
-    if node.type not in {"call_expression", "new_expression"}:
-        return None
-    function = node.child_by_field_name("function") or node.child_by_field_name("constructor")
-    name = parsed.text_of(function) or ""
-    method = None if function is None else parsed.text_of(function.child_by_field_name("property"))
-    is_raw = node.type == "call_expression" and method in RAW_UNSAFE_METHODS
-    is_evaluator = (node.type, name) in {("call_expression", "eval"), ("new_expression", "Function")}
-    if not (is_raw or is_evaluator):
-        return None
-    args_node = node.child_by_field_name("arguments")
-    arguments = [] if args_node is None else args_node.named_children
-    if is_raw and arguments and not is_trusted(arguments[0], parsed):
+    method = text_of(fn.child_by_field_name("property"))
+    if method in RAW_UNSAFE_METHODS and (first := _first_arg(node)) is not None and not is_trusted(first, parsed):
         return f"'{method}' runs SQL built from non-literal values; {RAW_FIX}"
-    return (
-        f"'{name}' evaluates a non-literal value as code; {EVAL_FIX}"
-        if is_evaluator and not all(is_trusted(arg, parsed) for arg in arguments)
-        else None
-    )
+    return None
+
+
+def _scan_call_evals(parsed: ParsedFile, *, has_raw: bool, has_eval: bool) -> Iterator[tuple[Node, str]]:
+    for node in parsed.nodes_by_type.get("call_expression", ()):
+        if (message := _eval_or_raw_message(parsed, node, has_raw=has_raw, has_eval=has_eval)) is not None:
+            yield node, message
+
+
+def _scan_new_function(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    text_of = parsed.text_of
+    for node in parsed.nodes_by_type.get("new_expression", ()):
+        ctor = node.child_by_field_name("constructor")
+        if ctor is None or text_of(ctor) != "Function":
+            continue
+        args_node = node.child_by_field_name("arguments")
+        if args_node is not None and not _all_trusted(parsed, args_node.named_children):
+            yield node, f"'Function' evaluates a non-literal value as code; {EVAL_FIX}"
 
 
 def scan_script(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
-    yield from scan_processes(parsed)
-    text = parsed.text
-    kinds: list[str] = []
-    if "InnerHTML" in text:
-        kinds.append("jsx_attribute")
-    if "innerHTML" in text or "outerHTML" in text:
-        kinds.extend(ASSIGNMENT_KINDS)
-    if "RawUnsafe" in text or "eval" in text:
-        kinds.append("call_expression")
-    if "Function" in text:
-        kinds.append("new_expression")
-    if not kinds:
-        return
-    for node in parsed.nodes_of(*kinds):
-        message = (
-            evaluation_injection(node, parsed)
-            if node.type in {"call_expression", "new_expression"}
-            else markup_injection(node, parsed)
-        )
-        if message is not None:
-            yield node, message
+    by_type, text = parsed.nodes_by_type, parsed.text
+    has_calls = "call_expression" in by_type
+    if has_calls:
+        yield from scan_processes(parsed)
+    hits: list[tuple[Node, str]] = []
+    if "jsx_attribute" in by_type and "InnerHTML" in text:
+        hits.extend(_scan_jsx_markup(parsed))
+    has_assign = "assignment_expression" in by_type or "augmented_assignment_expression" in by_type
+    if has_assign and ("innerHTML" in text or "outerHTML" in text):
+        hits.extend(_scan_assignment_markup(parsed))
+    if has_calls and ((has_raw := "RawUnsafe" in text) or "eval" in text):
+        hits.extend(_scan_call_evals(parsed, has_raw=has_raw, has_eval="eval" in text))
+    if "new_expression" in by_type and "Function" in text:
+        hits.extend(_scan_new_function(parsed))
+    if len(hits) > 1:
+        hits.sort(key=lambda item: item[0].start_byte)
+    yield from hits

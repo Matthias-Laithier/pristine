@@ -9,7 +9,7 @@ from pristine.checks.core.readability.function_clones.bodies import (
 )
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache, read_stable_text
 from pristine.files.classification import is_generated
-from pristine.imports.repository import session_read_source
+from pristine.imports.repository import StatMap, session_read_source
 from pristine.reports.outcomes import Signature
 
 BLOCK_ENTRY_FIELDS = 2
@@ -19,6 +19,8 @@ BODY_ENTRY_FIELDS = 3
 def _decode_blocks(entry: list[object]) -> list[tuple[int, str]] | None:
     if len(entry) != BLOCK_ENTRY_FIELDS or type(entry[0]) is not bool or not isinstance(entry[1], list):
         return None
+    if not entry[1]:
+        return []
     blocks: list[tuple[int, str]] = [
         (line, key)
         for row in entry[1]
@@ -77,10 +79,10 @@ def _confirmed(
     return bodies
 
 
-def clone_groups(paths: list[str]) -> list[list[FunctionBody]]:
+def clone_groups(paths: list[str], stats: StatMap) -> list[list[FunctionBody]]:
     if not paths:
         return []
-    cache = ExtractionCache.open("clones-py-v1")
+    cache = ExtractionCache.open("clones-py-v1", stats)
     sources: dict[str, tuple[str | None, Signature | None]] = {}
     blocks = []
     for path in paths:
@@ -96,7 +98,7 @@ def clone_groups(paths: list[str]) -> list[list[FunctionBody]]:
     lines: dict[str, set[int]] = defaultdict(set)
     for path, line in keys:
         lines[path].add(line)
-    confirmed = ExtractionCache.open("clones-py-confirmed-v1")
+    confirmed = ExtractionCache.open("clones-py-confirmed-v1", stats)
     groups: dict[tuple[str, str], list[FunctionBody]] = defaultdict(list)
     for path in sorted(lines):
         text, sig = sources[path]

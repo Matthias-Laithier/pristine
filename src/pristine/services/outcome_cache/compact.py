@@ -1,6 +1,6 @@
 from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcome_lines import MalformedOutcomeLine, checked_metadata, decoded_reads, decoded_suppressed
-from pristine.reports.outcomes import Checked
+from pristine.reports.outcome_lines import MalformedOutcomeLine, decoded_suppressed
+from pristine.reports.outcomes import Checked, FileRead
 
 _SEVERITIES = {severity.value: severity for severity in Severity}
 _KINDS = {kind.value: kind for kind in FindingKind}
@@ -14,35 +14,40 @@ def _encode_finding(finding: Finding) -> tuple[object, ...]:
 
 
 def compact_record(outcome: Checked) -> dict[str, object]:
-    return {
+    entry: dict[str, object] = {
         "kind": "checked",
         "cf": [_encode_finding(finding) for finding in outcome.findings],
-        **checked_metadata(outcome),
     }
+    if outcome.suppressed:
+        entry["suppressed"] = outcome.suppressed
+    return entry
 
 
-def _decode_finding(path: str, fields: object) -> Finding:
-    if not isinstance(fields, list) or len(fields) not in (_CODE_FIELDS, _EXTENDED_FIELDS):
-        raise MalformedOutcomeLine("a compact finding does not have four or five fields")
-    line, check_id, severity, message = fields[0], fields[1], fields[2], fields[3]
-    kind = "code" if len(fields) == _CODE_FIELDS else fields[4]
-    if not (
-        type(line) is int
-        and isinstance(check_id, str)
-        and isinstance(severity, str)
-        and isinstance(message, str)
-        and isinstance(kind, str)
-    ):
-        raise MalformedOutcomeLine("a compact finding lacks a line, check ID, severity, message, or kind")
-    return Finding(path, line, check_id, _SEVERITIES[severity], message, _KINDS[kind])
-
-
-def decode_compact(path: str, entry: dict[str, object]) -> Checked:
-    findings = entry.get("cf")
-    if not isinstance(findings, list):
+def _decode_findings(path: str, records: object) -> list[Finding]:
+    if type(records) is not list:
         raise MalformedOutcomeLine("the compact findings are not an array")
+    findings: list[Finding] = []
+    code, severities, kinds, make = FindingKind.CODE, _SEVERITIES, _KINDS, Finding.from_fields
+    append = findings.append
+    for fields in records:
+        if type(fields) is not list or (size := len(fields)) not in (_CODE_FIELDS, _EXTENDED_FIELDS):
+            raise MalformedOutcomeLine("a compact finding does not have four or five fields")
+        line, check_id, severity, message = fields[0], fields[1], fields[2], fields[3]
+        if type(line) is not int or type(check_id) is not str or type(severity) is not str or type(message) is not str:
+            raise MalformedOutcomeLine("a compact finding lacks a line, check ID, severity, or message")
+        if size == _CODE_FIELDS:
+            append(make(path, line, check_id, severities[severity], message, code))
+            continue
+        kind = fields[4]
+        if type(kind) is not str:
+            raise MalformedOutcomeLine("a compact finding lacks its kind")
+        append(make(path, line, check_id, severities[severity], message, kinds[kind]))
+    return findings
+
+
+def decode_compact(path: str, entry: dict[str, object], reads: dict[str, FileRead]) -> Checked:
     return Checked(
-        [_decode_finding(path, fields) for fields in findings],
-        decoded_reads(entry.get("reads")),
+        _decode_findings(path, entry.get("cf")),
+        reads,
         decoded_suppressed(entry.get("suppressed")),
     )

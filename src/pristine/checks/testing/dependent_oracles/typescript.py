@@ -2,13 +2,18 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.checks.testing.script_scopes import ScriptResolution, nodes_in_spans, script_tests
-from pristine.syntax.parsing import ParsedFile, all_nodes, node_text
+from pristine.checks.testing.script_scopes import nodes_in_spans, script_tests
+from pristine.syntax.parsing import ParsedFile, all_nodes
 
 PAIR_SIZE = 2
 EXPECT = frozenset({"expect", "vitest.expect", "@jest/globals.expect"})
 MATCHERS = frozenset({"toBe", "toEqual"})
+MATCHER_BYTES = frozenset({b"toBe", b"toEqual"})
+TO_BE_LENGTH = 4
+TO_EQUAL_LENGTH = 7
 COMPARISONS = frozenset({"equal", "strictEqual"})
+COMPOUND_LITERALS = frozenset({"array", "object"})
+ASSERT_SOURCE_MARKERS = ("'assert", '"assert', "`assert", ":assert")
 ASSERT_METHODS = frozenset(
     f"{m}.{c}" for m in ("assert", "assert/strict", "node:assert", "node:assert/strict") for c in COMPARISONS
 )
@@ -19,63 +24,127 @@ LITERALS = frozenset(
 
 
 def unwrap(node: Node) -> Node:
-    return (
-        unwrap(node.named_children[0])
-        if node.type == "parenthesized_expression" and node.named_child_count == 1
-        else node
-    )
+    while node.type == "parenthesized_expression" and node.named_child_count == 1:
+        child = node.named_child(0)
+        if child is None:
+            break
+        node = child
+    return node
 
 
-def operands(call: Node, arguments: list[Node], resolution: ScriptResolution) -> tuple[Node, Node, bool] | None:
-    fn = call.child_by_field_name("function")
-    if fn is None:
-        return None
-    prop = node_text(fn.child_by_field_name("property"))
-    if prop in MATCHERS:
-        recv = fn.child_by_field_name("object")
-        if (
-            recv is None
-            or recv.type != "call_expression"
-            or len(arguments) != 1
-            or resolution.qualified(recv) not in EXPECT
-        ):
-            return None
-        expected = recv.child_by_field_name("arguments")
-        if expected is None or expected.named_child_count != 1:
-            return None
-        return unwrap(expected.named_children[0]), unwrap(arguments[0]), prop == "toEqual"
-    if (
-        (prop is None or prop in COMPARISONS)
-        and len(arguments) >= PAIR_SIZE
-        and resolution.qualified(call) in ASSERT_METHODS
-    ):
-        return unwrap(arguments[0]), unwrap(arguments[1]), False
-    return None
-
-
-def _literal_tokens(side: Node) -> list[tuple[str, str | None]]:
+def _literal_tokens(parsed: ParsedFile, side: Node) -> list[tuple[str, str | None]]:
+    text_of = parsed.text_of
     return [
-        (n.type, node_text(n.child_by_field_name("operator")) or (node_text(n) if not n.named_child_count else None))
+        (n.type, text_of(n.child_by_field_name("operator")) or (text_of(n) if not n.named_child_count else None))
         for n in all_nodes(side)
     ]
 
 
-def same_value(left: Node, right: Node) -> bool:
-    if left.type == right.type == "identifier":
-        return node_text(left) == node_text(right)
+def same_value(parsed: ParsedFile, left: Node, right: Node) -> bool:
+    if left.type != right.type:
+        return False
+    if left.type == "identifier":
+        return parsed.text_of(left) == parsed.text_of(right)
+    if left.type not in LITERALS:
+        return False
     if any(node.type not in LITERALS for side in (left, right) for node in all_nodes(side)):
         return False
-    return _literal_tokens(left) == _literal_tokens(right)
+    return _literal_tokens(parsed, left) == _literal_tokens(parsed, right)
+
+
+def _pair_from(args: Node | None) -> tuple[Node, Node] | None:
+    if args is None or args.named_child_count < PAIR_SIZE:
+        return None
+    first, second = args.named_child(0), args.named_child(1)
+    return None if first is None or second is None else (unwrap(first), unwrap(second))
+
+
+def _expect_candidate(parsed: ParsedFile, call: Node, fn: Node, prop: str) -> tuple[Node, Node, bool] | None:
+    recv = fn.named_child(0)
+    args = call.child_by_field_name("arguments")
+    if recv is None or recv.type != "call_expression" or args is None or args.named_child_count != 1:
+        return None
+    expected = recv.child_by_field_name("arguments")
+    if expected is None or expected.named_child_count != 1:
+        return None
+    first, second = expected.named_child(0), args.named_child(0)
+    if first is None or second is None:
+        return None
+    left = unwrap(first) if first.type == "parenthesized_expression" else first
+    right = unwrap(second) if second.type == "parenthesized_expression" else second
+    if left.type != right.type:
+        return None
+    if (prop == "toEqual" or left.type not in COMPOUND_LITERALS) and same_value(parsed, left, right):
+        return recv, left, True
+    return None
+
+
+def _matcher_name(text: str, *, is_ascii: bool, prop_node: Node) -> str | None:
+    start, end = prop_node.start_byte, prop_node.end_byte
+    length = end - start
+    if length not in (TO_BE_LENGTH, TO_EQUAL_LENGTH):
+        return None
+    if is_ascii:
+        prop = text[start:end]
+        return prop if prop in MATCHERS else None
+    return ("toBe" if length == TO_BE_LENGTH else "toEqual") if prop_node.text in MATCHER_BYTES else None
+
+
+def _collect_matcher_candidates(parsed: ParsedFile) -> list[tuple[Node, Node, Node, bool]]:
+    props = parsed.nodes_by_type.get("property_identifier")
+    if props is None:
+        return []
+    text, is_ascii = parsed.text, parsed.is_ascii
+    candidates: list[tuple[Node, Node, Node, bool]] = []
+    for prop_node in props:
+        if (prop := _matcher_name(text, is_ascii=is_ascii, prop_node=prop_node)) is None:
+            continue
+        fn = prop_node.parent
+        if fn is None or fn.type != "member_expression" or fn.named_child(0) == prop_node:
+            continue
+        call = fn.parent
+        if call is None or call.type != "call_expression" or call.named_child(0) != fn:
+            continue
+        if (hit := _expect_candidate(parsed, call, fn, prop)) is not None:
+            candidates.append((call, hit[0], hit[1], hit[2]))
+    return candidates
+
+
+def _candidate_for_call(parsed: ParsedFile, call: Node) -> tuple[Node, Node, Node, bool] | None:
+    fn = call.named_child(0)
+    if fn is None:
+        return None
+    if fn.type == "member_expression":
+        prop = parsed.text_of(fn.child_by_field_name("property"))
+        if prop in MATCHERS:
+            hit = _expect_candidate(parsed, call, fn, prop)
+            return None if hit is None else (call, hit[0], hit[1], hit[2])
+        if prop not in COMPARISONS:
+            return None
+    elif fn.child_by_field_name("property") is not None:
+        return None
+    pair = _pair_from(call.child_by_field_name("arguments"))
+    if pair is not None and pair[0].type not in COMPOUND_LITERALS and same_value(parsed, pair[0], pair[1]):
+        return call, call, pair[0], False
+    return None
+
+
+def _collect_all_candidates(parsed: ParsedFile, calls: list[Node]) -> list[tuple[Node, Node, Node, bool]]:
+    return [hit for call in calls if (hit := _candidate_for_call(parsed, call)) is not None]
 
 
 def typescript_dependent_assertions(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    calls = parsed.nodes_by_type.get("call_expression")
+    if calls is None:
+        return
+    text = parsed.text
+    has_assert = "assert" in text and any(marker in text for marker in ASSERT_SOURCE_MARKERS)
+    candidates = _collect_all_candidates(parsed, calls) if has_assert else _collect_matcher_candidates(parsed)
+    if not candidates:
+        return
     tests = script_tests(parsed)
-    for call in nodes_in_spans(parsed.nodes_of("call_expression"), tests.callbacks):
-        args = call.child_by_field_name("arguments")
-        found = None if args is None else operands(call, args.named_children, tests.resolution)
-        if (
-            found is not None
-            and (found[2] or found[0].type not in {"array", "object"})
-            and same_value(found[0], found[1])
-        ):
-            yield call, f"both sides of the assertion are the same expression '{node_text(found[0])}'"
+    in_tests = {node.id for node in nodes_in_spans([item[0] for item in candidates], tests.callbacks)}
+    for call, target, left, is_expect in candidates:
+        allowed = EXPECT if is_expect else ASSERT_METHODS
+        if call.id in in_tests and tests.resolution.qualified(target) in allowed:
+            yield call, f"both sides of the assertion are the same expression '{parsed.text_of(left)}'"

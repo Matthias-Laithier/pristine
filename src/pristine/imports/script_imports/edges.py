@@ -1,5 +1,7 @@
 import os
 import posixpath
+from collections.abc import Callable
+from functools import partial
 
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.script_imports.specifiers import (
@@ -11,8 +13,6 @@ from pristine.imports.script_imports.specifiers import (
 )
 from pristine.imports.script_imports.targets import SCRIPT_SUFFIXES, build_target_index, candidate_paths, fast_norm
 from pristine.imports.script_imports.tsconfig import TsPathConfig, active_tsconfig_lookup, alias_targets
-
-_MISS = object()
 
 
 def resolve_specifier(
@@ -36,17 +36,17 @@ class _EdgeResolver:
         self.target_index = build_target_index(known_paths)
         self.current = current
         self.lookup = active_tsconfig_lookup()
-        self.configs: dict[str, TsPathConfig | None] = {}
+        self.alias_resolvers: dict[str, Callable[[str], str | None] | None] = {}
         self.relative: dict[str, dict[str, str | None]] = {}
         self.aliases: dict[int, dict[str, str | None]] = {}
 
-    def config_for(self, directory: str) -> TsPathConfig | None:
-        cached = self.configs.get(directory, _MISS)
-        if cached is not _MISS:
-            return cached if isinstance(cached, TsPathConfig) else None
-        found = self.lookup.find(directory, base_dir=self.current)
-        self.configs[directory] = found
-        return found
+    def aliases_in(self, directory: str) -> Callable[[str], str | None] | None:
+        if directory in self.alias_resolvers:
+            return self.alias_resolvers[directory]
+        config = self.lookup.find(directory, base_dir=self.current)
+        resolve = None if config is None else partial(self.resolve_alias, config, self.aliases_for(config))
+        self.alias_resolvers[directory] = resolve
+        return resolve
 
     def relative_for(self, directory: str) -> dict[str, str | None]:
         cached = self.relative.get(directory)
@@ -63,14 +63,7 @@ class _EdgeResolver:
             self.aliases[key] = cached
         return cached
 
-    def resolve_relative(self, directory: str, specifier: str, rel_cache: dict[str, str | None]) -> str | None:
-        target = rel_cache.get(specifier)
-        if target is None and specifier not in rel_cache:
-            target = self.target_index.get(fast_norm(directory, specifier))
-            rel_cache[specifier] = target
-        return target
-
-    def resolve_alias(self, specifier: str, config: TsPathConfig, alias_cache: dict[str, str | None]) -> str | None:
+    def resolve_alias(self, config: TsPathConfig, alias_cache: dict[str, str | None], specifier: str) -> str | None:
         target = alias_cache.get(specifier)
         if target is None and specifier not in alias_cache:
             targets = alias_targets(specifier, config, self.current)
@@ -78,11 +71,10 @@ class _EdgeResolver:
             alias_cache[specifier] = target
         return target
 
-    def resolve_non_relative(self, directory: str, specifier: str) -> str | None:
-        config = self.config_for(directory)
-        if config is None:
-            return None
-        return self.resolve_alias(specifier, config, self.aliases_for(config))
+    def resolve_relative(self, directory: str, specifier: str, cache: dict[str, str | None]) -> str | None:
+        if specifier not in cache:
+            cache[specifier] = self.target_index.get(fast_norm(directory, specifier))
+        return cache[specifier]
 
 
 def _append_file_edges(
@@ -91,13 +83,19 @@ def _append_file_edges(
     slash = path.rfind("/")
     directory = path[:slash] if slash > 0 else ("/" if slash == 0 else "")
     rel_cache: dict[str, str | None] | None = None
+    aliases: Callable[[str], str | None] | None = None
+    aliases_loaded = False
     append_edge, edge_cls = edges.append, ImportEdge
     for specifier, line in specifiers:
         if specifier and specifier[0] == "." and (specifier.startswith(("./", "../")) or specifier in (".", "..")):
             rel_cache = resolver.relative_for(directory) if rel_cache is None else rel_cache
             target = resolver.resolve_relative(directory, specifier, rel_cache)
+        elif aliases_loaded:
+            target = None if aliases is None else aliases(specifier)
         else:
-            target = resolver.resolve_non_relative(directory, specifier)
+            aliases = resolver.aliases_in(directory)
+            aliases_loaded = True
+            target = None if aliases is None else aliases(specifier)
         if target is not None:
             append_edge(edge_cls(path, target, line))
 

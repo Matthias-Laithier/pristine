@@ -1,4 +1,3 @@
-import os
 from collections import defaultdict
 
 from pristine.files.classification import is_generated
@@ -17,6 +16,7 @@ from pristine.imports.repository.files import (
     StatMap,
     expand_repository_files,
     is_kept,
+    path_suffix,
     repository_files,
     with_repository_files,
 )
@@ -24,6 +24,7 @@ from pristine.imports.repository.session import GRAPH_SESSION, ImportGraph, pars
 from pristine.imports.script_imports import SCRIPT_SUFFIXES, raw_script_specifiers, read_script_edges
 
 SCRIPT_SUFFIX_SET = frozenset(SCRIPT_SUFFIXES)
+GRAPH_SUFFIXES = SCRIPT_SUFFIX_SET | {".py"}
 
 
 def _read_python_graph_edges(files: list[SourceFile]) -> list[ImportEdge]:
@@ -68,7 +69,6 @@ def _load_cached_python(path: str, cache: ImportCache, stats: StatMap) -> tuple[
             return None
         source = GRAPH_SESSION.existing_source(path) or _lazy_python_source(path, hit[1], sig)
         GRAPH_SESSION.remember_source(path, source)
-        GRAPH_SESSION.remember_python_imports(path, hit[1])
         return source, hit[1]
     if (loaded := read_with_stat(path)) is None:
         GRAPH_SESSION.remember_source(path, None)
@@ -83,7 +83,6 @@ def _load_cached_python(path: str, cache: ImportCache, stats: StatMap) -> tuple[
     cache.record(path, sig, sig_read, generated=False, encoded=encoded)
     source = SourceFile(path, text)
     GRAPH_SESSION.remember_source(path, source)
-    GRAPH_SESSION.remember_python_imports(path, imports)
     return source, imports
 
 
@@ -99,7 +98,6 @@ def _load_cached_script(path: str, cache: ImportCache, stats: StatMap) -> tuple[
             return None
         source = GRAPH_SESSION.existing_source(path) or SourceFile.lazy(path)
         GRAPH_SESSION.remember_source(path, source)
-        GRAPH_SESSION.remember_script_specifiers(path, hit[1])
         return source, hit[1]
     if (loaded := read_with_stat(path)) is None:
         GRAPH_SESSION.remember_source(path, None)
@@ -113,29 +111,21 @@ def _load_cached_script(path: str, cache: ImportCache, stats: StatMap) -> tuple[
     cache.record(path, sig, sig_read, generated=False, encoded=encode_script_specifiers(specs))
     source = SourceFile(path, text)
     GRAPH_SESSION.remember_source(path, source)
-    GRAPH_SESSION.remember_script_specifiers(path, specs)
     return source, specs
-
-
-def _suffix(path: str) -> str:
-    dot = path.rfind(".")
-    slash = path.rfind("/")
-    if dot <= slash + 1:
-        return ""
-    return os.path.splitext(path)[1] if path[slash + 1] == "." else path[dot:]
 
 
 def _build_cached_graph(expanded: list[str], cache: ImportCache, stats: StatMap) -> ImportGraph:
     sources, py_files, py_parsed = dict[str, SourceFile](), list[SourceFile](), dict[str, list[PythonImport]]()
     script_files, script_specs = list[SourceFile](), dict[str, list[ScriptSpec]]()
     for path in expanded:
-        ext = _suffix(path)
+        ext = path_suffix(path)
         if ext == ".py" and (loaded := _load_cached_python(path, cache, stats)) is not None:
             sources[path], py_parsed[path] = loaded
             py_files.append(loaded[0])
         elif ext in SCRIPT_SUFFIX_SET and (sloaded := _load_cached_script(path, cache, stats)) is not None:
             sources[path], script_specs[path] = sloaded
             script_files.append(sloaded[0])
+    GRAPH_SESSION.remember_imports(py_parsed, script_specs)
     cache.save()
     edges = [
         *(read_all_python_edges(py_files, parse=parsed_ast, pre_parsed=py_parsed) if py_files else ()),
@@ -145,14 +135,13 @@ def _build_cached_graph(expanded: list[str], cache: ImportCache, stats: StatMap)
 
 
 def _build_import_graph(paths: list[str]) -> ImportGraph:
+    expanded, stats = expand_repository_files(paths, capture_stats=True, suffixes=GRAPH_SUFFIXES)
     if (cache := ImportCache.open()) is not None:
-        expanded, stats = expand_repository_files(paths, capture_stats=True)
         return _build_cached_graph(expanded, cache, stats)
-    expanded = with_repository_files(paths)
     by_reader: dict[ImportReader, list[SourceFile]] = defaultdict(list)
     sources: dict[str, SourceFile] = {}
     for path in expanded:
-        reader = FULL_GRAPH_READERS.get(_suffix(path))
+        reader = FULL_GRAPH_READERS.get(path_suffix(path))
         source = None if reader is None else session_read_source(path)
         if reader is not None and source is not None:
             by_reader[reader].append(source)
