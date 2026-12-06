@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from itertools import takewhile
 
 lazy from tree_sitter import Node
 
@@ -100,13 +101,11 @@ def is_registration(mutation: Mutation) -> bool:
 def owned_collections(mutations: list[Mutation]) -> set[str]:
     owned: set[str] = set()
     for mutation in mutations:
-        if mutation.action == REBIND_ACTION or (scope := scope_of(mutation.node)) is None:
+        if mutation.name in owned or mutation.action == REBIND_ACTION or (scope := scope_of(mutation.node)) is None:
             continue
-        memoized = any(
-            is_lookup(node, mutation.name)
-            for node in own_nodes(scope, SCOPE_KINDS)
-            if node.start_byte < mutation.node.start_byte
-        )
+        start = mutation.node.start_byte
+        earlier = takewhile(lambda node, start=start: node.start_byte < start, own_nodes(scope, SCOPE_KINDS))
+        memoized = any(is_lookup(node, mutation.name) for node in earlier)
         if memoized or stores_and_returns(scope, mutation, ANONYMOUS_FUNCTION_KINDS):
             owned.add(mutation.name)
     return owned

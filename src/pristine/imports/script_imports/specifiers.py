@@ -39,6 +39,9 @@ _EXPORT_CLAUSE = r"export\s+(?:type\s+)?" + _BINDING_CLAUSE + r"\s*\bfrom\s*" + 
 _REQUIRE_CALL = r"require\s*\(\s*" + SPECIFIER.format(name="rcall") + r"\s*[,)]"
 _URL_CALL = r"new\s+URL\s*\(\s*" + SPECIFIER.format(name="url") + r"\s*,\s*import\.meta\.url\s*\)"
 
+_TOKENS_IMP = re.compile("|".join([*_STRINGS, _COMMENT, _IMPORT_ALL]), re.DOTALL)
+_TOKENS_EXP = re.compile("|".join([*_STRINGS, _COMMENT, _EXPORT_CLAUSE]), re.DOTALL)
+_TOKENS_IMP_REQ = re.compile("|".join([*_STRINGS, _COMMENT, _IMPORT_ALL, _REQUIRE_CALL]), re.DOTALL)
 _TOKENS_BASE = re.compile("|".join([*_STRINGS, _COMMENT, _IMPORT_ALL, _EXPORT_CLAUSE]), re.DOTALL)
 _TOKENS_REQ = re.compile("|".join([*_STRINGS, _COMMENT, _IMPORT_ALL, _EXPORT_CLAUSE, _REQUIRE_CALL]), re.DOTALL)
 _TOKENS_URL = re.compile("|".join([*_STRINGS, _COMMENT, _URL_CALL, _IMPORT_ALL, _EXPORT_CLAUSE]), re.DOTALL)
@@ -65,43 +68,57 @@ def _is_type_only_statement(statement: str) -> bool:
     return bool(items) and all(TYPE_NAMED_SPECIFIER.fullmatch(item) is not None for item in items)
 
 
-def _select_pattern(text: str) -> re.Pattern[str] | None:
-    has_imp = "import" in text
-    has_req = "require" in text
-    if not has_imp and not has_req and "export" not in text:
-        return None
-    has_url = has_imp and "import.meta.url" in text
-    if has_url:
-        return _TOKENS_ALL if has_req else _TOKENS_URL
-    return _TOKENS_REQ if has_req else _TOKENS_BASE
+def _select_pattern_and_limit(text: str) -> tuple[re.Pattern[str] | None, int]:
+    last_imp = text.rfind("import")
+    last_req = text.rfind("require")
+    last_from = text.rfind("from")
+    last_exp = text.rfind("export", 0, last_from) if last_from > 0 else -1
+    if last_imp < 0 and last_req < 0 and last_exp < 0:
+        return None, -1
+    limit = max(last_imp, last_req, last_exp)
+    if last_imp >= 0 and "import.meta.url" in text:
+        limit = max(limit, text.rfind("import.meta.url"))
+        return (_TOKENS_ALL if last_req >= 0 else _TOKENS_URL), limit
+    if last_req >= 0:
+        return (_TOKENS_REQ if last_exp >= 0 else _TOKENS_IMP_REQ), limit
+    if last_exp >= 0:
+        return (_TOKENS_BASE if last_imp >= 0 else _TOKENS_EXP), limit
+    return _TOKENS_IMP, limit
 
 
-def _all_specifiers(text: str, *, runtime_only: bool = False) -> Iterator[tuple[str, int]]:
-    pattern = _select_pattern(text)
+def _scan_specifiers(text: str, *, runtime_only: bool = False) -> list[tuple[str, int]]:
+    pattern, limit = _select_pattern_and_limit(text)
     if pattern is None:
-        return
+        return []
+    out: list[tuple[str, int]] = []
+    append, count_nl = out.append, text.count
     line, previous_start = 1, 0
     for token in pattern.finditer(text):
+        start = token.start()
+        if start > limit:
+            break
         group = token.lastgroup
-        if group is None or group not in _SPECIFIER_GROUPS:
+        if group is None:
             continue
         specifier = token.group(group)
         if not isinstance(specifier, str) or TEMPLATE_INTERPOLATION in specifier:
             continue
-        start = token.start()
-        if is_member_access(text, start) or (runtime_only and _is_type_only_statement(token.group(0))):
+        if start > 0 and ((prev := text[start - 1]).isalnum() or prev in "_$."):
             continue
-        line += text.count("\n", previous_start, start)
+        if runtime_only and _is_type_only_statement(token.group(0)):
+            continue
+        line += count_nl("\n", previous_start, start)
         previous_start = start
-        yield specifier, line
+        append((specifier, line))
+    return out
 
 
 def raw_script_specifiers(text: str) -> list[tuple[str, int]]:
-    return list(_all_specifiers(text))
+    return _scan_specifiers(text)
 
 
 def relative_specifiers(text: str) -> Iterator[tuple[str, int]]:
-    for specifier, line in _all_specifiers(text):
+    for specifier, line in _scan_specifiers(text):
         if is_relative_specifier(specifier):
             yield specifier, line
 
@@ -109,7 +126,7 @@ def relative_specifiers(text: str) -> Iterator[tuple[str, int]]:
 def script_external_imports(text: str, *, runtime_only: bool = False) -> list[tuple[str, int]]:
     return [
         (specifier, line)
-        for specifier, line in _all_specifiers(text, runtime_only=runtime_only)
+        for specifier, line in _scan_specifiers(text, runtime_only=runtime_only)
         if not is_relative_specifier(specifier)
     ]
 

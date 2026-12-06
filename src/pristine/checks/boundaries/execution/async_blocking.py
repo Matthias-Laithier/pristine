@@ -2,12 +2,20 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
-from pristine.clients.script_calls import script_bindings, script_scopes
+from pristine.clients.script_calls import (
+    DECLARATION_FIELDS,
+    SCOPE_PARAM_FIELDS,
+    bound_names,
+    declaration_names,
+    function_var_names,
+    script_bindings,
+    script_scopes,
+)
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
-from pristine.syntax.calls import callee_of
+from pristine.syntax.calls import callee_of, compact_str
 from pristine.syntax.nodes import FUNCTION_KINDS, NESTED_SCOPE_KINDS
-from pristine.syntax.parsing import ParsedFile, function_name, is_async, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, function_name, is_async, line_of
 from pristine.syntax.python_calls import EXTERNAL_CALLS, import_bindings, qualified_callee
 from pristine.syntax.python_scopes import ancestors
 
@@ -54,7 +62,7 @@ def _may_block_async(parsed: ParsedFile) -> bool:
     text = parsed.text
     if parsed.language == "python":
         return "async" in text and "call" in parsed.nodes_by_type and any(root in text for root in BLOCKING_ROOTS)
-    return parsed.language in SCRIPT_LANGUAGES and "async" in text and "fs" in text and "Sync" in text
+    return parsed.language in SCRIPT_LANGUAGES and "Sync" in text and "async" in text and "fs" in text
 
 
 def _enclosing_script_function(node: Node) -> Node | None:
@@ -68,6 +76,23 @@ def is_script_async(function: Node | None) -> bool:
     return function is not None and any(child.type == "async" for child in function.children)
 
 
+def _possible_shadowing(parsed: ParsedFile, names: set[str]) -> set[str]:
+    by_type = parsed.nodes_by_type
+    shadowed: set[str] = set()
+    for kind in DECLARATION_FIELDS:
+        for node in by_type.get(kind, ()):
+            shadowed.update(names & declaration_names(node, include_imports=False))
+    for kind, field in SCOPE_PARAM_FIELDS.items():
+        for node in by_type.get(kind, ()):
+            shadowed.update(names & bound_names(node.child_by_field_name(field)))
+            shadowed.update(names & function_var_names(node))
+    for kind in FUNCTION_KINDS:
+        for node in by_type.get(kind, ()):
+            params = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
+            shadowed.update(names & bound_names(params))
+    return shadowed
+
+
 def script_blocking_findings(parsed: ParsedFile) -> list[Finding]:
     bindings = {
         name: target
@@ -76,20 +101,23 @@ def script_blocking_findings(parsed: ParsedFile) -> list[Finding]:
     }
     if not bindings:
         return []
-    scopes = script_scopes(parsed)
-    findings = []
+    candidates: list[tuple[Node, str]] = []
     for call in parsed.nodes_of("call_expression"):
-        raw = node_text(call.child_by_field_name("function")) or ""
+        raw = parsed.text_of(call.child_by_field_name("function")) or ""
         head, _, tail = raw.partition(".")
         if (target := bindings.get(head)) is None:
             continue
         qualified = target + ("/" + tail.replace(".", "/") if tail else "")
         method = qualified.replace("/default/", "/").partition("/")[2]
-        if (
-            method in SYNC_FS_METHODS
-            and is_script_async(_enclosing_script_function(call))
-            and not scopes.is_shadowed(call, head, include_imports=False)
-        ):
+        if method in SYNC_FS_METHODS and is_script_async(_enclosing_script_function(call)):
+            candidates.append((call, head))
+    if not candidates:
+        return []
+    possible = _possible_shadowing(parsed, {head for _, head in candidates})
+    scopes = script_scopes(parsed)
+    findings = []
+    for call, head in candidates:
+        if head not in possible or not scopes.is_shadowed(call, head, include_imports=False):
             message = (
                 f"'{callee_of(call)}' blocks the event loop inside an async function; await a Node fs/promises API"
             )
@@ -114,13 +142,15 @@ def _is_offload(call: Node, bindings: dict[str, str]) -> bool:
 
 
 def _python_blocking_findings(parsed: ParsedFile) -> list[Finding]:
+    if not any(is_async(fn) for fn in parsed.nodes_of("function_definition")):
+        return []
     bindings = import_bindings(parsed)
     blocking = {name: target for name, target in bindings.items() if target.partition(".")[0] in BLOCKING_ROOTS}
-    if not blocking or not any(is_async(fn) for fn in parsed.nodes_of("function_definition")):
+    if not blocking:
         return []
     findings: list[tuple[Node, Finding]] = []
     for call in parsed.nodes_of("call"):
-        callee = callee_of(call)
+        callee = compact_str(parsed.text_of(call.child_by_field_name("function")) or "")
         if (
             qualified_callee(callee, blocking) not in BLOCKING_CALLS
             or (scope := _blocking_scope(call, bindings)) is None

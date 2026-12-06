@@ -7,8 +7,8 @@ from contextlib import suppress
 from pathlib import Path
 from tempfile import mkstemp
 
-from pristine.engine.read_digests import signature_of
 from pristine.imports.edges import SourceFile
+from pristine.imports.import_cache import stat_signature
 from pristine.imports.repository import StatMap
 from pristine.reports.outcomes import Signature
 from pristine.services.outcome_cache import current_cache_session
@@ -56,7 +56,7 @@ def _regular_signature(path: str) -> Signature | None:
         meta = os.lstat(path)
     except OSError:
         return None
-    return signature_of(meta) if stat.S_ISREG(meta.st_mode) else None
+    return stat_signature(meta) if stat.S_ISREG(meta.st_mode) else None
 
 
 def read_stable_text(path: str, expected: Signature | None) -> str | None:
@@ -64,8 +64,8 @@ def read_stable_text(path: str, expected: Signature | None) -> str | None:
         return None
     try:
         with os.fdopen(_open_regular(path), encoding="utf-8", errors="replace") as source:
-            text = source.read() if signature_of(os.fstat(source.fileno())) == expected else None
-            return text if signature_of(os.fstat(source.fileno())) == expected else None
+            text = source.read() if stat_signature(os.fstat(source.fileno())) == expected else None
+            return text if stat_signature(os.fstat(source.fileno())) == expected else None
     except OSError:
         return None
 
@@ -80,8 +80,8 @@ def _read_store(location: Path) -> tuple[bytes, int]:
 def _read_header(path: str, sig: Signature, size: int) -> bytes | None:
     try:
         with os.fdopen(_open_regular(path), "rb") as source:
-            header = source.read(size) if signature_of(os.fstat(source.fileno())) == sig else None
-            return header if signature_of(os.fstat(source.fileno())) == sig else None
+            header = source.read(size) if stat_signature(os.fstat(source.fileno())) == sig else None
+            return header if stat_signature(os.fstat(source.fileno())) == sig else None
     except OSError:
         return None
 
@@ -103,9 +103,8 @@ class ExtractionCache:
         return None if opened is None else cls(*opened, {} if stats is None else stats)
 
     def _seal(self, payload: bytes) -> bytes:
-        return (
-            hmac.digest(self._secret, self._location.name.encode() + SEAL_SEPARATOR + payload, "sha256").hex().encode()
-        )
+        named_payload = self._location.name.encode() + SEAL_SEPARATOR + payload
+        return hmac.digest(self._secret, named_payload, "sha256").hex().encode()
 
     def _load(self) -> tuple[dict[str, object], int]:
         try:
@@ -120,7 +119,7 @@ class ExtractionCache:
 
     def lookup[T](self, path: str, decode: Callable[[list[object]], T | None]) -> tuple[T | None, Signature | None]:
         meta = self._stats.get(path)
-        sig = signature_of(meta) if meta is not None else _regular_signature(path)
+        sig = stat_signature(meta) if meta is not None else _regular_signature(path)
         entry = self._entries.get(path)
         if (
             sig is not None

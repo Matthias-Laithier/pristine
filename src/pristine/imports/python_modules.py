@@ -1,4 +1,5 @@
 import posixpath
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -38,16 +39,17 @@ class PythonModule:
         object.__setattr__(self, "directory", _split_path(self.path)[0])
 
 
-def dotted_prefixes(imports: list[PythonImport]) -> set[str]:
+def dotted_prefixes(imports: Iterable[PythonImport]) -> set[str]:
     prefixes: set[str] = set()
+    add = prefixes.add
     for statement in imports:
         if statement.level != 0 or not (module := statement.module):
             continue
         for name in statement.names:
-            prefixes.add(f"{module}.{name}")
+            add(f"{module}.{name}")
         current = module
         while current and current not in prefixes:
-            prefixes.add(current)
+            add(current)
             dot = current.rfind(".")
             current = current[:dot] if dot > 0 else ""
     return prefixes
@@ -87,9 +89,8 @@ def python_module(path: str, package_directories: set[str], imported_prefixes: s
     return PythonModule(path, ".".join([*namespaces, *parts]), root)
 
 
-def module_location(path: str) -> str:
-    directory, base = _split_path(path)
-    return posixpath.normpath(directory) if base == PACKAGE_INIT else path[: -len(PYTHON_SUFFIX)]
+def _module_loc(m: PythonModule) -> str:
+    return posixpath.normpath(m.directory) if m.path.endswith("/__init__.py") or m.path == PACKAGE_INIT else m.path[:-3]
 
 
 def shared_depth(first: str, second: str) -> int:
@@ -121,8 +122,8 @@ class ModuleIndex:
                 src_root = posixpath.join(module.root, "src") if module.root else "src"
                 stripped = module.name.removeprefix("src.")
                 self.by_name.setdefault(stripped, []).append(PythonModule(module.path, stripped, src_root))
-        self.by_location = {module_location(module.path): module.path for module in modules}
-        self._parent_modules = {name.rsplit(".", 1)[0] for name in self.by_name if "." in name}
+        self.by_location = {_module_loc(m): m.path for m in modules}
+        self.parent_modules = {name.rsplit(".", 1)[0] for name in self.by_name if "." in name}
         self._location_parents = {loc.rsplit("/", 1)[0] if "/" in loc else "." for loc in self.by_location}
         self._rel_base: dict[tuple[str, int], str] = {}
 
@@ -188,7 +189,7 @@ class ModuleIndex:
             return [] if target is None else [target]
         if level == 0:
             fallback = self.absolute(importer, module)
-            if module and module not in self._parent_modules:
+            if module and module not in self.parent_modules:
                 return [] if fallback is None else [fallback]
             return self._collect(importer, names, module, fallback, None)
         base = self._relative_base(importer.directory, level)

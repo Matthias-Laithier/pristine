@@ -1,14 +1,15 @@
-from collections import defaultdict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import groupby
-from operator import attrgetter
+from operator import itemgetter
+from types import MappingProxyType
 from typing import Protocol
 
-from pristine.reports.findings import Finding, FindingKind
+from pristine.reports.findings import Finding, FindingKind, Severity
 
 __all__ = ["DependencyEdge", "FileTriage", "ranked_files", "ranked_files_topological"]
-_FINDING_PATH = attrgetter("path")
+_EMPTY: Mapping[str, int] = MappingProxyType(dict[str, int]())
+_PATH_OF = itemgetter(0)
 
 
 class DependencyEdge(Protocol):
@@ -23,175 +24,157 @@ class DependencyEdge(Protocol):
 class FileTriage:
     path: str
     findings: tuple[Finding, ...]
-    _fix: dict[str, int] = field(init=False, repr=False, compare=False)
-    _verify: dict[str, int] = field(init=False, repr=False, compare=False)
+    fix_counts: Mapping[str, int] = field(init=False, repr=False, compare=False)
+    verify_counts: Mapping[str, int] = field(init=False, repr=False, compare=False)
+    errors: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        fix: dict[str, int] = {}
-        verify: dict[str, int] = {}
-        code = FindingKind.CODE
-        for finding in self.findings:
-            counts = fix if finding.kind is code else verify
-            check = finding.check_id
-            counts[check] = counts.get(check, 0) + 1
-        object.__setattr__(self, "_fix", fix)
-        object.__setattr__(self, "_verify", verify)
+        built = _build_entry(self.path, self.findings)
+        _SET_FIX(self, built.fix_counts)
+        _SET_VERIFY(self, built.verify_counts)
+        _SET_ERRORS(self, built.errors)
 
     def by_check(self, kind: FindingKind) -> dict[str, int]:
-        counts = self._fix if kind is FindingKind.CODE else self._verify
-        return _ordered(counts)
+        return _ordered(self.fix_counts if kind is FindingKind.CODE else self.verify_counts)
 
     def record(self) -> dict[str, object]:
+        fix, ver = _ordered(self.fix_counts), _ordered(self.verify_counts)
         return {
             "path": self.path,
-            "distinct_checks": len(self._fix),
+            "distinct_checks": len(self.fix_counts),
             "findings": len(self.findings),
-            "fix": _ordered(self._fix),
-            "verify": _ordered(self._verify),
+            "fix": fix,
+            "verify": ver,
         }
 
     @property
     def distinct_checks(self) -> int:
-        return len(self._fix)
+        return len(self.fix_counts)
 
 
-def _ordered(counts: dict[str, int]) -> dict[str, int]:
-    return counts.copy() if len(counts) <= 1 else dict(sorted(counts.items()))
+_SET_PATH, _SET_FINDINGS, _SET_FIX, _SET_VERIFY, _SET_ERRORS = (
+    vars(FileTriage)[n].__set__ for n in ("path", "findings", "fix_counts", "verify_counts", "errors")
+)
+
+
+def _ordered(counts: Mapping[str, int]) -> dict[str, int]:
+    return dict(counts) if len(counts) <= 1 else dict(sorted(counts.items()))
+
+
+def _build_entry(path: str, items: tuple[Finding, ...]) -> FileTriage:
+    fix, errors, code, error = dict[str, int](), 0, FindingKind.CODE, Severity.ERROR
+    verify: dict[str, int] | None = None
+    for _, _, cid, severity, _, kind in items:
+        if severity is error:
+            errors += 1
+        if kind is code:
+            fix[cid] = fix.get(cid, 0) + 1
+        else:
+            verify = {} if verify is None else verify
+            verify[cid] = verify.get(cid, 0) + 1
+    entry = object.__new__(FileTriage)
+    _SET_PATH(entry, path)
+    _SET_FINDINGS(entry, items)
+    _SET_FIX(entry, fix)
+    _SET_VERIFY(entry, _EMPTY if verify is None else verify)
+    _SET_ERRORS(entry, errors)
+    return entry
 
 
 def _group_findings(findings: list[Finding]) -> list[FileTriage]:
-    grouped: defaultdict[str, list[Finding]] = defaultdict(list)
-    for path, entries in groupby(findings, key=_FINDING_PATH):
-        grouped[path].extend(entries)
-    return [FileTriage(path, tuple(entries)) for path, entries in grouped.items()]
+    if not findings:
+        return []
+    result, seen = list[FileTriage](), dict[str, int]()
+    append = result.append
+    for path, entries in groupby(findings, key=_PATH_OF):
+        items = tuple(entries)
+        if (index := seen.get(path)) is None:
+            seen[path] = len(result)
+            append(_build_entry(path, items))
+        else:
+            result[index] = _build_entry(path, result[index].findings + items)
+    return result
 
 
-def _build_graphs(
-    files: list[FileTriage], edges: Sequence[DependencyEdge]
-) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    graph: dict[str, set[str]] = {file.path: set() for file in files}
-    reverse: dict[str, set[str]] = {file.path: set() for file in files}
+def _build_graph(files: list[FileTriage], edges: Sequence[DependencyEdge]) -> tuple[list[set[int]], list[int]]:
+    node_id = {file.path: idx for idx, file in enumerate(files)}
+    adj, in_degree, get_id = [set[int]() for _ in files], [0] * len(files), node_id.get
+
+    def intern(name: str) -> int:
+        node_id[name] = nid = len(adj)
+        adj.append(set())
+        in_degree.append(0)
+        return nid
+
     for edge in edges:
-        source, target = edge.source, edge.target
-        source_targets = graph.setdefault(source, set())
-        graph.setdefault(target, set())
-        reverse.setdefault(source, set())
-        target_sources = reverse.setdefault(target, set())
-        if source != target:
-            source_targets.add(target)
-            target_sources.add(source)
-    return graph, reverse
+        sid = intern(edge.source) if (sid := get_id(edge.source)) is None else sid
+        did = intern(edge.target) if (did := get_id(edge.target)) is None else did
+        if sid != did and did not in adj[sid]:
+            adj[sid].add(did)
+            in_degree[did] += 1
+    return adj, in_degree
 
 
-def _push_unvisited(stack: list[tuple[str, bool]], neighbors: Iterable[str], visited: set[str]) -> None:
-    for neighbor in neighbors:
-        if neighbor not in visited:
-            stack.append((neighbor, False))
+def _pop_scc(root: int, adj: list[set[int]], stack: list[int], on_stack: list[bool], ranks: list[int]) -> None:
+    if stack[-1] == root:
+        on_stack[stack.pop()] = False
+        ranks[root] = max((ranks[t] + 1 for t in adj[root] if ranks[t] >= 0), default=0)
+        return
+    members, on_stack[root] = [root], False
+    while (node := stack.pop()) != root:
+        on_stack[node] = False
+        members.append(node)
+    rank = max((ranks[t] + 1 for u in members for t in adj[u] if ranks[t] >= 0), default=0)
+    for u in members:
+        ranks[u] = rank
 
 
-def _visit_finish(start: str, graph: dict[str, set[str]], visited: set[str], order: list[str]) -> None:
-    stack: list[tuple[str, bool]] = [(start, False)]
-    while stack:
-        node, expanded = stack.pop()
-        if expanded:
-            order.append(node)
-        elif node not in visited:
-            visited.add(node)
-            stack.append((node, True))
-            _push_unvisited(stack, graph[node], visited)
+def _tarjan_ranks(adj: list[set[int]]) -> list[int]:
+    n = len(adj)
+    index, lowlink, on_stack, ranks = [-1] * n, [0] * n, [False] * n, [-1] * n
+    scc_stack, next_idx, call_stack = list[int](), [0], list[tuple[int, Iterator[int]]]()
 
+    def push(node: int) -> None:
+        index[node] = lowlink[node] = next_idx[0]
+        next_idx[0] += 1
+        scc_stack.append(node)
+        on_stack[node] = True
+        call_stack.append((node, iter(adj[node])))
 
-def _enqueue_component(
-    neighbors: Iterable[str], representative: str, scc_of: dict[str, str], queue: deque[str]
-) -> None:
-    for neighbor in neighbors:
-        if neighbor not in scc_of:
-            scc_of[neighbor] = representative
-            queue.append(neighbor)
+    def step() -> None:
+        node, neighbors = call_stack[-1]
+        for target in neighbors:
+            if index[target] == -1:
+                push(target)
+                return
+            if on_stack[target] and index[target] < lowlink[node]:
+                lowlink[node] = index[target]
+        call_stack.pop()
+        if call_stack:
+            lowlink[call_stack[-1][0]] = min(lowlink[call_stack[-1][0]], lowlink[node])
+        if lowlink[node] == index[node]:
+            _pop_scc(node, adj, scc_stack, on_stack, ranks)
 
-
-def _collect_component(start: str, reverse: dict[str, set[str]], scc_of: dict[str, str]) -> None:
-    queue = deque([start])
-    scc_of[start] = start
-    while queue:
-        node = queue.popleft()
-        _enqueue_component(reverse[node], start, scc_of, queue)
-
-
-def _strongly_connected_components(graph: dict[str, set[str]], reverse: dict[str, set[str]]) -> dict[str, str]:
-    visited: set[str] = set()
-    order: list[str] = []
-    for node in graph:
-        if node not in visited:
-            _visit_finish(node, graph, visited, order)
-    scc_of: dict[str, str] = {}
-    for node in reversed(order):
-        if node not in scc_of:
-            _collect_component(node, reverse, scc_of)
-    return scc_of
-
-
-def _add_condensed_edges(
-    source_scc: str,
-    targets: set[str],
-    scc_of: dict[str, str],
-    deps: dict[str, set[str]],
-    dependents: dict[str, set[str]],
-) -> None:
-    for target in targets:
-        target_scc = scc_of[target]
-        if target_scc != source_scc:
-            deps[source_scc].add(target_scc)
-            dependents[target_scc].add(source_scc)
-
-
-def _advance_dependents(
-    current: str,
-    consumers: set[str],
-    ranks: dict[str, int],
-    remaining: dict[str, int],
-    queue: deque[str],
-) -> None:
-    next_rank = ranks[current] + 1
-    for consumer in consumers:
-        ranks[consumer] = max(ranks[consumer], next_rank)
-        remaining[consumer] -= 1
-        if remaining[consumer] == 0:
-            queue.append(consumer)
-
-
-def _component_ranks(graph: dict[str, set[str]], scc_of: dict[str, str]) -> dict[str, int]:
-    all_sccs = set(scc_of.values())
-    deps: dict[str, set[str]] = {scc: set() for scc in all_sccs}
-    dependents: dict[str, set[str]] = {scc: set() for scc in all_sccs}
-    for source, targets in graph.items():
-        _add_condensed_edges(scc_of[source], targets, scc_of, deps, dependents)
-    remaining = {scc: len(deps[scc]) for scc in all_sccs}
-    ranks = dict.fromkeys(all_sccs, 0)
-    queue = deque(scc for scc in all_sccs if remaining[scc] == 0)
-    while queue:
-        current = queue.popleft()
-        _advance_dependents(current, dependents[current], ranks, remaining, queue)
+    for start in range(n):
+        if index[start] != -1:
+            continue
+        push(start)
+        while call_stack:
+            step()
     return ranks
 
 
 def ranked_files_topological(findings: list[Finding], edges: Sequence[DependencyEdge]) -> list[FileTriage]:
-    files = _group_findings(findings)
-    if not files:
+    if not (files := _group_findings(findings)):
         return []
-    graph, reverse = _build_graphs(files, edges)
-    scc_of = _strongly_connected_components(graph, reverse)
-    ranks = _component_ranks(graph, scc_of)
-    return sorted(
-        files,
-        key=lambda file: (ranks[scc_of[file.path]], -len(reverse[file.path]), -file.distinct_checks, file.path),
-    )
+    adj, in_degree = _build_graph(files, edges)
+    ranks = _tarjan_ranks(adj)
+    order = sorted(range(len(files)), key=lambda i: (ranks[i], -in_degree[i], -files[i].distinct_checks, files[i].path))
+    return [files[i] for i in order]
 
 
 def ranked_files(
-    findings: list[Finding],
-    edges: Sequence[DependencyEdge] | None = None,
-    order: str = "density",
+    findings: list[Finding], edges: Sequence[DependencyEdge] | None = None, order: str = "density"
 ) -> list[FileTriage]:
     if order == "topo" and edges is not None:
         return ranked_files_topological(findings, edges)

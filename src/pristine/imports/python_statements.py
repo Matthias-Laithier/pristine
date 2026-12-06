@@ -1,7 +1,7 @@
 import ast
 import threading
 import unicodedata
-from collections.abc import Iterator
+from collections import deque
 from dataclasses import dataclass
 
 DYNAMIC_IMPORT_FUNCTIONS = frozenset({"import_module", "__import__"})
@@ -22,6 +22,9 @@ _BODY_ONLY_NODES = (
 _BODY_ORELSE_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While)
 _TRY_NODES = (ast.Try, ast.TryStar)
 _CONTAINER_TYPES: frozenset[type[ast.AST]] = frozenset((*_BODY_ONLY_NODES, *_BODY_ORELSE_NODES, *_TRY_NODES, ast.Match))
+_LEAF_AST_TYPES: frozenset[type[ast.AST]] = frozenset(
+    (ast.Name, ast.Constant, ast.Load, ast.Store, ast.Del, ast.alias, ast.arg)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,18 +62,9 @@ class _ImportSessionCache:
 
 
 _IMPORT_CACHE = _ImportSessionCache()
-
-
-def enter_import_cache() -> None:
-    _IMPORT_CACHE.enter()
-
-
-def exit_import_cache() -> None:
-    _IMPORT_CACHE.exit()
-
-
-def seed_import_cache(text: str, imports: tuple[PythonImport, ...]) -> None:
-    _IMPORT_CACHE.put(text, imports)
+enter_import_cache = _IMPORT_CACHE.enter
+exit_import_cache = _IMPORT_CACHE.exit
+seed_import_cache = _IMPORT_CACHE.put
 
 
 def parse_python_ast(text: str) -> ast.Module | None:
@@ -78,15 +72,6 @@ def parse_python_ast(text: str) -> ast.Module | None:
         return ast.parse(text)
     except UNPARSABLE_SOURCE_ERRORS:
         return None
-
-
-def read_import(node: ast.Import) -> Iterator[PythonImport]:
-    yield from (PythonImport(node.lineno, 0, alias.name, ()) for alias in node.names)
-
-
-def read_import_from(node: ast.ImportFrom) -> Iterator[PythonImport]:
-    names = tuple(alias.name for alias in node.names if alias.name != WILDCARD)
-    yield PythonImport(node.lineno, node.level, node.module or "", names)
 
 
 def called_name(call: ast.Call) -> str | None:
@@ -102,59 +87,98 @@ def literal_module_argument(call: ast.Call) -> str | None:
     return module if isinstance(module, str) and module and not module.startswith(".") else None
 
 
-def read_dynamic_import(node: ast.Call) -> Iterator[PythonImport]:
-    module = literal_module_argument(node) if called_name(node) in DYNAMIC_IMPORT_FUNCTIONS else None
-    if module is not None:
-        yield PythonImport(node.lineno, 0, module, ())
-
-
-def statement_imports(node: ast.AST) -> Iterator[PythonImport]:
-    if isinstance(node, ast.Import):
-        return read_import(node)
-    if isinstance(node, ast.ImportFrom):
-        return read_import_from(node)
-    return read_dynamic_import(node) if isinstance(node, ast.Call) else iter(())
-
-
 def _push_nested(node: ast.AST, pending: list[ast.AST]) -> None:
     if isinstance(node, _BODY_ONLY_NODES):
         pending.extend(node.body)
     elif isinstance(node, _BODY_ORELSE_NODES):
         pending.extend(node.body)
-        pending.extend(node.orelse)
+        if node.orelse:
+            pending.extend(node.orelse)
     elif isinstance(node, _TRY_NODES):
         pending.extend(node.body)
-        pending.extend(node.orelse)
-        pending.extend(node.finalbody)
+        if node.orelse:
+            pending.extend(node.orelse)
+        if node.finalbody:
+            pending.extend(node.finalbody)
         pending.extend(node.handlers)
     elif isinstance(node, ast.Match):
         pending.extend(node.cases)
 
 
 def _from_import(node: ast.ImportFrom) -> PythonImport:
-    names = tuple(alias.name for alias in node.names if alias.name != WILDCARD)
+    aliases = node.names
+    if len(aliases) == 1:
+        first = aliases[0].name
+        names: tuple[str, ...] = () if first == WILDCARD else (first,)
+    else:
+        names = tuple([alias.name for alias in aliases if alias.name != WILDCARD])
     return PythonImport(node.lineno, node.level, node.module or "", names)
+
+
+def _append_import(node: ast.Import, found: list[PythonImport]) -> None:
+    lineno, py_imp = node.lineno, PythonImport
+    found.extend(py_imp(lineno, 0, alias.name, ()) for alias in node.names)
 
 
 def _extract_statement_imports(tree: ast.AST) -> list[PythonImport]:
     found: list[PythonImport] = []
-    pending: list[ast.AST] = [tree]
-    containers = _CONTAINER_TYPES
+    append = found.append
+    pending: list[ast.AST] = list(tree.body) if isinstance(tree, ast.Module) else [tree]
+    pop, containers = pending.pop, _CONTAINER_TYPES
     while pending:
-        node = pending.pop()
-        node_type = type(node)
-        if node_type is ast.ImportFrom and isinstance(node, ast.ImportFrom):
-            found.append(_from_import(node))
-        elif node_type is ast.Import and isinstance(node, ast.Import):
-            found.extend(read_import(node))
-        elif node_type in containers:
+        node = pop()
+        if isinstance(node, ast.ImportFrom):
+            append(_from_import(node))
+        elif isinstance(node, ast.Import):
+            _append_import(node, found)
+        elif type(node) in containers:
             _push_nested(node, pending)
     return found
 
 
+def _extend_ast_nodes(items: list[object], todo: deque[ast.AST]) -> None:
+    skip, ast_cls = _LEAF_AST_TYPES, ast.AST
+    todo.extend(item for item in items if isinstance(item, ast_cls) and type(item) not in skip)
+
+
+def _enqueue_children(node: ast.AST, todo: deque[ast.AST]) -> None:
+    skip, ast_cls, list_cls, push = _LEAF_AST_TYPES, ast.AST, list, todo.append
+    for field in node._fields:
+        val = getattr(node, field, None)
+        if type(val) is list_cls:
+            _extend_ast_nodes(val, todo)
+        elif isinstance(val, ast_cls) and type(val) not in skip:
+            push(val)
+
+
+def _extract_dynamic_imports(tree: ast.AST) -> list[PythonImport]:
+    found: list[PythonImport] = []
+    append, py_imp = found.append, PythonImport
+    todo: deque[ast.AST] = deque([tree])
+    popleft = todo.popleft
+    while todo:
+        node = popleft()
+        if isinstance(node, ast.ImportFrom):
+            append(_from_import(node))
+            continue
+        if isinstance(node, ast.Import):
+            _append_import(node, found)
+            continue
+        if (
+            isinstance(node, ast.Call)
+            and called_name(node) in DYNAMIC_IMPORT_FUNCTIONS
+            and (module := literal_module_argument(node)) is not None
+        ):
+            append(py_imp(node.lineno, 0, module, ()))
+        _enqueue_children(node, todo)
+    return found
+
+
 def may_import_dynamically(text: str) -> bool:
-    identifiers = text if text.isascii() else unicodedata.normalize(IDENTIFIER_NORMALIZATION, text)
-    return any(function in identifiers for function in DYNAMIC_IMPORT_FUNCTIONS)
+    if "import_module" in text or "__import__" in text:
+        return True
+    normalized = "" if text.isascii() else unicodedata.normalize(IDENTIFIER_NORMALIZATION, text)
+    return "import_module" in normalized or "__import__" in normalized
 
 
 def may_have_imports(text: str) -> bool:
@@ -171,9 +195,6 @@ def python_imports(text: str, tree: ast.Module | None = None) -> list[PythonImpo
     if parsed is None:
         _IMPORT_CACHE.put(text, ())
         return []
-    if may_import_dynamically(text):
-        found = [item for node in ast.walk(parsed) for item in statement_imports(node)]
-    else:
-        found = _extract_statement_imports(parsed)
+    found = _extract_dynamic_imports(parsed) if may_import_dynamically(text) else _extract_statement_imports(parsed)
     _IMPORT_CACHE.put(text, tuple(found))
     return found

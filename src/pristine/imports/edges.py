@@ -21,7 +21,7 @@ def _read_text_with_sig(path: str, *, capture_sig: bool) -> tuple[str, FileSigna
 
 
 class SourceFile:
-    __slots__ = ("_expected_sig", "_on_load", "_text", "path")
+    __slots__ = ("_expected_sig", "_on_load", "_on_load_path", "_text", "path")
 
     def __init__(
         self,
@@ -29,11 +29,13 @@ class SourceFile:
         text: str | None = None,
         *,
         on_load: Callable[[str], None] | None = None,
+        on_load_path: Callable[[str, str], None] | None = None,
         expected_sig: FileSignature | None = None,
     ) -> None:
         self.path = path
         self._text = text
         self._on_load = on_load
+        self._on_load_path = on_load_path
         self._expected_sig = expected_sig
 
     @classmethod
@@ -42,21 +44,27 @@ class SourceFile:
         path: str,
         *,
         on_load: Callable[[str], None] | None = None,
+        on_load_path: Callable[[str, str], None] | None = None,
         expected_sig: FileSignature | None = None,
     ) -> SourceFile:
-        return cls(path, None, on_load=on_load, expected_sig=expected_sig)
+        return cls(path, None, on_load=on_load, on_load_path=on_load_path, expected_sig=expected_sig)
 
     @property
     def text(self) -> str:
         if self._text is not None:
             return self._text
-        callback, expected = self._on_load, self._expected_sig
+        callback, path_callback, expected = self._on_load, self._on_load_path, self._expected_sig
         self._on_load = None
+        self._on_load_path = None
         self._expected_sig = None
-        loaded, loaded_sig = _read_text_with_sig(self.path, capture_sig=callback is not None and expected is not None)
+        has_cb = callback is not None or path_callback is not None
+        loaded, loaded_sig = _read_text_with_sig(self.path, capture_sig=has_cb and expected is not None)
         self._text = loaded
-        if callback is not None and (expected is None or loaded_sig == expected):
-            callback(loaded)
+        if has_cb and (expected is None or loaded_sig == expected):
+            if callback is not None:
+                callback(loaded)
+            if path_callback is not None:
+                path_callback(self.path, loaded)
         return loaded
 
     @override

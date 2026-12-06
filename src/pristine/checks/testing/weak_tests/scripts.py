@@ -4,7 +4,14 @@ from dataclasses import dataclass, field
 
 lazy from tree_sitter import Node
 
-from pristine.checks.testing.script_scopes import script_tests
+from pristine.checks.testing.script_scopes import (
+    FRAMEWORKS,
+    SCRIPT_TEST_SUFFIXES,
+    TEST_NAMES,
+    imported_names,
+    script_tests,
+)
+from pristine.clients.literals import string_content
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 
@@ -12,6 +19,7 @@ CHECK_ID = "TEST-7"
 EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
 NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined"})
 EXPECT_CALLEES = frozenset({"expect", "expect.soft", "expect.poll", "expect.element"})
+TEST_IMPORT_ROOTS = FRAMEWORKS | TEST_NAMES
 HELPER_PREFIXES = ("assert", "expect")
 FN_VALUE_KINDS = frozenset({"function_declaration", "arrow_function", "function_expression"})
 EMPTY_FIX = "assert observable outputs, state transitions, or thrown errors"
@@ -130,7 +138,25 @@ def _callback_finding(path: str, cb: Node, evidence: _ScriptEvidence) -> Finding
     return None
 
 
+def _may_resolve_test(parsed: ParsedFile) -> bool:
+    if not parsed.path.endswith(SCRIPT_TEST_SUFFIXES):
+        return False
+    globals_left = set(TEST_NAMES)
+    root = parsed.root
+    for stmt in parsed.nodes_of("import_statement"):
+        module = string_content(stmt.child_by_field_name("source")) or ""
+        if module.partition(".")[0] in TEST_IMPORT_ROOTS:
+            return True
+        if globals_left and stmt.parent == root:
+            globals_left.difference_update(imported_names(stmt))
+    return (
+        any(parsed.text_of(node) in globals_left for node in parsed.nodes_of("identifier")) if globals_left else False
+    )
+
+
 def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
+    if not _may_resolve_test(parsed):
+        return
     callbacks = script_tests(parsed).callbacks
     if not callbacks:
         return

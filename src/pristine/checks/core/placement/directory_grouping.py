@@ -2,7 +2,6 @@ import os
 import re
 from collections import defaultdict
 from contextlib import suppress
-from dataclasses import replace
 from functools import lru_cache
 from itertools import chain
 from pathlib import PurePosixPath
@@ -191,7 +190,7 @@ def check_directory_grouping(paths: list[str]) -> list[Finding]:
         if (is_gen := generated.get(parent)) is None:
             is_gen = generated[parent] = _has_generated(directories[parent], sources, cbox)
         if not is_gen and (checked := checked_by_dir[parent]):
-            kept.append(finding if finding.path in checked else replace(finding, path=min(checked)))
+            kept.append(finding if finding.path in checked else finding._replace(path=min(checked)))
     if cbox and cbox[0] is not None:
         cbox[0].save()
     return kept

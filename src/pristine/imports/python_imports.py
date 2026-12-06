@@ -1,7 +1,7 @@
 import ast
 import posixpath
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 from pristine.imports.cycles import cyclic_components, dependency_graph
 from pristine.imports.edges import ImportEdge, SourceFile
@@ -42,16 +42,31 @@ def candidate_imports(text: str) -> Iterator[PythonImport]:
         yield from (PythonImport(UNKNOWN_LINE, 0, name, ()) for name in listed)
 
 
+def _append_module_edges(
+    module: PythonModule, statements: list[PythonImport], index: ModuleIndex, edges: list[ImportEdge]
+) -> None:
+    src, append, edge_cls = module.path, edges.append, ImportEdge
+    by_name, parents, absolute, targets = index.by_name, index.parent_modules, index.absolute, index.targets
+    for statement in statements:
+        mod = statement.module
+        is_simple = statement.level == 0 and (not statement.names or (mod and mod not in parents))
+        if is_simple and mod not in by_name:
+            continue
+        if is_simple:
+            target = absolute(module, mod)
+            append(edge_cls(src, target, statement.line)) if target is not None else None
+            continue
+        edges.extend(edge_cls(src, target, statement.line) for target in targets(module, statement))
+
+
 def module_edges(index: ModuleIndex, imports: dict[PythonModule, list[PythonImport]]) -> list[ImportEdge]:
-    return [
-        ImportEdge(module.path, target, statement.line)
-        for module, statements in imports.items()
-        for statement in statements
-        for target in index.targets(module, statement)
-    ]
+    edges: list[ImportEdge] = []
+    for module, statements in imports.items():
+        _append_module_edges(module, statements, index, edges)
+    return edges
 
 
-def python_modules(paths: list[str], candidates: list[PythonImport]) -> list[PythonModule]:
+def python_modules(paths: list[str], candidates: Iterable[PythonImport]) -> list[PythonModule]:
     package_directories = {posixpath.dirname(path) for path in paths if posixpath.basename(path) == PACKAGE_INIT}
     imported_prefixes = dotted_prefixes(candidates)
     modules = [python_module(path, package_directories, imported_prefixes) for path in paths]
@@ -61,7 +76,7 @@ def python_modules(paths: list[str], candidates: list[PythonImport]) -> list[Pyt
 def read_python_edges(files: list[SourceFile]) -> list[ImportEdge]:
     texts = {file.path: file.text for file in files}
     candidates = {path: list(candidate_imports(text)) for path, text in texts.items()}
-    modules = python_modules(list(texts), [statement for statements in candidates.values() for statement in statements])
+    modules = python_modules(list(texts), (statement for statements in candidates.values() for statement in statements))
     index = ModuleIndex(modules)
     possible_edges = module_edges(index, {module: candidates[module.path] for module in modules})
     suspects = set().union(*cyclic_components(dependency_graph(possible_edges)))
@@ -94,7 +109,7 @@ def read_all_python_edges(
         )
         for file in files
     }
-    modules = python_modules(list(parsed), [statement for statements in parsed.values() for statement in statements])
+    modules = python_modules(list(parsed), (statement for statements in parsed.values() for statement in statements))
     index = ModuleIndex(modules)
     return module_edges(index, {module: parsed[module.path] for module in modules})
 

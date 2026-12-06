@@ -12,6 +12,7 @@ from pristine.checks.core.placement.global_placement.dependencies import (
     dependency_suffix,
     expand_related,
 )
+from pristine.checks.core.placement.global_placement.identifier_index import indexed_identifiers
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
@@ -49,12 +50,12 @@ class ModuleState:
     parsed: ParsedFile
     started: bool = False
     declarations: list[Declaration] = field(default_factory=list)
-    known_names: set[str] = field(default_factory=set)
+    last_declarations: dict[str, int] = field(default_factory=dict)
 
     def add_declaration(self, node: Node, names: set[str], reader: Callable[[], set[str]]) -> None:
         src = self.parsed.text[node.start_byte : node.end_byte] if self.parsed.is_ascii else None
+        self.last_declarations.update(dict.fromkeys(names, len(self.declarations)))
         self.declarations.append(Declaration(names, reader, src))
-        self.known_names.update(names)
 
     @cached_property
     def imports(self) -> dict[str, str]:
@@ -116,22 +117,24 @@ def is_exempt(binding: Node, names: set[str], state: ModuleState) -> bool:
     )
 
 
-def reads_adjacent_dependencies(binding: Node, state: ModuleState) -> bool:
-    read_text = state.parsed.text_of
-    referenced = {
+def reads_adjacent_dependencies(binding: Node, names: set[str], state: ModuleState) -> bool:
+    parsed, known_names = state.parsed, state.last_declarations.keys()
+    if not known_names:
+        return False
+    dependencies = {
         name
         for field_name in REFERENCE_FIELDS
         for child in binding.children_by_field_name(field_name)
-        for name in refs.identifiers(child, read_text)
+        for name in indexed_identifiers(child, parsed, known_names)
     }
-    known_names = state.known_names
-    dependencies = referenced & known_names
-    suffix = dependency_suffix(state.declarations, dependencies) if dependencies else None
-    if suffix is None:
+    if not dependencies:
         return False
-    related = expand_related(dependencies | refs.bound_names(binding, read_text), suffix, known_names, suffix)
-    if all_covered(related, suffix) or len(suffix) == len(state.declarations):
-        return all_covered(related, suffix)
+    suffix = dependency_suffix(state.declarations, dependencies, state.last_declarations)
+    related = expand_related(dependencies | names, suffix, known_names, suffix)
+    if all_covered(related, suffix):
+        return True
+    if len(suffix) == len(state.declarations):
+        return False
     return all_covered(expand_related(related, state.declarations, known_names, suffix), suffix)
 
 
@@ -144,12 +147,12 @@ def misplaced_bindings(item_bindings: list[Node], state: ModuleState) -> Iterato
             and not is_definition
             and names
             and not is_exempt(binding, names, state)
-            and not reads_adjacent_dependencies(binding, state)
+            and not reads_adjacent_dependencies(binding, names, state)
         ):
             yield binding, names
         state.started = state.started or is_definition
         if state.started and names:
-            state.add_declaration(binding, names, partial(refs.identifiers, binding, read_text))
+            state.add_declaration(binding, names, partial(indexed_identifiers, binding, state.parsed))
 
 
 def record_definition(item: Node, item_bindings: list[Node], spec: LanguageSpec, state: ModuleState) -> None:

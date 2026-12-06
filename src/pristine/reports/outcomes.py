@@ -17,6 +17,7 @@ class Checked:
     findings: list[Finding]
     reads: dict[str, FileRead] | None = field(default=None, compare=False)
     suppressed: int = 0
+    clone_blocks: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

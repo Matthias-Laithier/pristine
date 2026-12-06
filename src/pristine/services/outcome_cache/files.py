@@ -11,7 +11,7 @@ STORE_LIMIT_IN_BYTES = 256 * 1024 * 1024
 KEPT_OTHER_STORES = 3
 SECRET_BYTES = 32
 TEMPORARY_SUFFIX = ".tmp"
-READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE = 0o644
 SECRET_MODE = 0o600
@@ -112,6 +112,6 @@ def prepared_store(root: Path, name: str) -> Path:
     owned_directory(root)
     if not os.path.lexists(root / IGNORE_FILE):
         write_atomically(root / IGNORE_FILE, IGNORE_EVERYTHING)
-    if not os.path.lexists(root / name):
+    if name.startswith(STORE_PREFIX) and not os.path.lexists(root / name):
         remove_older_stores(root, name)
     return root / name

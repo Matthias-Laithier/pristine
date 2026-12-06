@@ -3,23 +3,26 @@ import os
 import re
 import stat
 from collections.abc import Callable, Sequence
-from pathlib import Path, PurePath
+from pathlib import Path
 
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, is_cache, is_vendored
-from pristine.files.paths import PathResolver
+from pristine.files.paths import PathResolver, discovered_file_stats
 from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_ranges, ls_files, repository_root
 
 IGNORED_DIRECTORY_NAMES = VENDORED_DIRECTORIES | CACHE_DIRECTORIES
 
 
-def _listed_file(path: str, canonical: str | None) -> str | None:
+def _listed_file(path: str, canonical: str | None, stats: dict[str, os.stat_result] | None) -> str | None:
     try:
-        mode = os.lstat(path).st_mode
+        metadata = os.lstat(path)
     except OSError:
         return None
-    if stat.S_ISREG(mode):
-        return path if canonical is None else canonical
-    if stat.S_ISLNK(mode) and os.path.isfile(path):
+    if stat.S_ISREG(metadata.st_mode):
+        shown = path if canonical is None else canonical
+        if stats is not None:
+            stats[shown] = metadata
+        return shown
+    if stat.S_ISLNK(metadata.st_mode) and os.path.isfile(path):
         return path if canonical is None else os.path.realpath(canonical)
     return None
 
@@ -31,7 +34,7 @@ def _listed_file_strings(
     if names is None:
         return None
     root = os.fspath(directory).rstrip("/")
-    prefixes: dict[str, str] = {}
+    prefixes, stats = dict[str, str](), discovered_file_stats()
     files: list[str] = []
     for name in names:
         parent, separator, basename = name.rpartition("/")
@@ -39,7 +42,8 @@ def _listed_file_strings(
         if prefix is None:
             base = root + separator + parent or "/"
             prefix = prefixes[parent] = _listed_prefix(base, parent, resolver)
-        if prefix and (file := _listed_file(f"{root}/{name}", prefix + basename if resolver else None)) is not None:
+        canonical = prefix + basename if resolver else None
+        if prefix and (file := _listed_file(f"{root}/{name}", canonical, stats)) is not None:
             files.append(file)
     return files
 
@@ -74,7 +78,7 @@ def _walked_file_strings(directory: Path) -> list[str]:
 
 
 def walked_files(directory: Path) -> list[Path]:
-    return [Path(path) for path in _walked_file_strings(directory)]
+    return list(map(Path, _walked_file_strings(directory)))
 
 
 def expand(path: Path) -> list[Path]:
@@ -117,7 +121,7 @@ def _expand_all(paths: list[Path], current: str) -> list[str]:
         ungrouped.extend(path for path, _ in entries)
     for directory in ungrouped:
         files.extend(_walked_file_strings(directory))
-    resolved.extend(resolver.resolve(os.path.join(current, file)) for file in files)
+    resolved.extend(_resolved_paths(files, current, resolver))
     return resolved
 
 
@@ -131,13 +135,12 @@ def display_path(path: Path) -> str:
 
 def display_paths(files: Sequence[str | Path]) -> list[str]:
     current = os.getcwd()
-    prefix = current.rstrip("/") + "/"
-    resolver = PathResolver()
-    shown: list[str] = []
-    for file in files:
-        resolved = resolver.resolve(os.path.join(current, file))
-        shown.append("." if resolved == current else resolved.removeprefix(prefix))
-    return shown
+    return [relative_to(path, current) for path in _resolved_paths(files, current, PathResolver())]
+
+
+def _resolved_paths(files: Sequence[str | Path], current: str, resolver: PathResolver) -> list[str]:
+    stats = discovered_file_stats()
+    return [resolver.resolve(os.path.join(current, file), stats=stats) for file in files]
 
 
 def exclude_matcher(patterns: Sequence[str]) -> Callable[[str], bool]:
@@ -153,10 +156,6 @@ def exclude_matcher(patterns: Sequence[str]) -> Callable[[str], bool]:
 
 def is_excluded(shown_path: str, patterns: Sequence[str]) -> bool:
     return exclude_matcher(patterns)(shown_path)
-
-
-def _repo_relative(file: Path, root: Path | None) -> PurePath:
-    return file.relative_to(root) if root is not None and file.is_relative_to(root) else file
 
 
 def missing_paths(paths: list[Path]) -> tuple[str, ...]:
@@ -179,7 +178,11 @@ def discover_changed_files(paths: list[Path], excludes: list[str], base: str | N
     if changed is None:
         return None
     root = repository_root(anchor)
-    kept = [file for file in changed if not is_vendored(rel := _repo_relative(file, root)) and not is_cache(rel)]
+    kept = []
+    for file in changed:
+        rel = file.relative_to(root) if root is not None and file.is_relative_to(root) else file
+        if not is_vendored(rel) and not is_cache(rel):
+            kept.append(file)
     matched = exclude_matcher(excludes)
     shown = {path for path in display_paths(kept) if not matched(path)}
     if paths:

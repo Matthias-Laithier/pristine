@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pristine.contract import ContractError, contract_relative, load_contract
 from pristine.files.discovery import IGNORED_DIRECTORY_NAMES, exclude_matcher
+from pristine.files.paths import discovered_file_stats
 from pristine.imports.repository.roots import project_scope_root_str
 from pristine.imports.repository.session import GRAPH_SESSION, ExpandedFiles, ListedFiles, StatMap
 from pristine.services.git import UNIGNORED_FILES, ls_files
@@ -53,11 +54,17 @@ def _list_repository_files(root: Path, current: str, suffixes: frozenset[str] | 
     same_root = resolved_root == current
     use_rel_stat = same_root and listed == current
     prefix = current.rstrip("/") + "/"
+    known_stats = discovered_file_stats()
     kept_dirs: dict[str, bool] = {}
     out: list[str] = []
     stats: StatMap = {}
     for name in ls_files(root, *UNIGNORED_FILES) or ():
         if (suffixes is not None and path_suffix(name) not in suffixes) or not _is_dir_kept(name, kept_dirs):
+            continue
+        if known_stats is not None and (meta := known_stats.get(abs_path := f"{resolved_root}/{name}")) is not None:
+            rel = name if same_root else ("." if abs_path == current else abs_path.removeprefix(prefix))
+            out.append(rel)
+            stats[rel] = meta
             continue
         rel = name if same_root else _rel_path(name, resolved_root, current, prefix)
         ok, meta = _probe_file(name if use_rel_stat else f"{listed}/{name}")

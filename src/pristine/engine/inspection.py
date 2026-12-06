@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pristine.checks.core.readability.function_clones import is_compared_script, script_blocks_from_parsed
 from pristine.checks.registry import file_checks as _default_file_checks
 from pristine.checks.registry import file_checks_for
 from pristine.engine.file_reads import RECORDER
@@ -7,7 +8,7 @@ from pristine.engine.read_digests import observed_read
 from pristine.engine.suppressions import apply_suppressions
 from pristine.files.classification import BINARY_SNIFF_BYTES, is_generated, is_minified, skip_reason
 from pristine.reports.outcomes import Checked, Outcome, Skipped, Unchecked, Unsupported
-from pristine.services.grammars import GrammarError, language_for
+from pristine.services.grammars import SCRIPT_LANGUAGES, GrammarError, language_for
 from pristine.syntax.parsing import parse_file
 
 file_checks = _default_file_checks
@@ -25,13 +26,20 @@ def run_checks(shown_path: str, text: str, language: str, source_bytes: bytes | 
         raw_findings = [finding for check in checks for finding in check.run(parsed)]
         findings = apply_suppressions(parsed, raw_findings)
     suppressed = len(raw_findings) - len(findings)
-    if RECORDER.untraceable:
-        return Checked(findings, suppressed=suppressed)
-    observed = {
-        path: observed_read(path, listed=access.listed, signature=access.signature)
-        for path, access in sorted(reads.items())
-    }
-    return Checked(findings, observed, suppressed=suppressed)
+    blocks = (
+        script_blocks_from_parsed(parsed, source_bytes)
+        if language in SCRIPT_LANGUAGES and is_compared_script(shown_path)
+        else ()
+    )
+    observed = (
+        None
+        if RECORDER.untraceable
+        else {
+            path: observed_read(path, listed=access.listed, signature=access.signature)
+            for path, access in sorted(reads.items())
+        }
+    )
+    return Checked(findings, observed, suppressed=suppressed, clone_blocks=blocks)
 
 
 def _read_head(path: Path) -> bytes:

@@ -49,6 +49,10 @@ def _compared(path: str) -> bool:
     return _compares_directory(folder) and not is_test_name(name)
 
 
+def is_compared_script(path: str) -> bool:
+    return path_suffix(path) in SCRIPT_SUFFIXES and _compared(path)
+
+
 def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str]) -> Finding | None:
     reported = next((body for body in group if body.path in checked), None)
     if reported is None:
@@ -60,7 +64,7 @@ def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str
 
 def check_function_clones(paths: list[str]) -> list[Finding]:
     has_python = any(path_suffix(path) == PYTHON_SUFFIX and _compared(path) for path in paths)
-    has_scripts = any(path_suffix(path) in SCRIPT_SUFFIXES and _compared(path) for path in paths)
+    has_scripts = any(map(is_compared_script, paths))
     if not (has_python or has_scripts):
         return []
     checked = set(paths)
@@ -73,8 +77,8 @@ def check_function_clones(paths: list[str]) -> list[Finding]:
             python.append(path)
         else:
             scripts.append(path)
-    groups, failures = script_groups(scripts if has_scripts else [], stats)
     python_groups = clone_groups(python if has_python else [], stats)
+    groups, failures = script_groups(scripts if has_scripts else [], stats)
     findings = (clone_finding(group, checked) for group in [*python_groups, *groups])
     return [finding for finding in findings if finding is not None] + failures
 

@@ -36,20 +36,20 @@ TYPE_CONSTRUCTORS = frozenset(
 TYPE_REFERENCE_KINDS = frozenset({"identifier", "attribute"})
 
 
-def _is_plain_identifier(node: Node) -> bool:
+def is_plain_identifier(node: Node) -> bool:
     parent = node.parent
     return parent is None or parent.type != "attribute" or parent.child_by_field_name("attribute") != node
 
 
 def identifiers(node: Node, read_text: TextReader = node_text) -> set[str]:
     if node.type == "identifier":
-        return {read_text(node) or ""} if _is_plain_identifier(node) else set()
+        return {read_text(node) or ""} if is_plain_identifier(node) else set()
     found: set[str] = set()
     pending = [node]
     pop = pending.pop
     while pending:
         child = pop()
-        if "identifier" in child.type and _is_plain_identifier(child):
+        if "identifier" in child.type and is_plain_identifier(child):
             found.add(read_text(child) or "")
         _push_children(child, pending)
     return found
@@ -105,7 +105,7 @@ def _scan_module_body(
     while pending:
         member = pop()
         mtype = member.type
-        if mtype == "identifier" and _is_plain_identifier(member):
+        if mtype == "identifier" and is_plain_identifier(member):
             raw_refs.add(read_text(member) or "")
             continue
         if mtype == "identifier":

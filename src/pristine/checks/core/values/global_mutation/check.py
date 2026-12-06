@@ -146,7 +146,10 @@ def _collect_candidates(parsed: ParsedFile, globals_kinds: Globals) -> list[tupl
 
 
 def check_global_mutation(parsed: ParsedFile) -> list[Finding]:
-    collected = module_globals(parsed.language, parsed)
+    by_type = parsed.nodes_by_type
+    if SCOPE_KINDS.isdisjoint(by_type) and "global_statement" not in by_type:
+        return []
+    collected = module_globals(parsed)
     if collected is None:
         return []
     lazy_names = lazily_initialized(parsed) if collected else set[str]()

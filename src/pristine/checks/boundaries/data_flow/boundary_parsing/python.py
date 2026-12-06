@@ -161,12 +161,10 @@ def _hand_parse_findings(parsed: ParsedFile, function: Node, decoded: dict[str, 
 def _decoded_by_function(parsed: ParsedFile, bindings: dict[str, str]) -> dict[Node, dict[str, int]]:
     decoded_by_fn: dict[Node, dict[str, int]] = defaultdict(dict)
     for node in parsed.nodes_of("assignment"):
+        if not _is_json_decode_call(node.child_by_field_name("right"), bindings):
+            continue
         left = node.child_by_field_name("left")
-        if (
-            left is None
-            or left.type != "identifier"
-            or not _is_json_decode_call(node.child_by_field_name("right"), bindings)
-        ):
+        if left is None or left.type != "identifier":
             continue
         scope = next((parent for parent in ancestors(node) if parent.type in SCOPE_BREAK_KINDS), None)
         if scope is not None and scope.type == "function_definition":
@@ -187,7 +185,7 @@ def python_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
             and _is_route_decorated(decorated, bindings, has_web_import=has_web)
         ):
             findings.extend(_route_findings(parsed, fn, bindings, check_json=has_json))
-    if has_json:
+    if has_json and "call" in parsed.nodes_by_type:
         for fn, decoded in _decoded_by_function(parsed, bindings).items():
             findings.extend(_hand_parse_findings(parsed, fn, decoded))
     yield from sorted(findings, key=lambda finding: finding.line)

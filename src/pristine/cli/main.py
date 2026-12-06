@@ -12,6 +12,8 @@ from pristine.cli.arguments import parser
 lazy from pristine.audit.osv_json import parse_osv_json
 lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
+lazy from pristine.checks import registry as check_registry
+lazy from pristine.checks.core.readability.function_clones import clone_outcomes_session
 lazy from pristine.checks.definitions import PathCheck
 lazy from pristine.checks.registry import path_checks
 lazy from pristine.cli import architecture, filters
@@ -19,6 +21,7 @@ lazy from pristine.cli import audit as audit_cli
 lazy from pristine.cli.rendering import render_json, render_text
 lazy from pristine.engine.grammar_downloads import grammar_download_notices
 lazy from pristine.files.discovery import discover_changed_lines, missing_paths
+lazy from pristine.files.paths import fresh_file_stats
 lazy from pristine.imports.repository import import_graph_session, repository_import_graph
 lazy from pristine.project.inspection import inspect_project
 lazy from pristine.reports.findings import Finding, FindingKind, Severity
@@ -30,12 +33,8 @@ lazy from pristine.services.git import cache_ls_files
 lazy from pristine.services.grammars import use_known_grammar_dir
 lazy from pristine.services.isolated_inspection import WORKER_COMMAND, default_jobs, worker_outcomes
 
-CACHE_DIRECTORY_SETTING = "PRISTINE_CACHE_DIR"
-GRAMMAR_CACHE_SETTING = "TSLP_CACHE_DIR"
-EXIT_CLEAN = 0
-EXIT_ERRORS_FOUND = 1
-EXIT_USAGE = 2
-EXIT_INCOMPLETE_VERIFICATION = 3
+CACHE_DIRECTORY_SETTING, GRAMMAR_CACHE_SETTING = "PRISTINE_CACHE_DIR", "TSLP_CACHE_DIR"
+EXIT_CLEAN, EXIT_ERRORS_FOUND, EXIT_USAGE, EXIT_INCOMPLETE_VERIFICATION = 0, 1, 2, 3
 MAX_PATH_CHECK_WORKERS = 4
 
 type CommandHandler = Callable[[argparse.Namespace], int]
@@ -101,10 +100,17 @@ def _run_workers(
         return _run_with_path_checks(
             checks, files, lambda: reused if cache is None else reused | dict(cache.recorded(iter(())))
         )
-    with worker_outcomes(unchecked, jobs) as completed:
-        return _run_with_path_checks(
-            checks, files, lambda: reused | dict(completed if cache is None else cache.recorded(completed))
-        )
+    with clone_outcomes_session() as publish, worker_outcomes(unchecked, jobs) as completed:
+
+        def collect() -> dict[str, Outcome]:
+            fresh: dict[str, Outcome] = {}
+            try:
+                fresh = dict(completed if cache is None else cache.recorded(completed))
+                return reused | fresh
+            finally:
+                publish(fresh)
+
+        return _run_with_path_checks(checks, files, collect)
 
 
 def _execute_checks(
@@ -113,8 +119,11 @@ def _execute_checks(
     only = getattr(arguments, "only", [])
     checks = [check for check in path_checks() if not only or any(matches_selector(check.check_id, s) for s in only)]
     need_edges = getattr(arguments, "triage", "density") == "topo"
+    enabled = not need_edges and path_checks is check_registry.path_checks
     with import_graph_session():
-        outcomes, path_findings = _run_workers(files, jobs, session, checks)
+        outcomes, path_findings = outcome_cache.run_cached_path_checks(
+            checks, files, session, lambda live: _run_workers(files, jobs, session, live), enabled=enabled
+        )
         edges = repository_import_graph(files)[1] if need_edges else None
     return outcomes, path_findings, edges
 
@@ -126,7 +135,7 @@ def run_check(arguments: argparse.Namespace) -> int:
     if contract_error is not None:
         return print_report(contract_error, arguments)
     session = _cache_session(arguments)
-    with ExitStack() as stack:
+    with fresh_file_stats(), ExitStack() as stack:
         stack.enter_context(cache_ls_files())
         stack.enter_context(outcome_cache.active_cache_session(session))
         stack.enter_context(use_known_grammar_dir(None if session is None else session.grammars))
@@ -175,23 +184,16 @@ def run_guide(_: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
-def _run_architecture(arguments: argparse.Namespace) -> int:
-    if arguments.command == "impact":
-        return architecture.run_impact(arguments)
-    if arguments.command == "map":
-        return architecture.run_map(arguments)
-    return architecture.run_init(arguments)
-
-
 def main(argv: list[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
+    if arguments.command in {"impact", "map", "init"}:
+        return {"impact": architecture.run_impact, "map": architecture.run_map, "init": architecture.run_init}[
+            arguments.command
+        ](arguments)
     handlers: dict[str, CommandHandler] = {
         "check": run_check,
         "project": run_project,
         "audit": run_audit,
-        "impact": _run_architecture,
-        "map": _run_architecture,
-        "init": _run_architecture,
         "guide": run_guide,
         "checks": run_checks,
     }

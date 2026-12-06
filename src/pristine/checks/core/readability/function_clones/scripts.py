@@ -1,24 +1,58 @@
-import json
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from math import ceil
 from operator import itemgetter
+from threading import Event
 
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache
 from pristine.imports.repository import StatMap
 from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcomes import Checked, Outcome, Signature
+from pristine.reports.outcomes import Checked, Outcome, Signature, Unchecked
+from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.services.isolated_inspection import default_jobs, inspect_in_workers
 
+_DEFAULT_INSPECT: object = inspect_in_workers
 SCRIPT_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
 WORKER_COMMAND = (sys.executable, "-m", "pristine.checks.core.readability.function_clones.worker")
 SCRIPT_FILES_PER_WORKER = 140
 BODY_FIELDS = 3
 SYNTAX_RECOVERY_REASON = "clone extraction could not parse JS/TS without syntax recovery"
+_PARSE_FAILURES = frozenset(
+    f"could not parse as {language}: the parser recovered from a syntax error" for language in SCRIPT_LANGUAGES
+)
 
 type BodyRecord = tuple[int, str, str]
 type ScriptResult = list[BodyRecord] | str
+_PENDING_OUTCOMES: ContextVar[_PendingOutcomes | None] = ContextVar("_PENDING_OUTCOMES", default=None)
+
+
+@dataclass(slots=True)
+class _PendingOutcomes:
+    ready: Event = field(default_factory=Event)
+    outcomes: dict[str, Outcome] | None = None
+
+    def publish(self, fresh_outcomes: dict[str, Outcome]) -> None:
+        self.outcomes = fresh_outcomes
+        self.ready.set()
+
+    def wait(self) -> dict[str, Outcome] | None:
+        self.ready.wait()
+        return self.outcomes
+
+
+@contextmanager
+def clone_outcomes_session() -> Generator[Callable[[dict[str, Outcome]], None]]:
+    pending = _PendingOutcomes()
+    token = _PENDING_OUTCOMES.set(pending)
+    try:
+        yield pending.publish
+    finally:
+        pending.ready.set()
+        _PENDING_OUTCOMES.reset(token)
 
 
 @dataclass(frozen=True)
@@ -51,11 +85,12 @@ def _decode_script(entry: list[object]) -> ScriptResult | None:
     return decoded if len(decoded) == len(records) else None
 
 
-def _from_outcome(outcome: Checked) -> ScriptResult:
-    if any(record.message == SYNTAX_RECOVERY_REASON for record in outcome.findings):
-        return SYNTAX_RECOVERY_REASON
-    records = [(r.line, json.loads(r.message)) for r in outcome.findings]
-    return [(line, record["name"], record["shape"]) for line, record in records]
+def _from_outcome(outcome: Checked) -> list[BodyRecord]:
+    records = []
+    for line, key in outcome.clone_blocks:
+        shape, _, name = key.partition(":")
+        records.append((line, name, shape))
+    return records
 
 
 def _read_signature(path: str, outcome: Outcome) -> Signature | None:
@@ -79,7 +114,8 @@ def _script_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResult]
     jobs = min(default_jobs(), ceil(len(pending) / SCRIPT_FILES_PER_WORKER))
     for path, outcome in inspect_in_workers(list(pending), jobs, WORKER_COMMAND).items():
         if isinstance(outcome, Checked):
-            results[path] = _from_outcome(outcome)
+            recovery = outcome.findings and outcome.findings[0].message == SYNTAX_RECOVERY_REASON
+            results[path] = SYNTAX_RECOVERY_REASON if recovery else _from_outcome(outcome)
         else:
             results[path] = outcome.reason
         if cache is not None and (sig := _read_signature(path, outcome)) is not None and sig == pending[path]:
@@ -93,12 +129,41 @@ def _ordered_group(group: list[tuple[str, int, str]], shape: str) -> list[Script
     return [ScriptBody(path, line, name, shape) for path, line, name in sorted(group, key=itemgetter(0, 1))]
 
 
+def _harvested_result(outcome: Outcome) -> ScriptResult | None:
+    if isinstance(outcome, Checked):
+        return _from_outcome(outcome) if outcome.clone_blocks else []
+    return SYNTAX_RECOVERY_REASON if isinstance(outcome, Unchecked) and outcome.reason in _PARSE_FAILURES else None
+
+
+def _combined_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResult]:
+    pending = _PENDING_OUTCOMES.get()
+    if pending is None or inspect_in_workers is not _DEFAULT_INSPECT:
+        return _script_results(paths, stats)
+    outcomes = pending.wait()
+    if outcomes is None or not outcomes:
+        return _script_results(paths, stats)
+    cache = ExtractionCache.open("clones-js-v1", stats)
+    results, missing = dict[str, ScriptResult](), list[str]()
+    for path in paths:
+        if (outcome := outcomes.get(path)) is None or (harvested := _harvested_result(outcome)) is None:
+            missing.append(path)
+            continue
+        results[path] = harvested
+        if cache is not None and (sig := _read_signature(path, outcome)) is not None:
+            cache.record(path, sig, harvested)
+    if cache is not None:
+        cache.save()
+    if missing:
+        results.update(_script_results(missing, stats))
+    return results
+
+
 def script_groups(paths: list[str], stats: StatMap) -> tuple[list[list[ScriptBody]], list[Finding]]:
     if not paths:
         return [], []
     groups: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
     failures: list[Finding] = []
-    results = _script_results(paths, stats)
+    results = _combined_results(paths, stats)
     for path, result in sorted(results.items()):
         if isinstance(result, str):
             failures.append(Finding(path, 1, "STR-10", Severity.ERROR, result, FindingKind.VERIFICATION))

@@ -1,7 +1,6 @@
 import os
 import posixpath
-from collections.abc import Callable
-from functools import partial
+from dataclasses import dataclass
 
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.script_imports.specifiers import (
@@ -13,6 +12,8 @@ from pristine.imports.script_imports.specifiers import (
 )
 from pristine.imports.script_imports.targets import SCRIPT_SUFFIXES, build_target_index, candidate_paths, fast_norm
 from pristine.imports.script_imports.tsconfig import TsPathConfig, active_tsconfig_lookup, alias_targets
+
+type AliasResolver = tuple[TsPathConfig, dict[str, str | None]]
 
 
 def resolve_specifier(
@@ -36,17 +37,17 @@ class _EdgeResolver:
         self.target_index = build_target_index(known_paths)
         self.current = current
         self.lookup = active_tsconfig_lookup()
-        self.alias_resolvers: dict[str, Callable[[str], str | None] | None] = {}
+        self.alias_resolvers: dict[str, AliasResolver | None] = {}
         self.relative: dict[str, dict[str, str | None]] = {}
         self.aliases: dict[int, dict[str, str | None]] = {}
 
-    def aliases_in(self, directory: str) -> Callable[[str], str | None] | None:
+    def aliases_in(self, directory: str) -> AliasResolver | None:
         if directory in self.alias_resolvers:
             return self.alias_resolvers[directory]
         config = self.lookup.find(directory, base_dir=self.current)
-        resolve = None if config is None else partial(self.resolve_alias, config, self.aliases_for(config))
-        self.alias_resolvers[directory] = resolve
-        return resolve
+        entry = None if config is None else (config, self.aliases_for(config))
+        self.alias_resolvers[directory] = entry
+        return entry
 
     def relative_for(self, directory: str) -> dict[str, str | None]:
         cached = self.relative.get(directory)
@@ -64,38 +65,62 @@ class _EdgeResolver:
         return cached
 
     def resolve_alias(self, config: TsPathConfig, alias_cache: dict[str, str | None], specifier: str) -> str | None:
-        target = alias_cache.get(specifier)
-        if target is None and specifier not in alias_cache:
-            targets = alias_targets(specifier, config, self.current)
-            target = next((hit for item in targets if (hit := self.target_index.get(item)) is not None), None)
-            alias_cache[specifier] = target
+        targets = alias_targets(specifier, config, self.current)
+        target = next((hit for item in targets if (hit := self.target_index.get(item)) is not None), None)
+        alias_cache[specifier] = target
         return target
 
-    def resolve_relative(self, directory: str, specifier: str, cache: dict[str, str | None]) -> str | None:
-        if specifier not in cache:
-            cache[specifier] = self.target_index.get(fast_norm(directory, specifier))
-        return cache[specifier]
+
+@dataclass(slots=True)
+class _DirState:
+    directory: str
+    rel_cache: dict[str, str | None] | None = None
+    aliases: AliasResolver | None = None
+    aliases_loaded: bool = False
+
+
+def _resolve_relative_miss(specifier: str, state: _DirState, resolver: _EdgeResolver) -> str | None:
+    rel_cache = state.rel_cache
+    if rel_cache is None:
+        rel_cache = state.rel_cache = resolver.relative_for(state.directory)
+    if specifier in rel_cache:
+        return rel_cache[specifier]
+    target = rel_cache[specifier] = resolver.target_index.get(fast_norm(state.directory, specifier))
+    return target
+
+
+def _resolve_alias_miss(specifier: str, state: _DirState, resolver: _EdgeResolver) -> str | None:
+    if not state.aliases_loaded:
+        state.aliases = resolver.aliases_in(state.directory)
+        state.aliases_loaded = True
+    if state.aliases is None:
+        return None
+    config, alias_cache = state.aliases
+    return (
+        alias_cache[specifier] if specifier in alias_cache else resolver.resolve_alias(config, alias_cache, specifier)
+    )
 
 
 def _append_file_edges(
-    path: str, specifiers: list[tuple[str, int]], resolver: _EdgeResolver, edges: list[ImportEdge]
+    path: str, specifiers: list[tuple[str, int]], state: _DirState, resolver: _EdgeResolver, edges: list[ImportEdge]
 ) -> None:
-    slash = path.rfind("/")
-    directory = path[:slash] if slash > 0 else ("/" if slash == 0 else "")
-    rel_cache: dict[str, str | None] | None = None
-    aliases: Callable[[str], str | None] | None = None
-    aliases_loaded = False
     append_edge, edge_cls = edges.append, ImportEdge
+    rel_cache, aliases = state.rel_cache, state.aliases
     for specifier, line in specifiers:
-        if specifier and specifier[0] == "." and (specifier.startswith(("./", "../")) or specifier in (".", "..")):
-            rel_cache = resolver.relative_for(directory) if rel_cache is None else rel_cache
-            target = resolver.resolve_relative(directory, specifier, rel_cache)
-        elif aliases_loaded:
-            target = None if aliases is None else aliases(specifier)
+        if specifier and specifier[0] == "." and (specifier.startswith(("./", "../")) or specifier in {".", ".."}):
+            target = (
+                rel_cache[specifier]
+                if rel_cache is not None and specifier in rel_cache
+                else _resolve_relative_miss(specifier, state, resolver)
+            )
+            rel_cache = state.rel_cache
+        elif aliases is not None and specifier in aliases[1]:
+            target = aliases[1][specifier]
+        elif state.aliases_loaded and aliases is None:
+            continue
         else:
-            aliases = resolver.aliases_in(directory)
-            aliases_loaded = True
-            target = None if aliases is None else aliases(specifier)
+            target = _resolve_alias_miss(specifier, state, resolver)
+            aliases = state.aliases
         if target is not None:
             append_edge(edge_cls(path, target, line))
 
@@ -105,13 +130,19 @@ def read_script_edges(
 ) -> list[ImportEdge]:
     resolver = _EdgeResolver({file.path for file in files}, os.path.realpath(os.getcwd()))
     edges: list[ImportEdge] = []
+    state: _DirState | None = None
     for file in files:
         path = file.path
         specs = pre_extracted.get(path) if pre_extracted is not None else None
         if specs is None:
             specs = raw_script_specifiers(file.text)
-        if specs:
-            _append_file_edges(path, specs, resolver, edges)
+        if not specs:
+            continue
+        slash = path.rfind("/")
+        directory = path[:slash] if slash > 0 else ("/" if slash == 0 else "")
+        if state is None or state.directory != directory:
+            state = _DirState(directory)
+        _append_file_edges(path, specs, state, resolver, edges)
     return edges
 
 

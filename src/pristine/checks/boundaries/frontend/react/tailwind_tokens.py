@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterator
+from functools import lru_cache
 
 lazy from tree_sitter import Node
 
@@ -9,7 +10,6 @@ from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "STR-17"
-CLASS_TOKENS = ("className", *jn.CLASS_HELPER_NAMES)
 CLASS_CONTEXT_STOPS = frozenset({"statement_block", "program", "arrow_function", "function_expression"})
 RAW_COLOR_PATTERN = re.compile(r"\[(?:#[0-9a-fA-F]{3,8}\b|(?:rgba?|hsla?|oklch)\()", re.IGNORECASE)
 MAGIC_SCALE_PATTERN = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem)$", re.IGNORECASE)
@@ -73,14 +73,14 @@ def _split_variant(token: str) -> tuple[str, str]:
     return (token[: last_colon + 1], token[last_colon + 1 :]) if last_colon >= 0 else ("", token)
 
 
+@lru_cache(maxsize=1024)
 def _conflict_group(utility: str) -> str | None:
     if (exact := EXACT_CONFLICT_GROUPS.get(utility)) is not None:
         return exact
-    base = utility.lstrip("-")
-    parts = base.split("-", 2)
-    two = f"{parts[0]}-{parts[1]}" if len(parts) >= MIN_TWO_PART else base
-    if base in {"space-x-reverse", "space-y-reverse"} or len(parts) < MIN_PAIR:
+    parts = (base := utility.lstrip("-")).split("-", 2)
+    if len(parts) < MIN_PAIR or base in {"space-x-reverse", "space-y-reverse"}:
         return None
+    two = f"{parts[0]}-{parts[1]}" if len(parts) >= MIN_TWO_PART else base
     if two in TWO_PART_PREFIXES:
         return two
     head, rest = parts[0], base[len(parts[0]) + 1 :]
@@ -109,7 +109,8 @@ def _token_findings(path: str, line: int, tokens: list[str]) -> Iterator[Finding
     seen, reported = dict[tuple[str, str], str](), set[tuple[str, str]]()
     check_conflicts = len(tokens) >= MIN_PAIR
     for token in tokens:
-        variant, utility = _split_variant(token) if ":" in token else ("", token)
+        variant, colon, utility = token.rpartition(":")
+        variant, utility = _split_variant(token) if colon and "[" in token else (variant + colon, utility)
         if "[" in token:
             yield from _bracket_findings(path, line, token, utility)
         has_bang = "!" in utility
@@ -179,11 +180,10 @@ def _inline_style_findings(parsed: ParsedFile) -> Iterator[Finding]:
 def check_tailwind_tokens(parsed: ParsedFile) -> list[Finding]:
     if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET, skip_tests=True):
         return []
-    text = parsed.text
     findings: list[Finding] = []
-    if any(token in text for token in CLASS_TOKENS):
+    if "className" in parsed.text or any(name in parsed.text for name in jn.CLASS_HELPER_NAMES):
         findings.extend(_class_literal_findings(parsed))
-    if "style" in text and "<" in text and jn.has_jsx(parsed):
+    if "jsx_attribute" in parsed.nodes_by_type and "style" in parsed.text:
         findings.extend(_inline_style_findings(parsed))
     return findings
 

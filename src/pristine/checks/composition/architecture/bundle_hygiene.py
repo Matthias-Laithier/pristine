@@ -19,7 +19,7 @@ MEGA_BARREL_PACKAGES = frozenset(
 MEGA_BARREL_PREFIXES = ("react-icons/", "@heroicons/")
 CJS_MONOLITH_PACKAGES = frozenset({"lodash", "moment"})
 BARREL_SELF_SOURCES = frozenset({".", "./", "./index", "./index.ts", "./index.tsx", "./index.js", "./index.jsx"})
-IMPORT_PREFILTER = ('"."', "'.'", '"./', "'./", "moment", *MEGA_BARREL_PACKAGES, *MEGA_BARREL_PREFIXES)
+CHECKED_IMPORTS = BARREL_SELF_SOURCES | MEGA_BARREL_PACKAGES | CJS_MONOLITH_PACKAGES
 ROUTER_EXPORTS = frozenset(
     {"loader", "action", "clientLoader", "clientAction", "handle", "meta", "links", "headers", "shouldRevalidate"}
     | {"ErrorBoundary", "HydrateFallback", "Route", "metadata", "viewport", "generateMetadata", "generateViewport"}
@@ -51,9 +51,11 @@ def _is_type_only_import(statement: Node) -> bool:
 
 
 def _import_finding(parsed: ParsedFile, stmt: Node) -> Finding | None:
+    src = (parsed.text_of(stmt.child_by_field_name("source")) or "").strip("\"'")
+    if src not in CHECKED_IMPORTS and not src.startswith(MEGA_BARREL_PREFIXES):
+        return None
     if _is_type_only_import(stmt):
         return None
-    src = (parsed.text_of(stmt.child_by_field_name("source")) or "").strip("\"'")
     if src in BARREL_SELF_SOURCES:
         msg = f"barrel self-import '{src}'; import the target directly"
     elif (src in MEGA_BARREL_PACKAGES or src.startswith(MEGA_BARREL_PREFIXES)) and any(
@@ -68,8 +70,6 @@ def _import_finding(parsed: ParsedFile, stmt: Node) -> Finding | None:
 
 
 def _import_findings(parsed: ParsedFile) -> list[Finding]:
-    if "import" not in parsed.text or not any(tok in parsed.text for tok in IMPORT_PREFILTER):
-        return []
     return [f for stmt in parsed.nodes_of("import_statement") if (f := _import_finding(parsed, stmt)) is not None]
 
 
@@ -101,7 +101,7 @@ def _is_component_value(name: str, value: Node | None, bindings: dict[str, bool]
         return False
     expr = _unwrap_expr(value)
     if expr.type in {"arrow_function", "function_expression"}:
-        return returns_jsx(expr) or any(ch.islower() for ch in name)
+        return any(ch.islower() for ch in name) or returns_jsx(expr)
     if expr.type == "call_expression":
         return _is_component_call(expr)
     if expr.type == "class":
@@ -112,7 +112,7 @@ def _is_component_value(name: str, value: Node | None, bindings: dict[str, bool]
 def _declaration_entries(decl: Node, bindings: dict[str, bool]) -> list[tuple[Node, str, bool]]:
     name = node_text(decl.child_by_field_name("name")) or ""
     if decl.type == "function_declaration" and name:
-        return [(decl, name, name[0].isupper() and (returns_jsx(decl) or any(ch.islower() for ch in name)))]
+        return [(decl, name, name[0].isupper() and (any(ch.islower() for ch in name) or returns_jsx(decl)))]
     if decl.type in {"class_declaration", "enum_declaration"} and name:
         return [(decl, name, decl.type == "class_declaration" and name[0].isupper() and _is_component_class(decl))]
     if decl.type not in {"lexical_declaration", "variable_declaration"}:
@@ -174,7 +174,7 @@ def _classify_export(stmt: Node, bindings: dict[str, bool]) -> list[tuple[Node, 
 
 
 def _fast_refresh_findings(parsed: ParsedFile) -> Iterator[Finding]:
-    if parsed.pure_path.suffix.lower() not in JSX_SUFFIXES or "export" not in parsed.text:
+    if "export_statement" not in parsed.nodes_by_type or parsed.pure_path.suffix.lower() not in JSX_SUFFIXES:
         return
     if not (exports := [s for s in parsed.root.named_children if s.type == "export_statement"]):
         return

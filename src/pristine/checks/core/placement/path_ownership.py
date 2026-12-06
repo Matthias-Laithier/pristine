@@ -15,9 +15,7 @@ from pristine.syntax.python_calls import import_bindings, keyword_values, positi
 from pristine.syntax.python_strings import is_constant_string
 
 CHECK_ID, PATHS_NAME, MODULE_BINDING, MIN_QUOTED_LENGTH = "STR-14", "paths", "*", 2
-SUPPORTED_LANGUAGES = frozenset({"python", *SCRIPT_LANGUAGES})
-EXEMPT_PATH_RE = re.compile(r"paths|alembic|migrat|\.d\.ts|\.config\.", re.IGNORECASE)
-PYTHON_OPEN_RE = re.compile(r"\bopen\b")
+EXEMPT_PATH = re.compile(r"paths|alembic|migrat|\.d\.ts|\.config\.", re.IGNORECASE)
 MIGRATION_FOLDERS, TRIVIAL_LITERALS = frozenset({"alembic", "migrate"}), frozenset({"", ".", ".."})
 PYTHON_PATH_CALLS = frozenset({"pathlib.Path", "os.path.join", "os.path.abspath", "os.path.expanduser"})
 PY_IMPORT_MODS = frozenset({"pathlib", "os", "os.path", "builtins"})
@@ -30,7 +28,6 @@ PY_SUFFIXES = {
     "posix": (".join", ".resolve"),
     "win32": (".join", ".resolve"),
 }
-CALLEE_KINDS = frozenset({"identifier", "attribute", "member_expression"})
 SCRIPT_PATH_METHODS = frozenset({"join", "resolve"})
 PATH_MODULES = frozenset({"path", "node:path", "path/posix", "node:path/posix", "path/win32", "node:path/win32"})
 SCRIPT_PATH_ANCHORS = frozenset({"__dirname", "__filename", "import.meta.dirname", "import.meta.filename"})
@@ -39,8 +36,8 @@ FINDING_MSG = f"hardcoded filesystem path in '{{}}(...)'; {MOVE_FIX}"
 
 
 def _is_statically_exempt(parsed: ParsedFile) -> bool:
-    if parsed.is_test or EXEMPT_PATH_RE.search(parsed.path) is None:
-        return parsed.is_test
+    if EXEMPT_PATH.search(parsed.path) is None:
+        return False
     loc = parsed.pure_path
     if loc.stem == PATHS_NAME or loc.name.endswith(".d.ts") or ".config." in loc.name.lower():
         return True
@@ -74,7 +71,7 @@ def _expand(bindings: dict[str, str], direct: frozenset[str], keys: frozenset[st
 def _matching_calls(parsed: ParsedFile, calls: list[Node], targets: set[str]) -> Iterator[tuple[Node, str, list[Node]]]:
     for node in calls:
         fn = node.child_by_field_name("function")
-        if fn is None or fn.type not in CALLEE_KINDS:
+        if fn is None or fn.type not in {"identifier", "attribute", "member_expression"}:
             continue
         callee = compact_str(parsed.text_of(fn) or "")
         if callee in targets and (args := node.child_by_field_name("arguments")) is not None:
@@ -109,10 +106,12 @@ def _python_findings(parsed: ParsedFile) -> list[Finding]:
     if (calls := parsed.nodes_by_type.get("call")) is None:
         return []
     text = parsed.text
-    bindings = import_bindings(parsed) if _has_py_path_import(parsed) else {}
-    path_targets = _expand(bindings, PYTHON_PATH_CALLS, frozenset({"pathlib", "os", "os.path"}))
-    open_targets = _expand(bindings, frozenset({"builtins.open"}), frozenset({"builtins"}))
-    if "open" in text and ("open(" in text or PYTHON_OPEN_RE.search(text) is not None):
+    path_targets, open_targets = set[str](), set[str]()
+    if _has_py_path_import(parsed):
+        bindings = import_bindings(parsed)
+        path_targets = _expand(bindings, PYTHON_PATH_CALLS, frozenset({"pathlib", "os", "os.path"}))
+        open_targets = _expand(bindings, frozenset({"builtins.open"}), frozenset({"builtins"}))
+    if "open" in text and ("open(" in text or re.search(r"\bopen\b", text) is not None):
         open_targets.update(("open", "builtins.open"))
     if not (all_targets := path_targets | open_targets):
         return []
@@ -161,10 +160,9 @@ def _script_bindings(node: Node, parsed: ParsedFile) -> Iterator[tuple[str, str]
 
 
 def _script_findings(parsed: ParsedFile) -> list[Finding]:
-    calls, text = parsed.nodes_by_type.get("call_expression"), parsed.text
-    if calls is None or "path" not in text or ("join" not in text and "resolve" not in text):
+    if (calls := parsed.nodes_by_type.get("call_expression")) is None:
         return []
-    kinds = ("import_statement", "variable_declarator") if "require" in text else ("import_statement",)
+    kinds = ("import_statement", "variable_declarator") if "require" in parsed.text else ("import_statement",)
     bindings = dict(b for n in parsed.nodes_of(*kinds) for b in _script_bindings(n, parsed))
     if not (targets := _expand(bindings, SCRIPT_PATH_METHODS, frozenset({MODULE_BINDING, "posix", "win32"}))):
         return []
@@ -180,9 +178,11 @@ def _script_findings(parsed: ParsedFile) -> list[Finding]:
 
 
 def check_path_ownership(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language not in SUPPORTED_LANGUAGES or _is_statically_exempt(parsed):
+    text = parsed.text
+    script_candidate = parsed.language in SCRIPT_LANGUAGES and "path" in text and ("join" in text or "resolve" in text)
+    if (parsed.language != "python" and not script_candidate) or parsed.is_test or _is_statically_exempt(parsed):
         return []
-    findings = _python_findings(parsed) if parsed.language == "python" else _script_findings(parsed)
+    findings = (_python_findings if parsed.language == "python" else _script_findings)(parsed)
     return [] if findings and _is_contract_path_file(parsed.path) else findings
 
 

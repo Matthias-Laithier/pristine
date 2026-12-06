@@ -120,11 +120,14 @@ def _annotated_variable_finding(parsed: ParsedFile, node: Node) -> Finding | Non
 def _track_declarator(
     node: Node, raw_vars: dict[str, str], zod_vars: set[str], aliases: set[str], flags: _ScriptScanFlags
 ) -> None:
-    name_node, value_node = node.child_by_field_name("name"), node.child_by_field_name("value")
-    name = node_text(name_node) if name_node is not None and name_node.type == "identifier" else None
-    if name is None:
+    value_node = node.child_by_field_name("value")
+    src = _boundary_source(value_node) if flags.has_assertions else None
+    if not flags.parse_callees and src is None:
         return
-    if flags.has_assertions and (src := _boundary_source(value_node)) is not None:
+    name_node = node.child_by_field_name("name")
+    if name_node is None or name_node.type != "identifier" or (name := node_text(name_node)) is None:
+        return
+    if src is not None:
         raw_vars[name] = src
     if flags.parse_callees:
         if is_zod_chain(value_node, zod_vars, aliases):
@@ -172,11 +175,11 @@ def script_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
     if parsed.path.endswith(DECLARATION_SUFFIXES):
         return
     text, by_type = parsed.text, parsed.nodes_by_type
-    has_any = ".any" in text or (("zod" in text or "z." in text) and "any" in text)
+    has_any = "call_expression" in by_type and "any" in text and (".any" in text or "z." in text or "zod" in text)
     flags = _ScriptScanFlags(
         has_assertions=("as_expression" in by_type or "type_assertion" in by_type)
         and any(token in text for token in SCRIPT_BOUNDARY_TOKENS),
-        has_typed_json=("json" in text or "JSON" in text) and ":" in text and "variable_declarator" in by_type,
+        has_typed_json="type_annotation" in by_type and ("json" in text or "JSON" in text),
         parse_callees={
             node: callee
             for node in (by_type.get("expression_statement", ()) if "parse" in text else ())

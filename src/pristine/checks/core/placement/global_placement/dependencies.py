@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -14,20 +15,19 @@ class Declaration:
         return self.read_references() - self.names
 
 
-def dependency_suffix(declarations: list[Declaration], dependencies: set[str]) -> list[Declaration] | None:
-    remaining = set(dependencies)
-    for index in range(len(declarations) - 1, -1, -1):
-        remaining -= declarations[index].names
-        if not remaining:
-            return declarations[index:]
-    return None
+def dependency_suffix(
+    declarations: list[Declaration], dependencies: set[str], last_declarations: dict[str, int]
+) -> list[Declaration]:
+    return declarations[min(map(last_declarations.__getitem__, dependencies)) :]
 
 
 def all_covered(related: set[str], suffix: list[Declaration]) -> bool:
     return all(not related.isdisjoint(d.names) for d in suffix)
 
 
-def _expand_step(work: set[str], pending: list[Declaration], known_names: set[str]) -> tuple[bool, list[Declaration]]:
+def _expand_step(
+    work: set[str], pending: list[Declaration], known_names: AbstractSet[str]
+) -> tuple[bool, list[Declaration]]:
     grown, next_pending = False, list[Declaration]()
     for decl in pending:
         matched = not work.isdisjoint(decl.names) or (
@@ -45,7 +45,7 @@ def _expand_step(work: set[str], pending: list[Declaration], known_names: set[st
 
 
 def expand_related(
-    related: set[str], declarations: list[Declaration], known_names: set[str], suffix: list[Declaration]
+    related: set[str], declarations: list[Declaration], known_names: AbstractSet[str], suffix: list[Declaration]
 ) -> set[str]:
     work, pending = set(related), list(declarations)
     while not all_covered(work, suffix):

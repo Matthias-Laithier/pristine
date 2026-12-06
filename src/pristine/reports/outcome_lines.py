@@ -14,6 +14,7 @@ OUTCOME_KINDS: dict[type[ReasonOutcome], str] = {kind: name for name, kind in RE
 _SEVERITY_BY_VALUE = {severity.value: severity for severity in Severity}
 _KIND_BY_VALUE = {kind.value: kind for kind in FindingKind}
 SIGNATURE_FIELDS = 5
+CLONE_BLOCK_FIELDS = 2
 
 
 class MalformedOutcomeLine(ValueError):
@@ -43,6 +44,8 @@ def checked_metadata(outcome: Checked) -> dict[str, object]:
         }
     if outcome.suppressed:
         record["suppressed"] = outcome.suppressed
+    if outcome.clone_blocks:
+        record["blocks"] = [[line, key] for line, key in outcome.clone_blocks]
     return record
 
 
@@ -116,14 +119,34 @@ def decoded_suppressed(value: object) -> int:
 def decoded_body(document: dict[str, object]) -> Outcome:
     kind, reason, findings = document.get("kind"), document.get("reason"), document.get("findings")
     if kind == "checked" and isinstance(findings, list):
-        return decoded_checked(findings, decoded_reads(document.get("reads")), document.get("suppressed"))
+        blocks = decoded_clone_blocks(document["blocks"]) if "blocks" in document else ()
+        return decoded_checked(findings, decoded_reads(document.get("reads")), document.get("suppressed"), blocks)
     if isinstance(kind, str) and isinstance(reason, str) and (outcome := REASON_OUTCOMES.get(kind)) is not None:
         return outcome(reason)
     raise MalformedOutcomeLine("the outcome has no known kind with its fields")
 
 
-def decoded_checked(findings: list[object], reads: dict[str, FileRead] | None, suppressed: object) -> Checked:
-    return Checked([decoded_finding(entry) for entry in findings], reads, decoded_suppressed(suppressed))
+def decoded_clone_blocks(value: object) -> tuple[tuple[int, str], ...]:
+    if not isinstance(value, list):
+        raise MalformedOutcomeLine("the clone blocks are not an array")
+    blocks: list[tuple[int, str]] = []
+    for block in value:
+        if not isinstance(block, list) or len(block) != CLONE_BLOCK_FIELDS:
+            raise MalformedOutcomeLine("a clone block does not have two fields")
+        line, key = block
+        if type(line) is not int or not isinstance(key, str):
+            raise MalformedOutcomeLine("a clone block lacks a line or key")
+        blocks.append((line, key))
+    return tuple(blocks)
+
+
+def decoded_checked(
+    findings: list[object],
+    reads: dict[str, FileRead] | None,
+    suppressed: object,
+    blocks: tuple[tuple[int, str], ...] = (),
+) -> Checked:
+    return Checked([decoded_finding(entry) for entry in findings], reads, decoded_suppressed(suppressed), blocks)
 
 
 def decoded_outcome(line: str) -> tuple[str, Outcome]:

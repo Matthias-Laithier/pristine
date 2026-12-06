@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 
 lazy from tree_sitter import Node
 
@@ -29,37 +30,43 @@ def _may_interpolate_log(parsed: ParsedFile) -> bool:
     )
 
 
-def python_message_builder(call: Node) -> str | None:
-    function, arguments = call.child_by_field_name("function"), call.child_by_field_name("arguments")
-    if function is None or arguments is None or function.type != "attribute":
+def python_message_builder(call: Node, read_text: Callable[[Node | None], str | None] = node_text) -> str | None:
+    function = call.child_by_field_name("function")
+    if function is None or function.type != "attribute":
         return None
-    method = node_text(function.child_by_field_name("attribute")) or ""
-    if method not in LOG_METHODS or not LOGGER.fullmatch(node_text(function.child_by_field_name("object")) or ""):
+    method = read_text(function.child_by_field_name("attribute")) or ""
+    if method not in LOG_METHODS or not LOGGER.fullmatch(read_text(function.child_by_field_name("object")) or ""):
         return None
-    positional = [arg for arg in arguments.named_children if arg.type not in NON_MESSAGE_KINDS]
+    arguments = call.child_by_field_name("arguments")
+    positional = (
+        [] if arguments is None else [arg for arg in arguments.named_children if arg.type not in NON_MESSAGE_KINDS]
+    )
     position = int(method == "log")
     built = built_string(positional[position]) if len(positional) > position else None
     return None if built is None else built.method
 
 
-def script_message_builder(call: Node) -> str | None:
-    function, arguments = call.child_by_field_name("function"), call.child_by_field_name("arguments")
-    if function is None or function.type != "member_expression" or arguments is None:
+def script_message_builder(call: Node, read_text: Callable[[Node | None], str | None] = node_text) -> str | None:
+    function = call.child_by_field_name("function")
+    if function is None or function.type != "member_expression":
         return None
-    method = node_text(function.child_by_field_name("property")) or ""
+    method = read_text(function.child_by_field_name("property")) or ""
     if method not in LOG_METHODS or not SCRIPT_LOGGER.fullmatch(
-        node_text(function.child_by_field_name("object")) or ""
+        read_text(function.child_by_field_name("object")) or ""
     ):
         return None
-    message = next((arg for arg in arguments.named_children if arg.type not in COMMENT_KINDS), None)
+    arguments = call.child_by_field_name("arguments")
+    message = (
+        None
+        if arguments is None
+        else next((arg for arg in arguments.named_children if arg.type not in COMMENT_KINDS), None)
+    )
     if message is None:
         return None
-    if message.type == "template_string":
-        return (
-            "template interpolation"
-            if any(child.type == "template_substitution" for child in message.named_children)
-            else None
-        )
+    if message.type == "template_string" and any(
+        child.type == "template_substitution" for child in message.named_children
+    ):
+        return "template interpolation"
     if message.type == "binary_expression" and node_text(message.child_by_field_name("operator")) == "+":
         operands = (message.child_by_field_name("left"), message.child_by_field_name("right"))
         return (
@@ -77,6 +84,7 @@ def check_interpolated_logs(parsed: ParsedFile) -> list[Finding]:
         builder_for, call_kind = script_message_builder, "call_expression"
     else:
         return []
+    read_text = parsed.text_of
     return [
         Finding(
             parsed.path,
@@ -87,7 +95,7 @@ def check_interpolated_logs(parsed: ParsedFile) -> list[Finding]:
             "or structured fields, keeping personal data out",
         )
         for node in parsed.nodes_of(call_kind)
-        if (builder := builder_for(node)) is not None
+        if (builder := builder_for(node, read_text)) is not None
     ]
 
 

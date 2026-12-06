@@ -7,10 +7,11 @@ from pristine.imports.script_imports.tsconfig_loader import TsPathConfig, TsPath
 
 
 class TsConfigLookup:
-    def __init__(self) -> None:
+    def __init__(self, git_roots: dict[str, str | None] | None = None) -> None:
         self._lock = threading.RLock()
         self._cache: dict[str, TsPathConfig | None] = {}
         self._resolved: dict[str, str] = {}
+        self._git_roots = git_roots
 
     def _resolve_abs(self, path: str) -> str:
         cached = self._resolved.get(path)
@@ -50,13 +51,21 @@ class TsConfigLookup:
         visited: list[str] = []
         found: TsPathConfig | None = None
         candidate = start
+        git_roots = self._git_roots
         while True:
             if candidate in self._cache:
                 found = self._cache[candidate]
                 break
             visited.append(candidate)
             found = dir_ts_config(candidate)
-            if found is not None or os.path.exists(f"{candidate}/.git"):
+            if found is not None:
+                break
+            has_git = (
+                git_roots[candidate] == candidate
+                if git_roots is not None and candidate in git_roots
+                else os.path.exists(f"{candidate}/.git")
+            )
+            if has_git:
                 break
             parent = os.path.dirname(candidate)
             if parent == candidate:
@@ -78,11 +87,11 @@ class _TsConfigSession:
         self._active = 0
         self._lookup: TsConfigLookup | None = None
 
-    def enter(self) -> None:
+    def enter(self, git_roots: dict[str, str | None] | None = None) -> None:
         with self._lock:
             self._active += 1
             if self._lookup is None:
-                self._lookup = TsConfigLookup()
+                self._lookup = TsConfigLookup(git_roots)
 
     def exit(self) -> None:
         with self._lock:
@@ -98,8 +107,8 @@ class _TsConfigSession:
 _TSCONFIG_SESSION = _TsConfigSession()
 
 
-def enter_tsconfig_cache() -> None:
-    _TSCONFIG_SESSION.enter()
+def enter_tsconfig_cache(git_roots: dict[str, str | None] | None = None) -> None:
+    _TSCONFIG_SESSION.enter(git_roots)
 
 
 def exit_tsconfig_cache() -> None:

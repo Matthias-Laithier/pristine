@@ -4,7 +4,7 @@ import json
 import os
 import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -50,9 +50,9 @@ def _write_store(target: Path, data: bytes) -> None:
 def _regular_stat(path: str) -> os.stat_result | None:
     try:
         meta = os.lstat(path)
+        return meta if stat.S_ISREG(meta.st_mode) else None
     except OSError:
         return None
-    return meta if stat.S_ISREG(meta.st_mode) else None
 
 
 def stat_signature(meta: os.stat_result) -> FileSignature:
@@ -71,32 +71,31 @@ def encode_script_specifiers(specs: list[ScriptSpec]) -> list[object]:
     return [value for pair in specs for value in pair]
 
 
-def _decode_python_item(item: object) -> PythonImport | None:
-    if not isinstance(item, list) or len(item) != PY_FIELDS:
-        return None
-    line, level, module, raw_names = item
-    if type(line) is not int or type(level) is not int or type(module) is not str or not isinstance(raw_names, list):
-        return None
-    if not raw_names:
-        return PythonImport(line, level, module, ())
-    names = tuple(name for name in raw_names if type(name) is str)
-    return None if len(names) != len(raw_names) else PythonImport(line, level, module, names)
+def _decode_names(raw_names: Sequence[object]) -> tuple[str, ...] | None:
+    if len(raw_names) == 1:
+        return (first,) if type(first := raw_names[0]) is str else None
+    out = [n for n in raw_names if type(n) is str]
+    return tuple(out) if len(out) == len(raw_names) else None
 
 
 def decode_python_imports(raw: object) -> list[PythonImport] | None:
-    if not isinstance(raw, list):
+    if type(raw) is not list:
         return None
-    if not raw:
-        return []
-    out = [decoded for item in raw if (decoded := _decode_python_item(item)) is not None]
-    return out if len(out) == len(raw) else None
+    out, py_cls = list[PythonImport](), PythonImport
+    for item in raw:
+        if type(item) is not list or len(item) != PY_FIELDS:
+            return None
+        line, level, mod, raw_names = item
+        ok = type(line) is int and type(level) is int and type(mod) is str and type(raw_names) is list
+        if not ok or (names := () if not raw_names else _decode_names(raw_names)) is None:
+            return None
+        out.append(py_cls(line, level, mod, names))
+    return out
 
 
 def decode_script_specifiers(raw: object) -> list[ScriptSpec] | None:
-    if not isinstance(raw, list) or len(raw) & 1:
+    if type(raw) is not list or len(raw) & 1:
         return None
-    if not raw:
-        return []
     it = iter(raw)
     out: list[ScriptSpec] = [(s, ln) for s, ln in zip(it, it, strict=True) if type(s) is str and type(ln) is int]
     return out if len(out) * 2 == len(raw) else None
@@ -106,26 +105,24 @@ def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
     try:
         data, cutoff_ns = _read_store(location)
         seal, sep, payload = data.partition(SEAL_SEPARATOR)
-        if not sep or not hmac.compare_digest(seal, _seal(secret, payload)):
-            return {}, 0
-        doc: object = json.loads(payload)
+        doc: object = json.loads(payload) if sep and hmac.compare_digest(seal, _seal(secret, payload)) else None
     except OSError, ValueError, RecursionError:
         return {}, 0
     return (dict[str, object](doc), cutoff_ns) if isinstance(doc, dict) else ({}, 0)
 
 
 def _matches_meta(raw_sig: object, meta: os.stat_result) -> bool:
-    if not isinstance(raw_sig, list) or len(raw_sig) != SIG_FIELDS:
+    if type(raw_sig) is not list or len(raw_sig) != SIG_FIELDS:
         return False
     r0, r1, r2, r3, r4 = raw_sig
-    same = (r3, r2, r4, r1, r0) == (meta.st_mtime_ns, meta.st_size, meta.st_ctime_ns, meta.st_ino, meta.st_dev)
-    return bool(same) and (type(r0) is int is type(r1) is type(r2) is type(r3) is type(r4))
+    same = r3 == meta.st_mtime_ns and r2 == meta.st_size and r4 == meta.st_ctime_ns and r1 == meta.st_ino
+    return same and r0 == meta.st_dev and type(r0) is int is type(r1) is type(r2) is type(r3) is type(r4)
 
 
 def _valid_payload(entry: object, meta: os.stat_result, cutoff_ns: int) -> tuple[bool, object] | None:
     if cutoff_ns <= 0 or meta.st_mtime_ns >= cutoff_ns or meta.st_ctime_ns >= cutoff_ns:
         return None
-    if not isinstance(entry, list) or len(entry) != ENTRY_FIELDS:
+    if type(entry) is not list or len(entry) != ENTRY_FIELDS:
         return None
     raw_sig, generated, payload = entry
     return (generated, payload) if type(generated) is bool and _matches_meta(raw_sig, meta) else None
@@ -152,7 +149,12 @@ class ImportCache:
         return valid[1]
 
     def lookup[T](
-        self, path: str, decode: Callable[[object], list[T] | None], *, stat_result: object = _UNSET_STAT
+        self,
+        path: str,
+        decode: Callable[[object], list[T] | None],
+        *,
+        stat_result: object = _UNSET_STAT,
+        need_sig: bool = True,
     ) -> tuple[tuple[bool, list[T]] | None, FileSignature | None]:
         meta = _regular_stat(path) if stat_result is _UNSET_STAT else stat_result
         if not isinstance(meta, os.stat_result):
@@ -163,27 +165,25 @@ class ImportCache:
             self._misses.add(path)
             return None, stat_signature(meta)
         self._hits.add(path)
-        return (valid[0], decoded), stat_signature(meta)
+        return (valid[0], decoded), (stat_signature(meta) if need_sig else None)
 
     def record(
         self,
         path: str,
-        sig_before: FileSignature | None,
-        sig_read: FileSignature,
+        before: FileSignature | None,
+        read_sig: FileSignature,
         *,
         generated: bool,
         encoded: list[object],
     ) -> None:
-        if sig_before is not None and sig_read == sig_before:
-            self._recorded[path] = (sig_read, [list(sig_read), generated, encoded])
+        if before is not None and read_sig == before:
+            self._recorded[path] = (read_sig, [list(read_sig), generated, encoded])
 
     def save(self) -> None:
         if not self._recorded:
             return
         kept: Entries = {
-            p: e
-            for p, (exp, e) in self._recorded.items()
-            if (m := _regular_stat(p)) is not None and stat_signature(m) == exp
+            p: e for p, (exp, e) in self._recorded.items() if (m := _regular_stat(p)) and stat_signature(m) == exp
         }
         for path, entry in self._stored.items():
             if len(kept) >= ENTRY_LIMIT:

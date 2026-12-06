@@ -23,7 +23,6 @@ COLLECTIONS_TOKENS = ("defaultdict", "Counter", "OrderedDict", "deque")
 JS_KINDS = {"array": "array", "object": "object", "Map": "collection", "Set": "collection"}
 JS_REBINDABLE_KEYWORDS = frozenset({"let", "var"})
 JS_DECLARATION_KINDS = frozenset({"lexical_declaration", "variable_declaration"})
-SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
 BINDING_PARENTS = frozenset(
     {"parameters", "lambda_parameters", "pattern_list", "tuple_pattern", "list_splat_pattern", "as_pattern_target"}
     | {"dictionary_splat_pattern", "typed_parameter", "formal_parameters", "array_pattern", "object_pattern"}
@@ -76,14 +75,12 @@ def _js_declared_kinds(keyword: str, declarator: Node, read_text: TextReader) ->
     value = declarator.child_by_field_name("value")
     if value is not None and value.type == "satisfies_expression":
         value = value.named_children[0]
-    key = (
-        None
-        if value is None
-        else (read_text(value.child_by_field_name("constructor")) if value.type == "new_expression" else value.type)
-    )
-    literal = JS_KINDS.get(key or "")
     kinds = {REBINDABLE} if keyword in JS_REBINDABLE_KEYWORDS else set[str]()
-    return frozenset(kinds | ({literal} if literal is not None else set[str]()))
+    if value is not None:
+        key = read_text(value.child_by_field_name("constructor")) if value.type == "new_expression" else value.type
+        if (literal := JS_KINDS.get(key or "")) is not None:
+            kinds.add(literal)
+    return frozenset(kinds)
 
 
 def _py_module_globals(parsed: ParsedFile) -> Globals:
@@ -108,22 +105,28 @@ def _py_module_globals(parsed: ParsedFile) -> Globals:
     }
 
 
-def module_globals(language: str, parsed: ParsedFile) -> Globals | None:
-    if language == "python":
-        return _py_module_globals(parsed)
-    if language not in SCRIPT_LANGUAGE_SET:
-        return None
+def _script_module_globals(parsed: ParsedFile) -> Globals:
     read_text = parsed.text_of
-    declared = [
-        (read_text(name) or "", _js_declared_kinds(read_text(decl.children[0]) or "", d, read_text))
-        for decl in top_level_statements(parsed)
-        if decl.type in JS_DECLARATION_KINDS
-        for d in decl.named_children
-        if d.type == "variable_declarator"
-        and (name := d.child_by_field_name("name")) is not None
+    declarators = (
+        (read_text(stmt.child(0)) or "", stmt.named_children)
+        for stmt in top_level_statements(parsed)
+        if stmt.type in JS_DECLARATION_KINDS
+    )
+    return {
+        read_text(name) or "": kinds
+        for keyword, nodes in declarators
+        for node in nodes
+        if node.type == "variable_declarator"
+        and (kinds := _js_declared_kinds(keyword, node, read_text))
+        and (name := node.child_by_field_name("name")) is not None
         and name.type == "identifier"
-    ]
-    return {name: kinds for name, kinds in declared if kinds}
+    }
+
+
+def module_globals(parsed: ParsedFile) -> Globals | None:
+    if parsed.language == "python":
+        return _py_module_globals(parsed)
+    return _script_module_globals(parsed) if parsed.language in SCRIPT_LANGUAGES else None
 
 
 def _record_binding(

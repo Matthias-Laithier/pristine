@@ -8,10 +8,9 @@ from typing import TypeGuard
 
 from pristine.reports.outcome_lines import decoded_body, decoded_checked, outcome_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Skipped, Unsupported
-from pristine.services.outcome_cache.compact import compact_record, decode_compact
 from pristine.services.outcome_cache.files import read_limited_with_mtime, write_atomically
 from pristine.services.outcome_cache.inputs import FileInputs
-from pristine.services.outcome_cache.reads import ReadIndex, StoredReads
+from pristine.services.outcome_cache.reads import ReadIndex, StoredReads, compact_record, decode_compact
 
 CACHEABLE = (Checked, Skipped, Unsupported)
 SEAL_SEPARATOR = b"\n"

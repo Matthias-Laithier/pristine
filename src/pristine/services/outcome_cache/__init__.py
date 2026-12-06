@@ -9,6 +9,7 @@ from pristine.services.outcome_cache.opening import (
     open_outcome_cache,
 )
 from pristine.services.outcome_cache.store import OutcomeCache
+lazy from pristine.services.outcome_cache.path_cache import run_cached_path_checks
 
 __all__ = [
     "CacheLocations",
@@ -20,4 +21,5 @@ __all__ = [
     "open_active_cache",
     "open_cache_session",
     "open_outcome_cache",
+    "run_cached_path_checks",
 ]
