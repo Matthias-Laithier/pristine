@@ -74,19 +74,10 @@ class _EdgeResolver:
 @dataclass(slots=True)
 class _DirState:
     directory: str
-    rel_cache: dict[str, str | None] | None = None
+    prefix: str
+    rel_cache: dict[str, str | None]
     aliases: AliasResolver | None = None
     aliases_loaded: bool = False
-
-
-def _resolve_relative_miss(specifier: str, state: _DirState, resolver: _EdgeResolver) -> str | None:
-    rel_cache = state.rel_cache
-    if rel_cache is None:
-        rel_cache = state.rel_cache = resolver.relative_for(state.directory)
-    if specifier in rel_cache:
-        return rel_cache[specifier]
-    target = rel_cache[specifier] = resolver.target_index.get(fast_norm(state.directory, specifier))
-    return target
 
 
 def _resolve_alias_miss(specifier: str, state: _DirState, resolver: _EdgeResolver) -> str | None:
@@ -105,15 +96,12 @@ def _append_file_edges(
     path: str, specifiers: list[tuple[str, int]], state: _DirState, resolver: _EdgeResolver, edges: list[ImportEdge]
 ) -> None:
     append_edge, edge_cls = edges.append, ImportEdge
-    rel_cache, aliases = state.rel_cache, state.aliases
+    aliases = state.aliases
+    prefix, rel_cache, lookup, normpath = state.prefix, state.rel_cache, resolver.target_index.get, posixpath.normpath
     for specifier, line in specifiers:
-        if specifier and specifier[0] == "." and (specifier.startswith(("./", "../")) or specifier in {".", ".."}):
-            target = (
-                rel_cache[specifier]
-                if rel_cache is not None and specifier in rel_cache
-                else _resolve_relative_miss(specifier, state, resolver)
-            )
-            rel_cache = state.rel_cache
+        if specifier and specifier[0] == "." and (specifier.startswith(("./", "../")) or specifier in (".", "..")):
+            target = rel_cache[specifier] if specifier in rel_cache else lookup(normpath(prefix + specifier))
+            rel_cache[specifier] = target
         elif aliases is not None and specifier in aliases[1]:
             target = aliases[1][specifier]
         elif state.aliases_loaded and aliases is None:
@@ -141,7 +129,8 @@ def read_script_edges(
         slash = path.rfind("/")
         directory = path[:slash] if slash > 0 else ("/" if slash == 0 else "")
         if state is None or state.directory != directory:
-            state = _DirState(directory)
+            prefix = f"{directory}/" if directory and not directory.endswith("/") else directory
+            state = _DirState(directory, prefix, resolver.relative_for(directory))
         _append_file_edges(path, specs, state, resolver, edges)
     return edges
 

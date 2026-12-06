@@ -71,9 +71,10 @@ def _expand(bindings: dict[str, str], direct: frozenset[str], keys: frozenset[st
 def _matching_calls(parsed: ParsedFile, calls: list[Node], targets: set[str]) -> Iterator[tuple[Node, str, list[Node]]]:
     for node in calls:
         fn = node.child_by_field_name("function")
-        if fn is None or fn.type not in {"identifier", "attribute", "member_expression"}:
+        if fn is None or (kind := fn.type) not in {"identifier", "attribute", "member_expression"}:
             continue
-        callee = compact_str(parsed.text_of(fn) or "")
+        text = parsed.text_of(fn) or ""
+        callee = text if kind == "identifier" else compact_str(text)
         if callee in targets and (args := node.child_by_field_name("arguments")) is not None:
             yield node, callee, args.named_children
 

@@ -43,7 +43,9 @@ def inspect(path: str) -> Outcome:
         return Unchecked(f"clone extraction failed: {error}")
     if tree.root_node.has_error:
         return Checked([Finding(path, 1, "STR-10", Severity.ERROR, SYNTAX_RECOVERY_REASON)], reads)
-    records = (script_block(node, content) for node in subtree_nodes(tree.root_node) if node.type in SCRIPT_FUNCTIONS)
+    records = (
+        script_block(node, content, language) for node in subtree_nodes(tree.root_node) if node.type in SCRIPT_FUNCTIONS
+    )
     return Checked([], reads, clone_blocks=tuple(record for record in records if record is not None))
 
 

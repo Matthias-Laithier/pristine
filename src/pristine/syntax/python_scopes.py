@@ -15,8 +15,8 @@ SPLATS = frozenset({"list_splat_pattern", "dictionary_splat_pattern"})
 
 def module_root(node: Node) -> Node:
     root = node
-    while root.parent is not None:
-        root = root.parent
+    while (parent := root.parent) is not None:
+        root = parent
     return root
 
 
@@ -42,7 +42,9 @@ def enclosing_scope(node: Node) -> Node:
     return node if ancestor is None else ancestor
 
 
-def own_nodes(scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS) -> Iterator[Node]:
+def own_nodes(
+    scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS, *, kinds: frozenset[str] | None = None
+) -> Iterator[Node]:
     if not scope.named_child_count:
         return
     pending = scope.named_children
@@ -50,8 +52,10 @@ def own_nodes(scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS) -> I
     pop, append, extend = pending.pop, pending.append, pending.extend
     while pending:
         node = pop()
-        yield node
-        if node.type in boundaries:
+        kind = node.type
+        if kinds is None or kind in kinds:
+            yield node
+        if kind in boundaries:
             continue
         count = node.named_child_count
         if count == 1 and (child := node.named_child(0)) is not None:
@@ -65,6 +69,8 @@ def own_nodes(scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS) -> I
 def _first_identifier(group: Node) -> Node | None:
     if group.type == "identifier":
         return group
+    if group.named_child_count and (first := group.named_child(0)) is not None and first.type == "identifier":
+        return first
     return next((node for node in all_nodes(group) if node.type == "identifier"), None)
 
 
@@ -92,9 +98,10 @@ def all_parameter_names(source: Node | ParsedFile) -> list[str]:
 
 
 def is_method(function: Node) -> bool:
-    definition = function.parent if function.parent is not None and function.parent.type == DECORATED_KIND else function
+    parent = function.parent
+    definition = parent if parent is not None and parent.type == DECORATED_KIND else function
     body = definition.parent
-    return body is not None and body.parent is not None and body.parent.type == CLASS_KIND
+    return body is not None and (owner := body.parent) is not None and owner.type == CLASS_KIND
 
 
 def receiver_name(function: Node) -> str | None:

@@ -88,7 +88,10 @@ def is_function_valued(value: Node | None) -> bool:
 def has_trailing_binding(statements: tuple[Node, ...], spec: LanguageSpec) -> bool:
     started = False
     for item in statements:
-        started = started or item.type in spec.start_kinds
+        kind = item.type
+        started = started or kind in spec.start_kinds
+        if kind not in spec.binding_kinds and kind not in spec.binding_containers:
+            continue
         flags = [is_function_valued(value_of(binding)) for binding in bindings(item, spec)]
         if (started and False in flags) or (True in flags and False in flags[flags.index(True) + 1 :]):
             return True

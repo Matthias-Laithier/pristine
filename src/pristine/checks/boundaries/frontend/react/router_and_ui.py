@@ -41,8 +41,6 @@ def _in_ui_fn(parsed: sp.ParsedFile, node: Node, cache: dict[int, bool]) -> bool
 
 
 def _network_findings(parsed: sp.ParsedFile) -> Iterator[Finding]:
-    if "api" in parsed.pure_path.parent.parts or is_in_service_dir(parsed.path) or not jn.has_jsx(parsed):
-        return
     text, cache = parsed.text, dict[int, bool]()
     for call in parsed.nodes_of("call_expression") if "fetch" in text else ():
         if (callee := jn.callee_text(parsed, call)) in jn.FETCH_CALLEES and _in_ui_fn(parsed, call, cache):
@@ -160,7 +158,10 @@ def check_router_and_ui(parsed: sp.ParsedFile) -> list[Finding]:
     has_router = "react-router" in text
     if not has_net and not has_router:
         return []
-    findings = list(_network_findings(parsed)) if has_net else []
+    scan_network = has_net and jn.has_jsx(parsed) and "api" not in parsed.pure_path.parent.parts
+    findings = list(_network_findings(parsed)) if scan_network else []
+    if findings and is_in_service_dir(parsed.path):
+        findings.clear()
     imports_router = has_router and any(
         (parsed.text_of(s.child_by_field_name("source")) or "").strip("\"'") in REACT_ROUTER_MODULES
         for s in parsed.nodes_of("import_statement")

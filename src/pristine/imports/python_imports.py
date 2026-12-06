@@ -1,7 +1,8 @@
 import ast
 import posixpath
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from itertools import chain
 
 from pristine.imports.cycles import cyclic_components, dependency_graph
 from pristine.imports.edges import ImportEdge, SourceFile
@@ -50,13 +51,12 @@ def _append_module_edges(
     for statement in statements:
         mod = statement.module
         is_simple = statement.level == 0 and (not statement.names or (mod and mod not in parents))
-        if is_simple and mod not in by_name:
-            continue
+        if is_simple and mod in by_name and (target := absolute(module, mod)) is not None:
+            append(edge_cls(src, target, statement.line))
         if is_simple:
-            target = absolute(module, mod)
-            append(edge_cls(src, target, statement.line)) if target is not None else None
             continue
-        edges.extend(edge_cls(src, target, statement.line) for target in targets(module, statement))
+        for target in targets(module, statement):
+            append(edge_cls(src, target, statement.line))
 
 
 def module_edges(index: ModuleIndex, imports: dict[PythonModule, list[PythonImport]]) -> list[ImportEdge]:
@@ -66,11 +66,14 @@ def module_edges(index: ModuleIndex, imports: dict[PythonModule, list[PythonImpo
     return edges
 
 
-def python_modules(paths: list[str], candidates: Iterable[PythonImport]) -> list[PythonModule]:
-    package_directories = {posixpath.dirname(path) for path in paths if posixpath.basename(path) == PACKAGE_INIT}
+def python_modules(paths: Sequence[str], candidates: Iterable[PythonImport]) -> list[PythonModule]:
+    package_directories = {
+        posixpath.dirname(path) for path in paths if path == PACKAGE_INIT or path.endswith(f"/{PACKAGE_INIT}")
+    }
     imported_prefixes = dotted_prefixes(candidates)
-    modules = [python_module(path, package_directories, imported_prefixes) for path in paths]
-    return [module for module in modules if module is not None]
+    return [
+        module for path in paths if (module := python_module(path, package_directories, imported_prefixes)) is not None
+    ]
 
 
 def read_python_edges(files: list[SourceFile]) -> list[ImportEdge]:
@@ -101,17 +104,16 @@ def read_all_python_edges(
     parse: AstParser | None = None,
     pre_parsed: dict[str, list[PythonImport]] | None = None,
 ) -> list[ImportEdge]:
-    parsed = {
-        file.path: (
-            pre_parsed[file.path]
-            if pre_parsed is not None and file.path in pre_parsed
-            else _file_imports(file.path, file.text, parse)
-        )
-        for file in files
-    }
-    modules = python_modules(list(parsed), (statement for statements in parsed.values() for statement in statements))
+    parsed: dict[str, list[PythonImport]] = {}
+    for file in files:
+        statements = pre_parsed.get(file.path) if pre_parsed is not None else None
+        parsed[file.path] = _file_imports(file.path, file.text, parse) if statements is None else statements
+    modules = python_modules(list(parsed), chain.from_iterable(parsed.values()))
     index = ModuleIndex(modules)
-    return module_edges(index, {module: parsed[module.path] for module in modules})
+    edges: list[ImportEdge] = []
+    for module in modules:
+        _append_module_edges(module, parsed[module.path], index, edges)
+    return edges
 
 
 def python_external_imports(text: str) -> list[tuple[str, int]]:

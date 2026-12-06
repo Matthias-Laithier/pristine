@@ -123,7 +123,7 @@ def first_mutations(definition: Node, indexed: list[Node]) -> dict[str, Node]:
             first.setdefault(name, node)
     if not first:
         return {}
-    rebound = {name for node in own_nodes(definition) if node.type in BINDING_NODE_KINDS for name in bound_names(node)}
+    rebound = {name for node in own_nodes(definition, kinds=BINDING_NODE_KINDS) for name in bound_names(node)}
     return {name: node for name, node in first.items() if name not in rebound}
 
 

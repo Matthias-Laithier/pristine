@@ -149,6 +149,8 @@ def check_global_mutation(parsed: ParsedFile) -> list[Finding]:
     by_type = parsed.nodes_by_type
     if SCOPE_KINDS.isdisjoint(by_type) and "global_statement" not in by_type:
         return []
+    if parsed.language != "python" and "variable_declarator" not in by_type:
+        return []
     collected = module_globals(parsed)
     if collected is None:
         return []

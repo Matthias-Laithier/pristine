@@ -6,51 +6,55 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, is_cache, is_vendored
-from pristine.files.paths import PathResolver, discovered_file_stats
+from pristine.files.paths import PathResolver, discovered_file_stats, discovery_resolver
 from pristine.services.git import UNIGNORED_FILES, changed_files, changed_line_ranges, ls_files, repository_root
 
 IGNORED_DIRECTORY_NAMES = VENDORED_DIRECTORIES | CACHE_DIRECTORIES
 
 
-def _listed_file(path: str, canonical: str | None, stats: dict[str, os.stat_result] | None) -> str | None:
+def _listed_file(probe: str, shown: str, stats: dict[str, os.stat_result] | None, *, resolve: bool) -> str | None:
     try:
-        metadata = os.lstat(path)
+        metadata = os.lstat(probe)
     except OSError:
         return None
-    if stat.S_ISREG(metadata.st_mode):
-        shown = path if canonical is None else canonical
+    mode = metadata.st_mode
+    if stat.S_ISREG(mode):
         if stats is not None:
             stats[shown] = metadata
         return shown
-    if stat.S_ISLNK(metadata.st_mode) and os.path.isfile(path):
-        return path if canonical is None else os.path.realpath(canonical)
+    if stat.S_ISLNK(mode) and os.path.isfile(probe):
+        return os.path.realpath(shown) if resolve else shown
     return None
 
 
 def _listed_file_strings(
-    directory: Path, targets: Sequence[str] = (), *, resolver: PathResolver | None = None
+    directory: Path, targets: Sequence[str] = (), *, resolver: PathResolver | None = None, current: str = ""
 ) -> list[str] | None:
     names = ls_files(directory, *UNIGNORED_FILES, paths=targets)
     if names is None:
         return None
-    root = os.fspath(directory).rstrip("/")
+    root = os.fspath(directory).rstrip("/") + "/"
+    relative_probe = os.fspath(directory) == current
     prefixes, stats = dict[str, str](), discovered_file_stats()
     files: list[str] = []
     for name in names:
-        parent, separator, basename = name.rpartition("/")
+        parent, _, basename = name.rpartition("/")
         prefix = prefixes.get(parent)
         if prefix is None:
-            base = root + separator + parent or "/"
-            prefix = prefixes[parent] = _listed_prefix(base, parent, resolver)
-        canonical = prefix + basename if resolver else None
-        if prefix and (file := _listed_file(f"{root}/{name}", canonical, stats)) is not None:
+            prefix = prefixes[parent] = _listed_prefix(root, parent, resolver)
+        if not prefix:
+            continue
+        shown = prefix + basename if resolver is not None else root + name
+        probe = name if relative_probe else root + name
+        if (file := _listed_file(probe, shown, stats, resolve=resolver is not None)) is not None:
             files.append(file)
     return files
 
 
-def _listed_prefix(base: str, parent: str, resolver: PathResolver | None) -> str:
+def _listed_prefix(root: str, parent: str, resolver: PathResolver | None) -> str:
     if not IGNORED_DIRECTORY_NAMES.isdisjoint(parent.split("/")):
         return ""
+    base = root + parent if parent else root.rstrip("/") or "/"
     return (base if resolver is None else resolver.resolve_dir(base)).rstrip("/") + "/"
 
 
@@ -110,17 +114,16 @@ def _partition_paths(paths: list[Path]) -> tuple[list[str], dict[Path, list[tupl
 
 def _expand_all(paths: list[Path], current: str) -> list[str]:
     files, grouped, ungrouped = _partition_paths(paths)
-    resolver = PathResolver(cache_ancestors=True)
+    resolver = discovery_resolver(current)
     resolved: list[str] = []
     for root, entries in grouped.items():
         targets = () if any(rel == "." for _, rel in entries) else tuple(dict.fromkeys(rel for _, rel in entries))
-        listed = _listed_file_strings(root, targets, resolver=resolver)
+        listed = _listed_file_strings(root, targets, resolver=resolver, current=current)
         if listed is not None:
             resolved.extend(listed)
             continue
         ungrouped.extend(path for path, _ in entries)
-    for directory in ungrouped:
-        files.extend(_walked_file_strings(directory))
+    files.extend(file for directory in ungrouped for file in _walked_file_strings(directory))
     resolved.extend(_resolved_paths(files, current, resolver))
     return resolved
 
@@ -166,10 +169,8 @@ def discover_files(paths: list[Path], excludes: list[str]) -> list[str]:
     current = os.getcwd()
     prefix = current.rstrip("/") + "/"
     shown = {"." if file == current else file.removeprefix(prefix) for file in _expand_all(paths, current)}
-    if not excludes:
-        return sorted(shown)
     matched = exclude_matcher(excludes)
-    return sorted(path for path in shown if not matched(path))
+    return sorted(path for path in shown if not matched(path)) if excludes else sorted(shown)
 
 
 def discover_changed_files(paths: list[Path], excludes: list[str], base: str | None) -> list[str] | None:

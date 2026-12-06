@@ -9,8 +9,9 @@ from pristine.checks.core.readability.function_clones.bodies import (
 )
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache, read_stable_text
 from pristine.files.classification import is_generated
+from pristine.imports.import_cache import stat_signature
 from pristine.imports.repository import StatMap, session_read_source
-from pristine.reports.outcomes import Signature
+from pristine.reports.outcomes import Checked, Outcome, Signature, Skipped, pending_worker_outcomes
 
 BLOCK_ENTRY_FIELDS = 2
 BODY_ENTRY_FIELDS = 3
@@ -63,6 +64,33 @@ def _blocks(path: str, cache: ExtractionCache | None) -> tuple[list[TextBlock], 
     return list(text_blocks(path, source.text)), source.text, None
 
 
+def _fallback_text(path: str) -> str | None:
+    source = session_read_source(path)
+    return None if source is None else source.text
+
+
+def _record_blocks(
+    cache: ExtractionCache | None, path: str, sig: Signature | None, *, generated: bool, rows: list[list[object]]
+) -> None:
+    if cache is not None and sig is not None:
+        cache.record(path, sig, generated, rows)
+
+
+def _harvest_blocks(
+    path: str, outcome: Outcome, stats: StatMap, cache: ExtractionCache | None
+) -> tuple[list[TextBlock], str | None, Signature | None] | None:
+    meta = stats.get(path)
+    sig = None if meta is None else stat_signature(meta)
+    if isinstance(outcome, Checked):
+        found = [TextBlock(path, line, key) for line, key in outcome.py_blocks]
+        _record_blocks(cache, path, sig, generated=False, rows=[[line, key] for line, key in outcome.py_blocks])
+        return found, None, sig
+    if isinstance(outcome, Skipped) and outcome.reason == "generated file":
+        _record_blocks(cache, path, sig, generated=True, rows=[])
+        return [], None, sig
+    return None
+
+
 def _confirmed(
     path: str, cached_text: str | None, sig: Signature | None, lines: set[int], cache: ExtractionCache | None
 ) -> list[FunctionBody]:
@@ -70,7 +98,9 @@ def _confirmed(
         hit, current = cache.lookup(path, lambda entry: _decode_bodies(entry, lines, path))
         if hit is not None and current == sig:
             return hit
-    text = cached_text if cached_text is not None else read_stable_text(path, sig)
+    text = cached_text
+    if text is None:
+        text = read_stable_text(path, sig) if sig is not None else _fallback_text(path)
     if text is None:
         return []
     bodies = function_bodies(path, text, lines)
@@ -79,19 +109,28 @@ def _confirmed(
     return bodies
 
 
-def clone_groups(paths: list[str], stats: StatMap) -> list[list[FunctionBody]]:
-    if not paths:
-        return []
+def _collect_blocks(
+    paths: list[str], stats: StatMap, outcomes: dict[str, Outcome] | None
+) -> tuple[list[TextBlock], dict[str, tuple[str | None, Signature | None]]]:
     cache = ExtractionCache.open("clones-py-v1", stats)
     sources: dict[str, tuple[str | None, Signature | None]] = {}
-    blocks = []
+    blocks: list[TextBlock] = []
     for path in paths:
-        found, text, sig = _blocks(path, cache)
+        outcome = None if outcomes is None else outcomes.get(path)
+        harvested = None if outcome is None else _harvest_blocks(path, outcome, stats, cache)
+        found, text, sig = _blocks(path, cache) if harvested is None else harvested
         if found:
             sources[path] = text, sig
             blocks.extend(found)
     if cache is not None:
         cache.save()
+    return blocks, sources
+
+
+def clone_groups(paths: list[str], stats: StatMap) -> list[list[FunctionBody]]:
+    if not paths:
+        return []
+    blocks, sources = _collect_blocks(paths, stats, pending_worker_outcomes())
     keys = {(block.path, block.line): block.key for block in repeated_blocks(blocks)}
     if not keys:
         return []

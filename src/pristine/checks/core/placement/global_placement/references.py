@@ -56,14 +56,14 @@ def identifiers(node: Node, read_text: TextReader = node_text) -> set[str]:
 
 
 def bound_names(binding: Node, read_text: TextReader = node_text) -> set[str]:
+    if not binding.child_count:
+        return set()
     single = SINGLE_NAME_FIELD.get(binding.type)
     targets = (
         binding.children_by_field_name(single)
         if single is not None
         else [target for field_name in NAME_FIELDS for target in binding.children_by_field_name(field_name)]
     )
-    if not targets:
-        return set()
     if len(targets) == 1:
         target = targets[0]
         if target.type == "identifier":

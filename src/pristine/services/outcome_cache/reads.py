@@ -1,20 +1,16 @@
 from pristine.engine.read_digests import ABSENT
-from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcome_lines import MalformedOutcomeLine, decoded_read, decoded_signature, decoded_suppressed
+from pristine.reports.findings import Finding, FindingKind, finding_record
+from pristine.reports.outcome_lines import MalformedOutcomeLine, checked_metadata, decoded_read, decoded_signature
 from pristine.reports.outcomes import Checked, FileRead, Signature
 from pristine.services.outcome_cache.inputs import FileInputs
 
 type Observation = tuple[str, FileRead]
 _READ_FIELDS = 4
-_SEVERITIES = {severity.value: severity for severity in Severity}
-_KINDS = {kind.value: kind for kind in FindingKind}
-_CODE_FIELDS = 4
-_EXTENDED_FIELDS = 5
 
 
 def _encode_finding(finding: Finding) -> tuple[object, ...]:
-    fields = (finding.line, finding.check_id, finding.severity, finding.message)
-    return fields if finding.kind is FindingKind.CODE else (*fields, finding.kind)
+    fields = (finding.line, finding.check_id, finding.severity.value, finding.message)
+    return fields if finding.kind is FindingKind.CODE else (*fields, finding.kind.value)
 
 
 def compact_record(outcome: Checked) -> dict[str, object]:
@@ -24,43 +20,24 @@ def compact_record(outcome: Checked) -> dict[str, object]:
     return entry
 
 
-def _decode_findings(path: str, records: object) -> list[Finding]:
-    if type(records) is not list:
-        raise MalformedOutcomeLine("the compact findings are not an array")
-    findings: list[Finding] = []
-    code, severities, kinds, make = FindingKind.CODE, _SEVERITIES, _KINDS, Finding
-    append = findings.append
-    for fields in records:
-        if type(fields) is not list or (size := len(fields)) not in (_CODE_FIELDS, _EXTENDED_FIELDS):
-            raise MalformedOutcomeLine("a compact finding does not have four or five fields")
-        line, check_id, severity, message = fields[0], fields[1], fields[2], fields[3]
-        if type(line) is not int or type(check_id) is not str or type(severity) is not str or type(message) is not str:
-            raise MalformedOutcomeLine("a compact finding lacks a line, check ID, severity, or message")
-        if size == _CODE_FIELDS:
-            append(make(path, line, check_id, severities[severity], message, code))
-            continue
-        kind = fields[4]
-        if type(kind) is not str:
-            raise MalformedOutcomeLine("a compact finding lacks its kind")
-        append(make(path, line, check_id, severities[severity], message, kinds[kind]))
-    return findings
-
-
-def decode_compact(path: str, entry: dict[str, object], reads: dict[str, FileRead]) -> Checked:
-    return Checked(
-        _decode_findings(path, entry.get("cf")),
-        reads,
-        decoded_suppressed(entry.get("suppressed")),
-    )
+def verbose_record(outcome: Checked) -> dict[str, object]:
+    records = [finding_record(finding) for finding in outcome.findings]
+    for record, finding in zip(records, outcome.findings, strict=True):
+        record["severity"] = finding.severity.value
+        if finding.kind is not FindingKind.CODE:
+            record["kind"] = finding.kind.value
+    return {"kind": "checked", "findings": records, **checked_metadata(outcome)}
 
 
 def _decoded_observation(row: object) -> Observation:
-    if type(row) is not list or len(row) != _READ_FIELDS:
+    if not isinstance(row, (list, tuple)) or len(row) != _READ_FIELDS:
         raise MalformedOutcomeLine("a compact read does not have four fields")
     path, listed, digest, signature = row
     if type(path) is not str or type(listed) is not bool or type(digest) is not str:
         raise MalformedOutcomeLine("a compact read lacks its path, listing flag, or digest")
-    return path, FileRead(listed, digest, decoded_signature(signature))
+    return path, FileRead(
+        listed, digest, decoded_signature(list(signature) if isinstance(signature, tuple) else signature)
+    )
 
 
 class StoredReads:
@@ -95,6 +72,8 @@ class StoredReads:
 
     def _legacy_read(self, path: str, row: object) -> FileRead | None:
         previous = self.legacy.get(path)
+        if isinstance(row, dict) and isinstance(signature := row.get("signature"), tuple):
+            row = {**row, "signature": list(signature)}
         read = decoded_read(row, previous)
         if read is previous:
             return read

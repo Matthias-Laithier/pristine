@@ -1,5 +1,6 @@
 import json
 
+from pristine.reports import outcomes as out
 from pristine.reports.findings import Finding, FindingKind, Severity, finding_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Signature, Skipped, Unchecked, Unsupported
 
@@ -13,8 +14,7 @@ REASON_OUTCOMES: dict[str, type[ReasonOutcome]] = {
 OUTCOME_KINDS: dict[type[ReasonOutcome], str] = {kind: name for name, kind in REASON_OUTCOMES.items()}
 _SEVERITY_BY_VALUE = {severity.value: severity for severity in Severity}
 _KIND_BY_VALUE = {kind.value: kind for kind in FindingKind}
-SIGNATURE_FIELDS = 5
-CLONE_BLOCK_FIELDS = 2
+SIGNATURE_FIELDS, PAIR_FIELDS, PY_IMPORT_FIELDS = 5, 2, 4
 
 
 class MalformedOutcomeLine(ValueError):
@@ -46,22 +46,21 @@ def checked_metadata(outcome: Checked) -> dict[str, object]:
         record["suppressed"] = outcome.suppressed
     if outcome.clone_blocks:
         record["blocks"] = [[line, key] for line, key in outcome.clone_blocks]
+    if outcome.py_imports:
+        record["pi"] = [[line, level, mod, list(names)] for line, level, mod, names in outcome.py_imports]
+    if outcome.script_specs:
+        record["ss"] = [[spec, line] for spec, line in outcome.script_specs]
+    if outcome.py_blocks:
+        record["pb"] = [[line, key] for line, key in outcome.py_blocks]
     return record
 
 
 def signature_from_record(value: object) -> Signature | None:
     if not isinstance(value, list) or len(value) != SIGNATURE_FIELDS:
         return None
-    device, inode, size, modified, changed = value
-    if (
-        type(device) is int
-        and type(inode) is int
-        and type(size) is int
-        and type(modified) is int
-        and type(changed) is int
-    ):
-        return device, inode, size, modified, changed
-    return None
+    d, i, s, m, c = value
+    ok = type(d) is int and type(i) is int and type(s) is int and type(m) is int and type(c) is int
+    return (d, i, s, m, c) if ok else None
 
 
 def decoded_signature(value: object) -> Signature | None:
@@ -119,34 +118,73 @@ def decoded_suppressed(value: object) -> int:
 def decoded_body(document: dict[str, object]) -> Outcome:
     kind, reason, findings = document.get("kind"), document.get("reason"), document.get("findings")
     if kind == "checked" and isinstance(findings, list):
-        blocks = decoded_clone_blocks(document["blocks"]) if "blocks" in document else ()
-        return decoded_checked(findings, decoded_reads(document.get("reads")), document.get("suppressed"), blocks)
+        return decoded_checked(
+            findings,
+            decoded_reads(document.get("reads")),
+            document.get("suppressed"),
+            decoded_clone_blocks(document["blocks"]) if "blocks" in document else (),
+            decoded_py_imports(document["pi"]) if "pi" in document else (),
+            decoded_script_specs(document["ss"]) if "ss" in document else (),
+            decoded_clone_blocks(document["pb"]) if "pb" in document else (),
+        )
     if isinstance(kind, str) and isinstance(reason, str) and (outcome := REASON_OUTCOMES.get(kind)) is not None:
         return outcome(reason)
     raise MalformedOutcomeLine("the outcome has no known kind with its fields")
 
 
-def decoded_clone_blocks(value: object) -> tuple[tuple[int, str], ...]:
+def _decode_pairs[A, B](
+    value: object, first_type: type[A], second_type: type[B], label: str
+) -> tuple[tuple[A, B], ...]:
     if not isinstance(value, list):
-        raise MalformedOutcomeLine("the clone blocks are not an array")
-    blocks: list[tuple[int, str]] = []
-    for block in value:
-        if not isinstance(block, list) or len(block) != CLONE_BLOCK_FIELDS:
-            raise MalformedOutcomeLine("a clone block does not have two fields")
-        line, key = block
-        if type(line) is not int or not isinstance(key, str):
-            raise MalformedOutcomeLine("a clone block lacks a line or key")
-        blocks.append((line, key))
-    return tuple(blocks)
+        raise MalformedOutcomeLine(f"the {label} are not an array")
+    pairs: list[tuple[A, B]] = []
+    for item in value:
+        if not isinstance(item, list) or len(item) != PAIR_FIELDS:
+            raise MalformedOutcomeLine(f"a {label} entry does not have two fields")
+        first, second = item
+        if type(first) is not first_type or type(second) is not second_type:
+            raise MalformedOutcomeLine(f"a {label} entry has invalid field types")
+        pairs.append((first, second))
+    return tuple(pairs)
+
+
+def decoded_clone_blocks(value: object) -> tuple[out.CloneBlockRecord, ...]:
+    return _decode_pairs(value, int, str, "clone blocks")
+
+
+def decoded_script_specs(value: object) -> tuple[out.ScriptSpecifierRecord, ...]:
+    return _decode_pairs(value, str, int, "script specifiers")
+
+
+def _decoded_py_import(item: object) -> out.PythonImportRecord:
+    if not isinstance(item, list) or len(item) != PY_IMPORT_FIELDS:
+        raise MalformedOutcomeLine("a python import does not have four fields")
+    line, level, mod, raw_names = item
+    if type(line) is not int or type(level) is not int or not isinstance(mod, str) or not isinstance(raw_names, list):
+        raise MalformedOutcomeLine("a python import has invalid fields")
+    names = [name for name in raw_names if isinstance(name, str)]
+    if len(names) != len(raw_names):
+        raise MalformedOutcomeLine("a python import has non-string names")
+    return line, level, mod, tuple(names)
+
+
+def decoded_py_imports(value: object) -> tuple[out.PythonImportRecord, ...]:
+    if not isinstance(value, list):
+        raise MalformedOutcomeLine("the python imports are not an array")
+    return tuple(_decoded_py_import(item) for item in value)
 
 
 def decoded_checked(
     findings: list[object],
     reads: dict[str, FileRead] | None,
     suppressed: object,
-    blocks: tuple[tuple[int, str], ...] = (),
+    blocks: tuple[out.CloneBlockRecord, ...] = (),
+    py_imports: tuple[out.PythonImportRecord, ...] = (),
+    script_specs: tuple[out.ScriptSpecifierRecord, ...] = (),
+    py_blocks: tuple[out.CloneBlockRecord, ...] = (),
 ) -> Checked:
-    return Checked([decoded_finding(entry) for entry in findings], reads, decoded_suppressed(suppressed), blocks)
+    items = [decoded_finding(entry) for entry in findings]
+    return Checked(items, reads, decoded_suppressed(suppressed), blocks, py_imports, script_specs, py_blocks)
 
 
 def decoded_outcome(line: str) -> tuple[str, Outcome]:

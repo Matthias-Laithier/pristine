@@ -29,10 +29,12 @@ ZOD_DISCARD_MESSAGE = (
 
 def unwrap_script_expr(node: Node | None) -> Node | None:
     while node is not None:
-        if node.type in {"parenthesized_expression", "await_expression", "as_expression"}:
-            node = node.named_children[0] if node.named_children else None
-        elif node.type == "type_assertion":
-            node = node.named_children[-1] if node.named_children else None
+        kind = node.type
+        if kind in {"parenthesized_expression", "await_expression", "as_expression"}:
+            node = node.named_child(0) if node.named_child_count else None
+        elif kind == "type_assertion":
+            count = node.named_child_count
+            node = node.named_child(count - 1) if count else None
         else:
             return node
     return None

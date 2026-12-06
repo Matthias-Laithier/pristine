@@ -1,17 +1,21 @@
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import ceil
 from operator import itemgetter
-from threading import Event
 
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache
+from pristine.imports.import_cache import stat_signature
 from pristine.imports.repository import StatMap
 from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcomes import Checked, Outcome, Signature, Unchecked
+from pristine.reports.outcomes import (
+    Checked,
+    Outcome,
+    Signature,
+    Unchecked,
+    pending_worker_outcomes,
+    worker_facts_session,
+)
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.services.isolated_inspection import default_jobs, inspect_in_workers
 
@@ -27,32 +31,7 @@ _PARSE_FAILURES = frozenset(
 
 type BodyRecord = tuple[int, str, str]
 type ScriptResult = list[BodyRecord] | str
-_PENDING_OUTCOMES: ContextVar[_PendingOutcomes | None] = ContextVar("_PENDING_OUTCOMES", default=None)
-
-
-@dataclass(slots=True)
-class _PendingOutcomes:
-    ready: Event = field(default_factory=Event)
-    outcomes: dict[str, Outcome] | None = None
-
-    def publish(self, fresh_outcomes: dict[str, Outcome]) -> None:
-        self.outcomes = fresh_outcomes
-        self.ready.set()
-
-    def wait(self) -> dict[str, Outcome] | None:
-        self.ready.wait()
-        return self.outcomes
-
-
-@contextmanager
-def clone_outcomes_session() -> Generator[Callable[[dict[str, Outcome]], None]]:
-    pending = _PendingOutcomes()
-    token = _PENDING_OUTCOMES.set(pending)
-    try:
-        yield pending.publish
-    finally:
-        pending.ready.set()
-        _PENDING_OUTCOMES.reset(token)
+clone_outcomes_session = worker_facts_session
 
 
 @dataclass(frozen=True)
@@ -135,11 +114,15 @@ def _harvested_result(outcome: Outcome) -> ScriptResult | None:
     return SYNTAX_RECOVERY_REASON if isinstance(outcome, Unchecked) and outcome.reason in _PARSE_FAILURES else None
 
 
+def _stat_signature(path: str, stats: StatMap) -> Signature | None:
+    meta = stats.get(path)
+    return None if meta is None else stat_signature(meta)
+
+
 def _combined_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResult]:
-    pending = _PENDING_OUTCOMES.get()
-    if pending is None or inspect_in_workers is not _DEFAULT_INSPECT:
+    if inspect_in_workers is not _DEFAULT_INSPECT:
         return _script_results(paths, stats)
-    outcomes = pending.wait()
+    outcomes = pending_worker_outcomes()
     if outcomes is None or not outcomes:
         return _script_results(paths, stats)
     cache = ExtractionCache.open("clones-js-v1", stats)
@@ -149,7 +132,8 @@ def _combined_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResul
             missing.append(path)
             continue
         results[path] = harvested
-        if cache is not None and (sig := _read_signature(path, outcome)) is not None:
+        sig = _read_signature(path, outcome) or _stat_signature(path, stats)
+        if cache is not None and sig is not None:
             cache.record(path, sig, harvested)
     if cache is not None:
         cache.save()

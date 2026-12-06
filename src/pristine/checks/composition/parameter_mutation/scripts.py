@@ -6,7 +6,7 @@ from pristine.checks.composition.parameter_mutation.python import mutation_findi
 from pristine.clients.script_calls import bound_names
 from pristine.reports.findings import Finding
 from pristine.syntax.nodes import FUNCTION_KINDS
-from pristine.syntax.parsing import ParsedFile, function_name, node_text, unwrapped
+from pristine.syntax.parsing import ParsedFile, function_name, node_text, top_level_statements
 from pristine.syntax.python_scopes import own_nodes
 
 SCRIPT_LANGUAGES = frozenset({"typescript", "tsx"})
@@ -19,6 +19,7 @@ MUTATORS = {"array": ARRAY_MUTATORS, "map": MAP_MUTATORS, "object": frozenset[st
 WRITES = {"assignment_expression": "left", "augmented_assignment_expression": "left", "update_expression": "argument"}
 MUTATION_KINDS = frozenset(WRITES) | {"unary_expression", "call_expression"}
 BINDINGS = {"variable_declarator": "name", "for_in_statement": "left", "catch_clause": "parameter"} | WRITES
+SCAN_KINDS = MUTATION_KINDS | BINDINGS.keys()
 EMPTY_SHADOWED = frozenset[str]()
 DECLARATIONS = (
     dict.fromkeys(("variable_declarator", "function_declaration", "class_declaration", "enum_declaration"), "name")
@@ -73,8 +74,7 @@ def _assigned_functions(declaration: Node) -> list[Node]:
 
 def module_functions(parsed: ParsedFile) -> list[Node]:
     functions: list[Node] = []
-    for statement in parsed.root.named_children:
-        declaration = unwrapped(statement) if statement.type == "export_statement" else statement
+    for declaration in top_level_statements(parsed):
         if declaration.type == "function_declaration":
             functions.append(declaration)
         elif declaration.type in {"lexical_declaration", "variable_declaration"}:
@@ -156,7 +156,7 @@ def candidate_mutations(function: Node, parameters: dict[str, str]) -> dict[str,
     binding_nodes: list[Node] = []
     methods = {"array", "map"}.intersection(parameters.values())
     kinds = MUTATION_KINDS if methods else MUTATION_KINDS - {"call_expression"}
-    for node in own_nodes(function, SCOPES):
+    for node in own_nodes(function, SCOPES, kinds=SCAN_KINDS):
         kind = node.type
         if kind in BINDINGS:
             binding_nodes.append(node)

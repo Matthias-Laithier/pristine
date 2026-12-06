@@ -12,6 +12,7 @@ REAL_TIMERS = frozenset(name.replace("useFakeTimers", "useRealTimers") for name 
 HOOKS = frozenset({"beforeEach", "beforeAll"})
 SUITES = frozenset({"describe"})
 CALL_KINDS = {"Math.random": "random", "setTimeout": "sleep"}
+type Candidates = list[tuple[Node, str]]
 
 
 def is_suite(holder: Node, resolution: ScriptResolution) -> bool:
@@ -90,15 +91,18 @@ def _is_faked(
     return fake_at(call, test, resolution, setup=setup_cache[test.id])
 
 
+def _candidates(parsed: ParsedFile) -> Candidates:
+    return [(call, callee) for call in parsed.nodes_of("call_expression") if (callee := callee_of(call)) in CALL_KINDS]
+
+
+def candidate_calls(parsed: ParsedFile) -> Candidates:
+    return parsed.shared(list, _candidates)
+
+
 def typescript_nondeterministic_calls(parsed: ParsedFile) -> list[tuple[Node, str, str]]:
     tests = script_tests(parsed)
     resolution, callbacks = tests.resolution, tests.callbacks
-    if not callbacks:
-        return []
-    candidates = [
-        (call, callee) for call in parsed.nodes_of("call_expression") if (callee := callee_of(call)) in CALL_KINDS
-    ]
-    if not candidates:
+    if not callbacks or not (candidates := candidate_calls(parsed)):
         return []
     timer_setup = (
         TimerSetup(parsed, resolution)

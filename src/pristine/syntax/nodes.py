@@ -65,9 +65,14 @@ def _index_nodes(root: SyntaxNode) -> dict[str, list[SyntaxNode]]:
     pending = [root]
     pop, append_p, extend_p = pending.pop, pending.append, pending.extend
     by_type: dict[str, list[SyntaxNode]] = defaultdict(list)
+    by_id: dict[int, list[SyntaxNode]] = {}
+    group_for = by_id.get
     while pending:
         node = pop()
-        by_type[node.type].append(node)
+        kind_id = node.kind_id
+        if (group := group_for(kind_id)) is None:
+            group = by_id[kind_id] = by_type[node.type]
+        group.append(node)
         count = node.named_child_count
         if count == 1 and (child := node.named_child(0)) is not None:
             append_p(child)
@@ -86,7 +91,7 @@ class ParsedFile:
     tree: SyntaxTree
     derived: dict[object, object] = field(default_factory=dict, init=False, repr=False, compare=False)
 
-    @property
+    @cached_property
     def root(self) -> Node:
         return self.tree.root_node
 

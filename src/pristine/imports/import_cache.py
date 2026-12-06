@@ -1,18 +1,20 @@
 import hashlib
 import hmac
 import json
+import marshal
 import os
 import secrets
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from typing import TypeGuard
 
 from pristine.imports.edges import FileSignature
 from pristine.imports.python_statements import PythonImport
 from pristine.services.outcome_cache import current_cache_session
 
-CACHE_NAME, SEAL_SEPARATOR = "imports-v2", b"\n"
+CACHE_NAME, SEAL_SEPARATOR, MARSHAL_MAGIC = "imports-v2", b"\n", b"M1\n"
 ENTRY_LIMIT, STORE_LIMIT_BYTES, RACY_WINDOW_NS = 200_000, 256 * 1024 * 1024, 2_000_000_000
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -71,13 +73,6 @@ def encode_script_specifiers(specs: list[ScriptSpec]) -> list[object]:
     return [value for pair in specs for value in pair]
 
 
-def _decode_names(raw_names: Sequence[object]) -> tuple[str, ...] | None:
-    if len(raw_names) == 1:
-        return (first,) if type(first := raw_names[0]) is str else None
-    out = [n for n in raw_names if type(n) is str]
-    return tuple(out) if len(out) == len(raw_names) else None
-
-
 def decode_python_imports(raw: object) -> list[PythonImport] | None:
     if type(raw) is not list:
         return None
@@ -87,7 +82,10 @@ def decode_python_imports(raw: object) -> list[PythonImport] | None:
             return None
         line, level, mod, raw_names = item
         ok = type(line) is int and type(level) is int and type(mod) is str and type(raw_names) is list
-        if not ok or (names := () if not raw_names else _decode_names(raw_names)) is None:
+        if not ok:
+            return None
+        names = tuple(name for name in raw_names if type(name) is str)
+        if len(names) != len(raw_names):
             return None
         out.append(py_cls(line, level, mod, names))
     return out
@@ -101,22 +99,24 @@ def decode_script_specifiers(raw: object) -> list[ScriptSpec] | None:
     return out if len(out) * 2 == len(raw) else None
 
 
+def _valid_entries(doc: object) -> TypeGuard[Entries]:
+    return isinstance(doc, dict) and len(doc) <= ENTRY_LIMIT and all(type(key) is str for key in doc)
+
+
 def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
     try:
         data, cutoff_ns = _read_store(location)
         seal, sep, payload = data.partition(SEAL_SEPARATOR)
-        doc: object = json.loads(payload) if sep and hmac.compare_digest(seal, _seal(secret, payload)) else None
-    except OSError, ValueError, RecursionError:
+        if not sep or not hmac.compare_digest(seal, _seal(secret, payload)):
+            return {}, 0
+        if payload.startswith(MARSHAL_MAGIC):
+            view = memoryview(payload)[len(MARSHAL_MAGIC) :]
+            doc: object = marshal.loads(view, allow_code=False)  # noqa: S302 — authenticated above; code objects disabled
+        else:
+            doc = json.loads(payload)
+    except OSError, ValueError, EOFError, RecursionError:
         return {}, 0
-    return (dict[str, object](doc), cutoff_ns) if isinstance(doc, dict) else ({}, 0)
-
-
-def _matches_meta(raw_sig: object, meta: os.stat_result) -> bool:
-    if type(raw_sig) is not list or len(raw_sig) != SIG_FIELDS:
-        return False
-    r0, r1, r2, r3, r4 = raw_sig
-    same = r3 == meta.st_mtime_ns and r2 == meta.st_size and r4 == meta.st_ctime_ns and r1 == meta.st_ino
-    return same and r0 == meta.st_dev and type(r0) is int is type(r1) is type(r2) is type(r3) is type(r4)
+    return (doc, cutoff_ns) if _valid_entries(doc) else ({}, 0)
 
 
 def _valid_payload(entry: object, meta: os.stat_result, cutoff_ns: int) -> tuple[bool, object] | None:
@@ -125,7 +125,11 @@ def _valid_payload(entry: object, meta: os.stat_result, cutoff_ns: int) -> tuple
     if type(entry) is not list or len(entry) != ENTRY_FIELDS:
         return None
     raw_sig, generated, payload = entry
-    return (generated, payload) if type(generated) is bool and _matches_meta(raw_sig, meta) else None
+    if type(generated) is not bool or type(raw_sig) is not list or len(raw_sig) != SIG_FIELDS:
+        return None
+    r0, r1, r2, r3, r4 = raw_sig
+    same_types = type(r0) is int is type(r1) is type(r2) is type(r3) is type(r4)
+    return (generated, payload) if same_types and (r0, r1, r2, r3, r4) == stat_signature(meta) else None
 
 
 class ImportCache:
@@ -176,7 +180,7 @@ class ImportCache:
         generated: bool,
         encoded: list[object],
     ) -> None:
-        if before is not None and read_sig == before:
+        if before is not None and read_sig == before and (len(self._recorded) < ENTRY_LIMIT or path in self._recorded):
             self._recorded[path] = (read_sig, [list(read_sig), generated, encoded])
 
     def save(self) -> None:
@@ -191,7 +195,6 @@ class ImportCache:
             valid = path not in kept and isinstance(entry, list) and len(entry) == ENTRY_FIELDS
             if valid and (path in self._hits or (path not in self._misses and os.path.lexists(path))):
                 kept[path] = entry
-        if kept or self._stored:
-            payload = json.dumps(kept, separators=(",", ":")).encode()
-            with suppress(OSError):
-                _write_store(self._location, _seal(self._secret, payload) + SEAL_SEPARATOR + payload)
+        payload = MARSHAL_MAGIC + marshal.dumps(kept, allow_code=False)
+        with suppress(OSError):
+            _write_store(self._location, _seal(self._secret, payload) + SEAL_SEPARATOR + payload)

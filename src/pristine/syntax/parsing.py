@@ -38,21 +38,17 @@ def typed_nodes(source: Node | ParsedFile, *kinds: str) -> Iterator[Node]:
     return (node for node in subtree_nodes(source) if node.type in kinds)
 
 
-def _push_children(node: Node, pending: list[Node]) -> None:
-    if (count := node.named_child_count) == 1 and (child := node.named_child(0)) is not None:
-        pending.append(child)
-    elif count > 1:
-        children = node.named_children
-        children.reverse()
-        pending.extend(children)
-
-
 def subtree_nodes(source: Node) -> Iterator[Node]:
     pending = [source]
-    pop = pending.pop
+    pop, append, extend = pending.pop, pending.append, pending.extend
     while pending:
         yield (node := pop())
-        _push_children(node, pending)
+        if (count := node.named_child_count) == 1 and (child := node.named_child(0)) is not None:
+            append(child)
+        elif count > 1:
+            children = node.named_children
+            children.reverse()
+            extend(children)
 
 
 def unwrapped(node: Node) -> Node:
@@ -65,8 +61,11 @@ def unwrapped(node: Node) -> Node:
 
 def module_statements(root: Node) -> Iterator[Node]:
     for raw in root.named_children:
-        stmt = unwrapped(raw) if raw.type in MODULE_WRAPPER_FIELDS else raw
-        yield from stmt.named_children if stmt.type == MODULE_EXPRESSION_KIND else (stmt,)
+        stmt = unwrapped(raw)
+        if stmt.type == MODULE_EXPRESSION_KIND:
+            yield from stmt.named_children
+        else:
+            yield stmt
 
 
 def _top_level(source: ParsedFile) -> tuple[Node, ...]:
@@ -88,9 +87,10 @@ def compact_text(node: Node | None) -> str:
 
 
 def function_name(node: Node) -> str:
-    own = node_text(node.child_by_field_name("name"))
-    holder = None if node.parent is None else node_text(node.parent.child_by_field_name("name"))
-    return own or holder or "<anonymous>"
+    if own := node_text(node.child_by_field_name("name")) or "":
+        return own
+    parent = node.parent
+    return (parent and node_text(parent.child_by_field_name("name"))) or "<anonymous>"
 
 
 def is_async(node: Node) -> bool:
@@ -118,7 +118,7 @@ def _lazy_keyword_positions(text: str) -> list[int]:
 
 
 def _parser_bytes(text: str, language: str, source_bytes: bytes | None) -> bytes:
-    if language != _PYTHON or _LAZY_IMPORT_PATTERN.search(text) is None:
+    if language != _PYTHON or _LAZY_KEYWORD not in text or _LAZY_IMPORT_PATTERN.search(text) is None:
         return source_bytes if source_bytes is not None else text.encode()
     try:
         positions = _lazy_keyword_positions(text)
@@ -146,7 +146,7 @@ def comment_text(node: Node) -> CommentText:
 def parse_file(path: str, text: str, language: str, source_bytes: bytes | None = None) -> ParsedFile:
     tree = parser_for(language).parse(_parser_bytes(text, language, source_bytes))
     parsed = ParsedFile(path, language, text, tree)
-    if not tree.root_node.has_error:
+    if not parsed.root.has_error:
         _ = parsed.nodes_by_type
     return parsed
 
@@ -174,16 +174,18 @@ def script_function_name(node: Node) -> str | None:
 
 
 def owned_nodes(scope: Node, stop_kinds: frozenset[str]) -> Iterator[Node]:
-    if not scope.named_child_count:
-        return
     pending = scope.named_children
     pending.reverse()
-    pop = pending.pop
     while pending:
-        if (current := pop()).type in stop_kinds:
+        if (node := pending.pop()).type in stop_kinds:
             continue
-        yield current
-        _push_children(current, pending)
+        yield node
+        if (count := node.named_child_count) == 1 and (child := node.named_child(0)) is not None:
+            pending.append(child)
+        elif count > 1:
+            children = node.named_children
+            children.reverse()
+            pending.extend(children)
 
 
 def returns_jsx(function: Node) -> bool:

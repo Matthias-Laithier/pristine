@@ -5,12 +5,20 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from pristine.imports.repository import parsed_ast
-from pristine.syntax.nodes import FUNCTION_KINDS, ParsedFile, SyntaxNode
+from pristine.checks.core.readability.function_clones.script_shapes import (
+    MINIMUM_STATEMENTS,
+    SCRIPT_FUNCTIONS,
+    ShapeTable,
+    long_script_body_full,
+    long_with_table,
+    serialize_body,
+    serialize_iterative,
+    table_for,
+)
+from pristine.syntax.nodes import ParsedFile, SyntaxNode
 from pristine.syntax.parsing import function_name, line_of
-from pristine.syntax.python_scopes import own_nodes
+lazy from pristine.imports.repository import parsed_ast
 
-MINIMUM_STATEMENTS = 6
 MINIMUM_CODE_LINES = 3
 EXEMPT_DECORATORS = frozenset({"overload", "abstractmethod"})
 BLOCK_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
@@ -24,10 +32,6 @@ DOCSTRING = re.compile(r"\s*[rRuU]?(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"[^\"
 COMMENT_OR_STRING_PREFIX = re.compile(r"#[^\n]*|\b[rRbBuUfF]{1,2}(?=['\"])")
 LAYOUT_CHARACTERS = str.maketrans("", "", " \t\n\r\f\v(),'\"\\")
 CODE_LINE = re.compile(r"^[ \t]*+[^\s#]", re.MULTILINE)
-SCRIPT_FUNCTIONS = FUNCTION_KINDS | {"generator_function"}
-OWN_BOUNDARIES = FUNCTION_KINDS | {"class_declaration", "class"}
-STATEMENTS = frozenset({"lexical_declaration", "variable_declaration"})
-IGNORED = frozenset({"comment", ";"})
 
 type FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -116,49 +120,50 @@ def function_bodies(path: str, text: str, lines: set[int]) -> list[FunctionBody]
     ]
 
 
-def _hash_shape(root: SyntaxNode, content: bytes) -> str:
-    digest = hashlib.sha256()
-    update = digest.update
-    stack: list[SyntaxNode | None] = [root]
-    pop, append, extend = stack.pop, stack.append, stack.extend
-    while stack:
-        node = pop()
-        if node is None:
-            update(b")")
-            continue
-        update(b"(" + node.type.encode() + b"\x00")
-        kept = [child for child in node.children if child.type not in IGNORED] if node.child_count else []
-        if kept:
-            append(None)
-            kept.reverse()
-            extend(kept)
-        else:
-            raw = content[node.start_byte : node.end_byte]
-            update(b":" + len(raw).to_bytes(4, "big") + raw + b")")
-    return digest.hexdigest()
-
-
-def _long_script_body(body: SyntaxNode) -> bool:
-    count = 0
-    for node in own_nodes(body, OWN_BOUNDARIES):
-        kind = node.type
-        if not kind.endswith("_statement") and kind not in STATEMENTS:
-            continue
-        count += 1
-        if count == MINIMUM_STATEMENTS:
-            return True
-    return False
-
-
-def script_block(function: SyntaxNode, content: bytes) -> tuple[int, str] | None:
+def script_block(function: SyntaxNode, content: bytes, language: str | None = None) -> tuple[int, str] | None:
     body = function.child_by_field_name("body")
-    if body is None or body.type != "statement_block" or not _long_script_body(body):
+    if body is None or body.type != "statement_block" or not body.named_child_count:
         return None
-    return line_of(function), f"{_hash_shape(body, content)}:{function_name(function)}"
+    if not (long_script_body_full(body) if language is None else long_with_table(body, table_for(language))):
+        return None
+    raw = (
+        serialize_iterative(body, content)
+        if language is None
+        else serialize_body(body, content, table_for(language), {})
+    )
+    return line_of(function), f"{hashlib.sha256(raw).hexdigest()}:{function_name(function)}"
+
+
+def _long_bodies(parsed: ParsedFile, table: ShapeTable) -> list[tuple[SyntaxNode, SyntaxNode]]:
+    by_type = parsed.nodes_by_type
+    groups = [found for kind in SCRIPT_FUNCTIONS if (found := by_type.get(kind)) is not None]
+    if not groups:
+        return []
+    has_gen, stmt_block_id = "generator_function" in by_type, table.stmt_block_id
+    longs = [
+        (fn, body)
+        for group in groups
+        for fn in group
+        if (body := fn.child_by_field_name("body")) is not None
+        and body.kind_id == stmt_block_id
+        and (long_script_body_full(body) if has_gen else bool(body.named_child_count) and long_with_table(body, table))
+    ]
+    if len(groups) > 1 and len(longs) > 1:
+        longs.sort(key=lambda pair: (pair[0].start_byte, -pair[0].end_byte))
+    return longs
 
 
 def script_blocks_from_parsed(parsed: ParsedFile, source_bytes: bytes | None = None) -> tuple[tuple[int, str], ...]:
+    table = table_for(parsed.language)
+    if not (longs := _long_bodies(parsed, table)):
+        return ()
     content = parsed.text.encode() if source_bytes is None else source_bytes
-    return tuple(
-        block for node in parsed.nodes_of(*SCRIPT_FUNCTIONS) if (block := script_block(node, content)) is not None
-    )
+    use_memo = len(longs) > 1
+    ordered = sorted(longs, key=lambda pair: pair[1].end_byte - pair[1].start_byte) if use_memo else longs
+    memo, hashes = dict[int, bytes](), dict[int, str]()
+    for _, body in ordered:
+        serialized = serialize_body(body, content, table, memo)
+        if use_memo:
+            memo[body.id] = serialized
+        hashes[body.id] = hashlib.sha256(serialized).hexdigest()
+    return tuple((line_of(fn), f"{hashes[body.id]}:{function_name(fn)}") for fn, body in longs)

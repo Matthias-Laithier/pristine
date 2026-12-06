@@ -47,11 +47,9 @@ def dotted_prefixes(imports: Iterable[PythonImport]) -> set[str]:
             continue
         for name in statement.names:
             add(f"{module}.{name}")
-        current = module
-        while current and current not in prefixes:
-            add(current)
-            dot = current.rfind(".")
-            current = current[:dot] if dot > 0 else ""
+        while module and module not in prefixes:
+            add(module)
+            module = module.rpartition(".")[0]
     return prefixes
 
 
@@ -65,28 +63,24 @@ def package_chain(path: str, package_directories: set[str]) -> tuple[str, list[s
     return directory, parts
 
 
-def enclosing_namespaces(root: str, top_level: str, imported_prefixes: set[str]) -> list[str]:
-    names: list[str] = []
-    namespaces: list[str] = []
-    directory = root
+def enclosing_namespace(root: str, top_level: str, imported_prefixes: set[str]) -> tuple[str, str]:
+    directory, prefix, namespace = root, "", ""
     for _ in range(MAX_NAMESPACE_DEPTH):
         directory, name = _split_path(directory)
         if not name:
             break
-        names.insert(0, name)
-        if ".".join([*names, top_level]) in imported_prefixes:
-            namespaces = list(names)
-    return namespaces
+        prefix = f"{name}.{prefix}"
+        if prefix + top_level in imported_prefixes:
+            root, namespace = directory, prefix
+    return root, namespace
 
 
 def python_module(path: str, package_directories: set[str], imported_prefixes: set[str]) -> PythonModule | None:
     root, parts = package_chain(path, package_directories)
     if not parts:
         return None
-    namespaces = enclosing_namespaces(root, parts[0], imported_prefixes)
-    for _ in namespaces:
-        root = _split_path(root)[0]
-    return PythonModule(path, ".".join([*namespaces, *parts]), root)
+    root, namespace = enclosing_namespace(root, parts[0], imported_prefixes)
+    return PythonModule(path, namespace + ".".join(parts), root)
 
 
 def _module_loc(m: PythonModule) -> str:

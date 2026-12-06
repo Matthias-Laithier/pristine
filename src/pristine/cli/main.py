@@ -3,7 +3,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 lazy from concurrent.futures import Future, ThreadPoolExecutor
-lazy from contextlib import ExitStack
+lazy from contextlib import ExitStack, nullcontext
 lazy from contextvars import copy_context
 lazy from dataclasses import replace
 lazy from pathlib import Path
@@ -13,6 +13,7 @@ lazy from pristine.audit.osv_json import parse_osv_json
 lazy from pristine.catalog.check_listing import matches_selector, render_checks_json, render_checks_text, select_entries
 lazy from pristine.catalog.guide import GUIDE
 lazy from pristine.checks import registry as check_registry
+lazy from pristine.checks.composition.edited_migrations import CHECK as EDITED_MIGRATIONS
 lazy from pristine.checks.core.readability.function_clones import clone_outcomes_session
 lazy from pristine.checks.definitions import PathCheck
 lazy from pristine.checks.registry import path_checks
@@ -36,8 +37,6 @@ lazy from pristine.services.isolated_inspection import WORKER_COMMAND, default_j
 CACHE_DIRECTORY_SETTING, GRAMMAR_CACHE_SETTING = "PRISTINE_CACHE_DIR", "TSLP_CACHE_DIR"
 EXIT_CLEAN, EXIT_ERRORS_FOUND, EXIT_USAGE, EXIT_INCOMPLETE_VERIFICATION = 0, 1, 2, 3
 MAX_PATH_CHECK_WORKERS = 4
-
-type CommandHandler = Callable[[argparse.Namespace], int]
 
 
 def exit_code(*, verification_failed: bool, has_errors: bool) -> int:
@@ -84,8 +83,8 @@ def _run_with_path_checks(
 ) -> tuple[dict[str, Outcome], list[Finding]]:
     if not checks:
         return work(), []
-    tasks = [(check, copy_context()) for check in checks]
-    runners = [(check, lambda fn=check.run, ctx=ctx: ctx.run(fn, files)) for check, ctx in tasks]
+    contexts = [(check, copy_context()) for check in checks]
+    runners = [(check, lambda fn=check.run, ctx=ctx: ctx.run(fn, files)) for check, ctx in contexts]
     with ThreadPoolExecutor(max_workers=min(len(checks), MAX_PATH_CHECK_WORKERS)) as executor:
         pending = [(check, executor.submit(runner)) for check, runner in runners]
         return work(), _collect_path_findings(pending)
@@ -97,10 +96,11 @@ def _run_workers(
     cache = None if session is None else session.open_store(WORKER_COMMAND)
     reused, unchecked = (dict[str, Outcome](), files) if cache is None else cache.lookup(files)
     if not unchecked:
-        return _run_with_path_checks(
-            checks, files, lambda: reused if cache is None else reused | dict(cache.recorded(iter(())))
-        )
-    with clone_outcomes_session() as publish, worker_outcomes(unchecked, jobs) as completed:
+        if cache is not None:
+            cache.save()
+        return _run_with_path_checks(checks, files, lambda: reused)
+    clones = clone_outcomes_session() if any(check.check_id == "STR-10" for check in checks) else nullcontext()
+    with clones as publish, worker_outcomes(unchecked, jobs) as completed:
 
         def collect() -> dict[str, Outcome]:
             fresh: dict[str, Outcome] = {}
@@ -108,7 +108,8 @@ def _run_workers(
                 fresh = dict(completed if cache is None else cache.recorded(completed))
                 return reused | fresh
             finally:
-                publish(fresh)
+                if publish is not None:
+                    publish(fresh)
 
         return _run_with_path_checks(checks, files, collect)
 
@@ -116,20 +117,26 @@ def _run_workers(
 def _execute_checks(
     files: list[str], jobs: int, arguments: argparse.Namespace, session: outcome_cache.CacheSession | None
 ) -> tuple[dict[str, Outcome], list[Finding], Sequence[DependencyEdge] | None]:
-    only = getattr(arguments, "only", [])
-    checks = [check for check in path_checks() if not only or any(matches_selector(check.check_id, s) for s in only)]
-    need_edges = getattr(arguments, "triage", "density") == "topo"
-    enabled = not need_edges and path_checks is check_registry.path_checks
+    only, need_edges = getattr(arguments, "only", []), getattr(arguments, "triage", "density") == "topo"
+    selected = lambda check_id: not only or any(matches_selector(check_id, s) for s in only)
     with import_graph_session():
         outcomes, path_findings = outcome_cache.run_cached_path_checks(
-            checks, files, session, lambda live: _run_workers(files, jobs, session, live), enabled=enabled
+            path_checks,
+            files,
+            session,
+            lambda live: _run_workers(files, jobs, session, live),
+            enabled=not need_edges and path_checks is check_registry.path_checks,
+            selected=selected,
+            load_live=lambda: (EDITED_MIGRATIONS,),
         )
         edges = repository_import_graph(files)[1] if need_edges else None
     return outcomes, path_findings, edges
 
 
 def run_check(arguments: argparse.Namespace) -> int:
-    if (error_code := filters.validate_check_args(arguments)) is not None:
+    known = arguments.only and outcome_cache.known_path_selectors(arguments.only, matches_selector)
+    validation = argparse.Namespace(**(vars(arguments) | {"only": []})) if known else arguments
+    if (error_code := filters.validate_check_args(validation)) is not None:
         return error_code
     extra_excludes, contract_error = filters.contract_excludes(arguments.paths)
     if contract_error is not None:
@@ -144,10 +151,9 @@ def run_check(arguments: argparse.Namespace) -> int:
         if files is None or (arguments.diff_lines and line_ranges is None):
             scope = f"--diff {arguments.diff}" if arguments.diff is not None else "--changed"
             return print_report(Report([], {".": f"could not resolve git changes for {scope}"}, {}, 0, ()), arguments)
-        jobs = arguments.jobs if arguments.jobs is not None else default_jobs()
         for notice in grammar_download_notices(files):
             print(notice, file=sys.stderr)
-        outcomes, path_findings, edges = _execute_checks(files, jobs, arguments, session)
+        outcomes, path_findings, edges = _execute_checks(files, arguments.jobs or default_jobs(), arguments, session)
     report = build_report(outcomes, path_findings, missing_paths(arguments.paths))
     return print_report(filters.filter_by_diff_lines(report, line_ranges), arguments, edges=edges)
 
@@ -187,14 +193,8 @@ def run_guide(_: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
     if arguments.command in {"impact", "map", "init"}:
-        return {"impact": architecture.run_impact, "map": architecture.run_map, "init": architecture.run_init}[
-            arguments.command
-        ](arguments)
-    handlers: dict[str, CommandHandler] = {
-        "check": run_check,
-        "project": run_project,
-        "audit": run_audit,
-        "guide": run_guide,
-        "checks": run_checks,
-    }
-    return handlers[arguments.command](arguments)
+        handlers = {"impact": architecture.run_impact, "map": architecture.run_map, "init": architecture.run_init}
+        return handlers[arguments.command](arguments)
+    return {"check": run_check, "project": run_project, "audit": run_audit, "guide": run_guide, "checks": run_checks}[
+        arguments.command
+    ](arguments)

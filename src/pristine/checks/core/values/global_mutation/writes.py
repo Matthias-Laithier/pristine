@@ -21,6 +21,10 @@ COLLECTIONS_FACTORIES = frozenset(
 )
 COLLECTIONS_TOKENS = ("defaultdict", "Counter", "OrderedDict", "deque")
 JS_KINDS = {"array": "array", "object": "object", "Map": "collection", "Set": "collection"}
+JS_COLLECTION_KINDS = {kind: frozenset({kind}) for kind in JS_KINDS.values()}
+JS_REBOUND_KINDS = {kind: kinds | {REBINDABLE} for kind, kinds in JS_COLLECTION_KINDS.items()}
+REBINDABLE_ONLY = frozenset({REBINDABLE})
+NO_KINDS = frozenset[str]()
 JS_REBINDABLE_KEYWORDS = frozenset({"let", "var"})
 JS_DECLARATION_KINDS = frozenset({"lexical_declaration", "variable_declaration"})
 BINDING_PARENTS = frozenset(
@@ -71,16 +75,15 @@ def _is_py_collection(value: Node | None, imports: dict[str, str], read_text: Te
     return value.type in PYTHON_LITERALS
 
 
-def _js_declared_kinds(keyword: str, declarator: Node, read_text: TextReader) -> frozenset[str]:
+def _js_declared_kinds(declarator: Node, read_text: TextReader, *, rebindable: bool) -> frozenset[str]:
     value = declarator.child_by_field_name("value")
     if value is not None and value.type == "satisfies_expression":
         value = value.named_children[0]
-    kinds = {REBINDABLE} if keyword in JS_REBINDABLE_KEYWORDS else set[str]()
-    if value is not None:
-        key = read_text(value.child_by_field_name("constructor")) if value.type == "new_expression" else value.type
-        if (literal := JS_KINDS.get(key or "")) is not None:
-            kinds.add(literal)
-    return frozenset(kinds)
+    kind = "" if value is None else value.type
+    if value is not None and kind == "new_expression":
+        kind = read_text(value.child_by_field_name("constructor")) or ""
+    literal = JS_KINDS.get(kind, "")
+    return JS_REBOUND_KINDS.get(literal, REBINDABLE_ONLY) if rebindable else JS_COLLECTION_KINDS.get(literal, NO_KINDS)
 
 
 def _py_module_globals(parsed: ParsedFile) -> Globals:
@@ -107,17 +110,14 @@ def _py_module_globals(parsed: ParsedFile) -> Globals:
 
 def _script_module_globals(parsed: ParsedFile) -> Globals:
     read_text = parsed.text_of
-    declarators = (
-        (read_text(stmt.child(0)) or "", stmt.named_children)
-        for stmt in top_level_statements(parsed)
-        if stmt.type in JS_DECLARATION_KINDS
-    )
     return {
         read_text(name) or "": kinds
-        for keyword, nodes in declarators
-        for node in nodes
+        for stmt in top_level_statements(parsed)
+        if stmt.type in JS_DECLARATION_KINDS
+        for rebindable in (read_text(stmt.child(0)) in JS_REBINDABLE_KEYWORDS,)
+        for node in stmt.named_children
         if node.type == "variable_declarator"
-        and (kinds := _js_declared_kinds(keyword, node, read_text))
+        and (kinds := _js_declared_kinds(node, read_text, rebindable=rebindable))
         and (name := node.child_by_field_name("name")) is not None
         and name.type == "identifier"
     }

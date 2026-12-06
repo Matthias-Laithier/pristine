@@ -49,6 +49,10 @@ def _compared(path: str) -> bool:
     return _compares_directory(folder) and not is_test_name(name)
 
 
+def is_compared_python(path: str) -> bool:
+    return path_suffix(path) == PYTHON_SUFFIX and _compared(path)
+
+
 def is_compared_script(path: str) -> bool:
     return path_suffix(path) in SCRIPT_SUFFIXES and _compared(path)
 
@@ -63,7 +67,7 @@ def clone_finding(group: list[FunctionBody] | list[ScriptBody], checked: set[str
 
 
 def check_function_clones(paths: list[str]) -> list[Finding]:
-    has_python = any(path_suffix(path) == PYTHON_SUFFIX and _compared(path) for path in paths)
+    has_python = any(map(is_compared_python, paths))
     has_scripts = any(map(is_compared_script, paths))
     if not (has_python or has_scripts):
         return []

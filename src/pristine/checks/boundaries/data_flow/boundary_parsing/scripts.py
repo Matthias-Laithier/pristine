@@ -104,10 +104,9 @@ def _assertion_finding(parsed: ParsedFile, node: Node, raw_vars: dict[str, str])
 
 
 def _annotated_variable_finding(parsed: ParsedFile, node: Node) -> Finding | None:
-    type_node, value_node = node.child_by_field_name("type"), node.child_by_field_name("value")
-    if type_node is None or value_node is None:
+    if (type_node := node.child_by_field_name("type")) is None:
         return None
-    source = _boundary_source(value_node)
+    source = _boundary_source(node.child_by_field_name("value"))
     if source is None or not (source == "JSON.parse" or source.endswith(".json")):
         return None
     target = (parsed.text_of(type_node) or "").lstrip(":").strip()
@@ -183,6 +182,7 @@ def script_boundary_parsing(parsed: ParsedFile) -> Iterator[Finding]:
         parse_callees={
             node: callee
             for node in (by_type.get("expression_statement", ()) if "parse" in text else ())
+            if not parsed.is_ascii or text.find("parse", node.start_byte, node.end_byte) != -1
             if (callee := discarded_parse_callee(node)) is not None
         },
     )

@@ -1,16 +1,19 @@
 import hashlib
-import json
+import marshal
 import os
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from struct import Struct
 
-from pristine.files.paths import PathResolver, discovered_file_stats
+from pristine.files.paths import PathResolver, discovered_file_stats, discovery_resolver
 from pristine.services.git import GIT_ENTRY, UNIGNORED_FILES, ls_files
 
 CONFIG_NAMES = (".pristine.toml", "pristine.toml", "pyproject.toml", "package.json", "tsconfig.json")
 MISSING = ("missing",)
+_REGULAR_STAMP = Struct(">IQQqqq")
 
 type Stamp = tuple[str | int, ...]
 
@@ -40,8 +43,8 @@ def _git_root(directory: str, roots: dict[str, str | None]) -> str | None:
     pending: list[str] = []
     while directory not in roots:
         pending.append(directory)
-        parent = os.path.dirname(directory)
-        if os.path.exists(os.path.join(directory, GIT_ENTRY)):
+        parent = directory.rpartition("/")[0] or "/"
+        if os.path.exists(f"{directory.rstrip('/')}/{GIT_ENTRY}"):
             roots[directory] = directory
         elif parent == directory:
             roots[directory] = None
@@ -52,10 +55,9 @@ def _git_root(directory: str, roots: dict[str, str | None]) -> str | None:
     return root
 
 
-def _roots(cwd: str, files: list[str]) -> set[str] | None:
-    resolver = PathResolver(cache_ancestors=True)
+def _roots(cwd: str, files: list[str], resolver: PathResolver) -> set[str] | None:
     roots: dict[str, str | None] = {}
-    directories = {os.path.dirname(os.path.join(cwd, shown)) for shown in files}
+    directories = {file.rpartition("/")[0] or "/" for file in files}
     found = set[str]()
     for directory in directories:
         if (root := _git_root(resolver.resolve_dir(directory), roots)) is None:
@@ -89,30 +91,55 @@ class RepoSnapshot:
     started_ns: int
 
 
-def _rows(paths: set[str], known: dict[str, os.stat_result] | None) -> tuple[list[tuple[str, Stamp]], int]:
-    rows, latest = list[tuple[str, Stamp]](), 0
+def _hash_rows(update: Callable[[bytes], None], paths: set[str], known: dict[str, os.stat_result]) -> int:
+    latest = 0
+    pack = _REGULAR_STAMP.pack
     for path in sorted(paths):
-        stamp, changed = path_stamp(path, known.get(path) if known is not None else None)
-        rows.append((path, stamp))
+        meta = known.get(path) or _snapshot_metadata(path)
+        if meta is None:
+            update(b"X" + marshal.dumps((path, MISSING), 2))
+            continue
+        if not stat.S_ISREG(meta.st_mode):
+            stamp, changed = path_stamp(path, meta)
+            update(b"X" + marshal.dumps((path, stamp), 2))
+        else:
+            modified, changed = meta.st_mtime_ns, meta.st_ctime_ns
+            update(
+                b"F"
+                + path.encode("utf-8", "surrogatepass")
+                + b"\0"
+                + pack(meta.st_mode, meta.st_dev, meta.st_ino, meta.st_size, modified, changed)
+            )
+            changed = max(modified, changed)
         latest = max(changed, latest)
-    return rows, latest
+    return latest
+
+
+def _snapshot_metadata(path: str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError, NotADirectoryError:
+        return None
 
 
 def repo_snapshot(cwd: str, files: list[str], check_ids: tuple[str, ...], *, fresh: bool) -> RepoSnapshot | None:
     started_ns = time.time_ns()
-    roots = _roots(cwd, files)
+    prefix = cwd.rstrip("/") + "/"
+    absolute = [file if file.startswith("/") else prefix + file for file in files]
+    resolver = PathResolver(cache_ancestors=True) if fresh else discovery_resolver(cwd)
+    roots = _roots(cwd, absolute, resolver)
     if roots is None or not roots or (paths := _snapshot_paths(roots, cwd)) is None:
         return None
-    extra_paths = {os.path.join(cwd, file) for file in files} - paths
-    known = None if fresh else discovered_file_stats()
+    extra_paths = set(absolute) - paths
+    known = {} if fresh else (discovered_file_stats() or {})
+    repository = hashlib.sha256(marshal.dumps((cwd, sorted(roots)), 2))
     try:
-        rows, latest = _rows(paths, known)
-        extra, extra_latest = _rows(extra_paths, known)
+        latest = _hash_rows(repository.update, paths, known)
+        repository_key = repository.hexdigest()
+        repository.update(marshal.dumps((check_ids, files), 2))
+        extra_latest = _hash_rows(repository.update, extra_paths, known)
     except OSError:
         return None
-    repository = hashlib.sha256(json.dumps((cwd, sorted(roots), rows), separators=(",", ":")).encode())
-    repository_key = repository.hexdigest()
-    repository.update(json.dumps((check_ids, files, extra), separators=(",", ":")).encode())
     return RepoSnapshot(
         repository.hexdigest(), max(latest, extra_latest), paths | extra_paths, repository_key, started_ns
     )

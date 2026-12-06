@@ -1,23 +1,33 @@
 import hashlib
 import hmac
-import json
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import TypeGuard
 
-from pristine.reports.outcome_lines import decoded_body, decoded_checked, outcome_record
+from pristine.reports.findings import Finding, FindingKind, Severity
+from pristine.reports.outcome_lines import decoded_body, decoded_checked, decoded_suppressed, outcome_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Skipped, Unsupported
-from pristine.services.outcome_cache.files import read_limited_with_mtime, write_atomically
+from pristine.services.outcome_cache.files import (
+    SEAL_SEPARATOR,
+    decode_verified_document,
+    encode_document,
+    read_limited_with_mtime,
+    sealed_payload,
+    write_atomically,
+)
 from pristine.services.outcome_cache.inputs import FileInputs
-from pristine.services.outcome_cache.reads import ReadIndex, StoredReads, compact_record, decode_compact
+from pristine.services.outcome_cache.reads import ReadIndex, StoredReads, compact_record, verbose_record
 
 CACHEABLE = (Checked, Skipped, Unsupported)
-SEAL_SEPARATOR = b"\n"
 ENTRY_LIMIT = 200_000
 RACY_WINDOW_NS = 2_000_000_000
 STORE_FORMAT = "indexed-reads-1"
 STORE_FIELDS = 3
+COMPACT_CODE_FIELDS = 4
+COMPACT_EXTENDED_FIELDS = 5
+_SEVERITIES = {severity.value: severity for severity in Severity}
+_KINDS = {kind.value: kind for kind in FindingKind}
 
 type Entries = dict[str, dict[str, object]]
 
@@ -28,6 +38,25 @@ def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
 
 def _is_json_array(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
+
+
+def _compact_findings(path: str, records: object) -> list[Finding]:
+    if type(records) is not list:
+        raise ValueError("the compact findings are not an array")
+    findings: list[Finding] = []
+    code, severities, kinds = FindingKind.CODE, _SEVERITIES, _KINDS
+    for fields in records:
+        if not isinstance(fields, (tuple, list)) or (size := len(fields)) not in (
+            COMPACT_CODE_FIELDS,
+            COMPACT_EXTENDED_FIELDS,
+        ):
+            raise ValueError("a compact finding does not have four or five fields")
+        line, check_id, severity, message = fields[0], fields[1], fields[2], fields[3]
+        if type(line) is not int or type(check_id) is not str or type(severity) is not str or type(message) is not str:
+            raise ValueError("a compact finding lacks a line, check ID, severity, or message")
+        kind = code if size == COMPACT_CODE_FIELDS else kinds[fields[4]]
+        findings.append(tuple.__new__(Finding, (path, line, check_id, severities[severity], message, kind)))
+    return findings
 
 
 def _valid_outcome(entry: dict[str, object], path: str, key: str, stored_reads: StoredReads) -> Outcome | None:
@@ -45,11 +74,11 @@ def _valid_outcome(entry: dict[str, object], path: str, key: str, stored_reads: 
         if reads is None:
             return None
         if "cf" in entry:
-            return decode_compact(path, entry, reads)
+            return Checked(_compact_findings(path, entry["cf"]), reads, decoded_suppressed(entry.get("suppressed")))
         findings = entry.get("findings")
         checked = decoded_checked(findings, reads, entry.get("suppressed")) if _is_json_array(findings) else None
         return checked if checked is not None and all(finding.path == path for finding in checked.findings) else None
-    except KeyError, ValueError:
+    except KeyError, ValueError, TypeError:
         return None
 
 
@@ -58,25 +87,21 @@ class OutcomeCache:
         self.location = location
         self.inputs = inputs
         self.secret = secret
-        self.stored: dict[str, object] = {}
-        self.stored_reads: list[object] = []
+        self.stored, self.stored_reads = dict[str, object](), list[object]()
         self.fresh: Entries = {}
         self.written_reads: dict[str, dict[str, FileRead]] = {}
         self.keys: dict[str, str] = {}
         self.dirty = False
 
-    def seal(self, payload: bytes) -> bytes:
+    def seal(self, payload: bytes | memoryview) -> bytes:
         return hmac.digest(self.secret, payload, hashlib.sha256).hex().encode()
 
     def load(self) -> tuple[dict[str, object], list[object], int]:
         data, modified_ns = read_limited_with_mtime(self.location)
-        seal, separator, payload = (b"", b"", b"") if data is None else data.partition(SEAL_SEPARATOR)
-        if not separator or not hmac.compare_digest(seal, self.seal(payload)):
+        sealed = sealed_payload(data)
+        if sealed is None or not hmac.compare_digest(sealed[0], self.seal(sealed[1])):
             return {}, [], 0
-        try:
-            document: object = json.loads(payload)
-        except ValueError:
-            return {}, [], 0
+        document = decode_verified_document(sealed[1])
         cutoff_ns = modified_ns - RACY_WINDOW_NS
         if _is_json_object(document):
             return document, [], cutoff_ns
@@ -123,10 +148,13 @@ class OutcomeCache:
             entry = {"key": key, **compact_record(outcome)}
         else:
             self.written_reads.pop(path, None)
-            entry = {"key": key, **outcome_record(outcome)}
+            entry = {
+                "key": key,
+                **(verbose_record(outcome) if isinstance(outcome, Checked) else outcome_record(outcome)),
+            }
         sig, resolved = self.inputs.source_metadata(path)
         if sig is not None:
-            entry["sig"] = list(sig)
+            entry["sig"] = sig
             entry["res"] = resolved
         return entry
 
@@ -162,6 +190,6 @@ class OutcomeCache:
             else index.relocate(entry, self.stored_reads)
             for path, entry in kept.items()
         }
-        payload = json.dumps([STORE_FORMAT, entries, index.rows], separators=(",", ":")).encode()
+        payload = encode_document([STORE_FORMAT, entries, index.rows])
         with suppress(OSError):
             write_atomically(self.location, self.seal(payload) + SEAL_SEPARATOR + payload)

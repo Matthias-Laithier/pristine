@@ -1,3 +1,5 @@
+import json
+import marshal
 import os
 import secrets
 import stat
@@ -16,6 +18,28 @@ WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE = 0o644
 SECRET_MODE = 0o600
 FOREIGN_ACCESS_BITS = 0o077
+MARSHAL_HEADER = b"M1\n"
+SEAL_LENGTH = 64
+SEAL_SEPARATOR = b"\n"
+
+
+def encode_document(document: dict[str, object] | list[object]) -> bytes:
+    return MARSHAL_HEADER + marshal.dumps(document, 4, allow_code=False)
+
+
+def sealed_payload(data: bytes | None) -> tuple[bytes, memoryview] | None:
+    if data is None or data[SEAL_LENGTH : SEAL_LENGTH + 1] != SEAL_SEPARATOR:
+        return None
+    return data[:SEAL_LENGTH], memoryview(data)[SEAL_LENGTH + 1 :]
+
+
+def decode_verified_document(payload: memoryview) -> object:
+    try:
+        if payload[: len(MARSHAL_HEADER)] == MARSHAL_HEADER:
+            return marshal.loads(payload[len(MARSHAL_HEADER) :], allow_code=False)  # noqa: S302
+        return json.loads(payload.tobytes())
+    except ValueError, EOFError, TypeError, RecursionError:
+        return None
 
 
 def owned_directory(path: Path) -> None:

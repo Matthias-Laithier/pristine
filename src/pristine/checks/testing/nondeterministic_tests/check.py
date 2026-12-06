@@ -4,7 +4,7 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
-from pristine.checks.testing.nondeterministic_tests.typescript import typescript_nondeterministic_calls
+from pristine.checks.testing.nondeterministic_tests.typescript import candidate_calls, typescript_nondeterministic_calls
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
@@ -115,7 +115,11 @@ def check_nondeterministic_tests(parsed: ParsedFile) -> list[Finding]:
 
 
 def _needs_check(parsed: ParsedFile) -> bool:
-    return parsed.is_test and MENTIONS_NONDETERMINISTIC(parsed)
+    return (
+        parsed.is_test
+        and MENTIONS_NONDETERMINISTIC(parsed)
+        and (parsed.language == "python" or bool(candidate_calls(parsed)))
+    )
 
 
 CHECK = FileCheck(

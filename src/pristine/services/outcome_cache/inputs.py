@@ -5,7 +5,7 @@ from collections.abc import Iterable
 
 from pristine.engine.read_digests import ABSENT as ABSENT_READ
 from pristine.engine.read_digests import file_signature, link_signature, read_digest, signature_of
-from pristine.files.paths import PathResolver, discovered_file_stats
+from pristine.files.paths import PathResolver, discovered_file_stats, discovery_resolver
 from pristine.reports.outcome_lines import signature_from_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Signature
 
@@ -25,6 +25,8 @@ def digest_of(*fields: bytes | str) -> bytes:
 class FileInputs:
     def __init__(self, cwd: str) -> None:
         self.cwd = cwd
+        self.prefix = cwd.rstrip("/") + "/"
+        self.discovered: dict[str, os.stat_result] = {}
         self.sources: dict[str, Signature | None] = {}
         self.reads: dict[str, Signature | None] = {}
         self.verified_reads: dict[str, Signature | None] = {}
@@ -33,10 +35,11 @@ class FileInputs:
         self.inputs_of: dict[str, tuple[str, ...]] = {}
 
     def reset(self) -> None:
+        self.discovered = discovered_file_stats() or {}
         self.sources.clear()
         self.reads.clear()
         self.verified_reads.clear()
-        self.resolver = PathResolver(cache_ancestors=True)
+        self.resolver = discovery_resolver(self.cwd)
         self.digests.clear()
         self.inputs_of.clear()
 
@@ -60,15 +63,15 @@ class FileInputs:
     def lookup_key(self, path: str, entry: dict[str, object] | None, cutoff_ns: int) -> str | None:
         if entry is None or cutoff_ns <= 0:
             return self.key(path)
-        stored_key = entry.get("key")
-        stored_sig = signature_from_record(entry.get("sig"))
-        stored_res = entry.get("res")
-        if not isinstance(stored_key, str) or stored_sig is None or not isinstance(stored_res, str):
+        stored_key, stored_sig, stored_res = entry.get("key"), entry.get("sig"), entry.get("res")
+        if not isinstance(stored_key, str) or not isinstance(stored_res, str):
             return self.key(path)
-        location = os.path.join(self.cwd, path)
+        location = path if path.startswith("/") else self.prefix + path
+        expected = stored_sig if type(stored_sig) is tuple else signature_from_record(stored_sig)
+        if expected is None:
+            return self.key(path)
         try:
-            discovered = discovered_file_stats()
-            metadata = discovered.get(location) if discovered is not None else None
+            metadata = self.discovered.get(location)
             if metadata is None:
                 metadata = os.lstat(location)
         except OSError:
@@ -77,7 +80,7 @@ class FileInputs:
         sig = file_signature(location) if symlink else signature_of(metadata)
         if (
             sig is not None
-            and sig == stored_sig
+            and sig == expected
             and sig[3] < cutoff_ns
             and sig[4] < cutoff_ns
             and self.resolver.resolve(location, symlink=symlink) == stored_res
