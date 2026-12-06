@@ -2,9 +2,17 @@ import hashlib
 import json
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 
-from pristine.checks.core.readability.function_clones.bodies import SCRIPT_FUNCTIONS, script_block
+lazy from tree_sitter import Query, QueryCursor
+
+from pristine.checks.core.readability.function_clones.bodies import (
+    SCRIPT_FUNCTIONS,
+    long_script_bodies,
+    script_body_records,
+)
+from pristine.checks.core.readability.function_clones.script_shapes import table_for
 from pristine.checks.core.readability.function_clones.scripts import SYNTAX_RECOVERY_REASON
 from pristine.files.classification import is_generated
 from pristine.imports.import_cache import stat_signature
@@ -12,20 +20,36 @@ from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcome_lines import encoded_outcome
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Unchecked
 from pristine.services.grammars import SCRIPT_LANGUAGES, GrammarError, language_for, parser_for
-from pristine.syntax.parsing import subtree_nodes
 
 _SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
+
+
+@lru_cache(maxsize=len(SCRIPT_LANGUAGES))
+def _function_query(language: str) -> Query:
+    grammar = parser_for(language).language
+    if grammar is None:
+        raise GrammarError(f"parser for {language} has no language attached")
+    named = True
+    patterns = " ".join(
+        f"({kind})" for kind in sorted(SCRIPT_FUNCTIONS) if grammar.id_for_node_kind(kind, named) is not None
+    )
+    return Query(grammar, f"[{patterns}] @function")
+
+
+def _read_script(path: str) -> tuple[bytes, dict[str, FileRead] | None]:
+    with Path(path).open("rb") as source:
+        before = stat_signature(os.fstat(source.fileno()))
+        raw = source.read()
+        after = stat_signature(os.fstat(source.fileno()))
+    digest = "file:" + hashlib.sha256(raw).hexdigest()
+    reads = {path: FileRead(listed=False, digest=digest, signature=before)} if before == after else None
+    return raw, reads
 
 
 def inspect(path: str) -> Outcome:
     try:
         file_path = Path(path)
-        with file_path.open("rb") as source:
-            before = stat_signature(os.fstat(source.fileno()))
-            raw = source.read()
-            after = stat_signature(os.fstat(source.fileno()))
-        digest = "file:" + hashlib.sha256(raw).hexdigest()
-        reads = {path: FileRead(listed=False, digest=digest, signature=before)} if before == after else None
+        raw, reads = _read_script(path)
         if not raw:
             return Checked([], reads)
         try:
@@ -43,10 +67,11 @@ def inspect(path: str) -> Outcome:
         return Unchecked(f"clone extraction failed: {error}")
     if tree.root_node.has_error:
         return Checked([Finding(path, 1, "STR-10", Severity.ERROR, SYNTAX_RECOVERY_REASON)], reads)
-    records = (
-        script_block(node, content, language) for node in subtree_nodes(tree.root_node) if node.type in SCRIPT_FUNCTIONS
-    )
-    return Checked([], reads, clone_blocks=tuple(record for record in records if record is not None))
+    functions = QueryCursor(_function_query(language)).captures(tree.root_node).get("function", [])
+    table = table_for(language)
+    bodies = long_script_bodies(functions, table, full_count=False)
+    bodies.sort(key=lambda pair: (pair[0].start_byte, -pair[0].end_byte))
+    return Checked([], reads, clone_blocks=script_body_records(bodies, content, table))
 
 
 def main() -> None:

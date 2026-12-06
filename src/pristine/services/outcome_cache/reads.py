@@ -1,8 +1,9 @@
 from pristine.engine.read_digests import ABSENT
 from pristine.reports.findings import Finding, FindingKind, finding_record
-from pristine.reports.outcome_lines import MalformedOutcomeLine, checked_metadata, decoded_read, decoded_signature
+from pristine.reports.outcome_lines import MalformedOutcomeLine, checked_metadata, decoded_read
 from pristine.reports.outcomes import Checked, FileRead, Signature
 from pristine.services.outcome_cache.inputs import FileInputs
+from pristine.services.outcome_cache.preload.compact import signature_tuple
 
 type Observation = tuple[str, FileRead]
 _READ_FIELDS = 4
@@ -35,9 +36,12 @@ def _decoded_observation(row: object) -> Observation:
     path, listed, digest, signature = row
     if type(path) is not str or type(listed) is not bool or type(digest) is not str:
         raise MalformedOutcomeLine("a compact read lacks its path, listing flag, or digest")
-    return path, FileRead(
-        listed, digest, decoded_signature(list(signature) if isinstance(signature, tuple) else signature)
-    )
+    if signature is None:
+        return path, FileRead(listed, digest, None)
+    parsed = signature_tuple(signature)
+    if parsed is None:
+        raise MalformedOutcomeLine("a file read signature is not five integers")
+    return path, FileRead(listed, digest, parsed)
 
 
 class StoredReads:

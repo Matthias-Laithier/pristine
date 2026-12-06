@@ -4,13 +4,16 @@ lazy import io
 lazy import json
 lazy from pathlib import Path
 
-from pristine.reports.findings import Finding, FindingKind, TriageSlice, write_findings_and_triage_json
+from pristine.reports.findings import LINE_LIMIT, LINE_STRINGS, Finding, FindingKind, Severity, TriageSlice
+from pristine.reports.findings import write_findings_and_triage_json as _write_json
 from pristine.reports.report import Report, ReportTotals, ordered_checks
 from pristine.reports.triage import DependencyEdge, ranked_groups
 
 type Edges = Sequence[DependencyEdge] | None
 type LineMap = dict[str, list[str]] | None
 type CountMap = dict[str, int] | None
+type MidPair = tuple[dict[str, str], dict[str, str]]
+type Ranked = tuple[list[Finding], list[TriageSlice], ReportTotals]
 _PAIR = 2
 _FILE_LEVEL_CHECKS = frozenset({"STR-1", "STR-7", "STR-9", "STR-12", "SAFE-12", "PROJ-1"})
 _FILE_LEVEL_FIRST_LINE_CHECKS = frozenset({"PROJ-3", "PROJ-4"})
@@ -38,16 +41,15 @@ def summary(report: Report, *, totals: ReportTotals | None = None) -> dict[str, 
 
 def json_summary(report: Report, omitted: int, *, totals: ReportTotals | None = None) -> dict[str, object]:
     t = report.totals() if totals is None else totals
-    data: dict[str, object] = {
+    extra: dict[str, object] = {"suppressed": report.suppressed} if report.suppressed else {}
+    return {
         **summary(report, totals=t),
         "unsupported_files": len(report.unsupported),
         "verification_failures": t.verification_failures,
         "by_check": t.by_check,
         "omitted": omitted,
+        **extra,
     }
-    if report.suppressed:
-        data["suppressed"] = report.suppressed
-    return data
 
 
 def _source_snippet(finding: Finding, lines_by_path: dict[str, list[str]]) -> str | None:
@@ -78,7 +80,7 @@ def _json_envelope(report: Report, totals: ReportTotals, omitted: int) -> tuple[
     return dump(head_doc, indent=2, check_circular=False)[:-2], dump(tail_doc, indent=2, check_circular=False)[2:]
 
 
-def _ranked(report: Report, order: str, edges: Edges) -> tuple[list[Finding], list[TriageSlice], ReportTotals]:
+def _ranked(report: Report, order: str, edges: Edges) -> Ranked:
     backing, groups, errors, ver, counts = ranked_groups(report.findings, edges=edges, order=order)
     t = ReportTotals(errors, len(report.findings) - errors, report.unchecked_failures + ver, ordered_checks(counts))
     return backing, groups, t
@@ -90,11 +92,10 @@ def render_json(
     backing, groups, totals = _ranked(report, triage_order, edges)
     stop = len(range(len(report.findings))[:limit])
     head, tail = _json_envelope(report, totals, len(report.findings) - stop)
-    lines_by_path: dict[str, list[str]] = {}
+    lines_by_path, buf = dict[str, list[str]](), io.StringIO()
     snippet_for = (lambda f: _source_snippet(f, lines_by_path)) if context else None
-    buf = io.StringIO()
     buf.write(head + ',\n  "findings": ')
-    write_findings_and_triage_json(buf.write, backing, groups, stop, snippet_for=snippet_for, check_ids=totals.by_check)
+    _write_json(buf.write, backing, groups, stop, snippet_for=snippet_for, check_ids=totals.by_check)
     buf.write(",\n" + tail)
     return buf.getvalue()
 
@@ -102,28 +103,24 @@ def render_json(
 def render_text(
     report: Report, limit: int | None, *, context: bool = False, triage_order: str = "density", edges: Edges = None
 ) -> str:
-    backing, groups, totals = _ranked(report, triage_order, edges)
-    lines = _render_triage(backing, groups, totals, limit, {} if context else None, triage_order)
+    ranked = _ranked(report, triage_order, edges)
+    lines = _render_triage(ranked, limit, {} if context else None, triage_order)
     lines.extend(f"missing: {p}" for p in report.missing)
     lines.extend(f"unchecked: {p} ({r})" for p, r in report.unchecked.items())
     lines.extend(f"skipped: {counted(n, 'file')}, {r}" for r, n in sorted(Counter(report.skipped.values()).items()))
     if lines:
         lines.append("")
-    return "\n".join(lines + _render_summary(report, totals=totals))
+    lines.extend(_render_summary(report, totals=ranked[2]))
+    return "\n".join(lines)
 
 
 def _render_summary(report: Report, *, totals: ReportTotals | None = None) -> list[str]:
     t = report.totals() if totals is None else totals
     c = summary(report, totals=t)
-    files = ", ".join(
-        counted(c[k], k.replace("_", " ").removesuffix("s"))
-        for k in ("checked_files", "unchecked_files", "skipped_files", "missing_paths")
-    )
-    lines = [
-        "Mechanical checks",
-        f"summary: {counted(c['errors'], 'error')}, {counted(c['warnings'], 'warning')}",
-        f"files: {files}",
-    ]
+    keys = ("checked_files", "unchecked_files", "skipped_files", "missing_paths")
+    files = ", ".join(counted(c[k], k.replace("_", " ").removesuffix("s")) for k in keys)
+    hdr = f"summary: {counted(c['errors'], 'error')}, {counted(c['warnings'], 'warning')}"
+    lines = ["Mechanical checks", hdr, f"files: {files}"]
     if report.findings:
         lines.append("by check: " + ", ".join(f"{cid} {n}" for cid, n in t.by_check.items()))
     if report.suppressed:
@@ -148,45 +145,44 @@ def _file_overview(entry: TriageSlice, cache: dict[tuple[str, ...], str]) -> str
     e_s = f"{errs} {'error' if errs == 1 else 'errors'}" if errs else ""
     w_s = f"{warns} {'warning' if warns == 1 else 'warnings'}" if warns else ""
     sev = f"{e_s}, {w_s}" if e_s and w_s else (e_s or w_s)
-    if fix and not verify:
-        return f"{path}\n  {sev}; fix {_sorted_check_names(fix, cache)}"
     tail = f"; fix {_sorted_check_names(fix, cache)}" if fix else ""
     return f"{path}\n  {sev}{tail}" + (f"; verify {_sorted_check_names(verify, cache)}" if verify else "")
 
 
-def _append_shown(lines: list[str], items: Sequence[Finding], lines_by_path: LineMap, shown_counts: CountMap) -> None:
-    append, gap = lines.append, FindingKind.VERIFICATION
+def _append_shown(lines: list[str], items: list[Finding], lbp: LineMap, shown: CountMap, mids: MidPair | None) -> None:
     file_c, first_c = _FILE_LEVEL_CHECKS, _FILE_LEVEL_FIRST_LINE_CHECKS
+    if mids is not None:
+        err_m, warn_m, err, tbl, lim = mids[0], mids[1], Severity.ERROR, LINE_STRINGS, LINE_LIMIT
+        lines.extend(
+            [
+                f"  - file{(err_m if sev is err else warn_m)[cid]}{msg}"
+                if ln <= 0 or cid in file_c or (ln == 1 and cid in first_c)
+                else f"  - line {tbl[ln] if ln < lim else ln}{(err_m if sev is err else warn_m)[cid]}{msg}"
+                for _, ln, cid, sev, msg, _ in items
+            ]
+        )
+        return
+    append, gap = lines.append, FindingKind.VERIFICATION
     for finding in items:
         _, ln, cid, sev, msg, kind = finding
         is_file = ln <= 0 or cid in file_c or (ln == 1 and (kind is gap or cid in first_c))
         append(f"  - {'file' if is_file else f'line {ln}'}: {'verify ' if kind is gap else ''}{cid} {sev}: {msg}")
-        if lines_by_path is not None and (snippet := _source_snippet(finding, lines_by_path)) is not None:
+        if lbp is not None and (snippet := _source_snippet(finding, lbp)) is not None:
             append(f"      | {snippet}")
-        if shown_counts is not None:
-            shown_counts[cid] = shown_counts.get(cid, 0) + 1
+        if shown is not None:
+            shown[cid] = shown.get(cid, 0) + 1
 
 
-def _omitted_line(totals: Mapping[str, int], shown: Mapping[str, int]) -> str | None:
-    if not (omitted := {c: rem for c, n in totals.items() if (rem := n - shown.get(c, 0)) > 0}):
-        return None
-    checks = ", ".join(f"{cid} {cnt}" for cid, cnt in sorted(omitted.items()))
-    return f"... {counted(sum(omitted.values()), 'more finding')} omitted ({checks}); raise --max or remove --max to see them all"
-
-
-def _render_triage(
-    findings: Sequence[Finding],
-    ranked: Sequence[TriageSlice],
-    totals: ReportTotals,
-    limit: int | None,
-    lines_by_path: LineMap,
-    order: str,
-) -> list[str]:
+def _render_triage(data: Ranked, limit: int | None, lbp: LineMap, order: str) -> list[str]:
+    findings, ranked, totals = data
     if not ranked:
         return []
     label = "dependency layer, then fan-in" if order == "topo" else "distinct code checks, then path"
     lines, remaining = [f"Findings (ranked by {label})"], len(findings) if limit is None else max(0, limit)
-    shown_counts: CountMap = {} if remaining < len(findings) else None
+    shown: CountMap = {} if remaining < len(findings) else None
+    mids: MidPair | None = None
+    if lbp is None and shown is None:
+        mids = ({c: f": {c} error: " for c in totals.by_check}, {c: f": {c} warning: " for c in totals.by_check})
     key_cache: dict[tuple[str, ...], str] = {}
     for entry in ranked:
         lines.extend(("", _file_overview(entry, key_cache)))
@@ -194,7 +190,9 @@ def _render_triage(
             continue
         take = min(entry[2] - entry[1], remaining)
         remaining -= take
-        _append_shown(lines, findings[entry[1] : entry[1] + take], lines_by_path, shown_counts)
-    if shown_counts is not None and (footer := _omitted_line(totals.by_check, shown_counts)) is not None:
-        lines.append(footer)
+        _append_shown(lines, findings[entry[1] : entry[1] + take], lbp, shown, None if entry[4] else mids)
+    if shown is not None and (omitted := {c: r for c, n in totals.by_check.items() if (r := n - shown.get(c, 0)) > 0}):
+        more = counted(sum(omitted.values()), "more finding")
+        checks = ", ".join(f"{c} {n}" for c, n in sorted(omitted.items()))
+        lines.append(f"... {more} omitted ({checks}); raise --max or remove --max to see them all")
     return lines

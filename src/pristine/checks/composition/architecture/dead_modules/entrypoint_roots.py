@@ -130,7 +130,6 @@ def discover_fast_roots(
     paths: list[str],
     sources: dict[str, SourceFile],
     dir_tests: dict[str, bool],
-    test_cache: dict[str, bool],
     *,
     has_edges: bool,
 ) -> tuple[set[str], list[str]]:
@@ -141,8 +140,8 @@ def discover_fast_roots(
     for path in sources:
         if path in path_roots:
             continue
-        if (status := is_path_root(path, dir_tests, known_test=test_cache.get(path))) is True:
+        if (status := is_path_root(path, dir_tests)) is True:
             path_roots.add(path)
-        elif status is False and path.endswith(".py"):
+        elif status is False:
             py_candidates.append(path)
     return path_roots, py_candidates

@@ -1,15 +1,20 @@
 from collections import defaultdict
 from collections.abc import Iterator
 
-from pristine.checks.composition.architecture.singleton_resources.file_facts import Facts, extract, file_facts, may_call
+from pristine.checks.composition.architecture.singleton_resources.file_facts import (
+    Facts,
+    extract,
+    file_facts,
+    is_eligible,
+    may_call,
+)
 from pristine.checks.definitions import PathCheck
-from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material
 from pristine.imports import import_cache, repository
 from pristine.imports.edges import SourceFile
 from pristine.reports.findings import Finding, Severity
+from pristine.reports.outcomes import Checked, Outcome, pending_worker_outcomes
 
 CHECK_ID, CACHE_NAME = "DEP-10", "singleton-resources-v1"
-EXEMPT_DIRS = frozenset({"tests", "migrations", "alembic", "scripts"})
 SUMMARY = "Detects heavyweight singleton resources (database engines/pools, Redis clients, HTTP client pools, AI/vector/cloud SDK clients, and pydantic-settings BaseSettings subclasses) constructed in more than one non-test Python module. Tests, migrations, alembic, scripts, and __main__.py are exempt."
 
 type _Sites = dict[tuple[str, tuple[str, bool]], dict[str, int]]
@@ -26,39 +31,37 @@ def _settings(rows: list[tuple[str, str]]) -> tuple[set[str], set[tuple[str, str
         known |= added
 
 
-def _exempt(directory: str) -> bool:
-    return any(p.lower() in EXEMPT_DIRS or holds_test_material(p) for p in directory.split("/"))
-
-
-def _eligible_sources(sources: dict[str, SourceFile]) -> Iterator[SourceFile]:
-    dirs = dict[str, bool]()
-    for path in (path for path in sources if path.endswith(".py")):
-        directory, _, name = path.rpartition("/")
-        if directory not in dirs:
-            dirs[directory] = _exempt(directory)
-        if dirs[directory] or name in {PYTEST_CONFTEST, "__main__.py"} or TEST_FILE_NAME.fullmatch(name):
-            continue
-        yield sources[path]
+def _eligible_sources(
+    sources: dict[str, SourceFile], workers: dict[str, Outcome]
+) -> Iterator[tuple[SourceFile, Checked | None]]:
+    for path, source in sources.items():
+        if path.endswith(".py") and is_eligible(path):
+            outcome = workers.get(path)
+            yield source, outcome if isinstance(outcome, Checked) else None
 
 
 def _collect(sources: dict[str, SourceFile]) -> dict[str, Facts]:
-    eligible = _eligible_sources(sources)
+    eligible = _eligible_sources(sources, pending_worker_outcomes() or {})
     if (cache := import_cache.ImportCache.open(CACHE_NAME)) is None:
-        return _collect_uncached(list(eligible))
+        return _collect_uncached(eligible)
     stats = repository.session_file_stats()
-    result = {source.path: facts for source in eligible if (facts := file_facts(source, cache, stats))}
+    result = {source.path: facts for source, worker in eligible if (facts := file_facts(source, cache, stats, worker))}
     cache.save()
     return result
 
 
-def _collect_uncached(sources: list[SourceFile]) -> dict[str, Facts]:
-    facts = {
-        src.path: rows
-        for src in sources
-        if "class " in src.text and (rows := extract(src.path, src.text, classes_only=True))
-    }
+def _collect_uncached(sources: Iterator[tuple[SourceFile, Checked | None]]) -> dict[str, Facts]:
+    facts: dict[str, Facts] = {}
+    fallback: list[SourceFile] = []
+    for src, outcome in sources:
+        if outcome is not None and outcome.singleton_facts is not None:
+            facts[src.path] = outcome.singleton_facts
+            continue
+        fallback.append(src)
+        if "class " in src.text:
+            facts[src.path] = extract(src.path, src.text, classes_only=True)
     names, _ = _settings([(p, row) for p, rows in facts.items() for row, flag in rows if flag == 0])
-    facts.update((src.path, extract(src.path, src.text)) for src in sources if may_call(src.text, names))
+    facts.update((src.path, extract(src.path, src.text)) for src in fallback if may_call(src.text, names))
     return {path: rows for path, rows in facts.items() if rows}
 
 

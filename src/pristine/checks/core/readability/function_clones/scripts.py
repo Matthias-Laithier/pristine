@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from math import ceil
 from operator import itemgetter
 
-from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache
+from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache, _read_header
+from pristine.files.classification import is_generated
 from pristine.imports.import_cache import stat_signature
 from pristine.imports.repository import StatMap
 from pristine.reports.findings import Finding, FindingKind, Severity
@@ -12,6 +13,7 @@ from pristine.reports.outcomes import (
     Checked,
     Outcome,
     Signature,
+    Skipped,
     Unchecked,
     pending_worker_outcomes,
     worker_facts_session,
@@ -24,6 +26,7 @@ SCRIPT_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts
 WORKER_COMMAND = (sys.executable, "-m", "pristine.checks.core.readability.function_clones.worker")
 SCRIPT_FILES_PER_WORKER = 140
 BODY_FIELDS = 3
+GENERATED_HEADER_BYTES = 8192
 SYNTAX_RECOVERY_REASON = "clone extraction could not parse JS/TS without syntax recovery"
 _PARSE_FAILURES = frozenset(
     f"could not parse as {language}: the parser recovered from a syntax error" for language in SCRIPT_LANGUAGES
@@ -119,6 +122,18 @@ def _stat_signature(path: str, stats: StatMap) -> Signature | None:
     return None if meta is None else stat_signature(meta)
 
 
+def _has_generated_header(path: str, stats: StatMap) -> bool:
+    signature = _stat_signature(path, stats)
+    if signature is None or (raw := _read_header(path, signature, GENERATED_HEADER_BYTES)) is None:
+        return False
+    if len(raw) < signature[2]:
+        boundary = raw.rfind(b"\n")
+        if boundary < 0:
+            return False
+        raw = raw[: boundary + 1]
+    return is_generated(raw.decode(errors="replace"))
+
+
 def _combined_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResult]:
     if inspect_in_workers is not _DEFAULT_INSPECT:
         return _script_results(paths, stats)
@@ -128,12 +143,14 @@ def _combined_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResul
     cache = ExtractionCache.open("clones-js-v1", stats)
     results, missing = dict[str, ScriptResult](), list[str]()
     for path in paths:
-        if (outcome := outcomes.get(path)) is None or (harvested := _harvested_result(outcome)) is None:
+        outcome = outcomes.get(path)
+        if isinstance(outcome, Skipped) and outcome.reason == "generated file" and _has_generated_header(path, stats):
+            continue
+        if outcome is None or (harvested := _harvested_result(outcome)) is None:
             missing.append(path)
             continue
         results[path] = harvested
-        sig = _read_signature(path, outcome) or _stat_signature(path, stats)
-        if cache is not None and sig is not None:
+        if cache is not None and (sig := _read_signature(path, outcome) or _stat_signature(path, stats)) is not None:
             cache.record(path, sig, harvested)
     if cache is not None:
         cache.save()

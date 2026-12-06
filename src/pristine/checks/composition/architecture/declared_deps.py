@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator
 from pristine.checks.definitions import PathCheck
 from pristine.files.classification import is_generated
 from pristine.files.path_roles import TEST_FILE_NAME, holds_test_material
-from pristine.files.paths import PathResolver
+from pristine.files.paths import discovered_file_stats, discovery_resolver
 from pristine.imports import import_cache, repository, script_imports
 from pristine.reports.findings import Finding, Severity
 
@@ -38,13 +38,12 @@ type _Context = tuple[_PackageDeps, script_imports.TsPathConfig | None, dict[str
 
 def _eligible_paths(paths: list[str]) -> Iterator[tuple[str, str]]:
     for path in sorted(set(paths)):
-        if not path.lower().endswith(script_imports.SCRIPT_SUFFIXES):
-            continue
         directory, slash, name = path.rpartition("/")
-        if "." not in name.lstrip(".") or (lower := name.lower()).endswith(DECLARATION_SUFFIXES):
+        if not (lower := name.lower()).endswith(script_imports.SCRIPT_SUFFIXES) or lower.endswith(DECLARATION_SUFFIXES):
             continue
-        if ".config." not in lower and ".stories." not in lower and not TEST_FILE_NAME.fullmatch(name):
-            yield path, directory.rstrip("/") or (directory + slash)
+        if "." not in name.lstrip(".") or ".config." in lower or ".stories." in lower or TEST_FILE_NAME.fullmatch(name):
+            continue
+        yield path, directory.rstrip("/") or (directory + slash)
 
 
 def _dep_keys(data: dict[object, object], key: str) -> set[str]:
@@ -119,10 +118,9 @@ def _package_name(specifier: str) -> str | None:
     bare, _, query = cleaned.partition("?")
     if query and any(part.split("=", 1)[0] in ASSET_QUERY_KEYS for part in query.split("&")):
         return None
-    if bare.startswith("@"):
-        parts = bare.split("/")
-        return f"{parts[0]}/{parts[1]}" if len(parts) > 1 and parts[1] else None
-    return bare.split("/", 1)[0]
+    if not bare.startswith("@"):
+        return bare.partition("/")[0]
+    return "/".join(parts[:2]) if len(parts := bare.split("/", 2)) > 1 and parts[1] else None
 
 
 def _issue(specifier: str, deps: _PackageDeps, config: script_imports.TsPathConfig | None) -> _Issue | None:
@@ -131,55 +129,54 @@ def _issue(specifier: str, deps: _PackageDeps, config: script_imports.TsPathConf
     name, runtime, dev = deps
     if pkg in NODE_BUILTINS or pkg == name or pkg in runtime or (config and _is_ts_alias(specifier, config)):
         return None
-    if pkg in dev:
-        return pkg, Severity.ERROR, DEV_MESSAGE.format(pkg)
-    return pkg, Severity.WARNING, MISSING_MESSAGE.format(pkg)
+    severity, message = (Severity.ERROR, DEV_MESSAGE) if pkg in dev else (Severity.WARNING, MISSING_MESSAGE)
+    return pkg, severity, message.format(pkg)
 
 
 def _runtime_imports(
-    path: str, cache: import_cache.ImportCache | None, stats: dict[str, os.stat_result | None]
+    path: str, cache: import_cache.ImportCache | None, stats: repository.StatMap
 ) -> list[tuple[str, int]]:
     if cache is None:
         source = repository.session_read_source(path)
         return [] if source is None else script_imports.script_external_imports(source.text, runtime_only=True)
     decode = import_cache.decode_script_specifiers
     hit, sig = cache.lookup(path, decode, stat_result=stats[path]) if path in stats else cache.lookup(path, decode)
-    if hit is not None:
-        return hit[1]
-    if (loaded := import_cache.read_with_stat(path)) is None:
-        return []
+    if hit is not None or (loaded := import_cache.read_with_stat(path)) is None:
+        return [] if hit is None else hit[1]
     specs = [] if is_generated(loaded[0]) else script_imports.script_external_imports(loaded[0], runtime_only=True)
     cache.record(path, sig, loaded[1], generated=not specs, encoded=import_cache.encode_script_specifiers(specs))
     return specs
 
 
-def _findings(path: str, specs: list[tuple[str, int]], context: _Context) -> Iterator[Finding]:
+def _issues(specs: list[tuple[str, int]], context: _Context) -> Iterator[tuple[_Issue, int]]:
     deps, config, issue_for = context
-    seen = set[str]()
     for specifier, line in specs:
-        if specifier not in issue_for:
-            issue_for[specifier] = _issue(specifier, deps, config)
-        if (issue := issue_for[specifier]) is not None and issue[0] not in seen:
-            pkg, severity, msg = issue
-            seen.add(pkg)
-            yield Finding(path, line, CHECK_ID, severity, msg)
-
-
-def _exempt(directory: str) -> bool:
-    return any(p.lower() in {"scripts", "vite-plugins"} or holds_test_material(p) for p in directory.split("/"))
+        try:
+            issue = issue_for[specifier]
+        except KeyError:
+            issue_for[specifier] = issue = _issue(specifier, deps, config)
+        if issue is not None:
+            yield issue, line
 
 
 def _contexts(paths: list[str]) -> Iterator[tuple[str, _Context]]:
-    chain_cache = dict[str, tuple[_PackageDeps | None, frozenset[str]]]()
-    dirs = dict[str, _Context | None]()
+    chain_cache, dirs = dict[str, tuple[_PackageDeps | None, frozenset[str]]](), dict[str, _Context | None]()
     issues = dict[tuple[_PackageDeps, script_imports.TsPathConfig | None], dict[str, _Issue | None]]()
-    resolver, cwd = PathResolver(cache_ancestors=True), os.getcwd()
+    resolver, stats = discovery_resolver(cwd := os.getcwd()), discovered_file_stats() or {}
+
+    def context_for(path: str, rel_dir: str) -> _Context | None:
+        if any(p.lower() in {"scripts", "vite-plugins"} or holds_test_material(p) for p in rel_dir.split("/")):
+            return None
+        absolute = posixpath.join(cwd, path)
+        resolved = posixpath.dirname(resolver.resolve(absolute, symlink=False if absolute in stats else None))
+        if not resolved or (deps := _find_package_deps(resolved, chain_cache)) is None:
+            return None
+        cfg = script_imports.find_ts_config(posixpath.join(cwd, rel_dir))
+        return deps, cfg, issues.setdefault((deps, cfg), {})
+
     for path, rel_dir in _eligible_paths(paths):
         if rel_dir not in dirs:
-            resolved = "" if _exempt(rel_dir) else posixpath.dirname(resolver.resolve(posixpath.join(cwd, path)))
-            deps = _find_package_deps(resolved, chain_cache) if resolved else None
-            cfg = script_imports.find_ts_config(posixpath.join(cwd, rel_dir)) if deps is not None else None
-            dirs[rel_dir] = None if deps is None else (deps, cfg, issues.setdefault((deps, cfg), {}))
+            dirs[rel_dir] = context_for(path, rel_dir)
         if (context := dirs[rel_dir]) is not None:
             yield path, context
 
@@ -189,9 +186,12 @@ def check_declared_deps(paths: list[str]) -> list[Finding]:
     stats = repository.session_file_stats() if cache is not None else {}
     for path, context in _contexts(paths):
         specs = repository.session_script_specifiers(path)
-        if specs is not None and not next(_findings(path, specs, context), None):
+        if specs is not None and (not specs or next(_issues(specs, context), None) is None):
             continue
-        findings.extend(_findings(path, _runtime_imports(path, cache, stats), context))
+        issues: dict[str, tuple[Severity, str, int]] = {}
+        for (pkg, severity, message), line in _issues(_runtime_imports(path, cache, stats), context):
+            issues.setdefault(pkg, (severity, message, line))
+        findings.extend(Finding(path, line, CHECK_ID, severity, message) for severity, message, line in issues.values())
     if cache is not None:
         cache.save()
     return findings

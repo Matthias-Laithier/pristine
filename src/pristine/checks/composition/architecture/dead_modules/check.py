@@ -8,7 +8,7 @@ from pristine.checks.composition.architecture.dead_modules.content_roots import 
 from pristine.checks.composition.architecture.dead_modules.entrypoint_roots import discover_fast_roots
 from pristine.checks.definitions import PathCheck
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
-from pristine.imports.edges import ImportEdge, SourceFile
+from pristine.imports.edges import ImportEdge
 from pristine.imports.repository import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
@@ -87,26 +87,15 @@ def _importer_status(
     return has_any, has_prod
 
 
-def _candidate_paths(
-    paths: list[str], sources: dict[str, SourceFile], dir_tests: dict[str, bool], test_cache: dict[str, bool]
-) -> list[str]:
-    candidates, seen, dir_get = list[str](), set[str](), dir_tests.get
+def _candidate_paths(paths: set[str], dir_tests: dict[str, bool], test_cache: dict[str, bool]) -> set[str]:
+    candidates: set[str] = set()
     for p in paths:
-        if p not in sources or p in seen:
+        name = p[p.rfind("/") + 1 :]
+        if name in SCRIPT_INDEX_NAMES or name.lower().endswith(DECLARATION_SUFFIXES):
             continue
-        seen.add(p)
-        slash = p.rfind("/")
-        name = p[slash + 1 :] if slash >= 0 else p
-        if name in SCRIPT_INDEX_NAMES or (
-            name.endswith(("ts", "TS", "Ts", "tS")) and name.lower().endswith(DECLARATION_SUFFIXES)
-        ):
-            continue
-        if slash > 0 and "//" not in p and dir_get(p[:slash]) is True:
-            test_cache[p] = True
-            continue
-        is_t = test_cache[p] = is_test_str(p, dir_tests)
-        if not is_t:
-            candidates.append(p)
+        is_test = test_cache[p] = is_test_str(p, dir_tests)
+        if not is_test:
+            candidates.add(p)
     return candidates
 
 
@@ -115,9 +104,7 @@ def check_dead_modules(paths: list[str]) -> list[Finding]:
         return []
     sources, edges = repository_import_graph(paths)
     dir_tests, test_cache = dict[str, bool](), dict[str, bool]()
-    if not (candidates := _candidate_paths(paths, sources, dir_tests, test_cache)):
-        return []
-    fast_roots, py_candidates = discover_fast_roots(paths, sources, dir_tests, test_cache, has_edges=bool(edges))
+    fast_roots, py_candidates = discover_fast_roots(paths, sources, dir_tests, has_edges=bool(edges))
     if not fast_roots and not py_candidates:
         return []
     outgoing = _build_outgoing(edges)
@@ -128,10 +115,9 @@ def check_dead_modules(paths: list[str]) -> list[Finding]:
     if not fast_roots and not content_roots:
         return []
     _expand_reachable(content_roots, outgoing, inits, reachable, dir_inits)
-    unreached = [p for p in candidates if p not in reachable]
-    if not unreached:
+    if not (unreached := _candidate_paths(sources.keys() & (set(paths) - reachable), dir_tests, test_cache)):
         return []
-    has_any, has_prod = _importer_status(edges, set(unreached), dir_tests, test_cache)
+    has_any, has_prod = _importer_status(edges, unreached, dir_tests, test_cache)
     return [
         Finding(p, 1, CHECK_ID, Severity.WARNING, TEST_MSG if p in has_any else ZERO_MSG)
         for p in sorted(unreached)

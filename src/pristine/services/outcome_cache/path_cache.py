@@ -1,26 +1,19 @@
 import hmac
 import os
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from pristine.checks.definitions import PathCheck
-from pristine.files.path_probes import PathProbes, probe_stamp
+from pristine.files.path_probes import PathProbes
 from pristine.files.snapshot import RepoSnapshot, repo_snapshot
-from pristine.reports.findings import Finding, FindingKind, Severity
+from pristine.reports.findings import Finding, FindingKind
 from pristine.services.git import cache_ls_files
-from pristine.services.outcome_cache.files import (
-    SEAL_LENGTH,
-    SEAL_SEPARATOR,
-    STORE_LIMIT_IN_BYTES,
-    decode_verified_document,
-    encode_document,
-    read_limited_with_mtime,
-    sealed_payload,
-    write_atomically,
-)
+from pristine.services.outcome_cache import files as cache_files
 from pristine.services.outcome_cache.inputs import digest_of
 from pristine.services.outcome_cache.opening import CacheSession
+from pristine.services.outcome_cache.preload import compact, seal
+from pristine.services.outcome_cache.preload import worker as preload_worker
 from pristine.services.outcome_cache.store import RACY_WINDOW_NS
 
 LIVE_PATH_CHECK_IDS = frozenset({"SAFE-12"})
@@ -28,16 +21,8 @@ PURE_PATH_CHECK_IDS = frozenset(
     {"STR-7", "STR-9", "STR-10", "STR-12", "STR-15", "STR-19", "TEST-2", "TEST-9"}
     | {"DEP-3", "DEP-6", "DEP-7", "DEP-8", "DEP-9", "DEP-10", "DEP-12", "DEP-13", "DEP-14", "DEP-15"}
 )
-STORE_NAME = "path-results-v1"
-ENTRY_LIMIT = 8
-FINDING_FIELDS = 6
-ENTRY_FIELDS = 4
-PROBE_FIELDS = 3
+STORE_NAME, ENTRY_LIMIT, ENTRY_FIELDS = "path-results-v1", 8, 4
 STABLE_VERIFICATION_MESSAGE = "clone extraction could not parse JS/TS without syntax recovery"
-
-
-def _seal(secret: bytes, payload: bytes | memoryview) -> bytes:
-    return hmac.digest(secret, payload, "sha256").hex().encode()
 
 
 def known_path_selectors(selectors: list[str], matches: Callable[[str, str], bool]) -> bool:
@@ -45,44 +30,52 @@ def known_path_selectors(selectors: list[str], matches: Callable[[str, str], boo
     return all(any(matches(check_id, selector) for check_id in known) for selector in selectors)
 
 
+def selected_pure_path_checks(selectors: Sequence[str], matches: Callable[[str, str], bool]) -> tuple[str, ...]:
+    if not selectors:
+        return tuple(sorted(PURE_PATH_CHECK_IDS))
+    return tuple(sorted(cid for cid in PURE_PATH_CHECK_IDS if any(matches(cid, s) for s in selectors)))
+
+
+def path_store_target(session: CacheSession) -> tuple[Path, bytes] | None:
+    if (opened := session.open_data_store(STORE_NAME)) is None:
+        return None
+    location, secret = opened
+    return location, hmac.digest(secret, digest_of(session.fingerprint, session.cwd, STORE_NAME), "sha256")
+
+
+@contextmanager
+def preload_cache(
+    session: CacheSession | None,
+    command: tuple[str, ...],
+    selectors: Sequence[str] | None,
+    matches: Callable[[str, str], bool],
+) -> Generator[Callable[[], None]]:
+    if session is None:
+        yield lambda: None
+        return
+    path_ids = () if selectors is None else selected_pure_path_checks(selectors, matches)
+    target = path_store_target(session) if path_ids else None
+    config = preload_worker.PreloadConfig(
+        session.cwd,
+        session.store_location(command),
+        session.secret,
+        None if target is None else target[0],
+        None if target is None else target[1],
+        path_ids,
+        RACY_WINDOW_NS,
+        ENTRY_LIMIT,
+    )
+    with preload_worker.active_preloader(preload_worker.CachePreloader(config)) as preloader:
+        yield preloader.finish_speculative
+
+
 def _load(location: Path, secret: bytes) -> tuple[dict[str, object], int]:
-    data, modified = read_limited_with_mtime(location)
-    if (sealed := sealed_payload(data)) is None:
-        return {}, 0
-    seal, payload = sealed
-    if not hmac.compare_digest(seal, _seal(secret, payload)):
-        return {}, 0
-    document = decode_verified_document(payload)
-    if isinstance(document, dict) and len(document) <= ENTRY_LIMIT:
-        return dict[str, object](document), modified - RACY_WINDOW_NS
-    return {}, 0
-
-
-def _decoded_finding(row: object, check_ids: tuple[str, ...]) -> Finding:
-    if not isinstance(row, (list, tuple)) or len(row) != FINDING_FIELDS:
-        raise ValueError("invalid path finding")
-    path, line, check_id, severity, message, kind = row
-    if type(path) is not str or type(line) is not int or type(check_id) is not str or type(message) is not str:
-        raise ValueError("invalid path finding fields")
-    if check_id not in check_ids or type(severity) is not str or type(kind) is not str:
-        raise ValueError("invalid path finding fields")
-    return Finding.from_fields(path, line, check_id, Severity(severity), message, FindingKind(kind))
-
-
-def _matches(probe: object, cutoff: int) -> bool:
-    if not isinstance(probe, (list, tuple)) or len(probe) != PROBE_FIELDS:
-        return False
-    path, listing, expected = probe
-    if not isinstance(path, str) or not isinstance(listing, bool) or not isinstance(expected, str):
-        return False
-    stamp, latest = probe_stamp(path, listing=listing)
-    return latest < cutoff and expected == stamp
+    return seal.load_path_store(location, secret, RACY_WINDOW_NS, ENTRY_LIMIT)
 
 
 def _repository_key(entry: object) -> str | None:
-    if not isinstance(entry, (list, tuple)) or len(entry) != ENTRY_FIELDS or not isinstance(entry[0], str):
-        return None
-    return entry[0]
+    is_row = isinstance(entry, (list, tuple)) and len(entry) == ENTRY_FIELDS
+    return entry[0] if is_row and isinstance(entry[0], str) else None
 
 
 def _hit(entry: object, cutoff: int, check_ids: tuple[str, ...], snapshot: RepoSnapshot) -> list[Finding] | None:
@@ -95,9 +88,10 @@ def _hit(entry: object, cutoff: int, check_ids: tuple[str, ...], snapshot: RepoS
     if snapshot.latest_ns >= cutoff:
         return None
     try:
-        matched = all(_matches(probe, cutoff) for probe in probes)
-        return [_decoded_finding(row, check_ids) for row in findings] if matched else None
-    except OSError, ValueError, TypeError:
+        if compact.matches_probes(probes, cutoff) is not True:
+            return None
+        return compact.decode_path_findings(findings, frozenset(check_ids))
+    except OSError, KeyError, ValueError, TypeError:
         return None
 
 
@@ -105,10 +99,12 @@ def _save(location: Path, secret: bytes, key: str, entry: object) -> None:
     entries, _ = _load(location, secret)
     entries.pop(key, None)
     entries[key] = entry
-    payload = encode_document(dict(list(entries.items())[-ENTRY_LIMIT:]))
-    if len(payload) <= STORE_LIMIT_IN_BYTES - SEAL_LENGTH - len(SEAL_SEPARATOR):
+    payload = cache_files.encode_document(dict(list(entries.items())[-ENTRY_LIMIT:]))
+    limit = cache_files.STORE_LIMIT_IN_BYTES - cache_files.SEAL_LENGTH - len(cache_files.SEAL_SEPARATOR)
+    if len(payload) <= limit:
         with suppress(OSError):
-            write_atomically(location, _seal(secret, payload) + SEAL_SEPARATOR + payload)
+            sealed = seal.seal_payload(secret, payload) + cache_files.SEAL_SEPARATOR + payload
+            cache_files.write_atomically(location, sealed)
 
 
 def _run_and_record[T](
@@ -130,11 +126,7 @@ def _run_and_record[T](
     with cache_ls_files():
         final = repo_snapshot(cwd, files, check_ids, fresh=True)
     if final is not None and final.key == snapshot.key:
-        pure = [
-            (path, line, cid, severity.value, message, kind.value)
-            for path, line, cid, severity, message, kind in findings
-            if cid in check_ids
-        ]
+        pure = [(p, ln, cid, sev.value, msg, k.value) for p, ln, cid, sev, msg, k in findings if cid in check_ids]
         _save(location, secret, snapshot.key, (snapshot.repository_key, snapshot.started_ns, stamps, pure))
     return result, findings
 
@@ -146,27 +138,35 @@ def _unstable_finding(finding: Finding) -> bool:
 
 
 def _recorded_check(probes: PathProbes, check: PathCheck) -> Callable[[list[str]], list[Finding]]:
-    observe = check.check_id not in LIVE_PATH_CHECK_IDS
-    return lambda files: probes.run(check.run, files, observe=observe)
+    return lambda files: probes.run(check.run, files, observe=check.check_id not in LIVE_PATH_CHECK_IDS)
 
 
 def _reuse(location: Path, secret: bytes, snapshot: RepoSnapshot, ids: tuple[str, ...]) -> list[Finding] | None:
-    entries, cutoff = _load(location, secret)
+    preloaded = preload_worker.consume_preloaded_path(location, secret)
+    entries, cutoff = _load(location, secret) if preloaded is None else preloaded
     if _repository_key(next(reversed(entries.values()), None)) != snapshot.repository_key:
+        preload_worker.cancel_preloaded_probes()
         return None
-    return _hit(entries.get(snapshot.key), cutoff, ids, snapshot)
+    if (entry := entries.get(snapshot.key)) is None:
+        preload_worker.cancel_preloaded_probes()
+        return None
+    if isinstance(entry, (list, tuple)) and len(entry) == ENTRY_FIELDS and type(entry[1]) is int:
+        effective_cutoff = min(cutoff, entry[1] - RACY_WINDOW_NS)
+        if snapshot.latest_ns >= effective_cutoff:
+            preload_worker.cancel_preloaded_probes()
+            return None
+        if (pre := preload_worker.consume_preloaded_probes(snapshot.key, effective_cutoff, ids)) is not None:
+            return pre[1] if pre[0] else None
+    return _hit(entry, cutoff, ids, snapshot)
 
 
 def _cached_snapshot(
     session: CacheSession, files: list[str], ids: tuple[str, ...]
 ) -> tuple[Path, bytes, str, RepoSnapshot] | None:
-    if not ids or not PURE_PATH_CHECK_IDS.issuperset(ids) or (opened := session.open_data_store(STORE_NAME)) is None:
+    if not ids or not PURE_PATH_CHECK_IDS.issuperset(ids) or (target := path_store_target(session)) is None:
         return None
-    location, secret = opened
-    key = hmac.digest(secret, digest_of(session.fingerprint, session.cwd, STORE_NAME), "sha256")
     cwd = os.path.realpath(os.getcwd())
-    snapshot = repo_snapshot(cwd, files, ids, fresh=False)
-    return None if snapshot is None else (location, key, cwd, snapshot)
+    return None if (snap := repo_snapshot(cwd, files, ids, fresh=False)) is None else (target[0], target[1], cwd, snap)
 
 
 def run_cached_path_checks[T](

@@ -9,9 +9,9 @@ type MidTables = tuple[dict[str, str], dict[str, str], dict[str, str], dict[str,
 type SnippetFn = Callable[[Finding], str | None] | None
 type WriteFn = Callable[[str], int]
 type EncFn = Callable[[str], str]
-_PAIR = 2
-_LINE_LIMIT = 4096
-_LINES = tuple(str(i) for i in range(_LINE_LIMIT))
+type KeyCache = dict[tuple[str, ...], tuple[str, ...]]
+_PAIR, LINE_LIMIT = 2, 4096
+LINE_STRINGS = tuple(str(i) for i in range(LINE_LIMIT))
 
 
 class Severity(StrEnum):
@@ -38,14 +38,8 @@ class Finding(NamedTuple):
 
 
 def finding_record(finding: Finding) -> dict[str, object]:
-    path, line, check_id, severity, message, kind = finding
-    record: dict[str, object] = {
-        "path": path,
-        "line": line,
-        "check_id": check_id,
-        "severity": severity,
-        "message": message,
-    }
+    path, line, cid, severity, message, kind = finding
+    record: dict[str, object] = {"path": path, "line": line, "check_id": cid, "severity": severity, "message": message}
     if kind is not FindingKind.CODE:
         record["kind"] = kind
     return record
@@ -78,7 +72,7 @@ def _finding_end(finding: Finding, snippet_for: SnippetFn, enc: EncFn) -> str:
 
 def _write_code_slice(write: WriteFn, items: Sequence[Finding], head: str, tables: MidTables, enc: EncFn) -> None:
     mids_err, mids_warn, mids_err_raw, mids_warn_raw, _ = tables
-    lines_tbl, error, limit = _LINES, Severity.ERROR, _LINE_LIMIT
+    lines_tbl, error, limit = LINE_STRINGS, Severity.ERROR, LINE_LIMIT
     for _, line, cid, sev, msg, _ in items:
         ls = lines_tbl[line] if 0 <= line < limit else str(line)
         if msg.isascii() and '"' not in msg and "\\" not in msg and msg.isprintable():
@@ -119,32 +113,38 @@ def _write_findings_json(
             break
         ep = paths[path] = _enc_str(path, enc)
         head, take = f',\n    {{\n      "path": {ep},\n      "line": ', min(end - start, remaining)
-        remaining, items = remaining - take, findings[start : start + take]
+        remaining, s0, s1 = remaining - take, start, start + take
         if first:
-            _write_general(write, items[:1], "[\n" + head[2:], tables, enc, snippet_for)
-            first, items = False, items[1:]
-        if not items:
+            _write_general(write, (findings[s0],), "[\n" + head[2:], tables, enc, snippet_for)
+            first, s0 = False, s0 + 1
+        if s0 >= s1:
             continue
         if vc or snippet_for is not None:
-            _write_general(write, items, head, tables, enc, snippet_for)
+            _write_general(write, findings[s0:s1], head, tables, enc, snippet_for)
         else:
-            _write_code_slice(write, items, head, tables, enc)
+            _write_code_slice(write, findings[s0:s1], head, tables, enc)
     write("[]" if first else "\n  ]")
 
 
-def _counts_json(counts: Mapping[str, int], cid_pfx: dict[str, str]) -> str:
-    n = len(counts)
+def _counts_json(counts: Mapping[str, int], cid_pfx: dict[str, str], key_cache: KeyCache) -> str:
+    n, tbl, lim = len(counts), LINE_STRINGS, LINE_LIMIT
     if not n:
         return "{}"
     if n == 1:
         ((k, v),) = counts.items()
-        return f"{{\n{cid_pfx[k]}{v}\n      }}"
+        return f"{{\n{cid_pfx[k]}{tbl[v] if v < lim else v}\n      }}"
     if n == _PAIR:
         (k1, v1), (k2, v2) = counts.items()
-        if k1 > k2:
-            return f"{{\n{cid_pfx[k2]}{v2},\n{cid_pfx[k1]}{v1}\n      }}"
-        return f"{{\n{cid_pfx[k1]}{v1},\n{cid_pfx[k2]}{v2}\n      }}"
-    return "{\n" + ",\n".join([f"{cid_pfx[k]}{counts[k]}" for k in sorted(counts)]) + "\n      }"
+        s1, s2 = tbl[v1] if v1 < lim else v1, tbl[v2] if v2 < lim else v2
+        return (
+            f"{{\n{cid_pfx[k2]}{s2},\n{cid_pfx[k1]}{s1}\n      }}"
+            if k1 > k2
+            else f"{{\n{cid_pfx[k1]}{s1},\n{cid_pfx[k2]}{s2}\n      }}"
+        )
+    if (ordered := key_cache.get(tk := tuple(counts))) is None:
+        ordered = key_cache[tk] = tuple(sorted(counts))
+    body = ",\n".join([f"{cid_pfx[k]}{tbl[v] if (v := counts[k]) < lim else v}" for k in ordered])
+    return f"{{\n{body}\n      }}"
 
 
 def _write_triage_json(
@@ -153,19 +153,19 @@ def _write_triage_json(
     if not slices:
         write("[]")
         return
-    paths_get, lines_tbl, limit = paths.get, _LINES, _LINE_LIMIT
+    paths_get, lines_tbl, limit, sep = paths.get, LINE_STRINGS, LINE_LIMIT, ""
+    key_cache: KeyCache = {}
     write("[\n")
-    for index, (path, start, end, fix_counts, verify_counts, _) in enumerate(slices):
+    for path, start, end, fix_counts, verify_counts, _ in slices:
         ep = paths_get(path) or _enc_str(path, enc)
-        fix = _counts_json(fix_counts, cid_pfx)
-        ver = _counts_json(verify_counts, cid_pfx) if verify_counts else "{}"
+        fix = _counts_json(fix_counts, cid_pfx, key_cache)
+        ver = _counts_json(verify_counts, cid_pfx, key_cache) if verify_counts else "{}"
         nf, distinct = end - start, len(fix_counts)
-        nfs = lines_tbl[nf] if nf < limit else str(nf)
-        ds = lines_tbl[distinct] if distinct < limit else str(distinct)
         write(
-            f'{",\n" if index else ""}    {{\n      "path": {ep},\n      "distinct_checks": {ds},\n'
-            f'      "findings": {nfs},\n      "fix": {fix},\n      "verify": {ver}\n    }}'
+            f'{sep}    {{\n      "path": {ep},\n      "distinct_checks": {lines_tbl[distinct] if distinct < limit else distinct},\n'
+            f'      "findings": {lines_tbl[nf] if nf < limit else nf},\n      "fix": {fix},\n      "verify": {ver}\n    }}'
         )
+        sep = ",\n"
     write("\n  ]")
 
 

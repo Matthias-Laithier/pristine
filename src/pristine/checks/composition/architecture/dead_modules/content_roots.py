@@ -19,7 +19,7 @@ NEXT_APP_STEMS = frozenset(
     | {"global-error", "middleware", "instrumentation"}
 )
 NEXT_APP_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
-ROOT_DIRS = frozenset({"pages", "routes", "migrations", "alembic", "scripts"})
+ROOT_DIR = re.compile(r"(?:^|/)(?:pages|routes|migrations|alembic|scripts)(?:/|$)")
 MAIN_GUARD = re.compile(r"^if\s+__name__\s*==\s*['\"]__main__['\"]\s*:", re.MULTILINE)
 
 
@@ -43,26 +43,25 @@ def is_test_str(path: str, dir_cache: dict[str, bool]) -> bool:
 
 @lru_cache(maxsize=16384)
 def _is_root_dir(parent: str) -> bool:
-    return any(part.lower() in ROOT_DIRS for part in parent.split("/"))
+    return ROOT_DIR.search(parent.lower()) is not None
 
 
-def is_path_root(path: str, dir_tests: dict[str, bool], *, known_test: bool | None = None) -> bool | None:
+def is_path_root(path: str, dir_tests: dict[str, bool]) -> bool | None:
     slash = path.rfind("/")
     name = path[slash + 1 :] if slash >= 0 else path
     parent = path[:slash] if slash > 0 else ""
     if name == "conftest.py":
         return True if not parent or not _is_test_dir(parent, dir_tests) else None
-    if is_test_str(path, dir_tests) if known_test is None else known_test:
-        return None
-    if name in ROOT_FILE_NAMES:
-        return True
-    dot = name.rfind(".")
-    if 0 < dot < len(name) - 1:
-        if name[dot:] in NEXT_APP_SUFFIXES and name[:dot] in NEXT_APP_STEMS:
-            return True
-        if "." in name[:dot] and ".config." in name.lower():
-            return True
-    return bool(parent) and _is_root_dir(parent)
+    stem, _, ext = name.rpartition(".")
+    named_root = (
+        name in ROOT_FILE_NAMES
+        or (stem in NEXT_APP_STEMS and f".{ext}" in NEXT_APP_SUFFIXES)
+        or (bool(ext) and "." in stem and ".config." in name.lower())
+        or _is_root_dir(parent)
+    )
+    if (named_root or path.endswith(".py")) and not is_test_str(path, dir_tests):
+        return named_root
+    return None
 
 
 def _defines_dunder_all(path: str, text: str) -> bool:

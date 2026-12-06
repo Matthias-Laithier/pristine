@@ -2,7 +2,36 @@ import json
 
 from pristine.reports import outcomes as out
 from pristine.reports.findings import Finding, FindingKind, Severity, finding_record
-from pristine.reports.outcomes import Checked, FileRead, Outcome, Signature, Skipped, Unchecked, Unsupported
+from pristine.reports.outcomes import (
+    Checked,
+    FileRead,
+    MalformedOutcomeLine,
+    Outcome,
+    Skipped,
+    Unchecked,
+    Unsupported,
+    decoded_cohesion,
+    decoded_contract_hits,
+    decoded_pairs,
+    decoded_read,
+    decoded_reads,
+    decoded_signature,
+    signature_from_record,
+)
+
+__all__ = [
+    "MalformedOutcomeLine",
+    "checked_metadata",
+    "decoded_body",
+    "decoded_checked",
+    "decoded_outcome",
+    "decoded_read",
+    "decoded_signature",
+    "decoded_suppressed",
+    "encoded_outcome",
+    "outcome_record",
+    "signature_from_record",
+]
 
 type ReasonOutcome = Unchecked | Unsupported | Skipped
 
@@ -14,14 +43,20 @@ REASON_OUTCOMES: dict[str, type[ReasonOutcome]] = {
 OUTCOME_KINDS: dict[type[ReasonOutcome], str] = {kind: name for name, kind in REASON_OUTCOMES.items()}
 _SEVERITY_BY_VALUE = {severity.value: severity for severity in Severity}
 _KIND_BY_VALUE = {kind.value: kind for kind in FindingKind}
-SIGNATURE_FIELDS, PAIR_FIELDS, PY_IMPORT_FIELDS = 5, 2, 4
+PY_IMPORT_FIELDS, FINDING_FIELDS, EXTENDED_FINDING_FIELDS = 4, 4, 5
 
 
-class MalformedOutcomeLine(ValueError):
-    pass
+def _compact_finding(finding: Finding) -> tuple[object, ...]:
+    _, line, check, severity, message, kind = finding
+    short = (line, check, severity.value, message)
+    return short if kind is FindingKind.CODE else (*short, kind.value)
 
 
 def encoded_outcome(path: str, outcome: Outcome) -> str:
+    if isinstance(outcome, Checked) and outcome.findings and all(f.path == path for f in outcome.findings):
+        rows = [_compact_finding(finding) for finding in outcome.findings]
+        record = {"path": path, "kind": "checked", "cf": rows, **checked_metadata(outcome)}
+        return json.dumps(record, separators=(",", ":")) + "\n"
     return json.dumps({"path": path, **outcome_record(outcome)}) + "\n"
 
 
@@ -44,67 +79,61 @@ def checked_metadata(outcome: Checked) -> dict[str, object]:
         }
     if outcome.suppressed:
         record["suppressed"] = outcome.suppressed
-    if outcome.clone_blocks:
-        record["blocks"] = [[line, key] for line, key in outcome.clone_blocks]
-    if outcome.py_imports:
-        record["pi"] = [[line, level, mod, list(names)] for line, level, mod, names in outcome.py_imports]
-    if outcome.script_specs:
-        record["ss"] = [[spec, line] for spec, line in outcome.script_specs]
-    if outcome.py_blocks:
-        record["pb"] = [[line, key] for line, key in outcome.py_blocks]
-    return record
-
-
-def signature_from_record(value: object) -> Signature | None:
-    if not isinstance(value, list) or len(value) != SIGNATURE_FIELDS:
-        return None
-    d, i, s, m, c = value
-    ok = type(d) is int and type(i) is int and type(s) is int and type(m) is int and type(c) is int
-    return (d, i, s, m, c) if ok else None
-
-
-def decoded_signature(value: object) -> Signature | None:
-    signature = signature_from_record(value)
-    if signature is None and value is not None:
-        raise MalformedOutcomeLine("a file read signature is not five integers")
-    return signature
-
-
-def decoded_read(entry: object, previous: FileRead | None = None) -> FileRead:
-    listed, digest = (entry.get("listed"), entry.get("digest")) if isinstance(entry, dict) else (None, None)
-    if not isinstance(entry, dict) or not isinstance(listed, bool) or not isinstance(digest, str):
-        raise MalformedOutcomeLine("a file read lacks its listing flag or digest")
-    signature = decoded_signature(entry.get("signature"))
-    if (
-        previous is not None
-        and previous.listed is listed
-        and previous.digest == digest
-        and previous.signature == signature
+    for key, rows in (
+        ("blocks", outcome.clone_blocks),
+        ("pi", outcome.py_imports),
+        ("ss", outcome.script_specs),
+        ("pb", outcome.py_blocks),
     ):
-        return previous
-    return FileRead(listed, digest, signature)
-
-
-def decoded_reads(reads: object) -> dict[str, FileRead] | None:
-    if reads is None:
-        return None
-    if not isinstance(reads, dict) or not all(isinstance(path, str) for path in reads):
-        raise MalformedOutcomeLine("the file reads are not keyed by path")
-    return {path: decoded_read(entry) for path, entry in reads.items()}
+        if rows:
+            record[key] = rows
+    for key, facts in (
+        ("sf", outcome.singleton_facts),
+        ("ch", outcome.cohesion_facts),
+        ("cs", outcome.contract_hits),
+        ("sig", outcome.source_signature),
+    ):
+        if facts is not None:
+            record[key] = "" if key == "ch" and facts == ("", "") else facts
+    return record
 
 
 def decoded_finding(entry: object) -> Finding:
     if not isinstance(entry, dict):
         raise MalformedOutcomeLine("a finding is not an object")
-    path, check_id, message = entry.get("path"), entry.get("check_id"), entry.get("message")
-    line, severity_value = entry.get("line"), entry.get("severity")
-    kind_value = entry.get("kind", "code")
+    return _finding(
+        entry.get("path"),
+        entry.get("line"),
+        entry.get("check_id"),
+        entry.get("severity"),
+        entry.get("message"),
+        entry.get("kind", "code"),
+    )
+
+
+def _finding(
+    path: object, line: object, check_id: object, severity_value: object, message: object, kind_value: object
+) -> Finding:
     severity = _SEVERITY_BY_VALUE.get(severity_value) if isinstance(severity_value, str) else None
     kind = _KIND_BY_VALUE.get(kind_value) if isinstance(kind_value, str) else None
     has_texts = isinstance(path, str) and isinstance(check_id, str) and isinstance(message, str)
     if not has_texts or type(line) is not int or severity is None or kind is None:
         raise MalformedOutcomeLine("a finding lacks a path, line, check ID, severity, message, or kind")
     return Finding.from_fields(path, line, check_id, severity, message, kind)
+
+
+def _decoded_findings(document: dict[str, object], path: str | None) -> list[Finding]:
+    if isinstance(items := document.get("findings"), list):
+        return [decoded_finding(item) for item in items]
+    if path is None or not isinstance(rows := document.get("cf"), list):
+        raise MalformedOutcomeLine("the checked outcome has no findings array")
+    findings: list[Finding] = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) not in (FINDING_FIELDS, EXTENDED_FINDING_FIELDS):
+            raise MalformedOutcomeLine("a compact finding does not have four or five fields")
+        kind = "code" if len(row) == FINDING_FIELDS else row[4]
+        findings.append(_finding(path, row[0], row[1], row[2], row[3], kind))
+    return findings
 
 
 def decoded_suppressed(value: object) -> int:
@@ -115,45 +144,25 @@ def decoded_suppressed(value: object) -> int:
     return value
 
 
-def decoded_body(document: dict[str, object]) -> Outcome:
-    kind, reason, findings = document.get("kind"), document.get("reason"), document.get("findings")
-    if kind == "checked" and isinstance(findings, list):
-        return decoded_checked(
-            findings,
+def decoded_body(document: dict[str, object], *, path: str | None = None) -> Outcome:
+    kind, reason = document.get("kind"), document.get("reason")
+    if kind == "checked":
+        return Checked(
+            _decoded_findings(document, path),
             decoded_reads(document.get("reads")),
-            document.get("suppressed"),
-            decoded_clone_blocks(document["blocks"]) if "blocks" in document else (),
-            decoded_py_imports(document["pi"]) if "pi" in document else (),
-            decoded_script_specs(document["ss"]) if "ss" in document else (),
-            decoded_clone_blocks(document["pb"]) if "pb" in document else (),
+            decoded_suppressed(document.get("suppressed")),
+            decoded_pairs(document.get("blocks", []), int, str),
+            decoded_py_imports(document.get("pi", [])),
+            decoded_pairs(document.get("ss", []), str, int),
+            decoded_pairs(document.get("pb", []), int, str),
+            decoded_pairs(document["sf"], str, int) if "sf" in document else None,
+            decoded_cohesion(document["ch"]) if "ch" in document else None,
+            decoded_contract_hits(document["cs"]) if "cs" in document else None,
+            decoded_signature(document.get("sig")),
         )
     if isinstance(kind, str) and isinstance(reason, str) and (outcome := REASON_OUTCOMES.get(kind)) is not None:
         return outcome(reason)
     raise MalformedOutcomeLine("the outcome has no known kind with its fields")
-
-
-def _decode_pairs[A, B](
-    value: object, first_type: type[A], second_type: type[B], label: str
-) -> tuple[tuple[A, B], ...]:
-    if not isinstance(value, list):
-        raise MalformedOutcomeLine(f"the {label} are not an array")
-    pairs: list[tuple[A, B]] = []
-    for item in value:
-        if not isinstance(item, list) or len(item) != PAIR_FIELDS:
-            raise MalformedOutcomeLine(f"a {label} entry does not have two fields")
-        first, second = item
-        if type(first) is not first_type or type(second) is not second_type:
-            raise MalformedOutcomeLine(f"a {label} entry has invalid field types")
-        pairs.append((first, second))
-    return tuple(pairs)
-
-
-def decoded_clone_blocks(value: object) -> tuple[out.CloneBlockRecord, ...]:
-    return _decode_pairs(value, int, str, "clone blocks")
-
-
-def decoded_script_specs(value: object) -> tuple[out.ScriptSpecifierRecord, ...]:
-    return _decode_pairs(value, str, int, "script specifiers")
 
 
 def _decoded_py_import(item: object) -> out.PythonImportRecord:
@@ -174,17 +183,8 @@ def decoded_py_imports(value: object) -> tuple[out.PythonImportRecord, ...]:
     return tuple(_decoded_py_import(item) for item in value)
 
 
-def decoded_checked(
-    findings: list[object],
-    reads: dict[str, FileRead] | None,
-    suppressed: object,
-    blocks: tuple[out.CloneBlockRecord, ...] = (),
-    py_imports: tuple[out.PythonImportRecord, ...] = (),
-    script_specs: tuple[out.ScriptSpecifierRecord, ...] = (),
-    py_blocks: tuple[out.CloneBlockRecord, ...] = (),
-) -> Checked:
-    items = [decoded_finding(entry) for entry in findings]
-    return Checked(items, reads, decoded_suppressed(suppressed), blocks, py_imports, script_specs, py_blocks)
+def decoded_checked(findings: list[object], reads: dict[str, FileRead] | None, suppressed: object) -> Checked:
+    return Checked([decoded_finding(entry) for entry in findings], reads, decoded_suppressed(suppressed))
 
 
 def decoded_outcome(line: str) -> tuple[str, Outcome]:
@@ -195,4 +195,4 @@ def decoded_outcome(line: str) -> tuple[str, Outcome]:
     path = document.get("path") if isinstance(document, dict) else None
     if not isinstance(path, str):
         raise MalformedOutcomeLine("the line is not an object with a path")
-    return path, decoded_body(document)
+    return path, decoded_body(document, path=path)

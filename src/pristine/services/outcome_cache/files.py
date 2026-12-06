@@ -1,45 +1,63 @@
-import json
-import marshal
 import os
 import secrets
 import stat
 from contextlib import suppress
 from pathlib import Path
 
+from pristine.services.outcome_cache.preload.seal import (
+    MARSHAL_HEADER,
+    READ_FLAGS,
+    SEAL_LENGTH,
+    SEAL_SEPARATOR,
+    STORE_LIMIT_IN_BYTES,
+    decode_verified_document,
+    encode_document,
+    read_limited_with_mtime,
+    sealed_payload,
+)
+
 IGNORE_FILE = ".gitignore"
 IGNORE_EVERYTHING = b"*\n"
 STORE_PREFIX = "outcomes-"
-STORE_LIMIT_IN_BYTES = 256 * 1024 * 1024
 KEPT_OTHER_STORES = 3
 SECRET_BYTES = 32
 TEMPORARY_SUFFIX = ".tmp"
-READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE = 0o644
 SECRET_MODE = 0o600
 FOREIGN_ACCESS_BITS = 0o077
-MARSHAL_HEADER = b"M1\n"
-SEAL_LENGTH = 64
-SEAL_SEPARATOR = b"\n"
 
-
-def encode_document(document: dict[str, object] | list[object]) -> bytes:
-    return MARSHAL_HEADER + marshal.dumps(document, 4, allow_code=False)
-
-
-def sealed_payload(data: bytes | None) -> tuple[bytes, memoryview] | None:
-    if data is None or data[SEAL_LENGTH : SEAL_LENGTH + 1] != SEAL_SEPARATOR:
-        return None
-    return data[:SEAL_LENGTH], memoryview(data)[SEAL_LENGTH + 1 :]
-
-
-def decode_verified_document(payload: memoryview) -> object:
-    try:
-        if payload[: len(MARSHAL_HEADER)] == MARSHAL_HEADER:
-            return marshal.loads(payload[len(MARSHAL_HEADER) :], allow_code=False)  # noqa: S302
-        return json.loads(payload.tobytes())
-    except ValueError, EOFError, TypeError, RecursionError:
-        return None
+__all__ = [
+    "ENTRY_MODE",
+    "FOREIGN_ACCESS_BITS",
+    "IGNORE_EVERYTHING",
+    "IGNORE_FILE",
+    "KEPT_OTHER_STORES",
+    "MARSHAL_HEADER",
+    "READ_FLAGS",
+    "SEAL_LENGTH",
+    "SEAL_SEPARATOR",
+    "SECRET_BYTES",
+    "SECRET_MODE",
+    "STORE_LIMIT_IN_BYTES",
+    "STORE_PREFIX",
+    "TEMPORARY_SUFFIX",
+    "WRITE_FLAGS",
+    "decode_verified_document",
+    "encode_document",
+    "last_used",
+    "owned_directory",
+    "prepared_store",
+    "publish_once",
+    "read_limited",
+    "read_limited_with_mtime",
+    "remove_older_stores",
+    "sealed_payload",
+    "temporary_beside",
+    "user_secret",
+    "write_atomically",
+    "written_temporary",
+]
 
 
 def owned_directory(path: Path) -> None:
@@ -88,17 +106,6 @@ def publish_once(target: Path, data: bytes, mode: int) -> None:
 
 def read_limited(path: Path, limit: int = STORE_LIMIT_IN_BYTES) -> bytes | None:
     return read_limited_with_mtime(path, limit)[0]
-
-
-def read_limited_with_mtime(path: Path, limit: int = STORE_LIMIT_IN_BYTES) -> tuple[bytes | None, int]:
-    try:
-        with os.fdopen(os.open(path, READ_FLAGS), "rb") as source:
-            metadata = os.fstat(source.fileno())
-            is_bounded = stat.S_ISREG(metadata.st_mode) and metadata.st_size <= limit
-            data = source.read(limit + 1) if is_bounded else b""
-            return (data, metadata.st_mtime_ns) if is_bounded and len(data) <= limit else (None, 0)
-    except OSError:
-        return None, 0
 
 
 def user_secret(directory: Path) -> bytes:

@@ -2,10 +2,14 @@ import ast
 import os
 import re
 import unicodedata
+from collections.abc import Sequence
+from functools import lru_cache
 
 from pristine.checks.composition.ast_names import dotted_name as _dotted_name
+from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material
 from pristine.imports import import_cache, repository
-from pristine.imports.edges import SourceFile
+from pristine.imports.edges import FileSignature, SourceFile
+from pristine.reports.outcomes import Checked, SingletonFacts
 
 BOTO3_CLIENT = "boto3.client"
 SINGLETON_FACTORIES = frozenset(
@@ -19,8 +23,24 @@ SINGLETON_FACTORIES = frozenset(
 FACTORY_ALIASES = {"redis.Redis.from_url": "redis.from_url", "redis.asyncio.Redis.from_url": "redis.asyncio.from_url"}
 FACTORY_ROOTS = frozenset(name.split(".", 1)[0] for name in SINGLETON_FACTORIES)
 FACTORY_PATTERN = re.compile("|".join(sorted(FACTORY_ROOTS)))
+EXEMPT_DIRS = frozenset({"tests", "migrations", "alembic", "scripts"})
 
-type Facts = list[tuple[str, int]]
+type Facts = Sequence[tuple[str, int]]
+
+
+@lru_cache(maxsize=8192)
+def _exempt(directory: str) -> bool:
+    return any(p.lower() in EXEMPT_DIRS or holds_test_material(p) for p in directory.split("/"))
+
+
+def is_eligible(path: str) -> bool:
+    directory, _, name = path.rpartition("/")
+    return (
+        name.endswith(".py")
+        and name not in {PYTEST_CONFTEST, "__main__.py"}
+        and not _exempt(directory)
+        and TEST_FILE_NAME.fullmatch(name) is None
+    )
 
 
 def _record_import(node: ast.Import | ast.ImportFrom, bindings: dict[str, str], imported: dict[str, str]) -> None:
@@ -66,7 +86,9 @@ def _factory_key(call: ast.Call, canonical: str | None) -> str | None:
     return canonical if canonical in SINGLETON_FACTORIES else None
 
 
-def _class_facts(classes: list[ast.ClassDef], bindings: dict[str, str], imported: dict[str, str]) -> Facts:
+def _class_facts(
+    classes: list[ast.ClassDef], bindings: dict[str, str], imported: dict[str, str]
+) -> list[tuple[str, int]]:
     local = {cls.name for cls in classes}
     bases = ((cls.name, base) for cls in classes for node in cls.bases if (base := _dotted_name(node)) is not None)
     facts = []
@@ -82,7 +104,9 @@ def _class_facts(classes: list[ast.ClassDef], bindings: dict[str, str], imported
     return facts
 
 
-def _call_facts(tree: ast.Module, bindings: dict[str, str], imported: dict[str, str], local: set[str]) -> Facts:
+def _call_facts(
+    tree: ast.Module, bindings: dict[str, str], imported: dict[str, str], local: set[str]
+) -> list[tuple[str, int]]:
     calls, settings = dict[str, int](), dict[str, int]()
     nodes = (
         (node, name)
@@ -108,8 +132,8 @@ def _call_facts(tree: ast.Module, bindings: dict[str, str], imported: dict[str, 
     return list(calls.items())
 
 
-def extract(path: str, text: str, *, classes_only: bool = False) -> Facts:
-    if "(" not in text or (tree := repository.parsed_ast(path, text)) is None:
+def extract_tree(tree: ast.Module | None, text: str, *, classes_only: bool = False) -> list[tuple[str, int]]:
+    if "(" not in text or tree is None:
         return []
     bindings, imported, classes = _bindings(tree)
     classes = classes if "class " in text else []
@@ -120,6 +144,15 @@ def extract(path: str, text: str, *, classes_only: bool = False) -> Facts:
     return facts if classes_only else facts + _call_facts(tree, bindings, imported, {c.name for c in classes})
 
 
+def extract(path: str, text: str, *, classes_only: bool = False) -> list[tuple[str, int]]:
+    tree = repository.parsed_ast(path, text) if "(" in text else None
+    return extract_tree(tree, text, classes_only=classes_only)
+
+
+def worker_facts(path: str, text: str, tree: ast.Module | None) -> SingletonFacts | None:
+    return tuple(extract_tree(tree, text)) if is_eligible(path) else None
+
+
 def may_call(text: str, settings: set[str]) -> bool:
     if "(" not in text:
         return False
@@ -127,8 +160,15 @@ def may_call(text: str, settings: set[str]) -> bool:
     return FACTORY_PATTERN.search(normalized) is not None or any(name in normalized for name in settings)
 
 
-def file_facts(source: SourceFile, cache: import_cache.ImportCache, stats: dict[str, os.stat_result | None]) -> Facts:
+def file_facts(
+    source: SourceFile,
+    cache: import_cache.ImportCache,
+    stats: dict[str, os.stat_result | None],
+    outcome: Checked | None,
+) -> Facts:
     path, decode = source.path, import_cache.decode_script_specifiers
+    if outcome is not None and (worker := outcome.singleton_facts) is not None:
+        return _record_worker(path, worker, outcome.source_signature, cache)
     hit, sig = cache.lookup(path, decode, stat_result=stats[path]) if path in stats else cache.lookup(path, decode)
     if hit is not None:
         return hit[1]
@@ -138,4 +178,12 @@ def file_facts(source: SourceFile, cache: import_cache.ImportCache, stats: dict[
         cache.record(
             source.path, sig, loaded[1], generated=not facts, encoded=import_cache.encode_script_specifiers(facts)
         )
+    return facts
+
+
+def _record_worker(
+    path: str, facts: SingletonFacts, signature: FileSignature | None, cache: import_cache.ImportCache
+) -> Facts:
+    if signature is not None:
+        cache.record(path, signature, signature, generated=not facts, encoded=[value for row in facts for value in row])
     return facts

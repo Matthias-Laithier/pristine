@@ -25,7 +25,7 @@ SUMMARY = "Cross-directory imports that bypass a directory's public facade (inde
 type Fac = tuple[str, frozenset[str]]
 type PotMap = dict[tuple[str, bool], list[str]]
 type DirMap = dict[tuple[str, bool], tuple[tuple[str, str, str], ...]]
-type DstInfo = tuple[str, bool, str | None, tuple[tuple[str, str, str], ...], bool, bool]
+type DstInfo = tuple[str, str | None, tuple[tuple[str, str, str], ...], bool, bool]
 type Ctx = tuple[PotMap, dict[tuple[str, bool], Fac | None], dict[str, SourceFile], dict[str, list[PythonImport]]]
 
 
@@ -37,9 +37,10 @@ def _is_test(path: str, dcache: dict[str, bool]) -> bool:
         return True
     if slash <= 0:
         return False
-    if (par := path[:slash]) not in dcache:
-        dcache[par] = any(holds_test_material(p) for p in par.split("/") if p != ".")
-    return dcache[par]
+    par = path[:slash]
+    if (test := dcache.get(par)) is None:
+        dcache[par] = test = any(holds_test_material(p) for p in par.split("/") if p != ".")
+    return test
 
 
 def _dir_of(p: str) -> str:
@@ -102,14 +103,16 @@ def _dir_facades(ddir: str, target: str, pot: PotMap, cache: DirMap, *, py: bool
     if "//" in target or target.startswith(("/", "./")):
         cands = [str(pr) for pr in reversed(PurePosixPath(target).parents)]
         return tuple((d, f"{d}/", p[0] if len(p) == 1 else "") for d in cands if (p := pot.get((d, py))) is not None)
-    if (cached := cache.get((ddir, py))) is not None:
-        return cached
-    acc, dirs = "", list[tuple[str, str, str]]()
-    for part in () if ddir == "." else ddir.split("/"):
-        acc = f"{acc}/{part}" if acc else part
-        if (p := pot.get((acc, py))) is not None:
-            dirs.append((acc, f"{acc}/", p[0] if len(p) == 1 else ""))
-    return cache.setdefault((ddir, py), tuple(dirs))
+    missing: list[str] = []
+    while ddir != "." and (ddir, py) not in cache:
+        missing.append(ddir)
+        ddir = _dir_of(ddir)
+    dirs: tuple[tuple[str, str, str], ...] = cache.get((ddir, py), ())
+    for directory in reversed(missing):
+        if (p := pot.get((directory, py))) is not None:
+            dirs += ((directory, f"{directory}/", p[0] if len(p) == 1 else ""),)
+        cache[directory, py] = dirs
+    return dirs
 
 
 def _uses_py(edge: ImportEdge, fdir: str, exports: frozenset[str], ctx: Ctx) -> bool:
@@ -123,14 +126,17 @@ def _uses_py(edge: ImportEdge, fdir: str, exports: frozenset[str], ctx: Ctx) -> 
     if not child or child not in exports:
         return False
     srcs, cache = ctx[2], ctx[3]
-    if src not in cache:
+    if (imports := cache.get(src)) is None and (imports := session_python_imports(src)) is None:
         txt = srcs[src].text
-        cache[src] = session_python_imports(src) or python_imports(txt, tree=parsed_ast(src, txt))
-    pkg, line_stmts = fdir[fdir.rfind("/") + 1 :], [s for s in cache[src] if s.line == edge.line]
-    return any(child in s.names and (s.module == pkg or s.module.endswith(f".{pkg}")) for s in line_stmts)
+        imports = python_imports(txt, tree=parsed_ast(src, txt))
+    cache[src] = imports
+    pkg = posixpath.basename(fdir)
+    return any(
+        s.line == edge.line and child in s.names and (s.module == pkg or s.module.endswith(f".{pkg}")) for s in imports
+    )
 
 
-def _potential_facades(srcs: dict[str, SourceFile], checked: set[str], dt: dict[str, bool]) -> PotMap:
+def _potential_facades(srcs: dict[str, SourceFile], checked: dict[str, str], dt: dict[str, bool]) -> PotMap:
     pot: PotMap = defaultdict(list)
     for path in srcs:
         if (name := path[path.rfind("/") + 1 :]) not in FACADE_NAMES:
@@ -144,9 +150,7 @@ def _potential_facades(srcs: dict[str, SourceFile], checked: set[str], dt: dict[
 
 
 def _violation(edge: ImportEdge, sdir: str, info: DstInfo, ctx: Ctx, *, sw: bool) -> Finding | None:
-    ddir, is_t, owner, cdirs, is_py, dw = info
-    if sdir == ddir or is_t or (owner is None and not cdirs):
-        return None
+    _, owner, cdirs, is_py, dw = info
     if owner is not None and sdir != owner and not is_ancestor(owner, sdir):
         return Finding(edge.source, edge.line, CHECK_ID, Severity.ERROR, PRIVATE_MSG.format(edge.target))
     for d, d_slash, only in cdirs:
@@ -160,38 +164,37 @@ def _violation(edge: ImportEdge, sdir: str, info: DstInfo, ctx: Ctx, *, sw: bool
     return None
 
 
-def _dst_info(dst: str, checked: set[str], dt: dict[str, bool], pot: PotMap, df: DirMap) -> DstInfo:
-    ddir, is_py, is_t = _dir_of(dst), dst.endswith(".py"), dst not in checked and _is_test(dst, dt)
-    cdirs = () if is_t or not pot else _dir_facades(ddir, dst, pot, df, py=is_py)
-    return ddir, is_t, None if is_t else _private_owner(dst), cdirs, is_py, "//" in dst or dst.startswith("./")
+def _dst_info(dst: str, checked: dict[str, str], dt: dict[str, bool], pot: PotMap, df: DirMap) -> DstInfo | None:
+    if dst not in checked and _is_test(dst, dt):
+        return None
+    ddir, is_py = checked.get(dst) or _dir_of(dst), dst.endswith(".py")
+    cdirs = _dir_facades(ddir, dst, pot, df, py=is_py) if pot else ()
+    owner = _private_owner(dst)
+    return (ddir, owner, cdirs, is_py, "//" in dst or dst.startswith("./")) if owner is not None or cdirs else None
 
 
 def check_facade_boundaries(paths: list[str]) -> list[Finding]:
     if not paths:
         return []
     srcs, edges = repository_import_graph(paths)
-    dt, dcache = dict[str, bool](), dict[str, DstInfo]()
-    if not (checked := {p for p in paths if p in srcs and not _is_test(p, dt)}):
+    dt, dcache = dict[str, bool](), dict[str, DstInfo | None]()
+    if not (checked := {p: _dir_of(p) for p in paths if p in srcs and not _is_test(p, dt)}):
         return []
-    pot, df = _potential_facades(srcs, checked, dt), dict[tuple[str, bool], tuple[tuple[str, str, str], ...]]()
+    pot, df, tagged = _potential_facades(srcs, checked, dt), {}, dict[tuple[str, int, str], Finding]()
     ctx: Ctx = (pot, {}, srcs, {})
-    seen, tagged = set[tuple[str, int, str]](), list[tuple[tuple[str, int, str], Finding]]()
-    dget, prev_src, ok, sdir, sslash, slen, sw = dcache.get, "", False, "", "", 0, False
+    sget, dget, prev_src, sdir, sw = checked.get, dcache.get, "", None, False
     for edge in edges:
-        if (src := edge.source) == (dst := edge.target):
-            continue
+        src, dst = edge.source, edge.target
         if src != prev_src:
-            prev_src, ok = src, src in checked
-            sdir = _dir_of(src) if ok else ""
-            sw = ok and ("//" in sdir or sdir.startswith("./"))
-            sslash, slen = ("", 0) if not ok or sdir == "." else (f"{sdir}/", len(sdir) + 1)
-        if not ok or (not sw and ((dst.startswith(sslash) and dst.find("/", slen) == -1) if slen else "/" not in dst)):
+            prev_src, sdir = src, sget(src)
+            sw = sdir is not None and ("//" in sdir or sdir.startswith("./"))
+        if sdir is None or src == dst:
             continue
-        info = dcache[dst] = _dst_info(dst, checked, dt, pot, df) if (cached := dget(dst)) is None else cached
-        if (key := (src, edge.line, dst)) not in seen and (f := _violation(edge, sdir, info, ctx, sw=sw)) is not None:
-            seen.add(key)
-            tagged.append((key, f))
-    return [f for _, f in sorted(tagged, key=lambda item: item[0])]
+        if (info := dget(dst)) is None and dst not in dcache:
+            dcache[dst] = info = _dst_info(dst, checked, dt, pot, df)
+        if info is not None and sdir != info[0] and (f := _violation(edge, sdir, info, ctx, sw=sw)) is not None:
+            tagged[src, edge.line, dst] = f
+    return [tagged[key] for key in sorted(tagged)]
 
 
 CHECK = PathCheck(CHECK_ID, "Public Facade and Private Internal Boundaries", SUMMARY, check_facade_boundaries)

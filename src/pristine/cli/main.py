@@ -35,8 +35,7 @@ lazy from pristine.services.grammars import use_known_grammar_dir
 lazy from pristine.services.isolated_inspection import WORKER_COMMAND, default_jobs, worker_outcomes
 
 CACHE_DIRECTORY_SETTING, GRAMMAR_CACHE_SETTING = "PRISTINE_CACHE_DIR", "TSLP_CACHE_DIR"
-EXIT_CLEAN, EXIT_ERRORS_FOUND, EXIT_USAGE, EXIT_INCOMPLETE_VERIFICATION = 0, 1, 2, 3
-MAX_PATH_CHECK_WORKERS = 4
+EXIT_CLEAN, EXIT_ERRORS_FOUND, EXIT_USAGE, EXIT_INCOMPLETE_VERIFICATION, MAX_PATH_CHECK_WORKERS = 0, 1, 2, 3, 4
 
 
 def exit_code(*, verification_failed: bool, has_errors: bool) -> int:
@@ -47,28 +46,25 @@ def print_report(
     report: Report, arguments: argparse.Namespace, *, edges: Sequence[DependencyEdge] | None = None
 ) -> int:
     filtered = filters.filter_by_selectors(report, getattr(arguments, "only", []))
-    context = bool(getattr(arguments, "context", False))
-    triage = str(getattr(arguments, "triage", "density"))
+    ctx, triage = bool(getattr(arguments, "context", False)), str(getattr(arguments, "triage", "density"))
     render = render_json if arguments.json else render_text
-    print(render(filtered, arguments.max, context=context, triage_order=triage, edges=edges))
-    fail_on_warning = bool(getattr(arguments, "fail_on_warning", False))
-    has_failure = bool(filtered.count(Severity.ERROR)) or (fail_on_warning and bool(filtered.count(Severity.WARNING)))
-    return exit_code(verification_failed=filtered.verification_failed, has_errors=has_failure)
+    print(render(filtered, arguments.max, context=ctx, triage_order=triage, edges=edges))
+    fail_warn = bool(getattr(arguments, "fail_on_warning", False))
+    has_err = bool(filtered.count(Severity.ERROR)) or (fail_warn and bool(filtered.count(Severity.WARNING)))
+    return exit_code(verification_failed=filtered.verification_failed, has_errors=has_err)
 
 
 def _cache_session(arguments: argparse.Namespace) -> outcome_cache.CacheSession | None:
     if arguments.no_cache:
         return None
-    locations = outcome_cache.cache_locations(arguments.paths or [Path(".")], os.environ.get(CACHE_DIRECTORY_SETTING))
-    grammar_dir = os.environ.get(GRAMMAR_CACHE_SETTING)
-    return None if locations is None else outcome_cache.open_cache_session(locations, grammar_dir)
+    locs = outcome_cache.cache_locations(arguments.paths or [Path(".")], os.environ.get(CACHE_DIRECTORY_SETTING))
+    return None if locs is None else outcome_cache.open_cache_session(locs, os.environ.get(GRAMMAR_CACHE_SETTING))
 
 
 def _collect_path_findings(pending: list[tuple[PathCheck, Future[list[Finding]]]]) -> list[Finding]:
     findings: list[Finding] = []
     for check, future in pending:
-        error = future.exception()
-        if error is None:
+        if (error := future.exception()) is None:
             findings.extend(future.result())
             continue
         if not isinstance(error, Exception):
@@ -86,13 +82,14 @@ def _run_with_path_checks(
     contexts = [(check, copy_context()) for check in checks]
     runners = [(check, lambda fn=check.run, ctx=ctx: ctx.run(fn, files)) for check, ctx in contexts]
     with ThreadPoolExecutor(max_workers=min(len(checks), MAX_PATH_CHECK_WORKERS)) as executor:
-        pending = [(check, executor.submit(runner)) for check, runner in runners]
-        return work(), _collect_path_findings(pending)
+        return work(), _collect_path_findings([(check, executor.submit(runner)) for check, runner in runners])
 
 
 def _run_workers(
     files: list[str], jobs: int, session: outcome_cache.CacheSession | None, checks: Sequence[PathCheck]
 ) -> tuple[dict[str, Outcome], list[Finding]]:
+    if checks and all(check.check_id == EDITED_MIGRATIONS.check_id for check in checks):
+        return _run_with_path_checks(checks, files, lambda: _run_workers(files, jobs, session, ())[0])
     cache = None if session is None else session.open_store(WORKER_COMMAND)
     reused, unchecked = (dict[str, Outcome](), files) if cache is None else cache.lookup(files)
     if not unchecked:
@@ -106,7 +103,8 @@ def _run_workers(
             fresh: dict[str, Outcome] = {}
             try:
                 fresh = dict(completed if cache is None else cache.recorded(completed))
-                return reused | fresh
+                reused.update(fresh)
+                return reused
             finally:
                 if publish is not None:
                     publish(fresh)
@@ -142,11 +140,15 @@ def run_check(arguments: argparse.Namespace) -> int:
     if contract_error is not None:
         return print_report(contract_error, arguments)
     session = _cache_session(arguments)
+    use_path = getattr(arguments, "triage", "density") != "topo" and path_checks is check_registry.path_checks
     with fresh_file_stats(), ExitStack() as stack:
         stack.enter_context(cache_ls_files())
         stack.enter_context(outcome_cache.active_cache_session(session))
         stack.enter_context(use_known_grammar_dir(None if session is None else session.grammars))
+        only = arguments.only if use_path else None
+        finish = stack.enter_context(outcome_cache.preload_cache(session, WORKER_COMMAND, only, matches_selector))
         files = filters.target_files(arguments, [*extra_excludes, *arguments.exclude])
+        finish()
         line_ranges = discover_changed_lines(arguments.paths, arguments.diff) if arguments.diff_lines else None
         if files is None or (arguments.diff_lines and line_ranges is None):
             scope = f"--diff {arguments.diff}" if arguments.diff is not None else "--changed"
@@ -171,8 +173,7 @@ def run_audit(arguments: argparse.Namespace) -> int:
     result = osv_scanner.scan_lockfile(arguments.path)
     report = parse_osv_json(result.stdout, (result.problem,) if result.problem is not None else ())
     report = replace(report, problems=audit_cli.audit_evidence_problems(result, report))
-    render = audit_cli.render_json if arguments.json else audit_cli.render_text
-    print(render(report, arguments.max))
+    print((audit_cli.render_json if arguments.json else audit_cli.render_text)(report, arguments.max))
     return exit_code(verification_failed=report.verification_failed, has_errors=bool(report.findings))
 
 
@@ -181,7 +182,7 @@ def run_checks(arguments: argparse.Namespace) -> int:
     if unknown:
         print(f"pristine: unknown check selector: {', '.join(unknown)}", file=sys.stderr)
         return EXIT_USAGE
-    print(render_checks_json(entries) if arguments.json else render_checks_text(entries))
+    print((render_checks_json if arguments.json else render_checks_text)(entries))
     return EXIT_CLEAN
 
 
@@ -191,10 +192,9 @@ def run_guide(_: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    arguments = parser().parse_args(argv)
-    if arguments.command in {"impact", "map", "init"}:
-        handlers = {"impact": architecture.run_impact, "map": architecture.run_map, "init": architecture.run_init}
-        return handlers[arguments.command](arguments)
-    return {"check": run_check, "project": run_project, "audit": run_audit, "guide": run_guide, "checks": run_checks}[
-        arguments.command
-    ](arguments)
+    args = parser().parse_args(argv)
+    if args.command in {"impact", "map", "init"}:
+        arch = {"impact": architecture.run_impact, "map": architecture.run_map, "init": architecture.run_init}
+        return arch[args.command](args)
+    cmds = {"check": run_check, "project": run_project, "audit": run_audit, "guide": run_guide, "checks": run_checks}
+    return cmds[args.command](args)

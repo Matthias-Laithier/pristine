@@ -9,8 +9,8 @@ from pristine.reports.outcomes import Outcome
 from pristine.services.worker_pool import WorkerPool
 
 WORKER_COMMAND = (sys.executable, "-m", "pristine.engine.worker")
-FILES_PER_WORKER = 150
-BYTES_PER_WORKER = 550_000
+FILES_PER_WORKER = 60
+BYTES_PER_WORKER = 180_000
 _SIZE = itemgetter(0)
 
 
@@ -23,6 +23,19 @@ def file_size(path: str) -> int:
         return os.stat(path).st_size
     except OSError:
         return 0
+
+
+def _order_by_size(paths: list[str]) -> list[str]:
+    stat = os.stat
+    sized: list[tuple[int, str]] = []
+    append = sized.append
+    for path in paths:
+        try:
+            append((stat(path).st_size, path))
+        except OSError:
+            append((0, path))
+    sized.sort(key=_SIZE, reverse=True)
+    return [path for _, path in sized]
 
 
 def worker_budget(file_count: int, total_bytes: int, jobs: int, command: tuple[str, ...]) -> int:
@@ -43,11 +56,14 @@ def inspect_in_workers(paths: list[str], jobs: int, command: tuple[str, ...] = W
 def worker_outcomes(
     paths: list[str], jobs: int, command: tuple[str, ...] = WORKER_COMMAND
 ) -> Generator[Iterator[tuple[str, Outcome]]]:
-    sized = [(file_size(path), path) for path in paths]
-    sized.sort(key=_SIZE, reverse=True)
-    ordered = [path for _, path in sized]
-    effective_jobs = worker_budget(len(ordered), sum(map(_SIZE, sized)), jobs, command)
-    pool = WorkerPool(ordered, effective_jobs, command)
+    if command != WORKER_COMMAND or len(paths) >= jobs * FILES_PER_WORKER:
+        pool = WorkerPool(paths, jobs, command, order_paths=_order_by_size)
+    else:
+        sized = [(file_size(path), path) for path in paths]
+        sized.sort(key=_SIZE, reverse=True)
+        ordered = [path for _, path in sized]
+        effective_jobs = worker_budget(len(ordered), sum(map(_SIZE, sized)), jobs, command)
+        pool = WorkerPool(ordered, effective_jobs, command)
     try:
         yield pool.outcomes()
     finally:

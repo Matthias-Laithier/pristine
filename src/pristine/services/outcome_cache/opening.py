@@ -25,13 +25,16 @@ class CacheSession:
     fingerprint: str
     grammars: Path
 
-    def open_store(self, command: tuple[str, ...]) -> OutcomeCache | None:
+    def store_location(self, command: tuple[str, ...]) -> Path | None:
         store = f"{STORE_PREFIX}{digest_of(self.fingerprint, self.cwd, *command).hex()}"
         try:
-            location = prepared_store(self.root, store)
+            return prepared_store(self.root, store)
         except OSError:
             return None
-        return OutcomeCache(location, FileInputs(self.cwd), self.secret)
+
+    def open_store(self, command: tuple[str, ...]) -> OutcomeCache | None:
+        location = self.store_location(command)
+        return None if location is None else OutcomeCache(location, FileInputs(self.cwd), self.secret)
 
     def open_data_store(self, name: str) -> tuple[Path, bytes] | None:
         digest = digest_of(self.fingerprint, self.cwd, name).hex()
