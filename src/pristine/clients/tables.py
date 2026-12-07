@@ -15,7 +15,8 @@ from pristine.clients.script_imports import script_import_modules
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.parsing import ParsedFile
 
-type ImportReader = Callable[[Node | ParsedFile], Iterator[tuple[str, int]]]
+type ImportReader = Callable[[Node | ParsedFile, frozenset[str] | None], Iterator[tuple[str, int]]]
+type InjectedReader = Callable[[Node | ParsedFile], Iterator[tuple[str, int]]]
 
 
 @dataclass(frozen=True)
@@ -26,32 +27,50 @@ class ClientImport:
 
 @dataclass(frozen=True)
 class ClientTable:
-    packages: tuple[str, ...]
-    model_packages: tuple[str, ...]
+    packages: frozenset[str]
+    model_packages: frozenset[str]
     separator: str
     read_imports: ImportReader
-    read_injected: ImportReader
+    read_injected: InjectedReader
 
     def clients(self, source: Node | ParsedFile) -> list[ClientImport]:
-        return self.matches([*self.read_imports(source), *self.read_injected(source)], self.packages)
+        return self.matches([*self.read_imports(source, self.packages), *self.read_injected(source)], self.packages)
 
     def model_clients(self, source: Node | ParsedFile) -> list[ClientImport]:
-        return self.matches(list(self.read_imports(source)), self.model_packages)
+        return self.matches(list(self.read_imports(source, self.model_packages)), self.model_packages)
 
-    def matches(self, modules: list[tuple[str, int]], packages: tuple[str, ...]) -> list[ClientImport]:
+    def matches(self, modules: list[tuple[str, int]], packages: frozenset[str]) -> list[ClientImport]:
         imports = [(line, self.package_of(module, packages)) for module, line in modules]
         return [ClientImport(line, client) for line, client in imports if client is not None]
 
-    def package_of(self, module: str, packages: tuple[str, ...]) -> str | None:
-        return next((package for package in packages if self.is_within(module, package)), None)
+    def package_of(self, module: str, packages: frozenset[str]) -> str | None:
+        if module in packages:
+            return module
+        sep = self.separator
+        index = module.find(sep)
+        while index != -1:
+            prefix = module[:index]
+            if prefix in packages:
+                return prefix
+            index = module.find(sep, index + 1)
+        return None
 
-    def is_within(self, module: str, package: str) -> bool:
-        return module == package or module.startswith(package + self.separator)
 
-
-SCRIPT_TABLE = ClientTable(SCRIPT_CLIENTS, SCRIPT_MODEL_CLIENTS, "/", script_import_modules, script_injected_clients)
+SCRIPT_TABLE = ClientTable(
+    frozenset(SCRIPT_CLIENTS),
+    frozenset(SCRIPT_MODEL_CLIENTS),
+    "/",
+    script_import_modules,
+    script_injected_clients,
+)
 CLIENT_TABLES = {
-    "python": ClientTable(PYTHON_CLIENTS, PYTHON_MODEL_CLIENTS, ".", python_import_targets, python_injected_clients),
+    "python": ClientTable(
+        frozenset(PYTHON_CLIENTS),
+        frozenset(PYTHON_MODEL_CLIENTS),
+        ".",
+        python_import_targets,
+        python_injected_clients,
+    ),
     **dict.fromkeys(SCRIPT_LANGUAGES, SCRIPT_TABLE),
 }
 

@@ -33,7 +33,9 @@ PROSE_AND_DATA_NAMES = frozenset(
 
 
 def is_generated(text: str) -> bool:
-    header_lines = text.lower().splitlines()[:GENERATED_MARKER_LINES]
+    header_lines = [
+        line.rstrip("\r").lower() for line in text.split("\n", GENERATED_MARKER_LINES)[:GENERATED_MARKER_LINES]
+    ]
     first_line = header_lines[0] if header_lines else ""
     is_marked = any(GENERATOR_MARKER.search(line) for line in header_lines) or any(
         PROSE_PRONE_MARKER.search(line) for line in header_lines[:PROSE_MARKER_LINES]

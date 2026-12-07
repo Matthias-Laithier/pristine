@@ -1,9 +1,10 @@
 import re
+from collections.abc import Callable
 
 lazy from tree_sitter import Node
 
 from pristine.reports.findings import Severity
-from pristine.syntax.calls import BoundedCall, has_unknown_argument
+from pristine.syntax.calls import UNKNOWN_ARGUMENT_KINDS, BoundedCall
 from pristine.syntax.parsing import ParsedFile, node_text, typed_nodes
 
 DOTTED_CALLEE = re.compile(r"[A-Za-z_][\w.]*(\(\)\.\w+)?")
@@ -24,14 +25,34 @@ EXTERNAL_CALLS = {
 }
 
 
+def _add_import_names(
+    bindings: dict[str, str], names: list[Node], prefix: str, read_text: Callable[[Node | None], str | None]
+) -> None:
+    for name in names:
+        if name.type == "aliased_import":
+            alias = read_text(name.child_by_field_name("alias"))
+            imported = read_text(name.child_by_field_name("name")) or read_text(name) or ""
+            local = alias if alias is not None else (imported if prefix else imported.split(".", 1)[0])
+            bindings[local] = prefix + (imported if prefix or alias is not None else local)
+            continue
+        imported = read_text(name) or ""
+        if prefix:
+            bindings[imported] = prefix + imported
+            continue
+        local = imported.split(".", 1)[0]
+        bindings[local] = local
+
+
 def _compute_import_bindings(source: Node | ParsedFile) -> dict[str, str]:
+    read_text = source.text_of if isinstance(source, ParsedFile) else node_text
     bindings: dict[str, str] = {}
     for node in typed_nodes(source, *IMPORT_KINDS):
+        if node.type == "import_statement":
+            _add_import_names(bindings, node.children_by_field_name("name"), "", read_text)
+            continue
         module = node.child_by_field_name("module_name")
-        is_absolute_from = node.type == "import_from_statement" and module is not None and module.type == "dotted_name"
-        prefix = f"{node_text(module)}." if is_absolute_from else ""
-        names = node.children_by_field_name("name") if node.type == "import_statement" or is_absolute_from else []
-        bindings.update(import_binding(name, prefix) for name in names)
+        if module is not None and module.type == "dotted_name":
+            _add_import_names(bindings, node.children_by_field_name("name"), f"{read_text(module)}.", read_text)
     return bindings
 
 
@@ -48,10 +69,16 @@ def import_binding(name: Node, prefix: str) -> tuple[str, str]:
     return local, prefix + (imported if prefix or alias is not None else local)
 
 
-def imported_names(source: Node | ParsedFile) -> frozenset[str]:
+def _compute_imported_names(source: Node | ParsedFile) -> frozenset[str]:
     imports = typed_nodes(source, *IMPORT_KINDS)
     names = (name for node in imports for name in node.children_by_field_name("name"))
     return frozenset(local_name(name) for name in names)
+
+
+def imported_names(source: Node | ParsedFile) -> frozenset[str]:
+    if isinstance(source, ParsedFile):
+        return source.shared(frozenset, _compute_imported_names)
+    return _compute_imported_names(source)
 
 
 def local_name(name: Node) -> str:
@@ -62,9 +89,14 @@ def local_name(name: Node) -> str:
 
 def qualified_callee(callee: str, bindings: dict[str, str]) -> str | None:
     head, dot, rest = callee.partition(".")
-    if not DOTTED_CALLEE.fullmatch(callee) or head not in bindings:
+    base = bindings.get(head)
+    if base is None:
         return None
-    return bindings[head] + dot + rest
+    if not dot and head.isascii() and head.isidentifier():
+        return base
+    if DOTTED_CALLEE.fullmatch(callee) is None:
+        return None
+    return base + dot + rest
 
 
 def positional_arguments(arguments: list[Node]) -> list[Node]:
@@ -72,16 +104,27 @@ def positional_arguments(arguments: list[Node]) -> list[Node]:
 
 
 def keyword_values(arguments: list[Node]) -> dict[str, Node]:
-    keywords = (argument for argument in arguments if argument.type == KEYWORD_ARGUMENT_KIND)
-    return {
-        node_text(keyword.child_by_field_name("name")) or "": keyword.child_by_field_name("value") or keyword
-        for keyword in keywords
-    }
+    if not arguments:
+        return {}
+    result: dict[str, Node] = {}
+    for argument in arguments:
+        if argument.type == KEYWORD_ARGUMENT_KIND:
+            result[node_text(argument.child_by_field_name("name")) or ""] = (
+                argument.child_by_field_name("value") or argument
+            )
+    return result
 
 
 def has_bound(arguments: list[Node], call: BoundedCall) -> bool:
-    bound = keyword_values(arguments).get(call.bound)
-    if bound is not None:
-        return node_text(bound) != "None"
-    has_positional_bound = call.position is not None and len(positional_arguments(arguments)) > call.position
-    return has_positional_bound or has_unknown_argument(arguments)
+    positional = 0
+    unknown = False
+    for argument in arguments:
+        kind = argument.type
+        if kind != KEYWORD_ARGUMENT_KIND:
+            positional += 1
+            unknown = unknown or kind in UNKNOWN_ARGUMENT_KINDS
+            continue
+        if node_text(argument.child_by_field_name("name")) == call.bound:
+            value = argument.child_by_field_name("value") or argument
+            return node_text(value) != "None"
+    return (call.position is not None and positional > call.position) or unknown

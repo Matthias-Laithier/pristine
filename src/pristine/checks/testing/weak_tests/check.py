@@ -7,6 +7,8 @@ from pristine.syntax.parsing import ParsedFile
 
 
 def check_weak_tests(parsed: ParsedFile) -> list[Finding]:
+    if not parsed.is_test:
+        return []
     if parsed.language == "python":
         return list(python_weak_tests(parsed))
     if parsed.language in SCRIPT_LANGUAGES:

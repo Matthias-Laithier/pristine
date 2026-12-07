@@ -1,9 +1,10 @@
 import re
+from collections import deque
 from dataclasses import dataclass
+from typing import Protocol
 
 from pristine.project.commands.shell import invoked_make_targets
 from pristine.project.repository.makefile_syntax import Rule, parse_makefile
-from pristine.project.repository.sources import SourceReader
 
 DEFAULT_VARIABLES = {"MAKE": "make"}
 VARIABLE_REFERENCE = re.compile(r"\$[({]([\w.\-]+)[)}]")
@@ -11,6 +12,13 @@ EXPANSION_DEPTH_LIMIT = 10
 FAST_GATE = "check"
 COMPLETE_GATE = "check-all"
 INCLUDE_PATTERN_MARKERS = ("$", "*", "?", "[")
+
+
+class Reader(Protocol):
+    checked: set[str]
+
+    def text(self, relative: str) -> str | None: ...
+    def is_local_file(self, relative: str) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -21,6 +29,8 @@ class Makefile:
     special_targets: frozenset[str] = frozenset()
 
     def expand(self, text: str) -> str:
+        if "$" not in text:
+            return text
         for _ in range(EXPANSION_DEPTH_LIMIT):
             expanded = VARIABLE_REFERENCE.sub(lambda match: self.variables.get(match[1], match[0]), text)
             if expanded == text:
@@ -52,7 +62,7 @@ def reach(makefile: Makefile, target: str) -> Reach:
     return Reach(frozenset(reached), tuple(commands))
 
 
-def merged_rule(existing: Rule | None, addition: Rule) -> Rule:
+def _merged_rule(existing: Rule | None, addition: Rule) -> Rule:
     if existing is None:
         return addition
     return Rule(
@@ -64,24 +74,23 @@ def merged_rule(existing: Rule | None, addition: Rule) -> Rule:
     )
 
 
-def is_followable_include(reader: SourceReader, name: str) -> bool:
+def _followable_include(reader: Reader, name: str) -> bool:
     return not any(marker in name for marker in INCLUDE_PATTERN_MARKERS) and reader.is_local_file(name)
 
 
-def load_makefile(reader: SourceReader, path: str) -> Makefile | None:
+def load_makefile(reader: Reader, path: str) -> Makefile | None:
     rules: dict[str, Rule] = {}
     variables = dict(DEFAULT_VARIABLES)
-    pending, visited = [path], set()
-    special_targets: set[str] = set()
+    pending, visited, special_targets = deque([path]), set(), set()
     while pending:
-        current = pending.pop(0)
+        current = pending.popleft()
         text = None if current in visited else reader.text(current)
         visited.add(current)
         if text is None:
             continue
         syntax = parse_makefile(text, current)
-        rules |= {name: merged_rule(rules.get(name), addition) for name, addition in syntax.rules.items()}
+        rules |= {name: _merged_rule(rules.get(name), addition) for name, addition in syntax.rules.items()}
         variables.update(syntax.variables)
         special_targets.update(syntax.special_targets)
-        pending.extend(name for name in syntax.includes if is_followable_include(reader, name))
+        pending.extend(name for name in syntax.includes if _followable_include(reader, name))
     return Makefile(path, rules, variables, frozenset(special_targets)) if path in reader.checked else None

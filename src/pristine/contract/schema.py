@@ -27,21 +27,21 @@ class ContractError(ValueError):
         self.message = message
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BoundaryRule:
     source: str
     forbid: tuple[str, ...]
     reason: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ForbiddenImportRule:
     module: str
     reason: str = ""
     allow_in: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OwnershipRule:
     only_in: tuple[str, ...]
     calls: tuple[str, ...] = ()
@@ -49,7 +49,7 @@ class OwnershipRule:
     reason: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RepoContract:
     source_path: str | None = None
     root_dir: str | None = None

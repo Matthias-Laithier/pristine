@@ -1,64 +1,77 @@
 import hashlib
 import json
+import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 
-lazy from tree_sitter import Node
+lazy from tree_sitter import Query, QueryCursor
 
-from pristine.checks.core.readability.function_clones.bodies import MINIMUM_STATEMENTS
+from pristine.checks.core.readability.function_clones.bodies import (
+    SCRIPT_FUNCTIONS,
+    long_script_bodies,
+    script_body_records,
+)
+from pristine.checks.core.readability.function_clones.script_shapes import table_for
+from pristine.checks.core.readability.function_clones.scripts import SYNTAX_RECOVERY_REASON
+from pristine.files.classification import is_generated
+from pristine.imports.import_cache import stat_signature
 from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcome_lines import encoded_outcome
-from pristine.reports.outcomes import Checked, Outcome, Unchecked
-from pristine.services.grammars import GrammarError, language_for
-from pristine.syntax.nodes import FUNCTION_KINDS
-from pristine.syntax.parsing import all_nodes, function_name, line_of, node_text, parse_file
-from pristine.syntax.python_scopes import own_nodes
+from pristine.reports.outcomes import Checked, FileRead, Outcome, Unchecked
+from pristine.services.grammars import SCRIPT_LANGUAGES, GrammarError, language_for, parser_for
 
-FUNCTIONS = frozenset(
-    {
-        "function_declaration",
-        "generator_function_declaration",
-        "function_expression",
-        "arrow_function",
-        "method_definition",
-        "generator_function",
-    }
-)
-STATEMENTS = frozenset({"lexical_declaration", "variable_declaration"})
-IGNORED = frozenset({"comment", ";"})
+_SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
 
 
-def shape(node: Node) -> object:
-    children = [shape(child) for child in node.children if child.type not in IGNORED]
-    return [node.type, children] if children else [node.type, node_text(node)]
+@lru_cache(maxsize=len(SCRIPT_LANGUAGES))
+def _function_query(language: str) -> Query:
+    grammar = parser_for(language).language
+    if grammar is None:
+        raise GrammarError(f"parser for {language} has no language attached")
+    named = True
+    patterns = " ".join(
+        f"({kind})" for kind in sorted(SCRIPT_FUNCTIONS) if grammar.id_for_node_kind(kind, named) is not None
+    )
+    return Query(grammar, f"[{patterns}] @function")
 
 
-def candidate(path: str, function: Node) -> Finding | None:
-    body = function.child_by_field_name("body")
-    if body is None or body.type != "statement_block":
-        return None
-    nodes = list(own_nodes(body, FUNCTION_KINDS | {"class_declaration", "class"}))
-    count = sum(node.type.endswith("_statement") or node.type in STATEMENTS for node in nodes)
-    if count < MINIMUM_STATEMENTS:
-        return None
-    digest = hashlib.sha256(json.dumps(shape(body), ensure_ascii=False).encode()).hexdigest()
-    payload = json.dumps({"name": function_name(function), "shape": digest})
-    return Finding(path, line_of(function), "STR-10", Severity.WARNING, payload)
+def _read_script(path: str) -> tuple[bytes, dict[str, FileRead] | None]:
+    with Path(path).open("rb") as source:
+        before = stat_signature(os.fstat(source.fileno()))
+        raw = source.read()
+        after = stat_signature(os.fstat(source.fileno()))
+    digest = "file:" + hashlib.sha256(raw).hexdigest()
+    reads = {path: FileRead(listed=False, digest=digest, signature=before)} if before == after else None
+    return raw, reads
 
 
 def inspect(path: str) -> Outcome:
     try:
-        text = Path(path).read_text(errors="replace")
-        language = language_for(Path(path))
-        if language not in {"javascript", "typescript", "tsx"}:
+        file_path = Path(path)
+        raw, reads = _read_script(path)
+        if not raw:
+            return Checked([], reads)
+        try:
+            text, content = raw.decode(), raw
+        except UnicodeDecodeError:
+            text = raw.decode(errors="replace")
+            content = text.encode()
+        if is_generated(text):
+            return Checked([], reads)
+        language = language_for(file_path)
+        if language not in _SCRIPT_LANGUAGE_SET:
             return Unchecked("clone extraction has no JS/TS grammar for this path")
-        parsed = parse_file(path, text, language)
+        tree = parser_for(language).parse(content)
     except (OSError, GrammarError, RecursionError) as error:
         return Unchecked(f"clone extraction failed: {error}")
-    if parsed.root.has_error:
-        return Unchecked("clone extraction could not parse JS/TS without syntax recovery")
-    records = (candidate(path, function) for function in all_nodes(parsed) if function.type in FUNCTIONS)
-    return Checked([record for record in records if record is not None])
+    if tree.root_node.has_error:
+        return Checked([Finding(path, 1, "STR-10", Severity.ERROR, SYNTAX_RECOVERY_REASON)], reads)
+    functions = QueryCursor(_function_query(language)).captures(tree.root_node).get("function", [])
+    table = table_for(language)
+    bodies = long_script_bodies(functions, table, full_count=False)
+    bodies.sort(key=lambda pair: (pair[0].start_byte, -pair[0].end_byte))
+    return Checked([], reads, clone_blocks=script_body_records(bodies, content, table))
 
 
 def main() -> None:

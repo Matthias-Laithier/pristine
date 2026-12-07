@@ -1,15 +1,15 @@
 import argparse
 import sys
-from dataclasses import replace
 from pathlib import Path
+lazy from dataclasses import replace
 
-from pristine.catalog.check_listing import matches_selector, select_entries
-from pristine.contract import ContractError, cwd_exclude_patterns, load_contract
-from pristine.files.discovery import discover_changed_files, discover_files
 from pristine.reports.findings import Finding, FindingKind
 from pristine.reports.report import Report
-from pristine.services.grammars import GrammarError, language_for
-from pristine.syntax.parsing import FunctionSpan, parse_file
+lazy from pristine.catalog.check_listing import select_entries
+lazy from pristine.contract import ContractError, cwd_exclude_patterns, load_contract
+lazy from pristine.files.discovery import discover_changed_files, discover_files
+lazy from pristine.services.grammars import GrammarError, language_for
+lazy from pristine.syntax.parsing import FunctionSpan, parse_file
 
 EXIT_USAGE = 2
 WHOLE_FILE_DIFF_CHECKS = frozenset(
@@ -34,17 +34,13 @@ def validate_check_args(arguments: argparse.Namespace) -> int | None:
     return None if validate_selectors(arguments.only) else EXIT_USAGE
 
 
-def _cwd_excludes(patterns: tuple[str, ...], root_dir: str | None) -> list[str]:
-    return cwd_exclude_patterns(patterns, root_dir)
-
-
 def contract_excludes(paths: list[Path]) -> tuple[list[str], Report | None]:
     anchor = next((path for path in paths if path.exists()), Path("."))
     try:
         contract = load_contract(anchor)
     except ContractError as error:
         return [], Report([], {error.path: error.message}, {}, 0, ())
-    return _cwd_excludes(contract.exclude, contract.root_dir), None
+    return cwd_exclude_patterns(contract.exclude, contract.root_dir), None
 
 
 def validate_selectors(selectors: list[str]) -> bool:
@@ -60,11 +56,12 @@ def validate_selectors(selectors: list[str]) -> bool:
 def filter_by_selectors(report: Report, selectors: list[str]) -> Report:
     if not selectors:
         return report
+    normalized = tuple((selector.upper(), f"{selector.upper()}-") for selector in selectors)
     kept = [
         finding
         for finding in report.findings
         if finding.kind is FindingKind.VERIFICATION
-        or any(matches_selector(finding.check_id, selector) for selector in selectors)
+        or any(finding.check_id == exact or finding.check_id.startswith(prefix) for exact, prefix in normalized)
     ]
     return replace(report, findings=kept)
 
@@ -81,11 +78,13 @@ def _function_spans(path: str) -> list[FunctionSpan]:
 
 
 def _touches_function(finding: Finding, allowed: set[int], spans: list[FunctionSpan]) -> bool:
-    if finding.check_id == "STR-3":
-        matching = [span for span in spans if span.start_line <= finding.line <= span.end_line]
-    else:
-        matching = [span for span in spans if span.start_line == finding.line]
-    return any(span.start_line <= line <= span.end_line for span in matching for line in allowed)
+    is_nesting = finding.check_id == "STR-3"
+    return any(
+        span.start_line <= line <= span.end_line
+        for span in spans
+        if (span.start_line <= finding.line <= span.end_line if is_nesting else span.start_line == finding.line)
+        for line in allowed
+    )
 
 
 def _in_changed_lines(
@@ -99,14 +98,17 @@ def _in_changed_lines(
     if allowed is None or finding.line in allowed or finding.check_id in WHOLE_FILE_DIFF_CHECKS:
         return True
     if finding.check_id in FUNCTION_ANCHORED_CHECKS:
-        return _touches_function(finding, allowed, span_cache.get(finding.path, []))
+        spans = span_cache.get(finding.path)
+        if spans is None:
+            spans = _function_spans(finding.path)
+            span_cache[finding.path] = spans
+        return _touches_function(finding, allowed, spans)
     return False
 
 
 def filter_by_diff_lines(report: Report, line_ranges: dict[str, set[int] | None] | None) -> Report:
     if line_ranges is None:
         return report
-    needed = {finding.path for finding in report.findings if finding.check_id in FUNCTION_ANCHORED_CHECKS}
-    span_cache = {path: _function_spans(path) for path in needed}
+    span_cache: dict[str, list[FunctionSpan]] = {}
     kept = [finding for finding in report.findings if _in_changed_lines(finding, line_ranges, span_cache)]
     return replace(report, findings=kept)

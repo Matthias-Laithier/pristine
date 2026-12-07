@@ -1,6 +1,8 @@
 import os
-import tomllib
+import stat
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
+lazy import tomllib
 
 from pristine.contract.schema import ContractError, RepoContract, parse_contract
 from pristine.files.discovery import relative_to
@@ -8,6 +10,9 @@ from pristine.services.git import repository_root
 
 CONTRACT_FILE = "pristine.toml"
 PYPROJECT_FILE = "pyproject.toml"
+_EMPTY_CONTRACT = RepoContract()
+
+type _FileStamp = tuple[int, int, int, int, int]
 
 
 def _search_directories(start: Path) -> list[Path]:
@@ -20,6 +25,16 @@ def _search_directories(start: Path) -> list[Path]:
         if git_root is not None and candidate == git_root:
             break
     return directories
+
+
+def _file_stamp(file: Path) -> _FileStamp | None:
+    try:
+        info = os.stat(file)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _read_toml(file: Path, shown: str) -> dict[str, object]:
@@ -36,17 +51,15 @@ def _read_toml(file: Path, shown: str) -> dict[str, object]:
     return dict[str, object](document)
 
 
-def _contract_in_directory(directory: Path, current: str) -> RepoContract | None:
-    root_dir = directory.resolve().as_posix()
-    dedicated = directory / CONTRACT_FILE
-    if dedicated.is_file():
-        shown = relative_to(dedicated.resolve().as_posix(), current)
-        return parse_contract(_read_toml(dedicated, shown), shown, root_dir)
-    pyproject = directory / PYPROJECT_FILE
-    if not pyproject.is_file():
-        return None
-    shown = relative_to(pyproject.resolve().as_posix(), current)
-    document = _read_toml(pyproject, shown)
+@lru_cache(maxsize=256)
+def _cached_contract(
+    file_path: str, current: str, root_dir: str, *, is_pyproject: bool, stamp: _FileStamp
+) -> RepoContract | None:
+    del stamp
+    shown = relative_to(os.path.realpath(file_path), current)
+    document = _read_toml(Path(file_path), shown)
+    if not is_pyproject:
+        return parse_contract(document, shown, root_dir)
     tool = document.get("tool")
     if not isinstance(tool, dict) or "pristine" not in tool:
         return None
@@ -56,22 +69,33 @@ def _contract_in_directory(directory: Path, current: str) -> RepoContract | None
     return parse_contract(dict[str, object](section), shown, root_dir)
 
 
+def _contract_in_directory(directory: Path, current: str) -> RepoContract | None:
+    root_dir = directory.as_posix()
+    dedicated = directory / CONTRACT_FILE
+    if (stamp := _file_stamp(dedicated)) is not None:
+        return _cached_contract(str(dedicated), current, root_dir, is_pyproject=False, stamp=stamp)
+    pyproject = directory / PYPROJECT_FILE
+    if (stamp := _file_stamp(pyproject)) is None:
+        return None
+    return _cached_contract(str(pyproject), current, root_dir, is_pyproject=True, stamp=stamp)
+
+
 def load_contract(start: Path | None = None) -> RepoContract:
     current = os.getcwd()
     for directory in _search_directories(Path(".") if start is None else start):
         found = _contract_in_directory(directory, current)
         if found is not None:
             return found
-    return RepoContract()
+    return _EMPTY_CONTRACT
 
 
 def contract_relative(path: str, root_dir: str | None) -> str:
     if root_dir is None:
         return path
-    resolved = os.path.realpath(path)
-    return relative_to(resolved, root_dir)
+    return relative_to(os.path.realpath(path), root_dir)
 
 
+@lru_cache(maxsize=4096)
 def matches_glob(path: str, pattern: str) -> bool:
     candidate = PurePosixPath(path)
     cleaned = pattern.rstrip("/")

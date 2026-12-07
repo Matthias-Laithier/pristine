@@ -4,18 +4,60 @@ import stat
 from contextlib import suppress
 from pathlib import Path
 
+from pristine.services.outcome_cache.preload.seal import (
+    MARSHAL_HEADER,
+    READ_FLAGS,
+    SEAL_LENGTH,
+    SEAL_SEPARATOR,
+    STORE_LIMIT_IN_BYTES,
+    decode_verified_document,
+    encode_document,
+    read_limited_with_mtime,
+    sealed_payload,
+)
+
 IGNORE_FILE = ".gitignore"
 IGNORE_EVERYTHING = b"*\n"
 STORE_PREFIX = "outcomes-"
-STORE_LIMIT_IN_BYTES = 256 * 1024 * 1024
 KEPT_OTHER_STORES = 3
 SECRET_BYTES = 32
 TEMPORARY_SUFFIX = ".tmp"
-READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW
 WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE = 0o644
 SECRET_MODE = 0o600
 FOREIGN_ACCESS_BITS = 0o077
+
+__all__ = [
+    "ENTRY_MODE",
+    "FOREIGN_ACCESS_BITS",
+    "IGNORE_EVERYTHING",
+    "IGNORE_FILE",
+    "KEPT_OTHER_STORES",
+    "MARSHAL_HEADER",
+    "READ_FLAGS",
+    "SEAL_LENGTH",
+    "SEAL_SEPARATOR",
+    "SECRET_BYTES",
+    "SECRET_MODE",
+    "STORE_LIMIT_IN_BYTES",
+    "STORE_PREFIX",
+    "TEMPORARY_SUFFIX",
+    "WRITE_FLAGS",
+    "decode_verified_document",
+    "encode_document",
+    "last_used",
+    "owned_directory",
+    "prepared_store",
+    "publish_once",
+    "read_limited",
+    "read_limited_with_mtime",
+    "remove_older_stores",
+    "sealed_payload",
+    "temporary_beside",
+    "user_secret",
+    "write_atomically",
+    "written_temporary",
+]
 
 
 def owned_directory(path: Path) -> None:
@@ -63,13 +105,7 @@ def publish_once(target: Path, data: bytes, mode: int) -> None:
 
 
 def read_limited(path: Path, limit: int = STORE_LIMIT_IN_BYTES) -> bytes | None:
-    try:
-        with os.fdopen(os.open(path, READ_FLAGS), "rb") as source:
-            metadata = os.fstat(source.fileno())
-            is_bounded = stat.S_ISREG(metadata.st_mode) and metadata.st_size <= limit
-            return source.read(limit) if is_bounded else None
-    except OSError:
-        return None
+    return read_limited_with_mtime(path, limit)[0]
 
 
 def user_secret(directory: Path) -> bytes:
@@ -107,6 +143,6 @@ def prepared_store(root: Path, name: str) -> Path:
     owned_directory(root)
     if not os.path.lexists(root / IGNORE_FILE):
         write_atomically(root / IGNORE_FILE, IGNORE_EVERYTHING)
-    if not os.path.lexists(root / name):
+    if name.startswith(STORE_PREFIX) and not os.path.lexists(root / name):
         remove_older_stores(root, name)
     return root / name

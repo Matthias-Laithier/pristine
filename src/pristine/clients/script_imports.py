@@ -4,7 +4,7 @@ from dataclasses import dataclass
 lazy from tree_sitter import Node
 
 from pristine.clients.literals import string_content
-from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text, typed_nodes
+from pristine.syntax.parsing import ParsedFile, all_nodes, compact_text, line_of, node_text, typed_nodes
 
 SCRIPT_LOADER_NAMES = frozenset({"require", "import"})
 CALLING_KINDS = {"call_expression": "function", "new_expression": "constructor"}
@@ -26,14 +26,19 @@ class CalledReferences:
 
 
 def called_references(source: Node | ParsedFile) -> CalledReferences:
-    calls = typed_nodes(source, *CALLING_KINDS)
-    callees = {
-        "".join((node_text(call.child_by_field_name(CALLING_KINDS[call.type])) or "").split())
-        for call in calls
-        if call.parent is None or call.parent.type != THROW_KIND
-    }
-    segments = (callee.split("(", 1)[0].split(".") for callee in callees)
-    receivers = {".".join(parts[:end]) for parts in segments for end in range(1, len(parts) + 1)}
+    callees: set[str] = set()
+    receivers: set[str] = set()
+    for call in typed_nodes(source, *CALLING_KINDS):
+        if call.parent is not None and call.parent.type == THROW_KIND:
+            continue
+        callee = compact_text(call.child_by_field_name(CALLING_KINDS[call.type]))
+        callees.add(callee)
+        parts = callee.split("(", 1)[0].split(".")
+        prefix = parts[0]
+        receivers.add(prefix)
+        for part in parts[1:]:
+            prefix = f"{prefix}.{part}"
+            receivers.add(prefix)
     return CalledReferences(callees, receivers)
 
 
@@ -50,6 +55,23 @@ def bound_name(binding: Node) -> str:
     if binding.type == "namespace_import":
         return node_text(next(iter(binding.named_children), None)) or ""
     return node_text(binding) or ""
+
+
+def _named_binding_targets(binding: Node, source: str, *, runtime_only: bool) -> Iterator[tuple[str, str]]:
+    for specifier in binding.named_children:
+        if runtime_only and is_type_only_import(specifier):
+            continue
+        name = node_text(specifier.child_by_field_name("name")) or ""
+        yield node_text(specifier.child_by_field_name("alias")) or name, f"{source}/{name}"
+
+
+def binding_targets(binding: Node, source: str, *, runtime_only: bool = False) -> Iterator[tuple[str, str]]:
+    if binding.type == "named_imports":
+        yield from _named_binding_targets(binding, source, runtime_only=runtime_only)
+    elif binding.type == "namespace_import":
+        yield bound_name(binding), source
+    else:
+        yield bound_name(binding), f"{source}/default"
 
 
 def named_import_targets(source: str, named_imports: Node, called: CalledReferences) -> Iterator[str]:
@@ -79,18 +101,47 @@ def is_used_load(call: Node, called: CalledReferences) -> bool:
     return any(map(called.calls_export, names))
 
 
-def script_loader_targets(call: Node, called: CalledReferences) -> list[str]:
-    loader = node_text(call.child_by_field_name("function"))
+def _loader_source(call: Node) -> str | None:
+    if node_text(call.child_by_field_name("function")) not in SCRIPT_LOADER_NAMES:
+        return None
     arguments = call.child_by_field_name("arguments")
-    if loader not in SCRIPT_LOADER_NAMES or arguments is None or arguments.named_child_count != 1:
-        return []
-    source = string_content(arguments.named_children[0])
-    return [] if source is None or not is_used_load(call, called) else [source]
+    if arguments is None or arguments.named_child_count != 1:
+        return None
+    return string_content(arguments.named_children[0])
 
 
-def script_import_modules(source: Node | ParsedFile) -> Iterator[tuple[str, int]]:
+def _matches_packages(module: str, packages: frozenset[str] | None) -> bool:
+    if packages is None or module in packages:
+        return True
+    index = module.find("/")
+    while index != -1:
+        if module[:index] in packages:
+            return True
+        index = module.find("/", index + 1)
+    return False
+
+
+def _candidate_source(node: Node) -> str | None:
+    if node.type == "import_statement":
+        return None if is_type_only_import(node) else string_content(node.child_by_field_name("source"))
+    return _loader_source(node)
+
+
+def script_import_modules(
+    source: Node | ParsedFile, packages: frozenset[str] | None = None
+) -> Iterator[tuple[str, int]]:
+    candidates = [
+        (node, module)
+        for node in typed_nodes(source, "import_statement", "call_expression")
+        if (module := _candidate_source(node)) is not None and _matches_packages(module, packages)
+    ]
+    if not candidates:
+        return
     called = called_references(source)
-    for node in typed_nodes(source, "import_statement", "call_expression"):
-        targets = list(script_import_targets(node, called)) if node.type == "import_statement" else []
-        targets += script_loader_targets(node, called) if node.type == "call_expression" else []
+    for node, module in candidates:
+        targets = (
+            list(script_import_targets(node, called))
+            if node.type == "import_statement"
+            else ([module] if is_used_load(node, called) else [])
+        )
         yield from ((target, line_of(node)) for target in targets)

@@ -1,4 +1,8 @@
-from pristine.checks.boundaries.backend import (
+from functools import cache, lru_cache
+
+from pristine.checks.definitions import FileCheck, PathCheck
+from pristine.services.grammars import SCRIPT_LANGUAGES
+lazy from pristine.checks.boundaries.backend import (
     cache_and_queues,
     fastapi_lifecycle,
     loop_queries,
@@ -6,7 +10,7 @@ from pristine.checks.boundaries.backend import (
     resource_lifecycle,
     sqlalchemy_async,
 )
-from pristine.checks.boundaries.data_flow import (
+lazy from pristine.checks.boundaries.data_flow import (
     boundary_parsing,
     injection,
     interpolated_logs,
@@ -14,7 +18,7 @@ from pristine.checks.boundaries.data_flow import (
     scattered_settings,
     secret_logging,
 )
-from pristine.checks.boundaries.execution import (
+lazy from pristine.checks.boundaries.execution import (
     async_blocking,
     http_responses,
     manual_retries,
@@ -25,7 +29,7 @@ from pristine.checks.boundaries.execution import (
     unbounded_calls,
     unbounded_fan_out,
 )
-from pristine.checks.boundaries.frontend import (
+lazy from pristine.checks.boundaries.frontend import (
     banned_use_effect,
     component_complexity,
     hooks_rules,
@@ -38,7 +42,7 @@ from pristine.checks.boundaries.frontend import (
     vite_tailwind,
     zod_type_drift,
 )
-from pristine.checks.composition import (
+lazy from pristine.checks.composition import (
     concrete_inheritance,
     contract_boundaries,
     directory_direction,
@@ -49,7 +53,7 @@ from pristine.checks.composition import (
     parameter_mutation,
     stateless_classes,
 )
-from pristine.checks.composition.architecture import (
+lazy from pristine.checks.composition.architecture import (
     bundle_hygiene,
     contract_strings,
     coupling_budgets,
@@ -59,7 +63,7 @@ from pristine.checks.composition.architecture import (
     fullstack_parity,
     singleton_resources,
 )
-from pristine.checks.core.placement import (
+lazy from pristine.checks.core.placement import (
     asset_location,
     directory_grouping,
     feature_cohesion,
@@ -70,7 +74,7 @@ from pristine.checks.core.placement import (
     path_ownership,
     service_location,
 )
-from pristine.checks.core.readability import (
+lazy from pristine.checks.core.readability import (
     comments,
     dispatch_chains,
     file_size,
@@ -80,9 +84,8 @@ from pristine.checks.core.readability import (
     nested_components,
     nesting,
 )
-from pristine.checks.core.values import global_mutation, model_settings_literals, naive_datetimes, type_escapes
-from pristine.checks.definitions import FileCheck, PathCheck
-from pristine.checks.testing import (
+lazy from pristine.checks.core.values import global_mutation, model_settings_literals, naive_datetimes, type_escapes
+lazy from pristine.checks.testing import (
     dependent_oracles,
     location_of_tests,
     model_clients_in_tests,
@@ -94,94 +97,80 @@ from pristine.checks.testing import (
     weak_tests,
 )
 
-FILE_CHECKS: tuple[FileCheck, ...] = (
-    file_size.CHECK,
-    function_size.CHECK,
-    nesting.CHECK,
-    comments.CHECK,
-    global_placement.CHECK,
-    service_location.CHECK,
-    dispatch_chains.CHECK,
-    greppable_names.CHECK,
-    nested_components.CHECK,
-    path_ownership.CHECK,
-    zod_type_drift.CHECK,
-    tailwind_tokens.CHECK,
-    component_complexity.CHECK,
-    init_files.CHECK,
-    concrete_inheritance.CHECK,
-    stateless_classes.CHECK,
-    export_contract.CHECK,
-    import_time_work.CHECK,
-    bundle_hygiene.CHECK,
-    scattered_settings.CHECK,
-    unbounded_calls.CHECK,
-    swallowed_failures.CHECK,
-    task_ownership.CHECK,
-    injection.CHECK,
-    async_blocking.CHECK,
-    unbounded_fan_out.CHECK,
-    interpolated_logs.CHECK,
-    global_mutation.CHECK,
-    parameter_mutation.CHECK,
-    model_settings_literals.CHECK,
-    type_escapes.CHECK,
-    naive_datetimes.CHECK,
-    boundary_parsing.CHECK,
-    http_responses.CHECK,
-    manual_retries.CHECK,
-    transport_safety.CHECK,
-    banned_use_effect.CHECK,
-    index_keys.CHECK,
-    jsx_accessibility.CHECK,
-    tenacity_bounds.CHECK,
-    pydantic_v1.CHECK,
-    hooks_rules.CHECK,
-    vite_tailwind.CHECK,
-    secret_logging.CHECK,
-    resource_lifecycle.CHECK,
-    cache_and_queues.CHECK,
-    fastapi_lifecycle.CHECK,
-    sqlalchemy_async.CHECK,
-    loop_queries.CHECK,
-    pydantic_perf.CHECK,
-    render_safety.CHECK,
-    query_safety.CHECK,
-    router_and_ui.CHECK,
-    private_access_in_tests.CHECK,
-    nondeterministic_tests.CHECK,
-    dependent_oracles.CHECK,
-    model_clients_in_tests.CHECK,
-    skipped_tests.CHECK,
-    weak_tests.CHECK,
-    rtl_craft.CHECK,
-)
-PATH_CHECKS: tuple[PathCheck, ...] = (
-    asset_location.CHECK,
-    directory_grouping.CHECK,
-    function_clones.CHECK,
-    feature_cohesion.CHECK,
-    module_gravity.CHECK,
-    module_cohesion.CHECK,
-    import_cycles.CHECK,
-    directory_direction.CHECK,
-    contract_boundaries.CHECK,
-    facade_boundaries.CHECK,
-    coupling_budgets.CHECK,
-    singleton_resources.CHECK,
-    dead_modules.CHECK,
-    contract_strings.CHECK,
-    fullstack_parity.CHECK,
-    declared_deps.CHECK,
-    edited_migrations.CHECK,
-    location_of_tests.CHECK,
-    reachability_of_tests.CHECK,
-)
+
+@cache
+def _shared_file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
+        *(m.CHECK for m in (dispatch_chains, greppable_names, path_ownership, concrete_inheritance, stateless_classes)),
+        *(m.CHECK for m in (export_contract, import_time_work, scattered_settings, unbounded_calls)),
+        *(m.CHECK for m in (swallowed_failures, task_ownership, injection, async_blocking, unbounded_fan_out)),
+        *(m.CHECK for m in (interpolated_logs, global_mutation, parameter_mutation, model_settings_literals)),
+        *(m.CHECK for m in (type_escapes, boundary_parsing, http_responses, manual_retries, transport_safety)),
+        *(m.CHECK for m in (secret_logging, private_access_in_tests, nondeterministic_tests, dependent_oracles)),
+        *(m.CHECK for m in (model_clients_in_tests, skipped_tests, weak_tests)),
+    )
 
 
-def file_checks() -> list[FileCheck]:
-    return list(FILE_CHECKS)
+@cache
+def _python_only_file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (init_files, naive_datetimes, tenacity_bounds, pydantic_v1, resource_lifecycle)),
+        *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, loop_queries, pydantic_perf)),
+    )
 
 
-def path_checks() -> list[PathCheck]:
-    return list(PATH_CHECKS)
+@cache
+def _script_only_file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (nested_components, zod_type_drift, tailwind_tokens, component_complexity, bundle_hygiene)),
+        *(m.CHECK for m in (banned_use_effect, index_keys, jsx_accessibility, hooks_rules, vite_tailwind)),
+        *(m.CHECK for m in (render_safety, query_safety, router_and_ui, rtl_craft)),
+    )
+
+
+@lru_cache(maxsize=16)
+def file_checks_for(language: str) -> tuple[FileCheck, ...]:
+    if language == "python":
+        return (*_shared_file_checks(), *_python_only_file_checks())
+    if language in SCRIPT_LANGUAGES:
+        return (*_shared_file_checks(), *_script_only_file_checks())
+    return _shared_file_checks()
+
+
+@cache
+def file_checks() -> tuple[FileCheck, ...]:
+    return (
+        *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
+        *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
+        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, concrete_inheritance)),
+        *(m.CHECK for m in (stateless_classes, export_contract, import_time_work, bundle_hygiene, scattered_settings)),
+        *(m.CHECK for m in (unbounded_calls, swallowed_failures, task_ownership, injection, async_blocking)),
+        *(m.CHECK for m in (unbounded_fan_out, interpolated_logs, global_mutation, parameter_mutation)),
+        *(m.CHECK for m in (model_settings_literals, type_escapes, naive_datetimes, boundary_parsing, http_responses)),
+        *(m.CHECK for m in (manual_retries, transport_safety, banned_use_effect, index_keys, jsx_accessibility)),
+        *(m.CHECK for m in (tenacity_bounds, pydantic_v1, hooks_rules, vite_tailwind, secret_logging)),
+        *(m.CHECK for m in (resource_lifecycle, cache_and_queues, fastapi_lifecycle, sqlalchemy_async, loop_queries)),
+        *(m.CHECK for m in (pydantic_perf, render_safety, query_safety, router_and_ui, private_access_in_tests)),
+        *(m.CHECK for m in (nondeterministic_tests, dependent_oracles, model_clients_in_tests, skipped_tests)),
+        *(m.CHECK for m in (weak_tests, rtl_craft)),
+    )
+
+
+@cache
+def path_checks() -> tuple[PathCheck, ...]:
+    return (
+        *(m.CHECK for m in (asset_location, directory_grouping, function_clones, feature_cohesion, module_gravity)),
+        *(m.CHECK for m in (module_cohesion, import_cycles, directory_direction, contract_boundaries)),
+        *(m.CHECK for m in (facade_boundaries, coupling_budgets, singleton_resources, dead_modules, contract_strings)),
+        *(m.CHECK for m in (fullstack_parity, declared_deps, edited_migrations, location_of_tests)),
+        reachability_of_tests.CHECK,
+    )
+
+
+def __getattr__(name: str) -> tuple[FileCheck, ...] | tuple[PathCheck, ...]:
+    if name == "FILE_CHECKS":
+        return file_checks()
+    if name == "PATH_CHECKS":
+        return path_checks()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

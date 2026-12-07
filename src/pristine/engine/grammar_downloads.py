@@ -1,7 +1,8 @@
+import os
 from pathlib import Path
 
 from pristine.files.classification import BINARY_SNIFF_BYTES, is_generated, skip_reason
-from pristine.services.grammars import cached_languages, language_for
+from pristine.services.grammars import LANGUAGE_BY_SUFFIX, cached_languages
 
 DOWNLOAD_NOTICE = "pristine: downloading the {language} grammar (first use)"
 
@@ -14,18 +15,21 @@ def file_head(path: Path) -> bytes | None:
         return None
 
 
-def uncached_language(shown_path: str, cached: frozenset[str]) -> str | None:
-    path = Path(shown_path)
-    language = language_for(path)
-    if language is None or language in cached:
-        return None
+def needs_grammar(path: Path) -> bool:
     head = file_head(path)
-    if head is None or skip_reason(path, head) is not None or is_generated(head.decode(errors="replace")):
-        return None
-    return language
+    return head is not None and skip_reason(path, head) is None and not is_generated(head.decode(errors="replace"))
 
 
 def grammar_download_notices(paths: list[str]) -> list[str]:
+    by_language: dict[str, list[str]] = {}
+    for shown_path in paths:
+        if (language := LANGUAGE_BY_SUFFIX.get(os.path.splitext(shown_path)[1].lower())) is not None:
+            by_language.setdefault(language, []).append(shown_path)
+    if not by_language:
+        return []
     cached = cached_languages()
-    languages = {language for path in paths if (language := uncached_language(path, cached)) is not None}
-    return [DOWNLOAD_NOTICE.format(language=language) for language in sorted(languages)]
+    return [
+        DOWNLOAD_NOTICE.format(language=language)
+        for language in sorted(by_language)
+        if language not in cached and any(needs_grammar(Path(path)) for path in by_language[language])
+    ]

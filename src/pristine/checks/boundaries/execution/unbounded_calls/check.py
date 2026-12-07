@@ -1,28 +1,41 @@
-from pristine.checks.boundaries.execution.unbounded_calls.python_calls import PYTHON_REQUIRED_TEXT, scan_python
+from pristine.checks.boundaries.execution.unbounded_calls.python_calls import scan_python
 from pristine.checks.boundaries.execution.unbounded_calls.script_calls import scan_script
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
+from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "SAFE-3"
-REQUIRED_TEXT = {"python": PYTHON_REQUIRED_TEXT, **dict.fromkeys(SCRIPT_LANGUAGES, ("fetch", "axios"))}
 SCANNERS = dict.fromkeys(SCRIPT_LANGUAGES, scan_script) | {"python": scan_python}
+
+
+def _may_call_unbounded(parsed: ParsedFile) -> bool:
+    text = parsed.text
+    if parsed.language == "python":
+        kinds = parsed.nodes_by_type
+        return "call" in kinds and (
+            "import_statement" in kinds or "import_from_statement" in kinds or "timeout" in text
+        )
+    return (
+        parsed.language in SCRIPT_LANGUAGES
+        and "call_expression" in parsed.nodes_by_type
+        and ("fetch" in text or "axios" in text)
+    )
 
 
 def check_unbounded_calls(parsed: ParsedFile) -> list[Finding]:
     scanner = SCANNERS.get(parsed.language)
-    violations = [] if scanner is None else scanner(parsed)
+    violations = () if scanner is None else scanner(parsed)
     return [
         Finding(
             parsed.path,
-            line_of(violation.node),
+            line_of(node),
             CHECK_ID,
-            violation.call.severity,
-            f"'{violation.callee}' runs without a timeout or deadline; {violation.call.fix}",
+            call.severity,
+            f"'{callee}' runs without a timeout or deadline; {call.fix}",
         )
-        for violation in violations
+        for node, callee, call in violations
     ]
 
 
@@ -35,5 +48,5 @@ CHECK = FileCheck(
         "(timeout/command_timeout), and explicit timeout=None on httpx or HTTP client methods; "
         "server-side JS/TS/JSX/TSX fetch without signal and axios without timeout."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_unbounded_calls),
+    run=requiring(_may_call_unbounded, check_unbounded_calls),
 )

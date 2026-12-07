@@ -1,7 +1,7 @@
-import hashlib
 import os
 import stat
 from collections.abc import Callable
+lazy import hashlib
 
 from pristine.reports.outcomes import FileRead, Signature
 
@@ -32,8 +32,7 @@ def listing_digest(path: str) -> str:
     return hashlib.sha256(os.fsencode(names)).hexdigest()
 
 
-def target_digest(path: str, *, listed: bool) -> str:
-    metadata = os.stat(path)
+def target_digest(path: str, metadata: os.stat_result, *, listed: bool) -> str:
     if stat.S_ISREG(metadata.st_mode):
         with open(path, "rb") as source:
             return "file:" + hashlib.file_digest(source, "sha256").hexdigest()
@@ -45,13 +44,9 @@ def target_digest(path: str, *, listed: bool) -> str:
 def read_digest(path: str, *, listed: bool) -> str:
     try:
         link = os.lstat(path)
-    except FileNotFoundError, NotADirectoryError:
-        return ABSENT
-    except OSError:
-        return UNREADABLE
-    try:
-        prefix = "link:" + os.readlink(path) + "|" if stat.S_ISLNK(link.st_mode) else ""
-        return prefix + target_digest(path, listed=listed)
+        if stat.S_ISLNK(link.st_mode):
+            return "link:" + os.readlink(path) + "|" + target_digest(path, os.stat(path), listed=listed)
+        return target_digest(path, link, listed=listed)
     except FileNotFoundError, NotADirectoryError:
         return ABSENT
     except OSError:

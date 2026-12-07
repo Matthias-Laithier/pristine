@@ -1,35 +1,25 @@
+from collections.abc import Mapping
+
+from pristine.audit import schema
 from pristine.audit.models import AuditReport, DependencyFinding, SourceEvidence
-from pristine.audit.schema import (
-    MalformedNativeRecord,
-    PackageIdentity,
-    array,
-    decode_output,
-    fields,
-    fixed_versions,
-    object_record,
-    text,
-    texts,
-)
+from pristine.audit.schema import MalformedNativeRecord, PackageIdentity
 
 __all__ = ["parse_osv_json"]
 
-ADVISORY_FIELDS = (
-    "schema_version",
-    "id",
-    "modified",
-    "published",
-    "withdrawn",
-    "aliases",
-    "related",
-    "upstream",
-    "summary",
-    "details",
-    "affected",
-    "references",
-    "severity",
-    "database_specific",
-    "credits",
-)
+ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "root": frozenset({"results", "experimental_config"}),
+    "config": frozenset({"licenses"}),
+    "licenses": frozenset({"summary", "allowlist"}),
+    "source_result": frozenset({"source", "packages"}),
+    "source": frozenset({"path", "type"}),
+    "package_result": frozenset({"package", "vulnerabilities", "groups", "dependency_groups"}),
+    "package": frozenset({"name", "version", "ecosystem", "purl"}),
+    "group": frozenset({"ids", "aliases", "max_severity"}),
+    "advisory": frozenset(
+        {"schema_version", "id", "modified", "published", "withdrawn", "aliases", "related", "upstream"}
+        | {"summary", "details", "affected", "references", "severity", "database_specific", "credits"}
+    ),
+}
 
 
 def parse_osv_json(output: str, problems: tuple[str, ...] = ()) -> AuditReport:
@@ -37,7 +27,7 @@ def parse_osv_json(output: str, problems: tuple[str, ...] = ()) -> AuditReport:
         return AuditReport((), (), problems)
     parser = _ResultParser(problems)
     try:
-        parser.parse(decode_output(output))
+        parser.parse(schema.decode_output(output))
     except (ValueError, RecursionError) as error:
         parser.problems.append(str(error) if isinstance(error, MalformedNativeRecord) else "invalid native JSON")
     if not any(source.package_count > 0 for source in parser.sources):
@@ -51,41 +41,40 @@ class _ResultParser:
         self.sources: list[SourceEvidence] = []
         self.problems = list(problems)
 
-    def parse(self, document: dict[str, object]) -> None:
-        self._inspect(document, ("results", "experimental_config"), "native output")
+    def _inspect(self, document: Mapping[object, object], key: str, context: str) -> None:
+        if not (document.keys() <= ALLOWED_FIELDS[key]):
+            self.problems.append(f"{context} has unsupported fields")
+
+    def _record(self, value: object, key: str, context: str) -> Mapping[object, object]:
+        document = schema.object_record(value, context)
+        self._inspect(document, key, context)
+        return document
+
+    def parse(self, document: Mapping[object, object]) -> None:
+        self._inspect(document, "root", "native output")
         if "experimental_config" in document:
-            try:
-                self._analysis_config(document["experimental_config"])
-            except MalformedNativeRecord as error:
-                self.problems.append(str(error))
-        for index, value in enumerate(array(document.get("results"), "native results")):
+            self._analysis_config(document["experimental_config"])
+        for index, value in enumerate(schema.array(document.get("results"), "native results")):
             try:
                 self._source(value)
             except MalformedNativeRecord as error:
                 self.problems.append(f"source {index}: {error}")
 
     def _analysis_config(self, value: object) -> None:
-        config = object_record(value, "native analysis configuration")
-        self._inspect(config, ("licenses",), "native analysis configuration")
-        licenses = object_record(config.get("licenses"), "native license configuration")
-        self._inspect(licenses, ("summary", "allowlist"), "native license configuration")
-        if licenses.get("summary") is not False or "allowlist" not in licenses or licenses["allowlist"] is not None:
-            raise MalformedNativeRecord("native output has unsupported analysis configuration")
-
-    def _inspect(self, document: dict[str, object], allowed: tuple[str, ...], context: str) -> None:
         try:
-            fields(document, allowed, context)
+            config = self._record(value, "config", "native analysis configuration")
+            licenses = self._record(config.get("licenses"), "licenses", "native license configuration")
+            if licenses.get("summary") is not False or "allowlist" not in licenses or licenses["allowlist"] is not None:
+                raise MalformedNativeRecord("native output has unsupported analysis configuration")
         except MalformedNativeRecord as error:
             self.problems.append(str(error))
 
     def _source(self, value: object) -> None:
-        entry = object_record(value, "source result")
-        self._inspect(entry, ("source", "packages"), "source result")
-        origin = object_record(entry.get("source"), "source")
-        self._inspect(origin, ("path", "type"), "source")
-        path = text(origin.get("path"), "source path")
-        source_type = text(origin.get("type"), "source type")
-        packages = array(entry.get("packages"), "source packages")
+        entry = self._record(value, "source_result", "source result")
+        origin = self._record(entry.get("source"), "source", "source")
+        path = schema.text(origin.get("path"), "source path")
+        source_type = schema.text(origin.get("type"), "source type")
+        packages = schema.array(entry.get("packages"), "source packages")
         source = SourceEvidence(path, source_type, len(packages))
         self.sources.append(source)
         if source_type != "lockfile":
@@ -97,61 +86,56 @@ class _ResultParser:
                 self.problems.append(f"{path}: package {index}: {error}")
 
     def _package(self, source: SourceEvidence, value: object) -> None:
-        entry = object_record(value, "package result")
-        self._inspect(entry, ("package", "vulnerabilities", "groups", "dependency_groups"), "package result")
-        metadata = object_record(entry.get("package"), "package")
-        self._inspect(metadata, ("name", "version", "ecosystem", "purl"), "package")
+        entry = self._record(value, "package_result", "package result")
+        meta = self._record(entry.get("package"), "package", "package")
         identity = PackageIdentity(
-            text(metadata.get("name"), "package name"),
-            text(metadata.get("version"), "package version"),
-            text(metadata.get("ecosystem"), "package ecosystem"),
+            schema.text(meta.get("name"), "package name"),
+            schema.text(meta.get("version"), "package version"),
+            schema.text(meta.get("ecosystem"), "package ecosystem"),
         )
         if identity.ecosystem != "PyPI":
             self.problems.append("unsupported native package ecosystem")
-        groups = self._groups(entry)
+        groups = self._groups(entry["groups"]) if "groups" in entry else {}
         first_finding = len(self.findings)
-        for index, advisory in enumerate(array(entry.get("vulnerabilities", []), "vulnerabilities")):
+        if "vulnerabilities" in entry:
+            self._vulnerabilities(source, identity, entry["vulnerabilities"], groups)
+        if groups and not (groups.keys() <= {finding.advisory_id for finding in self.findings[first_finding:]}):
+            self.problems.append("native groups refer to unreported advisories")
+        if "purl" in meta:
+            schema.text(meta["purl"], "package purl")
+        if "dependency_groups" in entry:
+            schema.texts(entry["dependency_groups"], "dependency groups")
+
+    def _vulnerabilities(
+        self, source: SourceEvidence, identity: PackageIdentity, value: object, groups: dict[str, tuple[str, ...]]
+    ) -> None:
+        for index, advisory in enumerate(schema.array(value, "vulnerabilities")):
             try:
                 self.findings.append(self._advisory(source, identity, advisory, groups))
             except MalformedNativeRecord as error:
                 self.problems.append(f"{source.path}: {identity.package}: advisory {index}: {error}")
-        if groups.keys() - {finding.advisory_id for finding in self.findings[first_finding:]}:
-            self.problems.append("native groups refer to unreported advisories")
-        if "purl" in metadata:
-            text(metadata["purl"], "package purl")
-        if "dependency_groups" in entry:
-            texts(entry["dependency_groups"], "dependency groups")
 
     def _advisory(
-        self, source: SourceEvidence, package: PackageIdentity, value: object, groups: dict[str, tuple[str, ...]]
+        self, source: SourceEvidence, pkg: PackageIdentity, value: object, groups: dict[str, tuple[str, ...]]
     ) -> DependencyFinding:
-        advisory = object_record(value, "advisory")
-        identifier = text(advisory.get("id"), "advisory ID")
-        self._inspect(advisory, ADVISORY_FIELDS, "advisory")
-        aliases = self._aliases(advisory.get("aliases", []), "advisory aliases")
+        advisory = schema.object_record(value, "advisory")
+        identifier = schema.text(advisory.get("id"), "advisory ID")
+        self._inspect(advisory, "advisory", "advisory")
+        raw = self._aliases(advisory["aliases"], "advisory aliases") if "aliases" in advisory else ()
+        aliases = tuple(alias for alias in dict.fromkeys((*raw, *groups.get(identifier, ()))) if alias != identifier)
         releases: tuple[str, ...] = ()
-        aliases = tuple(
-            alias for alias in dict.fromkeys((*aliases, *groups.get(identifier, ()))) if alias != identifier
-        )
         try:
-            releases = fixed_versions(advisory, package)
+            releases = schema.fixed_versions(advisory, pkg)
         except MalformedNativeRecord as error:
             self.problems.append(f"{identifier}: {error}")
         return DependencyFinding(
-            source.path,
-            source.source_type,
-            package.package,
-            package.version,
-            package.ecosystem,
-            identifier,
-            aliases,
-            releases,
+            source.path, source.source_type, pkg.package, pkg.version, pkg.ecosystem, identifier, aliases, releases
         )
 
-    def _groups(self, entry: dict[str, object]) -> dict[str, tuple[str, ...]]:
+    def _groups(self, raw_groups: object) -> dict[str, tuple[str, ...]]:
         grouped: dict[str, tuple[str, ...]] = {}
         try:
-            groups = array(entry.get("groups", []), "advisory groups")
+            groups = schema.array(raw_groups, "advisory groups")
         except MalformedNativeRecord as error:
             self.problems.append(str(error))
             return grouped
@@ -163,29 +147,30 @@ class _ResultParser:
         return grouped
 
     def _group(self, value: object, grouped: dict[str, tuple[str, ...]]) -> None:
-        group = object_record(value, "advisory group")
-        self._inspect(group, ("ids", "aliases", "max_severity"), "advisory group")
-        identifiers = texts(group.get("ids"), "group IDs")
+        group = self._record(value, "group", "advisory group")
+        identifiers = schema.texts(group.get("ids"), "group IDs")
         if not identifiers:
             raise MalformedNativeRecord("advisory group has no IDs")
-        aliases = (*identifiers, *self._aliases(group.get("aliases", []), "group aliases"))
-        if grouped.keys() & set(identifiers):
+        raw = self._aliases(group["aliases"], "group aliases") if "aliases" in group else ()
+        aliases = tuple(dict.fromkeys((*identifiers, *raw)))
+        if grouped and not grouped.keys().isdisjoint(identifiers):
             self.problems.append("advisory occurs in multiple native groups")
         for identifier in identifiers:
-            grouped[identifier] = tuple(dict.fromkeys((*grouped.get(identifier, ()), *aliases)))
+            existing = grouped.get(identifier)
+            grouped[identifier] = aliases if existing is None else tuple(dict.fromkeys((*existing, *aliases)))
         if "max_severity" in group and not isinstance(group["max_severity"], str):
             raise MalformedNativeRecord("group severity is not text")
 
     def _aliases(self, value: object, context: str) -> tuple[str, ...]:
-        aliases: list[str] = []
         try:
-            entries = array(value, context)
+            entries = schema.array(value, context)
         except MalformedNativeRecord as error:
             self.problems.append(str(error))
             return ()
+        aliases: list[str] = []
         for entry in entries:
             try:
-                aliases.append(text(entry, context))
+                aliases.append(schema.text(entry, context))
             except MalformedNativeRecord as error:
                 self.problems.append(str(error))
         return tuple(aliases)

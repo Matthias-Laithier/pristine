@@ -1,99 +1,84 @@
 from pristine.project.automation import CHECK_ID, is_configured, is_typescript
 from pristine.project.repository.loading import Project
-from pristine.project.repository.manifests import array, table
+from pristine.project.repository.manifests import table
 from pristine.project.repository.tools import TOOLS_BY_NAME
 from pristine.project.strictness.linting.eslint_configurations import (
     PACKAGE_CONFIG,
     SUPPORTED_FLAT_CONFIGS,
-    config_path,
     package_config,
-    read_config,
-    unsupported_config,
+    resolve_config,
 )
 from pristine.project.strictness.linting.eslint_flat import parse_flat_config
-from pristine.project.strictness.strictness import UnverifiedConfigError
-from pristine.reports.findings import Finding, FindingKind, Severity
+from pristine.project.strictness.strictness import (
+    UnverifiedConfigError,
+    read_json_config,
+    string_list,
+    unverified_finding,
+)
+from pristine.reports.findings import Finding, Severity
 
 ESLINT = TOOLS_BY_NAME["eslint"]
 STRICT_PRESET_NAME = "@typescript-eslint/strict-type-checked"
-STRICT_PRESETS = (STRICT_PRESET_NAME, f"plugin:{STRICT_PRESET_NAME}")
-REACT_PRESETS = ("plugin:react-hooks/recommended", "plugin:jsx-a11y/recommended", "plugin:jsx-a11y/strict")
-REACT_HOOKS_PRESET = REACT_PRESETS[0]
-JSX_A11Y_PRESETS = REACT_PRESETS[1:]
+STRICT_PRESETS = frozenset({STRICT_PRESET_NAME, f"plugin:{STRICT_PRESET_NAME}"})
+REACT_HOOKS_PRESET = frozenset({"plugin:react-hooks/recommended"})
+JSX_A11Y_PRESETS = frozenset({"plugin:jsx-a11y/recommended", "plugin:jsx-a11y/strict"})
 REACT_HOOKS_RULES = ("react-hooks/rules-of-hooks", "react-hooks/exhaustive-deps")
 JSX_A11Y_RULE = "jsx-a11y/alt-text"
-BASE_PRESET_RULES = (
-    "@typescript-eslint/no-floating-promises",
-    "@typescript-eslint/no-explicit-any",
-)
-FIRST_LINE = 1
+BASE_PRESET_RULES = ("@typescript-eslint/no-floating-promises", "@typescript-eslint/no-explicit-any")
 ESLINT_FIX = (
     "enable @typescript-eslint/strict-type-checked, no-floating-promises, and no-explicit-any"
     " (plus react-hooks and jsx-a11y in React projects)"
 )
 UNPROVED_PRESET = "the explicit rules do not prove the @typescript-eslint/strict-type-checked preset"
 UNKNOWN_EXTENDS = "the extends configuration does not include a supported strict preset"
+ENABLED_SEVERITIES = ("error", "warn", 1, 2)
+UNVERIFIED_PREFIX = "cannot verify that the ESLint rule sets are configured:"
 
 
 def eslint_configured(project: Project) -> bool:
     manifest = project.root_manifest(ESLINT.ecosystem)
-    if manifest is None or not is_typescript(project, project.manifests[ESLINT.ecosystem]):
-        return False
-    return is_configured(ESLINT, [manifest], project.entries)
+    return (
+        manifest is not None
+        and is_typescript(project, project.manifests[ESLINT.ecosystem])
+        and is_configured(ESLINT, [manifest], project.entries)
+    )
 
 
 def rule_enabled(severity: object) -> bool:
-    if isinstance(severity, list):
-        return bool(severity) and not isinstance(severity[0], bool) and severity[0] in ("error", "warn", 1, 2)
-    return not isinstance(severity, bool) and severity in ("error", "warn", 1, 2)
+    level = severity[0] if isinstance(severity, list) and severity else severity
+    return not isinstance(level, bool) and level in ENABLED_SEVERITIES
 
 
-def enabled_rule_names(document: dict[str, object]) -> set[str]:
-    return {rule for rule, severity in table(document, "rules").items() if rule_enabled(severity)}
-
-
-def disabled_rules(document: dict[str, object]) -> set[str]:
-    return {rule for rule, severity in table(document, "rules").items() if not rule_enabled(severity)}
-
-
-def extends_values(document: dict[str, object]) -> list[object]:
-    value = document.get("extends")
-    return [value] if isinstance(value, str) else array(document, "extends")
-
-
-def has_preset(document: dict[str, object], presets: tuple[str, ...]) -> bool:
-    return any(preset in presets for preset in extends_values(document) if isinstance(preset, str))
+def has_preset(extends: list[str], presets: frozenset[str]) -> bool:
+    return not presets.isdisjoint(extends)
 
 
 def react_declared(project: Project) -> bool:
     manifest = project.root_manifest(ESLINT.ecosystem)
-    return manifest is not None and bool({"react", "react-dom"} & manifest.dependencies)
+    return manifest is not None and not manifest.dependencies.isdisjoint(("react", "react-dom"))
 
 
-def base_shortfall(document: dict[str, object]) -> tuple[list[str], str]:
-    if has_preset(document, STRICT_PRESETS):
-        return [rule for rule in BASE_PRESET_RULES if rule in disabled_rules(document)], ""
-    if extends_values(document):
+def base_shortfall(extends: list[str], rules: dict[str, object]) -> tuple[list[str], str]:
+    if has_preset(extends, STRICT_PRESETS):
+        return [rule for rule in BASE_PRESET_RULES if rule in rules and not rule_enabled(rules[rule])], ""
+    if extends:
         return [], UNKNOWN_EXTENDS
-    if set(BASE_PRESET_RULES).issubset(enabled_rule_names(document)):
+    if all(rule in rules and rule_enabled(rules[rule]) for rule in BASE_PRESET_RULES):
         return [], UNPROVED_PRESET
     return [STRICT_PRESET_NAME], ""
 
 
-def react_shortfall(project: Project, document: dict[str, object]) -> list[str]:
+def react_shortfall(project: Project, extends: list[str], rules: dict[str, object]) -> list[str]:
     if not react_declared(project):
         return []
-    disabled = disabled_rules(document)
-    missing = []
-    if not has_preset(document, (REACT_HOOKS_PRESET,)) or any(rule in disabled for rule in REACT_HOOKS_RULES):
+    missing: list[str] = []
+    if not has_preset(extends, REACT_HOOKS_PRESET) or any(
+        rule in rules and not rule_enabled(rules[rule]) for rule in REACT_HOOKS_RULES
+    ):
         missing.append("react-hooks")
-    if not has_preset(document, JSX_A11Y_PRESETS) or JSX_A11Y_RULE in disabled:
+    if not has_preset(extends, JSX_A11Y_PRESETS) or (JSX_A11Y_RULE in rules and not rule_enabled(rules[JSX_A11Y_RULE])):
         missing.append("jsx-a11y")
     return missing
-
-
-def lint_finding(project: Project, path: str, message: str, severity: Severity, kind: FindingKind) -> Finding:
-    return Finding(project.shown(path), FIRST_LINE, CHECK_ID, severity, message, kind)
 
 
 def load_eslint_document(project: Project, path: str) -> dict[str, object]:
@@ -101,30 +86,26 @@ def load_eslint_document(project: Project, path: str) -> dict[str, object]:
         return package_config(project.root_manifest(ESLINT.ecosystem))
     if path in SUPPORTED_FLAT_CONFIGS:
         return parse_flat_config(project, path)
-    return read_config(project, path)
+    return read_json_config(project, path)
 
 
 def eslint_shortfall(project: Project) -> list[Finding]:
     if not eslint_configured(project):
         return []
-    unsupported = unsupported_config(project, project.manifests[ESLINT.ecosystem])
-    if unsupported is not None:
-        path, limitation = unsupported
-        message = f"cannot verify that the ESLint rule sets are configured: {path} {limitation}"
-        return [lint_finding(project, path, message, Severity.WARNING, FindingKind.VERIFICATION)]
-    path = config_path(project)
+    path, limitation = resolve_config(project, project.manifests[ESLINT.ecosystem])
+    if limitation is not None:
+        return [unverified_finding(project, path, f"{UNVERIFIED_PREFIX} {path} {limitation}")]
     try:
         document = load_eslint_document(project, path)
-        missing, reason = base_shortfall(document)
+        extends, rules = string_list(document, "extends"), table(document, "rules")
+        missing, reason = base_shortfall(extends, rules)
         if not reason:
-            missing.extend(react_shortfall(project, document))
+            missing.extend(react_shortfall(project, extends, rules))
     except UnverifiedConfigError as error:
-        message = f"cannot verify that the ESLint rule sets are configured: {error.reason}"
-        return [lint_finding(project, error.path, message, Severity.WARNING, FindingKind.VERIFICATION)]
+        return [unverified_finding(project, error.path, f"{UNVERIFIED_PREFIX} {error.reason}")]
     if not missing and reason:
-        message = f"cannot verify that the ESLint rule sets are configured: {reason}"
-        return [lint_finding(project, path, message, Severity.WARNING, FindingKind.VERIFICATION)]
+        return [unverified_finding(project, path, f"{UNVERIFIED_PREFIX} {reason}")]
     if not missing:
         return []
     message = f"ESLint does not enable the required rule sets ({', '.join(missing)}); {ESLINT_FIX}"
-    return [lint_finding(project, path, message, Severity.ERROR, FindingKind.CODE)]
+    return [Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message)]

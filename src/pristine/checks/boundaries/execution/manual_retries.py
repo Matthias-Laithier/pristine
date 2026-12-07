@@ -1,14 +1,13 @@
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
+from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
+from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, line_of, node_text, owned_nodes
 from pristine.syntax.python_calls import import_bindings, qualified_callee
 
@@ -16,32 +15,31 @@ CHECK_ID = "SAFE-18"
 PYTHON_LOOPS = ("for_statement", "while_statement")
 SCRIPT_LOOPS = ("for_statement", "for_in_statement", "while_statement", "do_statement")
 PYTHON_SCOPE_STOPS = frozenset({"function_definition", "lambda", "class_definition"})
-SCRIPT_SCOPE_STOPS = frozenset(
-    {
-        "function_declaration",
-        "function_expression",
-        "arrow_function",
-        "method_definition",
-        "generator_function",
-        "generator_function_declaration",
-        "class_declaration",
-        "abstract_class_declaration",
-        "class",
-    }
-)
+SCRIPT_SCOPE_STOPS = FUNCTION_KINDS | {"generator_function", "class_declaration", "abstract_class_declaration", "class"}
 PYTHON_LOOP_STOPS = PYTHON_SCOPE_STOPS | frozenset(PYTHON_LOOPS)
 SCRIPT_LOOP_STOPS = SCRIPT_SCOPE_STOPS | frozenset(SCRIPT_LOOPS)
 PYTHON_SLEEPS = frozenset({"time.sleep", "asyncio.sleep", "anyio.sleep", "trio.sleep"})
+PYTHON_SLEEP_ROOTS = frozenset({"time", "asyncio", "anyio", "trio"})
 SCRIPT_SLEEPS = frozenset({"setTimeout", "globalThis.setTimeout", "window.setTimeout"})
 EXIT_KINDS = frozenset({"return_statement", "break_statement"})
-REQUIRED_TEXT = {
-    "python": ("sleep",),
-    **dict.fromkeys(SCRIPT_LANGUAGES, ("setTimeout",)),
-}
 PYTHON_FIX = "use tenacity (@retry(...) / AsyncRetrying) instead of manual try/except sleep loops"
 SCRIPT_FIX = (
     "use a dedicated retry utility with bounded attempts, backoff, and jitter instead of manual catch/setTimeout loops"
 )
+
+
+def _may_retry_manually(parsed: ParsedFile) -> bool:
+    if parsed.is_test:
+        return False
+    text = parsed.text
+    if parsed.language == "python":
+        return "sleep" in text and "except" in text and "try_statement" in parsed.nodes_by_type
+    return (
+        parsed.language in SCRIPT_LANGUAGES
+        and "setTimeout" in text
+        and "catch" in text
+        and "try_statement" in parsed.nodes_by_type
+    )
 
 
 def _is_promise_executor(node: Node) -> bool:
@@ -119,6 +117,8 @@ def _is_script_retry_loop(loop: Node) -> bool:
 
 def _python_retries(parsed: ParsedFile) -> Iterator[Finding]:
     bindings = import_bindings(parsed)
+    if not any(target.partition(".")[0] in PYTHON_SLEEP_ROOTS for target in bindings.values()):
+        return
     for loop in parsed.nodes_of(*PYTHON_LOOPS):
         if _is_python_retry_loop(loop, bindings):
             yield Finding(parsed.path, line_of(loop), CHECK_ID, Severity.ERROR, f"hand-rolled retry loop; {PYTHON_FIX}")
@@ -131,7 +131,7 @@ def _script_retries(parsed: ParsedFile) -> Iterator[Finding]:
 
 
 def check_manual_retries(parsed: ParsedFile) -> list[Finding]:
-    if is_test_path(PurePath(parsed.path)):
+    if parsed.is_test:
         return []
     if parsed.language == "python":
         return list(_python_retries(parsed))
@@ -148,5 +148,5 @@ CHECK = FileCheck(
         "(either sleeping in the catch/except clause or returning/breaking on try success). "
         "Python code should use tenacity (@retry / AsyncRetrying); JS/TS should use a bounded retry helper. Tests are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_manual_retries),
+    run=requiring(_may_retry_manually, check_manual_retries),
 )

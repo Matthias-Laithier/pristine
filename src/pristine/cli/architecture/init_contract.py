@@ -1,13 +1,13 @@
 import argparse
-import json
 import os
 import sys
-import tempfile
 from contextlib import suppress
 from pathlib import Path
+lazy import json
+lazy import tempfile
 
-from pristine.cli.architecture.contract_inference import InferredContract, infer_contract
 from pristine.cli.architecture.graph import EXIT_CLEAN, EXIT_USAGE
+lazy from pristine.cli.architecture.contract_inference import InferredContract, infer_contract
 
 CONTRACT_FILENAME = "pristine.toml"
 

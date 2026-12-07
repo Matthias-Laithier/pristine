@@ -1,11 +1,11 @@
 import ast
 import re
-from pathlib import PurePath
 
 from pristine.checks.composition.ast_names import dotted_name as _dotted_expr
 from pristine.contract import OwnershipRule, matches_glob
 from pristine.imports.edges import SourceFile
 from pristine.imports.python_imports import python_external_imports
+from pristine.imports.repository import parsed_ast
 from pristine.imports.script_imports import script_external_imports
 from pristine.reports.findings import Finding, Severity
 
@@ -28,7 +28,7 @@ def module_matches(imported: str, forbidden: str) -> bool:
 
 
 def external_imports(source: SourceFile) -> list[tuple[str, int]]:
-    if PurePath(source.path).suffix == PYTHON_SUFFIX:
+    if source.path.endswith(PYTHON_SUFFIX):
         return python_external_imports(source.text)
     return script_external_imports(source.text)
 
@@ -46,29 +46,25 @@ def _record_import(node: ast.AST, bindings: dict[str, str]) -> None:
             bindings[alias.asname or alias.name] = f"{node.module}.{alias.name}"
 
 
-def _python_import_bindings(tree: ast.Module) -> dict[str, str]:
-    bindings: dict[str, str] = {}
-    for node in ast.walk(tree):
-        _record_import(node, bindings)
-    return bindings
-
-
 def _matches_python_call(raw: str, resolved: str, target: str, *, is_bound: bool) -> bool:
     if target in {raw, resolved}:
         return True
     return "." not in target and is_bound and resolved.endswith(f".{target}")
 
 
-def _python_calls(text: str) -> list[tuple[str, str, bool, int]]:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
+def _python_calls(path: str, text: str) -> list[tuple[str, str, bool, int]]:
+    tree = parsed_ast(path, text)
+    if tree is None:
         return []
-    bindings = _python_import_bindings(tree)
-    found: list[tuple[str, str, bool, int]] = []
+    bindings: dict[str, str] = {}
+    calls: list[ast.Call] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            _record_import(node, bindings)
+    found: list[tuple[str, str, bool, int]] = []
+    for node in calls:
         raw = _dotted_expr(node.func)
         if raw is None:
             continue
@@ -133,7 +129,13 @@ def _call_ownership_findings(source: SourceFile, rules: list[OwnershipRule]) -> 
     call_rules = [rule for rule in rules if rule.calls]
     if not call_rules:
         return []
-    calls = _python_calls(source.text) if PurePath(source.path).suffix == PYTHON_SUFFIX else _script_calls(source.text)
+    if source.text.isascii() and not any(
+        target.rsplit(".", 1)[-1] in source.text for rule in call_rules for target in rule.calls
+    ):
+        return []
+    calls = (
+        _python_calls(source.path, source.text) if source.path.endswith(PYTHON_SUFFIX) else _script_calls(source.text)
+    )
     return [
         Finding(source.path, line, CHECK_ID, Severity.ERROR, _ownership_message("call", target, rule))
         for raw, resolved, is_bound, line in calls

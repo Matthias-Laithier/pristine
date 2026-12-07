@@ -21,8 +21,13 @@ KEY_KINDS = frozenset({"STR", "ID"})
 CONFIG_WRAPPERS = frozenset({("defineConfig", ()), ("tseslint", ("config",)), ("js", ("defineConfig",))})
 IGNORE_WRAPPERS = frozenset({("globalIgnores", ())})
 MEMBER_DOT_SPAN = 2
-PROP_STOPS = frozenset({("PUNCT", ","), ("PUNCT", "}")})
-LIST_STOP = frozenset({("PUNCT", "]")})
+LBRACE, RBRACE = ("PUNCT", "{"), ("PUNCT", "}")
+LBRACK, RBRACK = ("PUNCT", "["), ("PUNCT", "]")
+LPAREN, COMMA, COLON, DOT = ("PUNCT", "("), ("PUNCT", ","), ("PUNCT", ":"), ("PUNCT", ".")
+SPREAD = ("SPREAD", "...")
+PROP_STOPS = frozenset({COMMA, RBRACE})
+LIST_STOP = frozenset({RBRACK})
+CONTAINER_OPENS = frozenset({LBRACK, LBRACE})
 
 
 @dataclass
@@ -52,7 +57,7 @@ class FlatParser:
         if token is None or token[0] not in KEY_KINDS:
             self.fail()
         self.index += 1
-        self.consume(("PUNCT", ":"))
+        self.consume(COLON)
         return token[1]
 
     def read_member_chain(self) -> list[str]:
@@ -62,26 +67,19 @@ class FlatParser:
         parts, self.index = [token[1]], self.index + 1
         while (current := self.peek()) is not None:
             nxt = self.peek(1)
-            if current == ("PUNCT", ".") and nxt is not None and nxt[0] == "ID":
+            if current == DOT and nxt is not None and nxt[0] == "ID":
                 parts.append(nxt[1])
                 self.index += MEMBER_DOT_SPAN
-            elif current == ("PUNCT", "[") and nxt is not None and nxt[0] == "STR":
+            elif current == LBRACK and nxt is not None and nxt[0] == "STR":
                 self.index += MEMBER_DOT_SPAN
-                self.consume(("PUNCT", "]"))
+                self.consume(RBRACK)
                 parts.append(nxt[1])
             else:
                 break
         return parts
 
-    def skip_balanced(self, open_char: str) -> None:
-        end = skip_balanced_end(self.tokens, self.index, open_char)
-        if end is None:
-            self.fail()
-        self.index = end
-
     def skip_until(self, stops: frozenset[Token]) -> None:
-        end = skip_until_end(self.tokens, self.index, stops)
-        if end is None:
+        if (end := skip_until_end(self.tokens, self.index, stops)) is None:
             self.fail()
         self.index = end
 
@@ -105,31 +103,29 @@ class FlatParser:
             self.fail()
         self.index += 1
         valid, value = scalar_literal(token)
-        if not valid:
-            self.fail()
-        return value
+        return value if valid else self.fail()
 
     def parse_rule_value(self) -> object:
-        if self.peek() != ("PUNCT", "["):
+        if self.peek() != LBRACK:
             return self.parse_scalar()
         self.index += 1
         first = self.parse_scalar()
         self.skip_until(LIST_STOP)
-        self.consume(("PUNCT", "]"))
+        self.consume(RBRACK)
         return [first]
 
     def parse_object(self, target_rules: dict[str, object] | None = None) -> None:
         self.enter_nested()
-        self.consume(("PUNCT", "{"))
+        self.consume(LBRACE)
         has_files, local_rules = False, ({} if target_rules is None else target_rules)
-        while (token := self.peek()) is not None and token != ("PUNCT", "}"):
-            if target_rules is not None and token == ("SPREAD", "..."):
+        while (token := self.peek()) is not None and token != RBRACE:
+            if target_rules is not None and token == SPREAD:
                 self.index += 1
                 self.classify_preset(self.read_member_chain(), allow_rules_suffix=True)
             else:
                 has_files = self.parse_property(self.read_key(), target_rules, local_rules) or has_files
-            self.index += 1 if self.peek() == ("PUNCT", ",") else 0
-        self.consume(("PUNCT", "}"))
+            self.index += int(self.peek() == COMMA)
+        self.consume(RBRACE)
         self.depth -= 1
         if target_rules is None and not has_files:
             self.rules.update(local_rules)
@@ -148,18 +144,20 @@ class FlatParser:
 
     def parse_sequence(self, open_char: str) -> None:
         self.enter_nested()
-        close_char = CLOSE_BY_OPEN[open_char]
+        close_tok = ("PUNCT", CLOSE_BY_OPEN[open_char])
         self.consume(("PUNCT", open_char))
-        while (token := self.peek()) is not None and token != ("PUNCT", close_char):
+        while (token := self.peek()) is not None and token != close_tok:
             self.parse_item()
-            self.index += 1 if self.peek() == ("PUNCT", ",") else 0
-        self.consume(("PUNCT", close_char))
+            self.index += int(self.peek() == COMMA)
+        self.consume(close_tok)
         self.depth -= 1
 
     def parse_wrapper_call(self, parts: list[str]) -> None:
         key = (self.aliases.get(parts[0]), tuple(parts[1:]))
         if key in IGNORE_WRAPPERS:
-            self.skip_balanced("(")
+            if (end := skip_balanced_end(self.tokens, self.index, "(")) is None:
+                self.fail()
+            self.index = end
         elif key in CONFIG_WRAPPERS:
             self.parse_sequence("(")
         else:
@@ -167,23 +165,23 @@ class FlatParser:
 
     def parse_item(self) -> None:
         token = self.peek()
-        if token == ("SPREAD", "..."):
+        if token == SPREAD:
             self.index += 1
             parts = self.read_member_chain()
-            self.fail() if self.peek() == ("PUNCT", "(") else self.classify_preset(parts)
+            self.fail() if self.peek() == LPAREN else self.classify_preset(parts)
             return
-        if token in {("PUNCT", "["), ("PUNCT", "{")}:
-            self.parse_sequence("[") if token[1] == "[" else self.parse_object()
+        if token in CONTAINER_OPENS:
+            self.parse_sequence("[") if token == LBRACK else self.parse_object()
             return
         parts = self.read_member_chain()
-        self.parse_wrapper_call(parts) if self.peek() == ("PUNCT", "(") else self.classify_preset(parts)
+        self.parse_wrapper_call(parts) if self.peek() == LPAREN else self.classify_preset(parts)
 
     def parse_root(self) -> dict[str, object]:
-        if self.peek() == ("PUNCT", "["):
+        if self.peek() == LBRACK:
             self.parse_sequence("[")
         else:
             parts = self.read_member_chain()
-            self.parse_wrapper_call(parts) if self.peek() == ("PUNCT", "(") else self.fail()
+            self.parse_wrapper_call(parts) if self.peek() == LPAREN else self.fail()
         if not has_valid_tail(self.tokens, self.index, self.bound_end):
             self.fail()
         return {"extends": self.extends, "rules": self.rules}

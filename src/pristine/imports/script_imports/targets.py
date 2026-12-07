@@ -1,0 +1,70 @@
+import posixpath
+from collections.abc import Iterator
+
+SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+_SCRIPT_SUFFIX_SET = frozenset(SCRIPT_SUFFIXES)
+INDEX_MODULE = "index"
+COMPILED_TO_SOURCE_SUFFIXES = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+_COMPILED_SOURCE_PAIRS = tuple(
+    (compiled, src_ext, len(src_ext))
+    for compiled, sources in COMPILED_TO_SOURCE_SUFFIXES.items()
+    for src_ext in sources
+)
+
+
+def fast_norm(directory: str, specifier: str) -> str:
+    if not directory or specifier.startswith("/"):
+        return posixpath.normpath(specifier)
+    prefix = directory if directory.endswith("/") else f"{directory}/"
+    return posixpath.normpath(prefix + specifier)
+
+
+def candidate_paths(target: str) -> Iterator[str]:
+    stem, suffix = posixpath.splitext(target)
+    if suffix in _SCRIPT_SUFFIX_SET:
+        yield target
+    yield from (f"{target}{ext}" for ext in SCRIPT_SUFFIXES)
+    yield from (posixpath.join(target, f"{INDEX_MODULE}{ext}") for ext in SCRIPT_SUFFIXES)
+    yield from (f"{stem}{source_suffix}" for source_suffix in COMPILED_TO_SOURCE_SUFFIXES.get(suffix, ()))
+
+
+def _script_suffix(path: str) -> str:
+    dot = path.rfind(".")
+    slash = path.rfind("/")
+    if dot <= slash + 1:
+        return ""
+    return posixpath.splitext(path)[1] if path[slash + 1] == "." else path[dot:]
+
+
+def _index_ext_barrels(index: dict[str, str], ext: str, paths: list[str]) -> None:
+    index_name = f"{INDEX_MODULE}{ext}"
+    with_slash = f"/{index_name}"
+    trim = len(with_slash)
+    for path in paths:
+        if path.endswith(with_slash):
+            index.setdefault(path[:-trim] or "/", path)
+        elif path == index_name:
+            index.setdefault("", path)
+
+
+def _index_compiled_sources(index: dict[str, str], by_ext: dict[str, list[str]]) -> None:
+    for compiled, src_ext, src_len in _COMPILED_SOURCE_PAIRS:
+        for path in by_ext[src_ext]:
+            index.setdefault(f"{path[:-src_len]}{compiled}", path)
+
+
+def build_target_index(known_paths: set[str]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    by_ext: dict[str, list[str]] = {ext: [] for ext in SCRIPT_SUFFIXES}
+    for path in known_paths:
+        if (ext := _script_suffix(path)) in by_ext:
+            index[path] = path
+            by_ext[ext].append(path)
+    for ext in SCRIPT_SUFFIXES:
+        ext_len = len(ext)
+        for path in by_ext[ext]:
+            index.setdefault(path[:-ext_len], path)
+    for ext in SCRIPT_SUFFIXES:
+        _index_ext_barrels(index, ext, by_ext[ext])
+    _index_compiled_sources(index, by_ext)
+    return index

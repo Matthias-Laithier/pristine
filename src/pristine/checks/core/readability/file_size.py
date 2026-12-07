@@ -7,7 +7,7 @@ FILE_LINE_LIMIT = 200
 
 
 def check_file_size(parsed: ParsedFile) -> list[Finding]:
-    line_count = len(parsed.text.splitlines())
+    line_count = len(parsed.lines)
     if line_count <= FILE_LINE_LIMIT:
         return []
     message = f"file has {line_count} lines (hard limit {FILE_LINE_LIMIT}); split it along clean boundaries"

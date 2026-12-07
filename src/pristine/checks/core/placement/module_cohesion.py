@@ -1,21 +1,21 @@
 import ast
 import re
 from collections import defaultdict
-from pathlib import PurePosixPath
+from os.path import dirname
 
+from pristine.checks.core.placement.feature_cohesion import connected_clusters, disjoint_group_count
+from pristine.checks.core.readability.function_clones import is_test_directory, is_test_name
 from pristine.checks.definitions import PathCheck
-from pristine.files.path_roles import is_test_path
-from pristine.imports.barrels import is_pure_barrel
+from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
 from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.python_statements import PythonImport, python_imports
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.import_cache import ImportCache
+from pristine.imports.repository import ImportedSymbolReader, parsed_ast, repository_import_graph
+from pristine.imports.script_imports import SCRIPT_SUFFIXES, encode_script_named_imports
 from pristine.reports.findings import Finding, Severity
+from pristine.reports.outcomes import CohesionFacts, cohesion_import_names, worker_cohesion
 from pristine.syntax.match_groups import group_text
 
-CHECK_ID = "STR-19"
-MIN_PUBLIC_SYMBOLS, MIN_CLUSTER_SIZE, MIN_CLUSTERS, ERROR_CLUSTERS, MAX_IMPORT_LINES = 4, 2, 2, 3, 20
-PYTHON_SUFFIX, PACKAGE_INIT, TYPE_DECLARATION_SUFFIX = ".py", "__init__.py", ".d.ts"
-UNPARSABLE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
+CHECK_ID, CACHE_NAME, MIN_PUBLIC, MIN_CLUSTER_SIZE, ERROR_CLUSTERS = "STR-19", "cohesion-v2", 4, 2, 3
 DEF_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 SCRIPT_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`", re.DOTALL)
 SCRIPT_DECL = re.compile(
@@ -24,56 +24,41 @@ SCRIPT_DECL = re.compile(
     re.MULTILINE,
 )
 IDENTIFIERS = re.compile(r"\b[A-Za-z_$][\w$]*\b")
-SCRIPT_NAMED_IMPORT = re.compile(r"^\s*(?:import|export)\s+(?:type\s+)?\{(?P<names>[^}]+)\}\s+from\s+['\"`]", re.DOTALL)
-SCRIPT_SPEC_TRIM = re.compile(r"^(?:type\s+)?([A-Za-z_$][\w$]*)")
-SUMMARY = (
-    "Production modules with 4+ public top-level symbols whose intra-file and co-import graph splits into "
-    "2+ multi-symbol clusters consumed by disjoint directories (warning for 2 groups, error for 3+)."
-)
-
 type Graph = dict[str, set[str]]
-type Sources = dict[str, SourceFile]
-type Edges = list[ImportEdge]
-type ImportCache = dict[str, dict[int, list[PythonImport]]]
-type EdgeCache = tuple[ImportCache, dict[str, list[str]]]
 
 
 def _assigned_names(stmt: ast.stmt) -> list[str]:
     if isinstance(stmt, DEF_NODES):
         return [stmt.name]
     if isinstance(stmt, ast.Assign):
-        return [target.id for target in stmt.targets if isinstance(target, ast.Name)]
+        return [t.id for t in stmt.targets if isinstance(t, ast.Name)]
     target = stmt.target if isinstance(stmt, ast.AnnAssign) else stmt.name if isinstance(stmt, ast.TypeAlias) else None
     return [target.id] if isinstance(target, ast.Name) else []
 
 
 def _link_all(neighbors: Graph, node: str, targets: set[str]) -> None:
+    neighbors.setdefault(node, set()).update(targets)
     for target in targets:
-        neighbors[node].add(target)
-        neighbors[target].add(node)
+        neighbors.setdefault(target, set()).add(node)
 
 
-def _python_symbol_graph(text: str) -> tuple[set[str], Graph]:
-    try:
-        module = ast.parse(text)
-    except UNPARSABLE_ERRORS:
-        return set(), {}
-    public = {stmt.name for stmt in module.body if isinstance(stmt, DEF_NODES) and not stmt.name.startswith("_")}
-    if len(public) < MIN_PUBLIC_SYMBOLS:
-        return set(), {}
-    nodes: dict[str, list[ast.AST]] = defaultdict(list)
-    for stmt in module.body:
-        for name in _assigned_names(stmt):
-            nodes[name].append(stmt)
-    neighbors: Graph = defaultdict(set)
-    for name, defs in nodes.items():
-        refs = {c.id for n in defs for c in ast.walk(n) if isinstance(c, ast.Name) and c.id in nodes and c.id != name}
-        _link_all(neighbors, name, refs)
-    return public, neighbors
+def _python_clusters(module: ast.Module | None) -> str:
+    if module is None:
+        return ""
+    public = {s.name for s in module.body if isinstance(s, DEF_NODES) and not s.name.startswith("_")}
+    if len(public) < MIN_PUBLIC:
+        return ""
+    decls = [(stmt, names) for stmt in module.body if (names := _assigned_names(stmt))]
+    declared, neighbors = {n for _, ns in decls for n in ns}, defaultdict[str, set[str]](set)
+    for stmt, names in decls:
+        refs = {node.id for node in ast.walk(stmt) if isinstance(node, ast.Name) and node.id in declared}
+        for name in names:
+            _link_all(neighbors, name, refs - {name})
+    return _compact_clusters(public, neighbors)
 
 
 def _strip_noise(match: re.Match[str]) -> str:
-    raw = match.group(0)
+    raw = match.group()
     if not raw.startswith("`"):
         return "\n" * raw.count("\n")
     out, i, depth = list[str](), 1, 0
@@ -85,115 +70,131 @@ def _strip_noise(match: re.Match[str]) -> str:
         elif depth == 0 and ch == "\\":
             i += 2
         else:
-            depth += ((ch == "{") - (ch == "}")) if depth > 0 else 0
-            out.append(ch if depth > 0 else ("\n" if ch == "\n" else " "))
+            depth += ((ch == "{") - (ch == "}")) if depth else 0
+            out.append(ch if depth or ch == "\n" else " ")
             i += 1
     return "".join(out)
 
 
-def _script_symbol_graph(text: str) -> tuple[set[str], Graph]:
+def _script_clusters(text: str) -> str:
+    if text.count("export") < MIN_PUBLIC:
+        return ""
     cleaned = SCRIPT_NOISE.sub(_strip_noise, text)
-    matches = [(m, name) for m in SCRIPT_DECL.finditer(cleaned) if (name := group_text(m, "name")) is not None]
-    public = {name for match, name in matches if group_text(match, "export") is not None}
-    if len(public) < MIN_PUBLIC_SYMBOLS:
-        return set(), {}
-    all_names, neighbors = {name for _, name in matches}, defaultdict[str, set[str]](set)
-    for index, (match, name) in enumerate(matches):
-        end = matches[index + 1][0].start() if index + 1 < len(matches) else len(cleaned)
-        _link_all(neighbors, name, set(IDENTIFIERS.findall(cleaned[match.start() : end])) & all_names - {name})
-    return public, neighbors
+    names = [(m, name) for m in SCRIPT_DECL.finditer(cleaned) if (name := group_text(m, "name")) is not None]
+    public = {name for m, name in names if m["export"] is not None}
+    if len(public) < MIN_PUBLIC:
+        return ""
+    declared, neighbors = {name for _, name in names}, defaultdict[str, set[str]](set)
+    for (match, name), end in zip(names, [*(m.start() for m, _ in names[1:]), len(cleaned)], strict=True):
+        _link_all(neighbors, name, set(IDENTIFIERS.findall(cleaned, match.start(), end)) & declared - {name})
+    return _compact_clusters(public, neighbors)
 
 
-def _edge_symbols(edge: ImportEdge, public: set[str], stem: str, sources: Sources, cache: EdgeCache) -> set[str] | None:
-    imp_cache, line_cache = cache
-    if not edge.target.endswith(PYTHON_SUFFIX):
-        lines = line_cache.setdefault(edge.source, sources[edge.source].text.splitlines())
-        match = SCRIPT_NAMED_IMPORT.match("\n".join(lines[max(edge.line - 1, 0) : edge.line - 1 + MAX_IMPORT_LINES]))
-        if match is None or (raw := group_text(match, "names")) is None:
-            return None
-        specs = [SCRIPT_SPEC_TRIM.match(spec.strip()) for spec in raw.split(",")]
-        return {name for found in specs if found is not None and (name := group_text(found, 1)) is not None} & public
-    if edge.source not in imp_cache:
-        grouped: dict[int, list[PythonImport]] = defaultdict(list)
-        for stmt in python_imports(sources[edge.source].text):
-            grouped[stmt.line].append(stmt)
-        imp_cache[edge.source] = grouped
-    imported: set[str] = set()
-    for stmt in imp_cache[edge.source].get(edge.line, ()):
-        if matched := set(stmt.names) & public:
-            imported.update(matched)
-        elif not stmt.names or stem in stmt.names:
-            return None
-    return imported
+def _compact_clusters(public: set[str], neighbors: Graph) -> str:
+    clusters = list(connected_clusters(public, neighbors))
+    if any(len(c) > len(public) - MIN_CLUSTER_SIZE for c in clusters):
+        return ""
+    return "|".join(",".join(sorted(c)) for c in clusters)
 
 
-def _walk_component(start: str, public: set[str], neighbors: Graph, seen: set[str]) -> list[str]:
-    pending, members = [start], list[str]()
-    seen.add(start)
-    while pending:
-        current = pending.pop()
-        members.extend((current,) if current in public else ())
-        next_nodes = neighbors[current] - seen
-        seen.update(next_nodes)
-        pending.extend(next_nodes)
-    return members
+def _excluded(path: str) -> bool:
+    directory, _, name = path.rpartition("/")
+    return name in SCRIPT_INDEX_NAMES or is_test_directory(directory) or is_test_name(name)
 
 
-def _disjoint_group_count(dir_sets: list[set[str]]) -> int:
-    merged: list[set[str]] = []
-    for dirs in dir_sets:
-        hit = [group for group in merged if not group.isdisjoint(dirs)]
-        merged = [group for group in merged if group.isdisjoint(dirs)] + [set(dirs).union(*hit)]
-    return len(merged)
+def worker_facts(path: str, text: str, tree: ast.Module | None, specs: list[tuple[str, int]]) -> CohesionFacts | None:
+    if _excluded(path):
+        return None
+    if path.endswith(".py") and not path.endswith("__init__.py"):
+        return _python_clusters(tree), ""
+    if path.endswith(SCRIPT_SUFFIXES) and not path.endswith(".d.ts"):
+        return _script_clusters(text), encode_script_named_imports(text, specs)
+    return None
 
 
-def _coimports(
-    path: str, public: set[str], neighbors: Graph, incoming: Edges, sources: Sources, cache: EdgeCache
-) -> Graph | None:
-    by_importer: Graph = defaultdict(set)
+def _module_finding(
+    path: str, encoded: str, incoming: list[ImportEdge], reader: ImportedSymbolReader, dirs: dict[str, str]
+) -> Finding | None:
+    clusters = [part.split(",") for part in encoded.split("|")]
+    by_name = dict.fromkeys((name for cluster in clusters for name in cluster), 0)
+    connected = {name: {cluster[0]} for cluster in clusters for name in cluster}
+    for cluster in clusters:
+        connected[cluster[0]].update(cluster)
+    roots, consumers = dict[str, str](), defaultdict[str, set[str]](set)
+    is_py, stem = path.endswith(".py"), path.rsplit("/", 1)[-1].removesuffix(".py")
     for edge in incoming:
-        if (symbols := _edge_symbols(edge, public, PurePosixPath(path).stem, sources, cache)) is None:
+        src, line = edge.source, edge.line
+        if is_py or (table := reader.script_encoded.get(src)) is None:
+            names = reader.names_at(src, line, by_name, is_py=is_py, stem=stem)
+        else:
+            names = cohesion_import_names(table, line, by_name)
+        if names is None:
             return None
-        by_importer[edge.source].update(symbols)
-    consumers: Graph = defaultdict(set)
-    for importer, symbols in by_importer.items():
-        ordered, parent = sorted(symbols), str(PurePosixPath(importer).parent)
-        _link_all(neighbors, ordered[0], set(ordered[1:])) if len(ordered) > 1 else None
-        for symbol in ordered:
-            consumers[symbol].add(parent)
-    return consumers
-
-
-def _module_finding(path: str, sources: Sources, incoming: Edges, cache: EdgeCache) -> Finding | None:
-    text = sources[path].text
-    public, neighbors = _python_symbol_graph(text) if path.endswith(PYTHON_SUFFIX) else _script_symbol_graph(text)
-    if len(public) < MIN_PUBLIC_SYMBOLS or not incoming:
-        return None
-    if (consumers := _coimports(path, public, neighbors, incoming, sources, cache)) is None:
-        return None
-    seen: set[str] = set()
-    walked = [_walk_component(sym, public, neighbors, seen) for sym in sorted(public) if sym not in seen]
-    dir_sets = [d for c in walked if len(c) >= MIN_CLUSTER_SIZE and (d := set().union(*(consumers[s] for s in c)))]
-    if (groups := _disjoint_group_count(dir_sets)) < MIN_CLUSTERS:
-        return None
+        if names:
+            first = roots.setdefault(src, names[0])
+            _link_all(connected, first, set(names) - {first})
+            consumers[first].add(dirs[src])
+    groups = disjoint_group_count(
+        used
+        for group in connected_clusters(set(by_name), connected)
+        if len(group) >= MIN_CLUSTER_SIZE and (used := set().union(*(consumers[name] for name in group)))
+    )
     msg = f"module '{path}' holds {groups} unrelated symbol groups used by disjoint directories; split into focused modules"
-    return Finding(path, 1, CHECK_ID, Severity.ERROR if groups >= ERROR_CLUSTERS else Severity.WARNING, msg)
+    severity = Severity.ERROR if groups >= ERROR_CLUSTERS else Severity.WARNING
+    return Finding(path, 1, CHECK_ID, severity, msg) if groups >= MIN_CLUSTER_SIZE else None
+
+
+def _incoming_edges(sources: dict[str, SourceFile], edges: list[ImportEdge]) -> dict[str, list[ImportEdge]]:
+    used = {edge.source for edge in edges if edge.source != edge.target}
+    eligible = {path for path in used if not _excluded(path) and not is_pure_barrel_source(sources[path])}
+    incoming = defaultdict[str, list[ImportEdge]](list)
+    for edge in (e for e in edges if e.source != e.target and e.source in eligible):
+        incoming[edge.target].append(edge)
+    return incoming
 
 
 def check_module_cohesion(paths: list[str]) -> list[Finding]:
     sources, edges = repository_import_graph(paths)
-    barrels = {path for path, source in sources.items() if is_pure_barrel(path, source.text)}
-    incoming: dict[str, Edges] = defaultdict(list)
-    for edge in edges:
-        if edge.source != edge.target and edge.source not in barrels and not is_test_path(PurePosixPath(edge.source)):
-            incoming[edge.target].append(edge)
-    cache: EdgeCache = ({}, {})
-    return [
-        f
-        for p in sorted(set(paths))
-        if p in sources and p not in barrels and not p.endswith((PACKAGE_INIT, TYPE_DECLARATION_SUFFIX))
-        if not is_test_path(PurePosixPath(p)) and (f := _module_finding(p, sources, incoming[p], cache)) is not None
-    ]
+    incoming = _incoming_edges(sources, edges)
+    dir_of = {path: dirname(path) or "." for path in sources}
+    cache, findings = ImportCache.open(CACHE_NAME), list[Finding]()
+    reader = ImportedSymbolReader(sources, cache)
+    clusters: dict[str, str] = {}
+    for path, facts, sig in worker_cohesion():
+        clusters[path], reader.script_encoded[path] = facts
+        if cache is not None and sig is not None:
+            cache.record(path, sig, sig, generated=False, encoded=list(facts))
+    checked = {path for path in paths if not path.endswith(("__init__.py", ".d.ts")) and not _excluded(path)}
+    for p, inc in incoming.items():
+        if p not in checked or len(inc) < MIN_CLUSTER_SIZE or _one_directory(inc, dir_of):
+            continue
+        enc = clusters[p] if p in clusters else reader.slot_value(p, 0, lambda text, path=p: _disk_clusters(path, text))
+        if enc and (finding := _module_finding(p, enc, inc, reader, dir_of)) is not None:
+            findings.append(finding)
+    if cache is not None:
+        cache.save()
+    return sorted(findings, key=lambda f: f.path)
 
 
-CHECK = PathCheck(CHECK_ID, "Mixed-Concern Modules", SUMMARY, check_module_cohesion)
+def _one_directory(edges: list[ImportEdge], dirs: dict[str, str]) -> bool:
+    first = dirs[edges[0].source]
+    return all(dirs[edge.source] == first for edge in edges)
+
+
+def has_python_declarations(path: str, text: str) -> bool:
+    return path.endswith(".py") and text.count("def ") + text.count("class ") >= MIN_PUBLIC
+
+
+def _disk_clusters(path: str, text: str) -> str:
+    if not path.endswith(".py"):
+        return _script_clusters(text)
+    return _python_clusters(parsed_ast(path, text)) if has_python_declarations(path, text) else ""
+
+
+CHECK = PathCheck(
+    CHECK_ID,
+    "Mixed-Concern Modules",
+    "Production modules with 4+ public top-level symbols whose intra-file and co-import graph splits into "
+    "2+ multi-symbol clusters consumed by disjoint directories (warning for 2 groups, error for 3+).",
+    check_module_cohesion,
+)

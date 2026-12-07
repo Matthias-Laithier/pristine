@@ -4,18 +4,18 @@ lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
 from pristine.checks.testing.dependent_oracles.typescript import typescript_dependent_assertions
+from pristine.checks.testing.script_scopes import SCRIPT_TEST_SUFFIXES, nodes_in_spans
 from pristine.reports.findings import Finding, Severity
+from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text, typed_nodes
 from pristine.syntax.python_calls import import_bindings, qualified_callee
+from pristine.syntax.python_scopes import ancestors
 from pristine.syntax.python_tests import is_python_test_module, is_test_definition
 
 CHECK_ID = "TEST-4"
-EQUALITY = "=="
-IDENTITY = "is"
 PAIR_SIZE = 2
-UNITTEST_COMPARISONS = {"self.assertEqual": EQUALITY, "self.assertIs": IDENTITY}
-CALL_KIND = "call"
+UNITTEST_COMPARISONS = {"self.assertEqual": "==", "self.assertIs": "is"}
 RAISING_FUNCTIONS = frozenset({"pytest.raises"})
 RAISING_METHODS = frozenset({"self.assertRaises", "self.assertRaisesRegex"})
 TEST_CASE_CLASSES = frozenset({"unittest.TestCase", "unittest.IsolatedAsyncioTestCase"})
@@ -23,12 +23,11 @@ SINGLETON_KINDS = frozenset({"true", "false", "none", "ellipsis"})
 IDENTITY_KINDS = SINGLETON_KINDS | {"identifier"}
 LITERAL_KINDS = (
     SINGLETON_KINDS
-    | {"integer", "float", "unary_operator", "concatenated_string"}
-    | {"string", "string_start", "string_content", "string_end", "escape_sequence"}
-    | {"tuple", "list", "set", "dictionary", "pair", "parenthesized_expression"}
+    | {"integer", "float", "unary_operator", "concatenated_string", "string", "string_start", "string_content"}
+    | {"string_end", "escape_sequence", "tuple", "list", "set", "dictionary", "pair", "parenthesized_expression"}
 )
 WRAPPER_KINDS = frozenset({"expression_statement", "parenthesized_expression"})
-SAME_SIDES = "both sides of the assertion are the same expression '{text}'"
+SCRIPT_ASSERT_MARKERS = ("toBe", "toEqual", "equal", "strictEqual")
 FIX = "compare against a hand-checked value or an independent invariant derived from the contract"
 
 
@@ -37,103 +36,124 @@ def normalized(node: Node) -> str:
 
 
 def unwrapped(node: Node) -> Node:
-    inner = node.named_children
-    return unwrapped(inner[0]) if node.type in WRAPPER_KINDS and len(inner) == 1 else node
-
-
-def assertion_operands(node: Node) -> tuple[list[Node], str | None]:
-    if node.type == "assert_statement" and node.named_children:
-        condition = unwrapped(node.named_children[0])
-        operators = [child.type for child in condition.children if not child.is_named]
-        is_comparison = condition.type == "comparison_operator" and len(operators) == 1
-        return (condition.named_children, operators[0]) if is_comparison else ([], None)
-    arguments = node.child_by_field_name("arguments")
-    operator = UNITTEST_COMPARISONS.get(callee_of(node)) if node.type == CALL_KIND else None
-    return ([] if arguments is None else arguments.named_children[:PAIR_SIZE]), operator
+    return unwrapped(node.named_children[0]) if node.type in WRAPPER_KINDS and node.named_child_count == 1 else node
 
 
 def compared_pair(node: Node) -> tuple[Node, Node, str] | None:
-    operands, operator = assertion_operands(node)
-    if operator not in (EQUALITY, IDENTITY) or len(operands) != PAIR_SIZE:
+    if node.type == "assert_statement" and node.named_child_count:
+        condition = unwrapped(node.named_children[0])
+        operators = [child.type for child in condition.children if not child.is_named]
+        operands, operator = (
+            (condition.named_children, operators[0])
+            if condition.type == "comparison_operator" and len(operators) == 1
+            else ([], None)
+        )
+    elif node.type == "call" and (operator := UNITTEST_COMPARISONS.get(callee_of(node))) is not None:
+        arguments = node.child_by_field_name("arguments")
+        operands = [] if arguments is None else arguments.named_children[:PAIR_SIZE]
+    else:
         return None
-    return unwrapped(operands[0]), unwrapped(operands[1]), operator
+    return (
+        (unwrapped(operands[0]), unwrapped(operands[1]), operator)
+        if operator in ("==", "is") and len(operands) == PAIR_SIZE
+        else None
+    )
 
 
 def is_test_case(definition: Node, bindings: dict[str, str], classes: dict[str, Node]) -> bool:
     superclasses = definition.child_by_field_name("superclasses")
-    for base in [] if superclasses is None else superclasses.named_children:
+    for base in () if superclasses is None else superclasses.named_children:
         name = normalized(base)
         local = classes.get(name)
-        if qualified_callee(name, bindings) in TEST_CASE_CLASSES:
-            return True
-        if local is not None and local is not definition and is_test_case(local, bindings, classes):
+        if qualified_callee(name, bindings) in TEST_CASE_CLASSES or (
+            local is not None and local is not definition and is_test_case(local, bindings, classes)
+        ):
             return True
     return False
-
-
-def enclosing_class(node: Node) -> Node | None:
-    holder = node.parent
-    while holder is not None and holder.type != "class_definition":
-        holder = holder.parent
-    return holder
 
 
 class RaisingContexts:
     def __init__(self, source: Node | ParsedFile) -> None:
         self.bindings = import_bindings(source)
-        definitions = typed_nodes(source, "class_definition")
-        self.classes = {node_text(node.child_by_field_name("name")) or "": node for node in definitions}
-
-    def opens(self, statement: Node) -> bool:
-        items = (item for item in all_nodes(statement.named_children[0]) if item.type == "with_item")
-        values = (item.child_by_field_name("value") for item in items)
-        return any(value is not None and value.type == CALL_KIND and self.raises(value) for value in values)
+        self.classes = {
+            node_text(node.child_by_field_name("name")) or "": node for node in typed_nodes(source, "class_definition")
+        }
 
     def raises(self, call: Node) -> bool:
         callee = callee_of(call)
         if qualified_callee(callee, self.bindings) in RAISING_FUNCTIONS:
             return True
-        definition = enclosing_class(call) if callee in RAISING_METHODS else None
-        return definition is not None and is_test_case(definition, self.bindings, self.classes)
+        defn = (
+            next((h for h in ancestors(call) if h.type == "class_definition"), None)
+            if callee in RAISING_METHODS
+            else None
+        )
+        return defn is not None and is_test_case(defn, self.bindings, self.classes)
+
+    def opens(self, statement: Node) -> bool:
+        return any(
+            (v := item.child_by_field_name("value")) is not None and v.type == "call" and self.raises(v)
+            for item in all_nodes(statement.named_children[0])
+            if item.type == "with_item"
+        )
 
     def encloses(self, node: Node) -> bool:
-        holder = node.parent
-        while holder is not None and not is_test_definition(holder):
+        for holder in ancestors(node):
+            if is_test_definition(holder):
+                return False
             if holder.type == "with_statement" and self.opens(holder):
                 return True
-            holder = holder.parent
         return False
 
 
 def cannot_differ(side: Node, operator: str) -> bool:
-    if operator == IDENTITY:
-        return side.type in IDENTITY_KINDS
-    return all(node.type in LITERAL_KINDS for node in all_nodes(side) if node.is_named)
+    return (
+        side.type in IDENTITY_KINDS
+        if operator == "is"
+        else all(n.type in LITERAL_KINDS for n in all_nodes(side) if n.is_named)
+    )
 
 
-def dependent_assertion(node: Node, contexts: RaisingContexts) -> str | None:
-    pair = compared_pair(node)
-    if pair is None or contexts.encloses(node):
+def dependent_assertions(source: ParsedFile) -> Iterator[tuple[Node, str]]:
+    if "assert" not in source.text:
+        return
+    tests = [node for node in source.nodes_of("function_definition") if is_test_definition(node)]
+    if not tests:
+        return
+    raw = (
+        source.nodes_of("assert_statement", "call")
+        if "assertEqual" in source.text or "assertIs" in source.text
+        else source.nodes_of("assert_statement")
+    )
+    contexts: RaisingContexts | None = None
+    for node in nodes_in_spans(raw, tests):
+        if (pair := compared_pair(node)) is None:
+            continue
+        left, right, operator = pair
+        left_text = normalized(left)
+        if left_text != normalized(right) or not cannot_differ(left, operator):
+            continue
+        contexts = contexts or RaisingContexts(source)
+        if not contexts.encloses(node):
+            yield node, f"both sides of the assertion are the same expression '{left_text}'"
+
+
+def _assertions_for(parsed: ParsedFile) -> Iterator[tuple[Node, str]] | None:
+    if parsed.language == "python":
+        if "assert" not in parsed.text or not parsed.is_test or not is_python_test_module(parsed):
+            return None
+        return dependent_assertions(parsed)
+    if parsed.language not in SCRIPT_LANGUAGES or not parsed.path.endswith(SCRIPT_TEST_SUFFIXES):
         return None
-    left, right, operator = pair
-    if normalized(left) != normalized(right) or not cannot_differ(left, operator):
+    if not any(marker in parsed.text for marker in SCRIPT_ASSERT_MARKERS) or not parsed.is_test:
         return None
-    return SAME_SIDES.format(text=normalized(left))
-
-
-def dependent_assertions(source: Node | ParsedFile) -> Iterator[tuple[Node, str]]:
-    contexts = RaisingContexts(source)
-    tests = [node for node in typed_nodes(source, "function_definition") if is_test_definition(node)]
-    for node in (node for test in tests for node in all_nodes(test)):
-        problem = dependent_assertion(node, contexts)
-        if problem is not None:
-            yield node, problem
+    return typescript_dependent_assertions(parsed)
 
 
 def check_dependent_oracles(parsed: ParsedFile) -> list[Finding]:
-    assertions = (
-        dependent_assertions(parsed) if is_python_test_module(parsed) else typescript_dependent_assertions(parsed)
-    )
+    assertions = _assertions_for(parsed)
+    if assertions is None:
+        return []
     return [
         Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, f"{problem}, so it cannot fail; {FIX}")
         for node, problem in assertions

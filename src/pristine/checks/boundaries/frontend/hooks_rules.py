@@ -2,99 +2,38 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.frontend.jsx_nodes import unwrap_hoc_holder
+from pristine.checks.boundaries.frontend import jsx_nodes as jn
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
 from pristine.reports.findings import Finding, Severity
-from pristine.services.grammars import SCRIPT_LANGUAGES
-from pristine.syntax.calls import callee_of
 from pristine.syntax.nodes import FUNCTION_KINDS
-from pristine.syntax.parsing import ParsedFile, line_of, node_text, returns_jsx, script_function_name
+from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "SAFE-25"
-DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 BUILTIN_HOOKS = frozenset(
-    {
-        "useState",
-        "useReducer",
-        "useRef",
-        "useMemo",
-        "useCallback",
-        "useContext",
-        "useSyncExternalStore",
-        "useTransition",
-        "useDeferredValue",
-        "useId",
-        "useImperativeHandle",
-        "useOptimistic",
-        "useActionState",
-        "useFormStatus",
-        "useDebugValue",
-        "useInsertionEffect",
-        "useEffect",
-        "useLayoutEffect",
-    }
+    {"useState", "useReducer", "useRef", "useMemo", "useCallback", "useContext", "useSyncExternalStore"}
+    | {"useTransition", "useDeferredValue", "useId", "useImperativeHandle", "useOptimistic", "useActionState"}
+    | {"useFormStatus", "useDebugValue", "useInsertionEffect", "useEffect", "useLayoutEffect"}
 )
 BRANCH_OR_LOOP_KINDS = frozenset(
-    {
-        "if_statement",
-        "ternary_expression",
-        "switch_statement",
-        "for_statement",
-        "for_in_statement",
-        "while_statement",
-        "do_statement",
-        "catch_clause",
-    }
+    {"if_statement", "ternary_expression", "switch_statement", "for_statement", "for_in_statement"}
+    | {"while_statement", "do_statement", "catch_clause"}
 )
 SHORT_CIRCUIT_OPERATORS = frozenset({"&&", "||", "??"})
-HOOK_PREFIX_LENGTH = 3
-REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("use",))
 HOOK_FIX = "call React hooks unconditionally at the top level of a component or custom hook before any early return"
 
 
-def _is_hook_name(name: str) -> bool:
-    if name in BUILTIN_HOOKS:
-        return True
-    return len(name) > HOOK_PREFIX_LENGTH and name.startswith("use") and name[HOOK_PREFIX_LENGTH].isupper()
-
-
-def _is_component_or_hook(node: Node) -> bool:
-    name = script_function_name(node)
-    if name is not None and name:
-        is_component = name[0].isupper() and any(ch.islower() for ch in name)
-        return is_component or _is_hook_name(name)
-    holder = unwrap_hoc_holder(node)
-    return holder is not None and holder.type == "export_statement" and returns_jsx(node)
-
-
-def _hook_callee(call: Node) -> str | None:
-    callee = callee_of(call)
+def _hook_callee(parsed: ParsedFile, call: Node) -> str | None:
+    callee = jn.callee_text(parsed, call)
+    if "." not in callee:
+        return callee if jn.is_hook_name(callee) else None
     tail = callee.rsplit(".", 1)[-1]
-    if tail in BUILTIN_HOOKS and (callee == tail or callee.startswith("React.")):
-        return callee
-    return callee if "." not in callee and _is_hook_name(callee) else None
+    return callee if tail in BUILTIN_HOOKS and callee.startswith("React.") else None
 
 
-def _child_entries(current: Node, *, in_nested: bool) -> list[tuple[Node, bool]]:
-    if current.type in FUNCTION_KINDS:
-        return [] if _is_component_or_hook(current) else [(child, True) for child in reversed(current.named_children)]
-    return [(child, in_nested) for child in reversed(current.named_children)]
-
-
-def _owned_calls(statement: Node) -> Iterator[tuple[Node, bool]]:
-    pending: list[tuple[Node, bool]] = [(statement, False)]
-    while pending:
-        current, in_nested = pending.pop()
-        if current.type == "call_expression":
-            yield current, in_nested
-        pending.extend(_child_entries(current, in_nested=in_nested))
-
-
-def _is_short_circuit_rhs(holder: Node, call: Node) -> bool:
+def _is_short_circuit_rhs(parsed: ParsedFile, holder: Node, call: Node) -> bool:
     if holder.type != "binary_expression":
         return False
-    operator = node_text(holder.child_by_field_name("operator"))
+    operator = parsed.text_of(holder.child_by_field_name("operator"))
     right = holder.child_by_field_name("right")
     return operator in SHORT_CIRCUIT_OPERATORS and right is not None and call.start_byte >= right.start_byte
 
@@ -108,17 +47,6 @@ def _is_in_unconditional_head(holder: Node, call: Node) -> bool:
         else None
     )
     return head is not None and head.start_byte <= call.start_byte and call.end_byte <= head.end_byte
-
-
-def _is_inside_branch_or_loop(call: Node, root: Node) -> bool:
-    holder = call.parent
-    while holder is not None and holder != root:
-        if (
-            holder.type in BRANCH_OR_LOOP_KINDS and not _is_in_unconditional_head(holder, call)
-        ) or _is_short_circuit_rhs(holder, call):
-            return True
-        holder = holder.parent
-    return False
 
 
 def _exit_children(node: Node, *, in_caught_try: bool) -> list[tuple[Node, bool]]:
@@ -137,47 +65,101 @@ def _statement_exits(statement: Node) -> bool:
             continue
         if current.type == "return_statement" or (current.type == "throw_statement" and not in_caught_try):
             return True
-        pending.extend(_exit_children(current, in_caught_try=in_caught_try))
+        if current.named_child_count:
+            pending.extend(_exit_children(current, in_caught_try=in_caught_try))
     return False
 
 
-def _statement_hook_findings(parsed: ParsedFile, statement: Node, root: Node, *, saw_exit: bool) -> Iterator[Finding]:
-    for call, in_nested in _owned_calls(statement):
-        hook = _hook_callee(call)
-        if hook is None:
-            continue
-        if in_nested:
-            message = f"hook '{hook}' called inside a nested callback or helper; {HOOK_FIX}"
-            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
-        elif _is_inside_branch_or_loop(call, root):
-            message = f"hook '{hook}' called conditionally or in a loop; {HOOK_FIX}"
-            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
-        elif saw_exit:
-            message = f"hook '{hook}' called after an early return or throw; {HOOK_FIX}"
-            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
-
-
-def _component_findings(parsed: ParsedFile, function: Node) -> Iterator[Finding]:
-    body = function.child_by_field_name("body")
-    if body is None:
-        return
+def _is_after_exit(fn: Node, body: Node, call: Node, exit_cache: dict[int, tuple[int, int | None]]) -> bool:
     if body.type != "statement_block":
-        yield from _statement_hook_findings(parsed, body, function, saw_exit=False)
-        return
-    saw_exit = False
-    for statement in body.named_children:
-        yield from _statement_hook_findings(parsed, statement, function, saw_exit=saw_exit)
-        saw_exit = saw_exit or _statement_exits(statement)
+        return False
+    checked, exit_byte = exit_cache.get(fn.id, (0, None))
+    if exit_byte is not None:
+        return call.start_byte > exit_byte
+    stmts = body.named_children
+    for idx in range(checked, len(stmts)):
+        stmt = stmts[idx]
+        if stmt.end_byte >= call.start_byte:
+            exit_cache[fn.id] = (idx, None)
+            return False
+        if _statement_exits(stmt):
+            exit_cache[fn.id] = (idx + 1, stmt.end_byte)
+            return True
+    exit_cache[fn.id] = (len(stmts), None)
+    return False
+
+
+def _is_component_or_hook(parsed: ParsedFile, node: Node, role_cache: dict[int, bool]) -> bool:
+    if node.id not in role_cache:
+        label, _, _ = jn.scope_role(parsed, node, require_jsx_for_named=False)
+        role_cache[node.id] = label is not None
+    return role_cache[node.id]
+
+
+def _hook_finding(
+    parsed: ParsedFile,
+    call: Node,
+    hook: str,
+    owner: Node,
+    body: Node,
+    exit_cache: dict[int, tuple[int, int | None]],
+    *,
+    in_nested: bool,
+    in_branch: bool,
+) -> Finding | None:
+    if owner.child_by_field_name("body") != body:
+        return None
+    if in_nested:
+        reason = "inside a nested callback or helper"
+    elif in_branch:
+        reason = "conditionally or in a loop"
+    elif _is_after_exit(owner, body, call, exit_cache):
+        reason = "after an early return or throw"
+    else:
+        return None
+    return Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, f"hook '{hook}' called {reason}; {HOOK_FIX}")
+
+
+def _is_branch_holder(parsed: ParsedFile, holder: Node, call: Node) -> bool:
+    return (holder.type in BRANCH_OR_LOOP_KINDS and not _is_in_unconditional_head(holder, call)) or (
+        _is_short_circuit_rhs(parsed, holder, call)
+    )
+
+
+def _classify_hook_call(
+    parsed: ParsedFile,
+    call: Node,
+    hook: str,
+    role_cache: dict[int, bool],
+    exit_cache: dict[int, tuple[int, int | None]],
+) -> Finding | None:
+    in_nested, in_branch = False, False
+    prev, holder = call, call.parent
+    while holder is not None:
+        if holder.type in jn.SCRIPT_FN_KINDS and _is_component_or_hook(parsed, holder, role_cache):
+            return _hook_finding(parsed, call, hook, holder, prev, exit_cache, in_nested=in_nested, in_branch=in_branch)
+        if holder.type in FUNCTION_KINDS:
+            in_nested = True
+        elif not in_nested and _is_branch_holder(parsed, holder, call):
+            in_branch = True
+        prev, holder = holder, holder.parent
+    return None
+
+
+def _hook_findings(parsed: ParsedFile) -> Iterator[Finding]:
+    role_cache: dict[int, bool] = {}
+    exit_cache: dict[int, tuple[int, int | None]] = {}
+    for call in parsed.nodes_of("call_expression"):
+        if (hook := _hook_callee(parsed, call)) is None:
+            continue
+        if (finding := _classify_hook_call(parsed, call, hook, role_cache, exit_cache)) is not None:
+            yield finding
 
 
 def check_hooks_rules(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES):
+    if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET) or not jn.has_hook_token(parsed):
         return []
-    findings: list[Finding] = []
-    for node in parsed.nodes_of("function_declaration", "arrow_function", "function_expression"):
-        if _is_component_or_hook(node):
-            findings.extend(_component_findings(parsed, node))
-    return findings
+    return list(_hook_findings(parsed))
 
 
 CHECK = FileCheck(
@@ -188,5 +170,5 @@ CHECK = FileCheck(
         "callbacks, or after an early return/throw in a component (including memo/forwardRef/default export) "
         "or custom use* hook in JS/TS/JSX/TSX."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_hooks_rules),
+    run=check_hooks_rules,
 )

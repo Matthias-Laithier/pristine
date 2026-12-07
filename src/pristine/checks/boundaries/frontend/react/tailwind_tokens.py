@@ -1,22 +1,15 @@
 import re
 from collections.abc import Iterator
-from pathlib import PurePath
+from functools import lru_cache
 
 lazy from tree_sitter import Node
 
+from pristine.checks.boundaries.frontend import jsx_nodes as jn
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
 from pristine.reports.findings import Finding, Severity
-from pristine.services.grammars import SCRIPT_LANGUAGES
-from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "STR-17"
-DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
-CLASS_HELPER_NAMES = frozenset({"cn", "clsx", "classNames", "classnames", "twMerge", "twJoin", "cva"})
-REQUIRED_TEXT = dict.fromkeys(SCRIPT_LANGUAGES, ("className", "style", *CLASS_HELPER_NAMES))
-COMPARISON_OPS = frozenset({"==", "===", "!=", "!=="})
 CLASS_CONTEXT_STOPS = frozenset({"statement_block", "program", "arrow_function", "function_expression"})
 RAW_COLOR_PATTERN = re.compile(r"\[(?:#[0-9a-fA-F]{3,8}\b|(?:rgba?|hsla?|oklch)\()", re.IGNORECASE)
 MAGIC_SCALE_PATTERN = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem)$", re.IGNORECASE)
@@ -68,21 +61,6 @@ def _warn(path: str, line: int, message: str) -> Finding:
     return Finding(path, line, CHECK_ID, Severity.WARNING, message)
 
 
-def _in_class_context(node: Node) -> bool:
-    current, holder = node, node.parent
-    while holder is not None:
-        op = node_text(holder.child_by_field_name("operator")) if holder.type == "binary_expression" else None
-        is_cond = holder.type == "ternary_expression" and current == holder.child_by_field_name("condition")
-        if op in COMPARISON_OPS or is_cond or holder.type in CLASS_CONTEXT_STOPS:
-            return False
-        if holder.type == "jsx_attribute":
-            return bool(holder.named_children) and node_text(holder.named_children[0]) == "className"
-        if holder.type == "call_expression":
-            return callee_of(holder).rsplit(".", 1)[-1] in CLASS_HELPER_NAMES
-        current, holder = holder, holder.parent
-    return False
-
-
 def _split_variant(token: str) -> tuple[str, str]:
     depth, last_colon = 0, -1
     for index, ch in enumerate(token):
@@ -95,14 +73,14 @@ def _split_variant(token: str) -> tuple[str, str]:
     return (token[: last_colon + 1], token[last_colon + 1 :]) if last_colon >= 0 else ("", token)
 
 
+@lru_cache(maxsize=1024)
 def _conflict_group(utility: str) -> str | None:
     if (exact := EXACT_CONFLICT_GROUPS.get(utility)) is not None:
         return exact
-    base = utility.lstrip("-")
-    parts = base.split("-", 2)
-    two = f"{parts[0]}-{parts[1]}" if len(parts) >= MIN_TWO_PART else base
-    if base in {"space-x-reverse", "space-y-reverse"} or len(parts) < MIN_PAIR:
+    parts = (base := utility.lstrip("-")).split("-", 2)
+    if len(parts) < MIN_PAIR or base in {"space-x-reverse", "space-y-reverse"}:
         return None
+    two = f"{parts[0]}-{parts[1]}" if len(parts) >= MIN_TWO_PART else base
     if two in TWO_PART_PREFIXES:
         return two
     head, rest = parts[0], base[len(parts[0]) + 1 :]
@@ -120,17 +98,28 @@ def _is_magic_scale(utility: str) -> bool:
     return bool(has_arb and sep and not exempt and MAGIC_SCALE_PATTERN.fullmatch(val)) and prefix in SCALE_PREFIXES
 
 
+def _bracket_findings(path: str, line: int, token: str, utility: str) -> Iterator[Finding]:
+    if "[var(--" not in token.lower() and RAW_COLOR_PATTERN.search(token):
+        yield _warn(path, line, f"arbitrary raw color '{token}'; use a theme color token or CSS variable")
+    if _is_magic_scale(utility):
+        yield _warn(path, line, f"magic arbitrary Tailwind value '{token}'; use a design-system scale token")
+
+
 def _token_findings(path: str, line: int, tokens: list[str]) -> Iterator[Finding]:
     seen, reported = dict[tuple[str, str], str](), set[tuple[str, str]]()
+    check_conflicts = len(tokens) >= MIN_PAIR
     for token in tokens:
-        variant, utility = _split_variant(token)
-        if "[var(--" not in token.lower() and RAW_COLOR_PATTERN.search(token):
-            yield _warn(path, line, f"arbitrary raw color '{token}'; use a theme color token or CSS variable")
-        if len(utility) > 1 and (utility.startswith("!") or utility.endswith("!")):
+        variant, colon, utility = token.rpartition(":")
+        variant, utility = _split_variant(token) if colon and "[" in token else (variant + colon, utility)
+        if "[" in token:
+            yield from _bracket_findings(path, line, token, utility)
+        has_bang = "!" in utility
+        if has_bang and len(utility) > 1 and (utility.startswith("!") or utility.endswith("!")):
             yield _warn(path, line, f"Tailwind !important override '{token}'; fix specificity or variants")
-        if _is_magic_scale(utility):
-            yield _warn(path, line, f"magic arbitrary Tailwind value '{token}'; use a design-system scale token")
-        if (group := _conflict_group(utility.lstrip("!").rstrip("!"))) is None:
+        if not check_conflicts:
+            continue
+        clean = utility.lstrip("!").rstrip("!") if has_bang else utility
+        if (group := _conflict_group(clean)) is None:
             continue
         key = (variant, group)
         if key not in seen:
@@ -140,51 +129,63 @@ def _token_findings(path: str, line: int, tokens: list[str]) -> Iterator[Finding
             yield _warn(path, line, f"conflicting Tailwind utilities '{seen[key]}' and '{token}' in same literal")
 
 
-def _is_static_template(node: Node) -> bool:
-    return not any(child.type == "template_substitution" for child in node.named_children)
-
-
 def _class_literal_findings(parsed: ParsedFile) -> Iterator[Finding]:
     for node in parsed.nodes_of("string", "template_string"):
-        if (node.type == "template_string" and not _is_static_template(node)) or not _in_class_context(node):
+        if node.type == "template_string" and not jn.is_static_template(node):
             continue
-        if len(raw := node_text(node) or "") >= MIN_PAIR and (tokens := raw[1:-1].split()):
+        if len(raw := parsed.text_of(node) or "") < MIN_PAIR or not (tokens := raw[1:-1].split()):
+            continue
+        if len(tokens) == 1 and "[" not in tokens[0] and "!" not in tokens[0]:
+            continue
+        if jn.in_class_context(parsed, node, CLASS_CONTEXT_STOPS):
             yield from _token_findings(parsed.path, line_of(node), tokens)
 
 
-def _is_static_style_value(node: Node | None) -> bool:
+def _is_static_style_value(parsed: ParsedFile, node: Node | None) -> bool:
     if node is None:
         return False
-    if node.type == "string" or (node.type == "template_string" and _is_static_template(node)):
-        return not (node_text(node) or "")[1:-1].strip().lower().startswith("var(--")
+    if node.type == "string" or (node.type == "template_string" and jn.is_static_template(node)):
+        return not (parsed.text_of(node) or "")[1:-1].strip().lower().startswith("var(--")
     arg = node.child_by_field_name("argument") if node.type == "unary_expression" else None
-    is_num = arg is not None and arg.type == "number" and node_text(node.child_by_field_name("operator")) in {"-", "+"}
+    is_num = (
+        arg is not None and arg.type == "number" and parsed.text_of(node.child_by_field_name("operator")) in {"-", "+"}
+    )
     return node.type == "number" or is_num
 
 
-def _style_pair_finding(path: str, pair: Node) -> Finding | None:
-    key = (node_text(pair.child_by_field_name("key")) or "").strip("\"'") if pair.type == "pair" else ""
-    if key in STATIC_STYLE_PROPS and _is_static_style_value(pair.child_by_field_name("value")):
-        return _warn(path, line_of(pair), f"static inline style '{key}'; use Tailwind utilities or CSS variables")
+def _style_pair_finding(parsed: ParsedFile, pair: Node) -> Finding | None:
+    key = (parsed.text_of(pair.child_by_field_name("key")) or "").strip("\"'") if pair.type == "pair" else ""
+    if key in STATIC_STYLE_PROPS and _is_static_style_value(parsed, pair.child_by_field_name("value")):
+        return _warn(
+            parsed.path, line_of(pair), f"static inline style '{key}'; use Tailwind utilities or CSS variables"
+        )
     return None
 
 
 def _inline_style_findings(parsed: ParsedFile) -> Iterator[Finding]:
     for attr in parsed.nodes_of("jsx_attribute"):
-        if len(attr.named_children) < MIN_PAIR or node_text(attr.named_children[0]) != "style":
+        if attr.named_child_count < MIN_PAIR or parsed.text_of(attr.named_child(0)) != "style":
             continue
-        expr = attr.named_children[1]
-        obj = expr.named_children[0] if expr.type == "jsx_expression" and expr.named_children else None
+        expr = attr.named_child(1)
+        obj = (
+            expr.named_child(0)
+            if expr is not None and expr.type == "jsx_expression" and expr.named_child_count
+            else None
+        )
         if obj is None or obj.type != "object":
             continue
-        yield from (f for pair in obj.named_children if (f := _style_pair_finding(parsed.path, pair)))
+        yield from (f for pair in obj.named_children if (f := _style_pair_finding(parsed, pair)))
 
 
 def check_tailwind_tokens(parsed: ParsedFile) -> list[Finding]:
-    exempt = parsed.language not in SCRIPT_LANGUAGES or parsed.path.endswith(DECLARATION_SUFFIXES)
-    if exempt or is_test_path(PurePath(parsed.path)):
+    if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET, skip_tests=True):
         return []
-    return [*_class_literal_findings(parsed), *_inline_style_findings(parsed)]
+    findings: list[Finding] = []
+    if "className" in parsed.text or any(name in parsed.text for name in jn.CLASS_HELPER_NAMES):
+        findings.extend(_class_literal_findings(parsed))
+    if "jsx_attribute" in parsed.nodes_by_type and "style" in parsed.text:
+        findings.extend(_inline_style_findings(parsed))
+    return findings
 
 
 CHECK = FileCheck(
@@ -195,5 +196,5 @@ CHECK = FileCheck(
         "same static class literal, and static inline JSX style design-token properties. CSS variables, layout sizes, "
         "dynamic style expressions, tests, and .d.ts files are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_tailwind_tokens),
+    run=check_tailwind_tokens,
 )

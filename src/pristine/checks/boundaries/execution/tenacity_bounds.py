@@ -1,11 +1,9 @@
 from collections.abc import Iterator
-from pathlib import PurePath
 
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.checks.prefilters import mentions_any, requiring
-from pristine.files.path_roles import is_test_path
+from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, is_async, line_of, node_text, typed_nodes
@@ -32,13 +30,16 @@ JITTER_WAITS = frozenset(
         "tenacity.wait.wait_random_exponential",
     }
 )
-REQUIRED_TEXT = {"python": ("tenacity",)}
 STOP_FIX = "pass an explicit stop= policy (such as stop_after_attempt(...) or stop_after_delay(...))"
 WAIT_FIX = "pass an explicit wait= backoff policy (such as wait_exponential_jitter(...))"
 ASYNC_RETRYING_MSG = "use AsyncRetrying inside async def instead of blocking Retrying"
 BROAD_RETRY_MSG = "do not retry bare Exception/BaseException; narrow to transient network/timeout errors"
 JITTER_MSG = "add jitter (wait_exponential_jitter or + wait_random) to avoid retry storms"
 RERAISE_MSG = "pass reraise=True so callers receive the real exception instead of RetryError"
+
+
+def _may_use_tenacity(parsed: ParsedFile) -> bool:
+    return parsed.language == "python" and not parsed.is_test and "tenacity" in parsed.text
 
 
 def _call_keywords(call: Node) -> tuple[dict[str, Node], bool]:
@@ -64,8 +65,7 @@ def _exception_names(node: Node) -> Iterator[str]:
         for child in node.named_children:
             yield from _exception_names(child)
         return
-    text = node_text(node)
-    if text is not None:
+    if (text := node_text(node)) is not None:
         yield text
 
 
@@ -154,17 +154,18 @@ def _bare_decorator_findings(parsed: ParsedFile, bindings: dict[str, str]) -> It
         expr = decorator.named_children[0] if decorator.named_children else None
         if expr is None or expr.type == "call":
             continue
-        qualified = qualified_callee(node_text(expr) or "", bindings)
-        if qualified == "tenacity.retry":
-            message = f"bare '@{node_text(expr)}' has no 'stop=' or 'wait=' policy; {STOP_FIX} and {WAIT_FIX}"
+        if qualified_callee(parsed.text_of(expr) or "", bindings) == "tenacity.retry":
+            message = f"bare '@{parsed.text_of(expr)}' has no 'stop=' or 'wait=' policy; {STOP_FIX} and {WAIT_FIX}"
             yield Finding(parsed.path, line_of(decorator), CHECK_ID, Severity.ERROR, message)
 
 
 def check_tenacity_bounds(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language != "python" or is_test_path(PurePath(parsed.path)):
+    if parsed.language != "python" or parsed.is_test:
         return []
     bindings = import_bindings(parsed)
-    findings = list(_bare_decorator_findings(parsed, bindings))
+    if not any(target == "tenacity" or target.startswith("tenacity.") for target in bindings.values()):
+        return []
+    findings = list(_bare_decorator_findings(parsed, bindings)) if "decorator" in parsed.nodes_by_type else []
     for call in parsed.nodes_of("call"):
         findings.extend(_call_findings(parsed, call, bindings))
     return findings
@@ -179,5 +180,5 @@ CHECK = FileCheck(
         "Exception/BaseException, or using jitterless wait_fixed/wait_exponential. Calls unpacking **kwargs are exempt "
         "from missing-argument checks; tests are exempt."
     ),
-    run=requiring(mentions_any(REQUIRED_TEXT), check_tenacity_bounds),
+    run=requiring(_may_use_tenacity, check_tenacity_bounds),
 )

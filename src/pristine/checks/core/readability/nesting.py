@@ -1,5 +1,4 @@
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass
 
 lazy from tree_sitter import Node
@@ -15,94 +14,120 @@ from pristine.syntax.nodes import (
     NAMED_FUNCTION_KINDS,
     SyntaxNode,
 )
-from pristine.syntax.parsing import ParsedFile, function_name, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, function_name, line_of
 
-CHECK_ID = "STR-3"
-NESTING_LIMIT = Limit(target=2, hard=3)
+CHECK_ID, NESTING_LIMIT = "STR-3", Limit(target=2, hard=3)
+TEST_FRAMEWORK_PREFIXES = (
+    "describe",
+    "context",
+    "suite",
+    "it",
+    "test",
+    "bench",
+    "beforeEach",
+    "afterEach",
+    "beforeAll",
+    "afterAll",
+)
 TEST_FRAMEWORK_CALL = re.compile(
     r"(describe|context|suite|it|test|bench|beforeEach|afterEach|beforeAll|afterAll)(\.\w+)*(\(.*\))?",
     re.DOTALL,
 )
+NESTING_KINDS = tuple(LEVEL_KINDS | NAMED_FUNCTION_KINDS)
+LEVEL_ORDER = {kind: index for index, kind in enumerate(LEVEL_KINDS)}
 
 
-@dataclass(frozen=True)
-class Block:
+def _is_test_call(parent: Node, parsed: ParsedFile) -> bool:
+    if (call := parent.parent) is None or call.type != "call_expression":
+        return False
+    fn_text = parsed.text_of(call.child_by_field_name("function")) or ""
+    return fn_text.startswith(TEST_FRAMEWORK_PREFIXES) and TEST_FRAMEWORK_CALL.fullmatch(fn_text) is not None
+
+
+@dataclass(slots=True)
+class _ScopeDepth:
     scope: SyntaxNode
-    depth: int
-    node: SyntaxNode
+    depth: int = 0
+    deepest: SyntaxNode | None = None
+    first_report: tuple[int, int] | None = None
 
 
-def is_else_if(node: Node, parent: Node) -> bool:
-    if parent.type in ELSE_CONTAINERS:
-        return True
-    return parent.type in IF_KINDS and parent.child_by_field_name("alternative") == node
-
-
-def is_test_framework_callback(arguments: Node) -> bool:
-    call = arguments.parent if arguments.type == "arguments" else None
-    if call is None or call.type != "call_expression":
+def _is_bound_function(parent: Node | None, parsed: ParsedFile) -> bool:
+    if parent is None:
         return False
-    return TEST_FRAMEWORK_CALL.fullmatch(node_text(call.child_by_field_name("function")) or "") is not None
+    ptype = parent.type
+    return ptype in NAME_BINDING_KINDS or (ptype == "arguments" and _is_test_call(parent, parsed))
 
 
-def opens_function_scope(kind: str, parent: Node) -> bool:
-    if kind in NAMED_FUNCTION_KINDS:
-        return True
-    if kind not in ANONYMOUS_FUNCTION_KINDS:
-        return False
-    return parent.type in NAME_BINDING_KINDS or is_test_framework_callback(parent)
+def _is_else_if(node: Node, parent: Node | None) -> bool:
+    return parent is not None and (
+        parent.type in ELSE_CONTAINERS
+        or (parent.type in IF_KINDS and parent.child_by_field_name("alternative") == node)
+    )
 
 
-def added_levels(node: Node, kind: str, parent: Node) -> int:
-    if kind not in LEVEL_KINDS:
-        return 0
-    return int(kind not in IF_KINDS or not is_else_if(node, parent))
+def _scan_depths(parsed: ParsedFile) -> list[_ScopeDepth]:
+    root = _ScopeDepth(parsed.root)
+    stack: list[tuple[int, _ScopeDepth, int]] = [(root.scope.end_byte, root, 0)]
+    scopes: list[_ScopeDepth] = []
+    for node in parsed.nodes_of(*NESTING_KINDS):
+        start = node.start_byte
+        while start >= stack[-1][0]:
+            stack.pop()
+        _, scope, depth = stack[-1]
+        kind = node.type
+        if kind in NAMED_FUNCTION_KINDS or (
+            kind in ANONYMOUS_FUNCTION_KINDS and _is_bound_function(node.parent, parsed)
+        ):
+            stack.append((node.end_byte, _ScopeDepth(node), 0))
+            continue
+        if kind in IF_KINDS and _is_else_if(node, node.parent):
+            continue
+        depth += 1
+        stack.append((node.end_byte, scope, depth))
+        if scope.deepest is None:
+            scopes.append(scope)
+        if depth > scope.depth:
+            scope.depth, scope.deepest = depth, node
+        if depth > NESTING_LIMIT.target:
+            order = LEVEL_ORDER[kind], -start
+            scope.first_report = order if scope.first_report is None else min(scope.first_report, order)
+    return scopes
 
 
-def child_entry(child: Node, parent: Node, depth: int, scope: Node) -> tuple[Node, int, Node]:
-    kind = child.type
-    if opens_function_scope(kind, parent):
-        return child, 0, child
-    return child, depth + added_levels(child, kind, parent), scope
-
-
-def blocks(root: Node) -> Iterator[Block]:
-    pending = [(root, 0, root)]
-    while pending:
-        node, depth, scope = pending.pop()
-        entries = [child_entry(child, node, depth, scope) for child in node.named_children]
-        yield from (
-            Block(entry_scope, entry_depth, child) for child, entry_depth, entry_scope in entries if entry_depth > depth
+def _findings_by_scope(scopes: list[_ScopeDepth]) -> dict[int, tuple[Node, int, Node, tuple[int, int]]]:
+    findings: dict[int, tuple[Node, int, Node, tuple[int, int]]] = {}
+    for entry in scopes:
+        if entry.deepest is None or entry.first_report is None:
+            continue
+        start = entry.scope.start_byte
+        prev = findings.get(start)
+        if prev is None:
+            findings[start] = entry.scope, entry.depth, entry.deepest, entry.first_report
+            continue
+        scope = entry.scope if entry.first_report < prev[3] else prev[0]
+        depth, node = min(
+            ((entry.depth, entry.deepest), (prev[1], prev[2])),
+            key=lambda candidate: (-candidate[0], candidate[1].start_byte, -candidate[1].end_byte),
         )
-        pending.extend(entries)
-
-
-def deepest_block_per_scope(root: Node) -> list[Block]:
-    deepest: dict[int, Block] = {}
-    for block in blocks(root):
-        current = deepest.get(block.scope.start_byte)
-        if current is None or block.depth > current.depth:
-            deepest[block.scope.start_byte] = block
-    return list(deepest.values())
-
-
-def scope_name(scope: Node) -> str:
-    if scope.parent is None:
-        return "module level code"
-    return f"function '{function_name(scope)}'"
+        findings[start] = scope, depth, node, min(prev[3], entry.first_report)
+    return findings
 
 
 def check_nesting(parsed: ParsedFile) -> list[Finding]:
+    by_type = parsed.nodes_by_type
+    if sum(len(by_type.get(kind, ())) for kind in LEVEL_KINDS) <= NESTING_LIMIT.target:
+        return []
     findings = []
-    for block in deepest_block_per_scope(parsed.root):
-        severity = NESTING_LIMIT.severity_for(block.depth)
-        if severity is None:
+    for scope, depth, node, _ in _findings_by_scope(_scan_depths(parsed)).values():
+        if (severity := NESTING_LIMIT.severity_for(depth)) is None:
             continue
+        name = "module level code" if scope.parent is None else f"function '{function_name(scope)}'"
         message = (
-            f"{scope_name(block.scope)} nests {block.depth} levels deep ({NESTING_LIMIT.describe()}); "
+            f"{name} nests {depth} levels deep ({NESTING_LIMIT.describe()}); "
             "use guard clauses or extract the deepest block into a named helper"
         )
-        findings.append(Finding(parsed.path, line_of(block.node), CHECK_ID, severity, message))
+        findings.append(Finding(parsed.path, line_of(node), CHECK_ID, severity, message))
     return findings
 
 

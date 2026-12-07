@@ -6,6 +6,7 @@ from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import BoundedCall, calls_of
 from pristine.syntax.parsing import ParsedFile, all_nodes, line_of, node_text
 from pristine.syntax.python_calls import has_bound, import_bindings, qualified_callee
+from pristine.syntax.python_scopes import ancestors
 
 CHECK_ID = "SAFE-15"
 NOW_FIX = "use datetime.now(UTC)"
@@ -32,44 +33,44 @@ def attribute_use(value: Node) -> str | None:
     return None if holder is None else node_text(holder.child_by_field_name("attribute"))
 
 
-def enclosing_scope(node: Node) -> Node:
-    scope = node
-    while scope.parent is not None and scope.type not in SCOPE_KINDS:
-        scope = scope.parent
-    return scope
-
-
-def variable_uses(call: Node) -> list[str | None]:
-    assignment = call.parent
-    is_assigned = assignment is not None and assignment.type == "assignment"
-    target = assignment.child_by_field_name("left") if assignment is not None and is_assigned else None
-    if target is None or target.type != "identifier":
-        return []
-    names = [node for node in all_nodes(enclosing_scope(call)) if node.type == "identifier" and node != target]
-    return [attribute_use(name) for name in names if name.text == target.text and not is_member_name(name)]
-
-
-def is_member_name(name: Node) -> bool:
-    return name.parent is not None and name.parent.child_by_field_name("attribute") == name
-
-
 def is_local_time_use(call: Node, qualified: str) -> bool:
-    uses = variable_uses(call) or [attribute_use(call)]
-    return qualified in LOCAL_TIME_CALLS and all(use in LOCAL_RESULT_USES for use in uses)
+    if qualified not in LOCAL_TIME_CALLS:
+        return False
+    assignment = call.parent
+    target = (
+        assignment.child_by_field_name("left") if assignment is not None and assignment.type == "assignment" else None
+    )
+    if target is None or target.type != "identifier":
+        return attribute_use(call) in LOCAL_RESULT_USES
+    scope = next((ancestor for ancestor in ancestors(call) if ancestor.type in SCOPE_KINDS), call)
+    uses = [
+        attribute_use(node)
+        for node in all_nodes(scope)
+        if node.type == "identifier"
+        and node != target
+        and node.text == target.text
+        and not (node.parent is not None and node.parent.child_by_field_name("attribute") == node)
+    ]
+    return all(use in LOCAL_RESULT_USES for use in (uses or [attribute_use(call)]))
 
 
 def check_naive_datetimes(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python":
         return []
     bindings = import_bindings(parsed)
-    findings = []
-    for node, callee, arguments in calls_of(parsed, "call"):
-        qualified = qualified_callee(callee, bindings) or ""
-        call = NAIVE_CALLS.get(qualified)
-        if call is not None and not has_bound(arguments, call) and not is_local_time_use(node, qualified):
-            message = f"'{callee}()' creates a naive datetime for an instant; {call.fix}"
-            findings.append(Finding(parsed.path, line_of(node), CHECK_ID, call.severity, message))
-    return findings
+    return [
+        Finding(
+            parsed.path,
+            line_of(node),
+            CHECK_ID,
+            call.severity,
+            f"'{callee}()' creates a naive datetime for an instant; {call.fix}",
+        )
+        for node, callee, arguments in calls_of(parsed, "call")
+        if (call := NAIVE_CALLS.get(qualified := qualified_callee(callee, bindings) or "")) is not None
+        and not has_bound(arguments, call)
+        and not is_local_time_use(node, qualified)
+    ]
 
 
 CHECK = FileCheck(

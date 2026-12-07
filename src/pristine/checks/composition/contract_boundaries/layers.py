@@ -22,10 +22,10 @@ def layer_index(path: str, layers: tuple[str, ...]) -> int | None:
     return next((index for index, layer in enumerate(layers) if _matches_layer(path, layer, parts)), None)
 
 
-def _outgoing_non_test(edges: list[ImportEdge]) -> dict[str, list[str]]:
+def _outgoing_non_test(edges: list[ImportEdge], test_nodes: set[str]) -> dict[str, list[str]]:
     outgoing: dict[str, set[str]] = defaultdict(set)
     for edge in edges:
-        if not is_test_path(PurePosixPath(edge.source)) and not is_test_path(PurePosixPath(edge.target)):
+        if edge.source not in test_nodes and edge.target not in test_nodes:
             outgoing[edge.source].add(edge.target)
     return {source: sorted(targets) for source, targets in outgoing.items()}
 
@@ -99,9 +99,10 @@ def _edge_layer_finding(
     flow: str,
     outgoing: dict[str, list[str]],
     node_layers: dict[str, int | None],
+    test_nodes: set[str],
     memo: dict[tuple[str, int], Violation],
 ) -> Finding | None:
-    if is_test_path(PurePosixPath(edge.source)) or is_test_path(PurePosixPath(edge.target)):
+    if edge.source in test_nodes or edge.target in test_nodes:
         return None
     source_layer = node_layers.get(edge.source)
     if source_layer is None:
@@ -127,10 +128,13 @@ def layer_findings(
     if not layers:
         return []
     nodes = {edge.source for edge in edges} | {edge.target for edge in edges}
+    test_nodes = {node for node in nodes if is_test_path(PurePosixPath(node))}
     node_layers = {node: layer_index(rel_paths[node], layers) for node in nodes}
-    outgoing = _outgoing_non_test(edges)
+    outgoing = _outgoing_non_test(edges, test_nodes)
     flow = " -> ".join(layers)
     memo: dict[tuple[str, int], Violation] = {}
     checked_edges = [edge for edge in edges if edge.source in checked]
-    findings = (_edge_layer_finding(edge, layers, flow, outgoing, node_layers, memo) for edge in checked_edges)
+    findings = (
+        _edge_layer_finding(edge, layers, flow, outgoing, node_layers, test_nodes, memo) for edge in checked_edges
+    )
     return [finding for finding in findings if finding is not None]

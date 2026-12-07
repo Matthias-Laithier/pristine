@@ -2,7 +2,7 @@ lazy from tree_sitter import Node
 
 from pristine.syntax.calls import callee_of
 from pristine.syntax.nodes import COMPREHENSION_KINDS
-from pristine.syntax.parsing import node_text, owned_nodes, subtree_nodes
+from pristine.syntax.parsing import ParsedFile, owned_nodes, subtree_nodes
 from pristine.syntax.python_calls import qualified_callee
 from pristine.syntax.python_scopes import ancestors
 
@@ -10,154 +10,166 @@ SCOPE_BREAK = frozenset({"function_definition", "lambda", "class_definition"})
 SESSION_TYPES = frozenset({"AsyncSession", "Session"})
 REDIS_TYPES = frozenset({"Redis", "AsyncRedis"})
 DB_RECEIVER_TYPES = frozenset({"AsyncConnection", "Connection", "Pool", "Database", "Cursor", "AsyncCursor"})
+REDIS_ROOTS = frozenset({"redis", "aioredis"})
 
 type ScopeVars = tuple[frozenset[str], frozenset[str], frozenset[str]]
+type MutableScope = tuple[set[str], set[str], set[str]]
 
 
 def is_attr_name(node: Node) -> bool:
-    parent = node.parent
-    return parent is not None and parent.type == "attribute" and node == parent.child_by_field_name("attribute")
+    p = node.parent
+    return p is not None and p.type == "attribute" and node == p.child_by_field_name("attribute")
 
 
 def is_var_ref(node: Node) -> bool:
-    parent = node.parent
-    is_kw = parent is not None and parent.type == "keyword_argument" and node == parent.child_by_field_name("name")
+    p = node.parent
+    is_kw = p is not None and p.type == "keyword_argument" and node == p.child_by_field_name("name")
     return node.type == "identifier" and not is_attr_name(node) and not is_kw
 
 
-def target_names(node: Node | None) -> set[str]:
+def target_names(parsed: ParsedFile, node: Node | None) -> set[str]:
     if node is None:
         return set()
+    t = parsed.text_of
+    return {
+        n
+        for nd in subtree_nodes(node)
+        if nd.type == "identifier" and not is_attr_name(nd) and (n := t(nd)) is not None and n != "_"
+    }
+
+
+def _type_names(parsed: ParsedFile, node: Node | None) -> set[str]:
+    if node is None:
+        return set()
+    t = parsed.text_of
     return {
         name
-        for nd in subtree_nodes(node)
-        if nd.type == "identifier" and not is_attr_name(nd) and (name := node_text(nd)) is not None and name != "_"
-    }
-
-
-def _type_names(node: Node | None) -> set[str]:
-    nodes = () if node is None else subtree_nodes(node)
-    return {
-        text
-        for c in nodes
+        for c in subtree_nodes(node)
         if c.type == "identifier"
         and (c.parent is None or c.parent.type != "attribute" or is_attr_name(c))
-        and (text := node_text(c)) is not None
+        and (name := t(c)) is not None
     }
 
 
-def _is_redis_factory(node: Node | None, bindings: dict[str, str]) -> bool:
+def _add_factory(name: str, node: Node | None, bindings: dict[str, str], found: MutableScope) -> None:
     expr = node.named_children[0] if node is not None and node.type == "await" and node.named_children else node
     if expr is None or expr.type != "call":
-        return False
+        return
     raw = callee_of(expr)
-    qualified = qualified_callee(raw, bindings) or raw
+    q = qualified_callee(raw, bindings) or raw
     tail = raw.rsplit(".", 1)[-1]
-    return (
-        qualified.split(".")[0] in {"redis", "aioredis"}
+    if tail in SESSION_TYPES or q.endswith((".Session", ".AsyncSession")):
+        found[0].add(name)
+    if (
+        q.partition(".")[0] in REDIS_ROOTS
         or tail in REDIS_TYPES
-        or (tail == "from_url" and (raw == "from_url" or "redis" in qualified.lower()))
-    )
+        or (tail == "from_url" and (raw == "from_url" or "redis" in q.lower()))
+    ):
+        found[1].add(name)
 
 
-def _is_session_factory(node: Node | None, bindings: dict[str, str]) -> bool:
-    expr = node.named_children[0] if node is not None and node.type == "await" and node.named_children else node
-    if expr is None or expr.type != "call":
-        return False
-    raw = callee_of(expr)
-    qualified = qualified_callee(raw, bindings) or raw
-    return raw.rsplit(".", 1)[-1] in SESSION_TYPES or qualified.endswith((".Session", ".AsyncSession"))
+def _add_typed(name: str, types: set[str], found: MutableScope) -> None:
+    if types & SESSION_TYPES:
+        found[0].add(name)
+    if types & REDIS_TYPES:
+        found[1].add(name)
+    if types & DB_RECEIVER_TYPES:
+        found[2].add(name)
 
 
-def _param_name(param: Node) -> str | None:
+def _param_name(parsed: ParsedFile, param: Node) -> str | None:
     name_node = param.child_by_field_name("name")
     if name_node is None and param.type == "typed_parameter":
         name_node = next((c for c in param.named_children if c.type == "identifier"), None)
-    return node_text(name_node)
+    return parsed.text_of(name_node)
 
 
-def _record_binding(node: Node, bindings: dict[str, str], sessions: set[str], redises: set[str], dbs: set[str]) -> None:
+def _record_binding(parsed: ParsedFile, node: Node, bindings: dict[str, str], found: MutableScope) -> None:
     if node.type == "assignment":
         left = node.child_by_field_name("left")
-        name = node_text(left) if left is not None and left.type == "identifier" else None
-        if name is None:
-            return
-        types, right = _type_names(node.child_by_field_name("type")), node.child_by_field_name("right")
-        if types & SESSION_TYPES or _is_session_factory(right, bindings):
-            sessions.add(name)
-        if types & REDIS_TYPES or _is_redis_factory(right, bindings):
-            redises.add(name)
-        if types & DB_RECEIVER_TYPES:
-            dbs.add(name)
+        if left is not None and left.type == "identifier" and (name := parsed.text_of(left)) is not None:
+            _add_typed(name, _type_names(parsed, node.child_by_field_name("type")), found)
+            _add_factory(name, node.child_by_field_name("right"), bindings, found)
     elif node.type == "with_item":
         val = node.child_by_field_name("value")
         expr = val.named_children[0] if val is not None and val.type == "as_pattern" and val.named_children else None
-        alias = node_text(val.child_by_field_name("alias")) if val is not None and expr is not None else None
-        if alias is not None and _is_redis_factory(expr, bindings):
-            redises.add(alias)
-        if alias is not None and _is_session_factory(expr, bindings):
-            sessions.add(alias)
+        if (
+            val is not None
+            and expr is not None
+            and (alias := parsed.text_of(val.child_by_field_name("alias"))) is not None
+        ):
+            _add_factory(alias, expr, bindings, found)
 
 
-def collect_scope(scope: Node, bindings: dict[str, str]) -> ScopeVars:
-    sessions, redises, dbs = set[str](), set[str](), set[str]()
+def collect_scope(parsed: ParsedFile, scope: Node, bindings: dict[str, str]) -> ScopeVars:
+    found: MutableScope = (set(), set(), set())
     params = scope.child_by_field_name("parameters")
-    for param in [] if params is None else params.named_children:
-        name, types = _param_name(param), _type_names(param.child_by_field_name("type"))
-        if name is not None and types & SESSION_TYPES:
-            sessions.add(name)
-        if name is not None and types & REDIS_TYPES:
-            redises.add(name)
-        if name is not None and types & DB_RECEIVER_TYPES:
-            dbs.add(name)
+    for param in () if params is None else params.named_children:
+        if (name := _param_name(parsed, param)) is not None:
+            _add_typed(name, _type_names(parsed, param.child_by_field_name("type")), found)
     body = scope.child_by_field_name("body") if scope.type == "function_definition" else scope
-    for node in [] if body is None else owned_nodes(body, SCOPE_BREAK):
-        _record_binding(node, bindings, sessions, redises, dbs)
-    return frozenset(sessions), frozenset(redises), frozenset(dbs)
+    for node in () if body is None else owned_nodes(body, SCOPE_BREAK):
+        if node.type in {"assignment", "with_item"}:
+            _record_binding(parsed, node, bindings, found)
+    return frozenset(found[0]), frozenset(found[1]), frozenset(found[2])
 
 
 class ScopeCache:
-    def __init__(self, root: Node, bindings: dict[str, str]) -> None:
-        self.bindings = bindings
-        self.module_vars = collect_scope(root, bindings)
-        self.functions: dict[Node, ScopeVars] = {}
+    def __init__(self, parsed: ParsedFile, bindings: dict[str, str]) -> None:
+        self.parsed, self.bindings = parsed, bindings
+        self._module: ScopeVars | None = None
+        self._funcs: dict[Node, ScopeVars] = {}
+        self._loops: dict[Node, ScopeVars] = {}
 
     def for_loop(self, loop: Node) -> ScopeVars:
-        sessions, redises, dbs = set(self.module_vars[0]), set(self.module_vars[1]), set(self.module_vars[2])
-        for fn in (a for a in ancestors(loop) if a.type == "function_definition"):
-            if fn not in self.functions:
-                self.functions[fn] = collect_scope(fn, self.bindings)
-            s, r, d = self.functions[fn]
-            sessions.update(s)
-            redises.update(r)
-            dbs.update(d)
-        return frozenset(sessions), frozenset(redises), frozenset(dbs)
+        if (cached := self._loops.get(loop)) is not None:
+            return cached
+        if self._module is None:
+            self._module = collect_scope(self.parsed, self.parsed.root, self.bindings)
+        fns = [a for a in ancestors(loop) if a.type == "function_definition"]
+        if not fns:
+            self._loops[loop] = self._module
+            return self._module
+        s, r, d = set(self._module[0]), set(self._module[1]), set(self._module[2])
+        for fn in fns:
+            if fn not in self._funcs:
+                self._funcs[fn] = collect_scope(self.parsed, fn, self.bindings)
+            fs, fr, fd = self._funcs[fn]
+            s.update(fs)
+            r.update(fr)
+            d.update(fd)
+        self._loops[loop] = result = (frozenset(s), frozenset(r), frozenset(d))
+        return result
 
 
-def _comp_children(comp: Node, active: frozenset[str]) -> list[tuple[Node, frozenset[str]]]:
+def _comp_children(parsed: ParsedFile, comp: Node, active: frozenset[str]) -> list[tuple[Node, frozenset[str]]]:
     for_clauses = [c for c in comp.named_children if c.type == "for_in_clause"]
     first = for_clauses[0] if for_clauses else None
-    inner = active - {name for clause in for_clauses for name in target_names(clause.child_by_field_name("left"))}
+    inner = active - {n for clause in for_clauses for n in target_names(parsed, clause.child_by_field_name("left"))}
     next_items: list[tuple[Node, frozenset[str]]] = []
     for child in comp.named_children:
         if child == first:
             right = child.child_by_field_name("right")
-            next_items.extend([] if right is None else [(right, active)])
+            next_items.extend(() if right is None else ((right, active),))
         elif inner:
             next_items.append((child, inner))
     return next_items
 
 
-def expr_refs_targets(root: Node, targets: frozenset[str]) -> bool:
+def expr_refs_targets(parsed: ParsedFile, root: Node, targets: frozenset[str]) -> bool:
+    t = parsed.text_of
+    root_text = t(root) or ""
+    if not any(target in root_text for target in targets):
+        return False
     pending: list[tuple[Node, frozenset[str]]] = [(root, targets)]
     while pending:
         node, active = pending.pop()
         if node.type in SCOPE_BREAK:
             continue
         if node.type in COMPREHENSION_KINDS:
-            pending.extend(_comp_children(node, active))
+            pending.extend(_comp_children(parsed, node, active))
             continue
-        if is_var_ref(node) and node_text(node) in active:
+        if is_var_ref(node) and t(node) in active:
             return True
         pending.extend((child, active) for child in node.named_children)
     return False

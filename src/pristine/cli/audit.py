@@ -1,6 +1,6 @@
-import json
 from collections import Counter
-from dataclasses import asdict
+lazy import json
+lazy from dataclasses import asdict
 
 from pristine.audit.models import AuditReport, DependencyFinding
 from pristine.cli.rendering import counted
@@ -77,21 +77,22 @@ def _source_sections(report: AuditReport, shown: tuple[DependencyFinding, ...]) 
     packages: Counter[tuple[str, str]] = Counter()
     for source in report.sources:
         packages[source.path, source.source_type] += source.package_count
-    records: Counter[tuple[str, str]] = Counter(
-        (finding.source_path, finding.source_type) for finding in report.findings
-    )
+    by_source: dict[tuple[str, str], list[DependencyFinding]] = {}
+    for finding in report.findings:
+        by_source.setdefault((finding.source_path, finding.source_type), []).append(finding)
+    shown_by_source: dict[tuple[str, str], list[DependencyFinding]] = {}
+    for finding in shown:
+        shown_by_source.setdefault((finding.source_path, finding.source_type), []).append(finding)
     lines: list[str] = []
-    for source_key, package_count in (dict.fromkeys(records, 0) | dict(packages)).items():
+    for source_key, package_count in (dict.fromkeys(by_source, 0) | dict(packages)).items():
         path, source_type = source_key
+        source_findings = by_source.get(source_key, [])
         lines += [
             "",
             f"{path} ({source_type})",
-            f"  {counted(package_count, 'package')}; {counted(records[source_key], 'advisory record')}",
+            f"  {counted(package_count, 'package')}; {counted(len(source_findings), 'advisory record')}",
+            *_package_sections(source_findings, shown_by_source.get(source_key, [])),
         ]
-        lines += _package_sections(
-            [finding for finding in report.findings if (finding.source_path, finding.source_type) == source_key],
-            [finding for finding in shown if (finding.source_path, finding.source_type) == source_key],
-        )
     return lines
 
 

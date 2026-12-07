@@ -5,7 +5,7 @@ from dataclasses import dataclass
 lazy from tree_sitter import Node
 
 from pristine.syntax.nodes import SyntaxNode
-from pristine.syntax.parsing import node_text
+from pristine.syntax.parsing import compact_text
 
 RECEIVER = "<receiver>"
 DOTTED_PATH = re.compile(r"[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+")
@@ -22,7 +22,7 @@ class InjectedClient:
 
 
 def dotted_path(callee: Node | None) -> tuple[str, ...] | None:
-    text = "".join((node_text(callee) or "").split())
+    text = compact_text(callee)
     return tuple(text.split(".")) if DOTTED_PATH.fullmatch(text) else None
 
 
@@ -32,11 +32,11 @@ def is_called(injected: InjectedClient, paths: set[tuple[str, ...]]) -> bool:
 
 
 def called_injections(injections: Iterable[InjectedClient], callee_paths: CalleePaths) -> Iterator[tuple[str, int]]:
-    paths_by_scope: dict[Node, set[tuple[str, ...]]] = {}
+    paths_by_scope: dict[int, set[tuple[str, ...]]] = {}
     for injected in injections:
-        paths = paths_by_scope.get(injected.scope)
+        scope_id = injected.scope.id
+        paths = paths_by_scope.get(scope_id)
         if paths is None:
-            paths = callee_paths(injected.scope)
-            paths_by_scope[injected.scope] = paths
+            paths = paths_by_scope[scope_id] = callee_paths(injected.scope)
         if is_called(injected, paths):
             yield injected.entry_point, injected.line

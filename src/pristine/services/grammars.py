@@ -1,3 +1,7 @@
+import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
@@ -18,6 +22,8 @@ LANGUAGE_BY_SUFFIX = {
     ".cjs": "javascript",
 }
 SUPPORTED_LANGUAGES = frozenset(LANGUAGE_BY_SUFFIX.values())
+_LIB_PREFIXES = ("libtree_sitter_", "tree_sitter_")
+_KNOWN_GRAMMAR_DIR: ContextVar[Path | None] = ContextVar("_KNOWN_GRAMMAR_DIR", default=None)
 
 
 class GrammarError(Exception):
@@ -26,6 +32,15 @@ class GrammarError(Exception):
 
 def language_for(path: Path) -> str | None:
     return LANGUAGE_BY_SUFFIX.get(path.suffix.lower())
+
+
+@contextmanager
+def use_known_grammar_dir(directory: Path | None) -> Generator[None]:
+    token = _KNOWN_GRAMMAR_DIR.set(directory)
+    try:
+        yield
+    finally:
+        _KNOWN_GRAMMAR_DIR.reset(token)
 
 
 @lru_cache(maxsize=32)
@@ -38,7 +53,26 @@ def parser_for(language: str) -> Parser:
         raise GrammarError(str(error)) from error
 
 
+def _language_from_stem(stem: str) -> str | None:
+    for prefix in _LIB_PREFIXES:
+        if stem.startswith(prefix) and (lang := stem.removeprefix(prefix)) in SUPPORTED_LANGUAGES:
+            return lang
+    return None
+
+
+def _languages_in_directory(directory: Path) -> frozenset[str] | None:
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return None
+    found = (lang for entry in entries if (lang := _language_from_stem(entry.name.split(".", 1)[0])) is not None)
+    return frozenset(found)
+
+
 def cached_languages() -> frozenset[str]:
+    known = _KNOWN_GRAMMAR_DIR.get()
+    if known is not None and (found := _languages_in_directory(known)) is not None:
+        return found
     return frozenset(downloaded_languages()) & SUPPORTED_LANGUAGES
 
 

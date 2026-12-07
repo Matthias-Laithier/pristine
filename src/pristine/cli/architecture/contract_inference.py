@@ -2,10 +2,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from pristine.cli.architecture.graph import scoped_graph
 from pristine.files.path_roles import CACHE_DIRECTORIES, VENDORED_DIRECTORIES, holds_test_material
-from pristine.imports.cycles import cyclic_components
 from pristine.imports.edges import ImportEdge
+lazy from pristine.cli.architecture.graph import scoped_graph
+lazy from pristine.imports.cycles import cyclic_components
 
 SERVICE_DIR_NAMES = frozenset({"services", "adapters", "clients", "integrations"})
 COMMON_LAYER_NAMES = (
@@ -80,9 +80,14 @@ def _layer_name_for_path(path: str) -> str | None:
 
 def _layer_dag(prod_edges: list[ImportEdge]) -> dict[str, list[str]]:
     raw: dict[str, set[str]] = defaultdict(set)
+    layer_cache: dict[str, str | None] = {}
     for edge in prod_edges:
-        source_layer = _layer_name_for_path(edge.source)
-        target_layer = _layer_name_for_path(edge.target)
+        if edge.source not in layer_cache:
+            layer_cache[edge.source] = _layer_name_for_path(edge.source)
+        if edge.target not in layer_cache:
+            layer_cache[edge.target] = _layer_name_for_path(edge.target)
+        source_layer = layer_cache[edge.source]
+        target_layer = layer_cache[edge.target]
         if source_layer is not None and target_layer is not None and source_layer != target_layer:
             raw[source_layer].add(target_layer)
             raw.setdefault(target_layer, set())

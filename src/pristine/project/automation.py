@@ -2,8 +2,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
-from pristine.project.commands.scripts import with_package_scripts
-from pristine.project.commands.shell import guarded_program_calls, program_calls
+from pristine.project.commands.shell import guarded_program_calls, program_calls, with_package_scripts
 from pristine.project.repository.loading import Project
 from pristine.project.repository.makefile import FAST_GATE, reach
 from pristine.project.repository.makefile_syntax import Rule
@@ -12,10 +11,9 @@ from pristine.project.repository.tools import TOOLS, TOOLS_BY_NAME, Ecosystem, R
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "PROJ-3"
-FIRST_LINE = 1
 TYPESCRIPT_CONFIG = "tsconfig.json"
-TYPESCRIPT_PACKAGE = "typescript"
 TOOL_NAMES = frozenset(TOOLS_BY_NAME)
+GLOB_CHARS = frozenset("*?[")
 RUN_DESCRIPTIONS = {
     Role.FORMATTER: "the formatter in check mode, verifying formatting without rewriting files",
     Role.LINTER: "the linter",
@@ -38,22 +36,27 @@ def every_project(_: Project, __: list[Manifest]) -> bool:
 
 
 def is_typescript(project: Project, manifests: list[Manifest]) -> bool:
-    declared = any(TYPESCRIPT_PACKAGE in manifest.dependencies for manifest in manifests)
-    return declared or bool(project.files_named((TYPESCRIPT_CONFIG,))) or TYPESCRIPT_CONFIG in project.entries
+    return (
+        TYPESCRIPT_CONFIG in project.entries
+        or any("typescript" in manifest.dependencies for manifest in manifests)
+        or TYPESCRIPT_CONFIG in project.file_names
+    )
 
 
 def declares(manifest: Manifest, tool: Tool) -> bool:
-    return bool(tool.packages & manifest.dependencies or manifest.settings.keys() & set(tool.settings_keys))
+    return not tool.packages.isdisjoint(manifest.dependencies) or not tool.settings_keys.isdisjoint(manifest.settings)
+
+
+def _matches_config(pattern: str, file_names: frozenset[str]) -> bool:
+    return pattern in file_names if GLOB_CHARS.isdisjoint(pattern) else any(fnmatchcase(n, pattern) for n in file_names)
 
 
 def is_configured(tool: Tool, manifests: list[Manifest], file_names: frozenset[str]) -> bool:
-    has_config_file = any(fnmatchcase(name, pattern) for name in file_names for pattern in tool.config_files)
-    return has_config_file or any(declares(manifest, tool) for manifest in manifests)
+    return any(_matches_config(p, file_names) for p in tool.config_files) or any(declares(m, tool) for m in manifests)
 
 
 def has_architecture_contract(project: Project, manifests: list[Manifest]) -> bool:
-    checkers = [tool for tool in TOOLS if Role.ARCHITECTURE in tool.checks]
-    return any(is_configured(tool, manifests, project.file_names) for tool in checkers)
+    return any(is_configured(tool, manifests, project.file_names) for tool in TOOLS if Role.ARCHITECTURE in tool.checks)
 
 
 REQUIREMENTS = (
@@ -71,6 +74,7 @@ REQUIREMENTS = (
 @dataclass(frozen=True)
 class FastGate:
     rule: Rule
+    direct_commands: tuple[str, ...]
     commands: tuple[str, ...]
     invocations: frozenset[Invocation]
 
@@ -86,12 +90,18 @@ def invocations(commands: Iterable[str]) -> frozenset[Invocation]:
 
 
 def fast_gate(project: Project) -> FastGate | None:
+    if FAST_GATE in project.cache:
+        cached = project.cache[FAST_GATE]
+        return cached if isinstance(cached, FastGate) else None
     makefile = project.makefile
-    if makefile is None or FAST_GATE not in makefile.rules:
-        return None
-    javascript = project.root_manifest(Ecosystem.JAVASCRIPT)
-    commands = with_package_scripts(reach(makefile, FAST_GATE).commands, javascript.scripts if javascript else {})
-    return FastGate(makefile.rules[FAST_GATE], tuple(commands), invocations(commands))
+    gate: FastGate | None = None
+    if makefile is not None and FAST_GATE in makefile.rules:
+        js = project.root_manifest(Ecosystem.JAVASCRIPT)
+        direct = reach(makefile, FAST_GATE).commands
+        commands = with_package_scripts(direct, js.scripts if js else {})
+        gate = FastGate(makefile.rules[FAST_GATE], direct, tuple(commands), invocations(commands))
+    project.cache[FAST_GATE] = gate
+    return gate
 
 
 def unmet(project: Project, requirement: Requirement, gate: FastGate | None) -> list[Finding]:
@@ -102,14 +112,13 @@ def unmet(project: Project, requirement: Requirement, gate: FastGate | None) -> 
     candidates = [tool for tool in TOOLS if tool.ecosystem is requirement.ecosystem and requirement.role in tool.checks]
     if gate and any((tool.name, requirement.role) in gate.invocations for tool in candidates):
         return []
-    file_names = project.file_names
-    configured = [tool.name for tool in candidates if is_configured(tool, manifests, file_names)]
+    configured = [tool.name for tool in candidates if is_configured(tool, manifests, project.file_names)]
     if not configured:
         names = ", ".join(tool.name for tool in candidates)
         message = (
             f"no {requirement.ecosystem} {requirement.role} configured; declare one of {names} and run it in make check"
         )
-        return [Finding(project.shown(manifest.path), FIRST_LINE, CHECK_ID, Severity.ERROR, message)]
+        return [Finding(project.shown(manifest.path), 1, CHECK_ID, Severity.ERROR, message)]
     if gate is None:
         return []
     message = f"make check does not run {RUN_DESCRIPTIONS[requirement.role]} (configured: {', '.join(configured)})"

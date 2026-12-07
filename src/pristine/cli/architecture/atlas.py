@@ -1,9 +1,9 @@
 import argparse
-import json
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+lazy import json
 
 from pristine.cli.architecture.graph import (
     EXIT_CLEAN,
@@ -71,11 +71,10 @@ def build_map(target: Path, contract: RepoContract) -> ArchitectureMap:
     prod_files, test_files, prod_edges = scoped_graph(target, excludes)
     dir_graph = directory_graph(prod_files, prod_edges)
     layers, cycles = condensed_layers(dir_graph)
-    distinct_dirs = {str(PurePosixPath(path).parent) for path in prod_files}
     return ArchitectureMap(
         production_files=len(prod_files),
         test_files=len(test_files),
-        directories=len(distinct_dirs),
+        directories=len(dir_graph),
         edges=len(prod_edges),
         directory_layers=tuple(tuple(layer) for layer in layers),
         top_hubs=compute_hubs(prod_files, prod_edges),

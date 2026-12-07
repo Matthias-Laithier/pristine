@@ -1,10 +1,10 @@
 lazy from tree_sitter import Node
 
-from pristine.clients.injection import binding_targets
 from pristine.clients.literals import string_content
-from pristine.clients.script_imports import import_bindings, is_type_only_import
+from pristine.clients.script_imports import binding_targets, import_bindings, is_type_only_import
 from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, node_text, typed_nodes
+from pristine.syntax.python_scopes import ancestors
 
 LEXICAL_SCOPES = frozenset(
     {"program", "statement_block", "catch_clause", "for_statement", "for_in_statement", "switch_body"}
@@ -16,33 +16,29 @@ BINDING_FIELDS = {
     "optional_parameter": "pattern",
     "object_assignment_pattern": "left",
 }
+DECLARATION_FIELDS = {
+    "variable_declarator": "name",
+    "assignment_expression": "left",
+    "function_declaration": "name",
+    "class_declaration": "name",
+    "abstract_class_declaration": "name",
+}
+SCOPE_PARAM_FIELDS = {"catch_clause": "parameter", "for_in_statement": "left"}
 DECLARING_SCOPES = FUNCTION_KINDS | LEXICAL_SCOPES
 LOCAL_BOUNDARIES = FUNCTION_KINDS | {"class_declaration", "abstract_class_declaration", "class"}
+VAR_SCOPES = FUNCTION_KINDS | {"program"}
 PATTERN_CONTAINERS = frozenset({"object_pattern", "array_pattern", "rest_pattern", "formal_parameters"})
 BOUND_IDENTIFIERS = frozenset({"identifier", "shorthand_property_identifier_pattern", "type_identifier"})
 
 
-def runtime_binding_targets(binding: Node, source: str) -> dict[str, str]:
-    if binding.type != "named_imports":
-        return dict(binding_targets(binding, source))
-    targets = {}
-    for specifier in binding.named_children:
-        if is_type_only_import(specifier):
-            continue
-        name = node_text(specifier.child_by_field_name("name")) or ""
-        local = node_text(specifier.child_by_field_name("alias")) or name
-        targets[local] = f"{source}/{name}"
-    return targets
-
-
 def _compute_script_bindings(parsed: ParsedFile) -> dict[str, str]:
-    targets = {}
+    targets: dict[str, str] = {}
     for statement in typed_nodes(parsed, "import_statement"):
         source = string_content(statement.child_by_field_name("source"))
-        if statement.type != "import_statement" or source is None or is_type_only_import(statement):
+        if source is None or is_type_only_import(statement):
             continue
         for binding in import_bindings(statement):
-            targets.update(runtime_binding_targets(binding, source))
+            targets.update(binding_targets(binding, source, runtime_only=True))
     return targets
 
 
@@ -51,10 +47,7 @@ def script_bindings(parsed: ParsedFile) -> dict[str, str]:
 
 
 def enclosing_function(node: Node) -> Node | None:
-    scope = node.parent
-    while scope is not None and scope.type not in FUNCTION_KINDS:
-        scope = scope.parent
-    return scope
+    return next((scope for scope in ancestors(node) if scope.type in FUNCTION_KINDS), None)
 
 
 def bound_names(pattern: Node | None) -> set[str]:
@@ -64,22 +57,27 @@ def bound_names(pattern: Node | None) -> set[str]:
         current = pending.pop()
         if current.type in BOUND_IDENTIFIERS:
             names.add(node_text(current) or "")
-        elif (field := BINDING_FIELDS.get(current.type)) is not None:
-            child = current.child_by_field_name(field)
-            pending.extend([] if child is None else [child])
-        elif current.type in PATTERN_CONTAINERS:
-            pending.extend(reversed(current.named_children))
+        elif (field := BINDING_FIELDS.get(current.type)) is not None and (
+            child := current.child_by_field_name(field)
+        ) is not None:
+            pending.append(child)
+        elif current.type in PATTERN_CONTAINERS and current.named_child_count:
+            children = current.named_children
+            children.reverse()
+            pending.extend(children)
     return names
 
 
 def local_nodes(scope: Node, *, include_blocks: bool = False) -> list[Node]:
+    if not scope.named_child_count:
+        return []
     pending = list(scope.named_children)
-    nodes = []
+    nodes: list[Node] = []
     while pending:
         node = pending.pop()
         nodes.append(node)
         boundary = node.type in LOCAL_BOUNDARIES or (not include_blocks and node.type in LEXICAL_SCOPES)
-        if not boundary:
+        if not boundary and node.named_child_count:
             pending.extend(node.named_children)
     return nodes
 
@@ -87,34 +85,15 @@ def local_nodes(scope: Node, *, include_blocks: bool = False) -> list[Node]:
 def imported_names(statement: Node) -> set[str]:
     if is_type_only_import(statement):
         return set()
-    return {name for binding in import_bindings(statement) for name in runtime_binding_targets(binding, "")}
+    return {
+        name for binding in import_bindings(statement) for name, _ in binding_targets(binding, "", runtime_only=True)
+    }
 
 
 def declaration_names(node: Node, *, include_imports: bool) -> set[str]:
-    fields = {
-        "variable_declarator": "name",
-        "assignment_expression": "left",
-        "function_declaration": "name",
-        "class_declaration": "name",
-        "abstract_class_declaration": "name",
-    }
     if node.type == "import_statement":
         return imported_names(node) if include_imports else set()
-    return bound_names(node.child_by_field_name(fields.get(node.type, "")))
-
-
-def scope_names(scope: Node, *, include_imports: bool) -> frozenset[str]:
-    fields = {"catch_clause": "parameter", "for_in_statement": "left"}
-    parameter = scope.child_by_field_name(fields.get(scope.type, ""))
-    if scope.type in FUNCTION_KINDS:
-        parameter = scope.child_by_field_name("parameters") or scope.child_by_field_name("parameter")
-    names = bound_names(parameter)
-    for node in local_nodes(scope):
-        names |= declaration_names(node, include_imports=include_imports)
-    if scope.type in FUNCTION_KINDS | {"program"}:
-        for node in local_nodes(scope, include_blocks=True):
-            names |= function_var_names(node)
-    return frozenset(names)
+    return bound_names(node.child_by_field_name(DECLARATION_FIELDS.get(node.type, "")))
 
 
 def function_var_names(node: Node) -> set[str]:
@@ -123,6 +102,36 @@ def function_var_names(node: Node) -> set[str]:
     if node.type == "variable_declarator" and node.parent is not None and node.parent.type == "variable_declaration":
         return bound_names(node.child_by_field_name("name"))
     return set()
+
+
+def _child_entries(node: Node, *, enters_block: bool) -> list[tuple[Node, bool]]:
+    return [(child, enters_block) for child in node.named_children]
+
+
+def _collect_scope_names(scope: Node, *, include_imports: bool, hoist_vars: bool, names: set[str]) -> None:
+    if not scope.named_child_count:
+        return
+    pending: list[tuple[Node, bool]] = _child_entries(scope, enters_block=False)
+    while pending:
+        node, in_block = pending.pop()
+        if not in_block:
+            names |= declaration_names(node, include_imports=include_imports)
+        if hoist_vars:
+            names |= function_var_names(node)
+        enters_block = in_block or node.type in LEXICAL_SCOPES
+        if node.type not in LOCAL_BOUNDARIES and (not enters_block or hoist_vars) and node.named_child_count:
+            pending.extend(_child_entries(node, enters_block=enters_block))
+
+
+def scope_names(scope: Node, *, include_imports: bool) -> frozenset[str]:
+    parameter = (
+        scope.child_by_field_name("parameters") or scope.child_by_field_name("parameter")
+        if scope.type in FUNCTION_KINDS
+        else scope.child_by_field_name(SCOPE_PARAM_FIELDS.get(scope.type, ""))
+    )
+    names = bound_names(parameter)
+    _collect_scope_names(scope, include_imports=include_imports, hoist_vars=scope.type in VAR_SCOPES, names=names)
+    return frozenset(names)
 
 
 class ScriptScopes:
@@ -136,12 +145,18 @@ class ScriptScopes:
         return self.names[key]
 
     def is_shadowed(self, node: Node, name: str, *, include_imports: bool = True) -> bool:
-        scope = node.parent
-        while scope is not None:
-            if scope.type in DECLARING_SCOPES and name in self.declared(scope, include_imports=include_imports):
-                return True
-            scope = scope.parent
-        return False
+        return any(
+            scope.type in DECLARING_SCOPES and name in self.declared(scope, include_imports=include_imports)
+            for scope in ancestors(node)
+        )
+
+
+def _new_script_scopes(_parsed: ParsedFile) -> ScriptScopes:
+    return ScriptScopes()
+
+
+def script_scopes(parsed: ParsedFile) -> ScriptScopes:
+    return parsed.shared(ScriptScopes, _new_script_scopes)
 
 
 def qualified_script_call(call: Node, bindings: dict[str, str], scopes: ScriptScopes) -> str | None:

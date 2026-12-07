@@ -5,7 +5,6 @@ from pristine.project.repository.tools import Ecosystem
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "PROJ-4"
-FIRST_LINE = 1
 
 
 @dataclass(frozen=True)
@@ -24,13 +23,20 @@ RUNTIME_PINS = (
 
 def unpinned(project: Project, pin: RuntimePin) -> list[Finding]:
     manifest = project.root_manifest(pin.ecosystem)
-    if manifest is None or manifest.pins_runtime or project.entries.intersection(pin.version_files):
+    if manifest is None or manifest.pins_runtime or not project.entries.isdisjoint(pin.version_files):
         return []
     locations = f"set {pin.manifest_field} in {manifest.path}"
     if pin.version_files:
         locations = f"{locations} or add one of {', '.join(pin.version_files)}"
-    message = f"the {pin.runtime} version is not pinned; {locations}"
-    return [Finding(project.shown(manifest.path), FIRST_LINE, CHECK_ID, Severity.WARNING, message)]
+    return [
+        Finding(
+            project.shown(manifest.path),
+            1,
+            CHECK_ID,
+            Severity.WARNING,
+            f"the {pin.runtime} version is not pinned; {locations}",
+        )
+    ]
 
 
 def unpinned_runtimes(project: Project) -> list[Finding]:

@@ -25,8 +25,10 @@ def built_string(node: Node) -> BuiltString | None:
 def interpolations(node: Node) -> list[Node]:
     if node.type == "concatenated_string":
         return [inner for part in node.named_children for inner in interpolations(part)]
+    if node.type != "string" or not node.named_child_count:
+        return []
     expressions = (child.child_by_field_name("expression") for child in node.named_children)
-    return [expression for expression in expressions if expression is not None] if node.type == "string" else []
+    return [expression for expression in expressions if expression is not None]
 
 
 def is_constant_string(node: Node) -> bool:
@@ -50,20 +52,34 @@ def format_call(node: Node) -> BuiltString | None:
     return BuiltString("str.format", receiver, values)
 
 
+def _concatenation_values(pieces: list[Node]) -> list[Node] | None:
+    has_string = False
+    all_constant = True
+    values: list[Node] = []
+    for piece in pieces:
+        if piece.type not in STRING_KINDS:
+            all_constant = False
+            values.append(piece)
+            continue
+        has_string = True
+        inner = interpolations(piece)
+        all_constant = all_constant and not inner
+        values.extend(inner or [piece])
+    return None if all_constant or not has_string else values
+
+
 def operator_string(node: Node) -> BuiltString | None:
-    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
     operator = node_text(node.child_by_field_name("operator"))
-    if operator == "%" and left is not None and right is not None and left.type in STRING_KINDS:
-        return BuiltString("%-formatting", left, formatted_values(right))
-    pieces = operands(node)
-    if (
-        operator != "+"
-        or all(map(is_constant_string, pieces))
-        or not any(piece.type in STRING_KINDS for piece in pieces)
-    ):
+    if operator == "%":
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is not None and right is not None and left.type in STRING_KINDS:
+            return BuiltString("%-formatting", left, formatted_values(right))
         return None
-    values = [inner for piece in pieces for inner in interpolations(piece) or [piece]]
-    return BuiltString("string concatenation", pieces[0], values)
+    if operator != "+":
+        return None
+    pieces = operands(node)
+    values = _concatenation_values(pieces)
+    return None if values is None else BuiltString("string concatenation", pieces[0], values)
 
 
 _READERS: dict[str, Callable[[Node], BuiltString | None]] = {
@@ -75,11 +91,17 @@ _READERS: dict[str, Callable[[Node], BuiltString | None]] = {
 
 
 def operands(node: Node) -> list[Node]:
-    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
-    if node.type != "binary_operator" or left is None or right is None:
-        return [node]
-    is_concatenation = node_text(node.child_by_field_name("operator")) == "+"
-    return [*operands(left), right] if is_concatenation else [node]
+    parts: list[Node] = []
+    current = node
+    while current.type == "binary_operator":
+        left, right = current.child_by_field_name("left"), current.child_by_field_name("right")
+        if left is None or right is None or node_text(current.child_by_field_name("operator")) != "+":
+            break
+        parts.append(right)
+        current = left
+    parts.append(current)
+    parts.reverse()
+    return parts
 
 
 def formatted_values(node: Node) -> list[Node]:
