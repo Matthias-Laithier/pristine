@@ -17,7 +17,7 @@ def _init_repo(root: Path, files: dict[str, str]) -> None:
     write(root, files)
     run_git(root, "init", "-q")
     run_git(root, "add", ".")
-    run_git(root, "commit", "-q", "-m", "init")
+    run_git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init")
 
 
 def _session(repo: Path, cache_dir: Path) -> CacheSession:
