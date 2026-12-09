@@ -16,7 +16,9 @@ from pristine.syntax.python_scopes import (
 )
 
 PARAMETER_KINDS = frozenset({"typed_parameter", "typed_default_parameter"})
-WRAPPER_KINDS = frozenset({"type", "binary_operator", "union_type", "parenthesized_expression", "type_parameter"})
+WRAPPER_KINDS = frozenset(
+    {"type", "binary_operator", "union_type", "parenthesized_expression", "type_parameter", "type_parameters"}
+)
 GENERIC_KIND = "generic_type"
 OPTIONAL_OR_UNION = frozenset({"typing.Optional", "typing.Union"})
 CLASS_STOP = frozenset({CLASS_KIND})

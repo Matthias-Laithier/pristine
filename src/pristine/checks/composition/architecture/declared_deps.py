@@ -54,7 +54,7 @@ def _load_package_json(path: str) -> _PackageDeps | None:
     try:
         with open(path, encoding="utf-8") as source:
             raw = json.load(source)
-    except OSError, UnicodeDecodeError, ValueError:
+    except (OSError, UnicodeDecodeError, ValueError):  # fmt: skip
         return None
     if not isinstance(raw, dict):
         return None

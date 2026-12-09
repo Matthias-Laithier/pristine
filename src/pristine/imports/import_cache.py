@@ -114,7 +114,7 @@ def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
             doc: object = marshal.loads(view, allow_code=False)  # noqa: S302 — authenticated above; code objects disabled
         else:
             doc = json.loads(payload)
-    except OSError, ValueError, EOFError, RecursionError:
+    except (OSError, ValueError, EOFError, RecursionError):  # fmt: skip
         return {}, 0
     return (doc, cutoff_ns) if _valid_entries(doc) else ({}, 0)
 

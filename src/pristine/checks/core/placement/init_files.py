@@ -12,7 +12,7 @@ from pristine.syntax.python_strings import STRING_KINDS, is_constant_string
 CHECK_ID = "STR-20"
 PACKAGE_INIT = "__init__.py"
 INIT_SUFFIXES = ("/__init__.py", "\\__init__.py")
-PYTHON_LANGUAGE = "python"
+PYTHON_LANGUAGE, DOCSTRING_KIND, INTERPOLATION_KIND = "python", "docstring", "interpolation"
 MIGRATION_FOLDER_MARKER = "migration"
 MIGRATION_FOLDER_NAMES = frozenset({"alembic", "migrate"})
 ALLOWED_IMPORT_KINDS = frozenset({"import_statement", "import_from_statement", "future_import_statement"})
@@ -77,6 +77,10 @@ def _expand_literal_children(node: Node) -> list[Node] | None:
     return children
 
 
+def _is_constant_docstring(node: Node) -> bool:
+    return node.type == DOCSTRING_KIND and not any(child.type == INTERPOLATION_KIND for child in node.named_children)
+
+
 def _is_constant_literal(node: Node) -> bool:
     stack = [node]
     while stack:
@@ -90,7 +94,9 @@ def _is_constant_literal(node: Node) -> bool:
 
 
 def _is_allowed_statement(node: Node, index: int) -> bool:
-    if node.type in ALLOWED_IMPORT_KINDS or (index == 0 and is_constant_string(_unwrap(node, include_parens=True))):
+    if node.type in ALLOWED_IMPORT_KINDS or (
+        index == 0 and (_is_constant_docstring(node) or is_constant_string(_unwrap(node, include_parens=True)))
+    ):
         return True
     stmt = _unwrap(node)
     if stmt.type != "assignment":

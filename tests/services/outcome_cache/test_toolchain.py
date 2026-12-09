@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pristine.services.grammars import grammar_library_directory, parser_for
+from pristine.services.grammars import grammar_library_directory, library_language, parser_for
 from pristine.services.outcome_cache import toolchain
 from pristine.services.outcome_cache.toolchain import ToolchainUnavailable, fingerprint_of
 
@@ -17,8 +17,11 @@ def installed(root: Path) -> tuple[dict[str, Path], Path]:
         (directory / "nested" / "module.py").write_text("VALUE = 1\n")
     grammars = root / "grammars"
     grammars.mkdir()
-    for language in ("python", "typescript", "tsx", "javascript", "rust"):
+    for language in ("typescript", "tsx"):
         (grammars / f"libtree_sitter_{language}.dylib").write_bytes(language.encode())
+    for language in ("python", "javascript"):
+        (grammars / f"libtree_sitter_{language}_orchard.dylib").write_bytes(language.encode())
+    (grammars / "libtree_sitter_rust.dylib").write_bytes(b"rust")
     return packages, grammars
 
 
@@ -28,7 +31,7 @@ def installed(root: Path) -> tuple[dict[str, Path], Path]:
         "pristine/nested/module.py",
         "tree_sitter/__init__.py",
         "tree_sitter_language_pack/nested/module.py",
-        "grammars/libtree_sitter_python.dylib",
+        "grammars/libtree_sitter_python_orchard.dylib",
         "grammars/libtree_sitter_tsx.dylib",
     ],
 )
@@ -39,7 +42,9 @@ def test_editing_any_source_or_used_grammar_changes_the_fingerprint(tmp_path: Pa
     assert fingerprint_of(packages, grammars, RUNTIME) != before
 
 
-@pytest.mark.parametrize("added", ["pristine/nested/new.py", "tree_sitter/native.so", "grammars/tree_sitter_python.so"])
+@pytest.mark.parametrize(
+    "added", ["pristine/nested/new.py", "tree_sitter/native.so", "grammars/tree_sitter_python_orchard.so"]
+)
 def test_adding_a_source_or_grammar_file_changes_the_fingerprint(tmp_path: Path, added: str) -> None:
     packages, grammars = installed(tmp_path)
     before = fingerprint_of(packages, grammars, RUNTIME)
@@ -81,5 +86,8 @@ def test_an_unreadable_source_makes_the_toolchain_unavailable(tmp_path: Path) ->
 
 def test_the_installed_toolchain_covers_the_loaded_grammars() -> None:
     parser_for("python")
-    libraries = {path.name.split(".", 1)[0] for path in toolchain.grammar_libraries(grammar_library_directory())}
-    assert "libtree_sitter_python" in libraries or "tree_sitter_python" in libraries
+    languages = {
+        library_language(path.name.split(".", 1)[0])
+        for path in toolchain.grammar_libraries(grammar_library_directory())
+    }
+    assert "python" in languages

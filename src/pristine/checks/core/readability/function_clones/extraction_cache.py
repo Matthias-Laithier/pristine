@@ -114,7 +114,7 @@ class ExtractionCache:
                 return {}, 0
             entries: object = json.loads(payload)
             return dict[str, object](entries) if isinstance(entries, dict) else {}, cutoff
-        except OSError, ValueError, RecursionError:
+        except (OSError, ValueError, RecursionError):  # fmt: skip
             return {}, 0
 
     def lookup[T](self, path: str, decode: Callable[[list[object]], T | None]) -> tuple[T | None, Signature | None]:

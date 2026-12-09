@@ -23,6 +23,7 @@ LANGUAGE_BY_SUFFIX = {
 }
 SUPPORTED_LANGUAGES = frozenset(LANGUAGE_BY_SUFFIX.values())
 _LIB_PREFIXES = ("libtree_sitter_", "tree_sitter_")
+ORCHARD_SUFFIX = "_orchard"
 _KNOWN_GRAMMAR_DIR: ContextVar[Path | None] = ContextVar("_KNOWN_GRAMMAR_DIR", default=None)
 
 
@@ -53,11 +54,12 @@ def parser_for(language: str) -> Parser:
         raise GrammarError(str(error)) from error
 
 
-def _language_from_stem(stem: str) -> str | None:
-    for prefix in _LIB_PREFIXES:
-        if stem.startswith(prefix) and (lang := stem.removeprefix(prefix)) in SUPPORTED_LANGUAGES:
-            return lang
-    return None
+def library_language(stem: str) -> str | None:
+    prefix = next((candidate for candidate in _LIB_PREFIXES if stem.startswith(candidate)), None)
+    if prefix is None:
+        return None
+    language = stem.removeprefix(prefix).removesuffix(ORCHARD_SUFFIX)
+    return language if language in SUPPORTED_LANGUAGES else None
 
 
 def _languages_in_directory(directory: Path) -> frozenset[str] | None:
@@ -65,7 +67,7 @@ def _languages_in_directory(directory: Path) -> frozenset[str] | None:
         entries = list(os.scandir(directory))
     except OSError:
         return None
-    found = (lang for entry in entries if (lang := _language_from_stem(entry.name.split(".", 1)[0])) is not None)
+    found = (lang for entry in entries if (lang := library_language(entry.name.split(".", 1)[0])) is not None)
     return frozenset(found)
 
 

@@ -11,15 +11,12 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from pristine.engine.read_digests import signature_of
-from pristine.services.grammars import SUPPORTED_LANGUAGES, grammar_library_directory
+from pristine.services.grammars import grammar_library_directory, library_language
 from pristine.services.outcome_cache.files import read_limited, write_atomically
 
 FINGERPRINT_VERSION = "toolchain-1"
 PACKAGES = ("pristine", "tree_sitter", "tree_sitter_language_pack")
 BYTECODE_DIRECTORY = "__pycache__"
-GRAMMAR_LIBRARY_STEMS = frozenset(
-    stem for language in SUPPORTED_LANGUAGES for stem in (f"libtree_sitter_{language}", f"tree_sitter_{language}")
-)
 MANIFEST_NAME = "toolchain-fingerprint-v1.json"
 MANIFEST_SEPARATOR = b"\n"
 RACY_WINDOW_NS = 2_000_000_000
@@ -50,7 +47,7 @@ def grammar_libraries(directory: Path) -> list[Path]:
         names = sorted(os.listdir(directory))
     except OSError:
         return []
-    return [directory / name for name in names if name.split(".", 1)[0] in GRAMMAR_LIBRARY_STEMS]
+    return [directory / name for name in names if library_language(name.split(".", 1)[0]) is not None]
 
 
 def file_digest(path: Path) -> bytes:
@@ -119,7 +116,7 @@ def _stat_manifest(packages: dict[str, Path], grammars: Path) -> dict[str, list[
     if not grammars.is_dir():
         return stats
     try:
-        entries = [e for e in os.scandir(grammars) if e.name.split(".", 1)[0] in GRAMMAR_LIBRARY_STEMS]
+        entries = [e for e in os.scandir(grammars) if library_language(e.name.split(".", 1)[0]) is not None]
     except OSError:
         return None
     for entry in entries:

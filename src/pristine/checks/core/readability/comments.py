@@ -110,7 +110,7 @@ def _starts_with_string(text: str, pos: int, length: int) -> bool:
 
 def _python_docstrings(parsed: ParsedFile) -> list[Node]:
     by_type = parsed.nodes_by_type
-    if "string" not in by_type:
+    if "docstring" not in by_type:
         return []
     root_first = parsed.root.named_child(0) if parsed.root.named_child_count else None
     docs = [root_first] if root_first is not None and is_first_docstring(root_first) else []

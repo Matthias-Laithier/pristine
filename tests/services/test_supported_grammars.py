@@ -2,7 +2,14 @@ from pathlib import Path
 
 import pytest
 
-from pristine.services.grammars import GrammarError, language_for, parser_for
+from pristine.services.grammars import GrammarError, language_for, library_language, parser_for
+
+
+def test_library_stems_map_orchard_builds_to_their_language() -> None:
+    assert library_language("libtree_sitter_python_orchard") == "python"
+    assert library_language("tree_sitter_javascript_orchard") == "javascript"
+    assert library_language("libtree_sitter_tsx") == "tsx"
+    assert library_language("libtree_sitter_go") is None
 
 
 @pytest.mark.parametrize("suffix", ["py", "pyi", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"])

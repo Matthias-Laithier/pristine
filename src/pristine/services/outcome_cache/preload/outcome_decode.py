@@ -40,7 +40,7 @@ def valid_outcome(entry: dict[str, object], path: str, key: str, stored_reads: R
         findings = entry.get("findings")
         checked = decoded_checked(findings, reads, entry.get("suppressed")) if _is_json_array(findings) else None
         return checked if checked is not None and all(finding.path == path for finding in checked.findings) else None
-    except KeyError, ValueError, TypeError:
+    except (KeyError, ValueError, TypeError):  # fmt: skip
         return None
 
 
@@ -82,7 +82,7 @@ def _decode_fast_checked(
             findings = compact_findings(path, entry["cf"])
         sup_raw = entry.get("suppressed")
         return Checked(findings, reads, 0 if sup_raw is None else decoded_suppressed(sup_raw))
-    except KeyError, ValueError, TypeError:
+    except (KeyError, ValueError, TypeError):  # fmt: skip
         return None
 
 

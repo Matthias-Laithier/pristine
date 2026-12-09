@@ -91,7 +91,7 @@ def _hit(entry: object, cutoff: int, check_ids: tuple[str, ...], snapshot: RepoS
         if compact.matches_probes(probes, cutoff) is not True:
             return None
         return compact.decode_path_findings(findings, frozenset(check_ids))
-    except OSError, KeyError, ValueError, TypeError:
+    except (OSError, KeyError, ValueError, TypeError):  # fmt: skip
         return None
 
 

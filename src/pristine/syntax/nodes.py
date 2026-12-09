@@ -55,10 +55,7 @@ class CommentText:
 
 
 def is_first_docstring(node: SyntaxNode) -> bool:
-    if node.type == "string":
-        return True
-    first = node.named_child(0) if node.type == "expression_statement" and node.named_child_count == 1 else None
-    return first is not None and first.type == "string"
+    return node.type == "docstring"
 
 
 def _index_nodes(root: SyntaxNode) -> dict[str, list[SyntaxNode]]:

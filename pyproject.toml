@@ -16,7 +16,7 @@ classifiers = [
 ]
 dependencies = [
     "tree-sitter>=0.25,<0.26",
-    "tree-sitter-language-pack>=1.23,<2",
+    "tree-sitter-language-pack>=1.29,<2",
 ]
 
 [project.urls]

@@ -25,7 +25,7 @@ def table(value: object, key: str) -> dict[object, object]:
 def manifest_entry_modules(directory: Path) -> frozenset[str]:
     try:
         manifest = tomllib.loads((directory / "pyproject.toml").read_text())
-    except OSError, UnicodeDecodeError, tomllib.TOMLDecodeError:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):  # fmt: skip
         return frozenset[str]()
     project, poetry = table(manifest, "project"), table(table(manifest, "tool"), "poetry")
     scripts = (table(project, "scripts"), table(project, "gui-scripts"), table(poetry, "scripts"))
@@ -48,7 +48,7 @@ def import_sources(node: ast.ImportFrom, package: str) -> list[str]:
 def package_main_imports(directory: Path) -> frozenset[str]:
     try:
         tree = ast.parse((directory / PACKAGE_MAIN).read_text())
-    except OSError, UnicodeDecodeError, SyntaxError, ValueError:
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):  # fmt: skip
         return frozenset[str]()
     return frozenset[str](
         source

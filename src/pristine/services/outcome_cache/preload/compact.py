@@ -98,7 +98,7 @@ def _predecode_checked(
             sup = 0 if sup_raw is None else decoded_suppressed(sup_raw)
             location = path if path.startswith("/") else prefix + path
             return (location, location.rpartition("/")[0], sig, stored_res, Checked(findings, {}, sup)), None
-    except KeyError, ValueError, TypeError:
+    except (KeyError, ValueError, TypeError):  # fmt: skip
         return None, None
     return None, findings
 
