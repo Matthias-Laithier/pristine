@@ -1,7 +1,7 @@
 from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
-from pristine.contract import matches_glob
+from pristine.contract.loading import matches_glob
 from pristine.files.path_roles import is_test_path
 from pristine.imports.edges import ImportEdge
 from pristine.reports.findings import Finding, Severity

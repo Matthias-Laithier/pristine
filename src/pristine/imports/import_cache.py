@@ -12,7 +12,7 @@ from typing import TypeGuard
 
 from pristine.imports.edges import FileSignature
 from pristine.imports.python_statements import PythonImport
-from pristine.services.outcome_cache import current_cache_session
+from pristine.services.outcome_cache.opening import current_cache_session
 
 CACHE_NAME, SEAL_SEPARATOR, MARSHAL_MAGIC = "imports-v2", b"\n", b"M1\n"
 ENTRY_LIMIT, STORE_LIMIT_BYTES, RACY_WINDOW_NS = 200_000, 256 * 1024 * 1024, 2_000_000_000

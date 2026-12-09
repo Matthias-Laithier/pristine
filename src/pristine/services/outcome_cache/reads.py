@@ -1,4 +1,4 @@
-from pristine.engine.read_digests import ABSENT
+from pristine.files.read_digests import ABSENT
 from pristine.reports.findings import Finding, FindingKind, finding_record
 from pristine.reports.outcome_lines import MalformedOutcomeLine, checked_metadata, decoded_read
 from pristine.reports.outcomes import Checked, FileRead, Signature

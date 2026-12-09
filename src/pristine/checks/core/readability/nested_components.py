@@ -1,6 +1,6 @@
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.frontend import unwrap_hoc_holder
+from pristine.checks.boundaries.frontend.jsx_nodes import unwrap_hoc_holder
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import mentions_any, requiring
 from pristine.reports.findings import Finding, Severity

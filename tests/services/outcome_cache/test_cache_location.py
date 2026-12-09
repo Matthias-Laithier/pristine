@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from pristine.services.outcome_cache import cache_locations, open_outcome_cache
 from pristine.services.outcome_cache.files import KEPT_OTHER_STORES, prepared_store
+from pristine.services.outcome_cache.opening import cache_locations, open_outcome_cache
 from tests.conftest import run_git
 from tests.services.outcome_cache.conftest import Scan, write
 

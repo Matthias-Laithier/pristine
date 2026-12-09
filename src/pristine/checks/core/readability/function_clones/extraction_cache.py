@@ -9,9 +9,9 @@ from tempfile import mkstemp
 
 from pristine.imports.edges import SourceFile
 from pristine.imports.import_cache import stat_signature
-from pristine.imports.repository import StatMap
+from pristine.imports.repository.session import StatMap
 from pristine.reports.outcomes import Signature
-from pristine.services.outcome_cache import current_cache_session
+from pristine.services.outcome_cache.opening import current_cache_session
 
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 SEAL_SEPARATOR = b"\n"

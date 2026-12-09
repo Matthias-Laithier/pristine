@@ -1,6 +1,7 @@
 from pathlib import Path
 
-from pristine.contract import ContractError, RepoContract, load_contract, matches_glob
+from pristine.contract.loading import load_contract, matches_glob
+from pristine.contract.schema import ContractError, RepoContract
 from pristine.project import automation, gates, installs, layout, lockfiles, runtimes, strict_mode
 from pristine.project.repository.loading import Project, load_project
 from pristine.reports.findings import Finding, FindingKind, Severity

@@ -12,8 +12,8 @@ from pristine.project.automation import (
 from pristine.project.commands.shell import program_calls
 from pristine.project.repository.loading import Project
 from pristine.project.repository.tools import TOOLS, TOOLS_BY_NAME, Ecosystem, Role
-from pristine.project.strictness.annotations import python_annotations
-from pristine.project.strictness.linting import LINT_CHECKS
+from pristine.project.strictness.annotations.enforcement import python_annotations
+from pristine.project.strictness.linting.checks import LINT_CHECKS
 from pristine.project.strictness.python_strictness import PYTHON_PROBES
 from pristine.project.strictness.strictness import Arguments, UnverifiedConfigError, unverified_finding
 from pristine.project.strictness.typescript_strictness import TYPESCRIPT_PROBES, typescript_advisories

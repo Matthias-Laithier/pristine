@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pristine.checks.composition.architecture.dead_modules import CHECK_ID, check_dead_modules
+from pristine.checks.composition.architecture.dead_modules.check import CHECK_ID, check_dead_modules
 from pristine.checks.composition.architecture.dead_modules.entrypoint_roots import _collect_strings
 from pristine.reports.findings import Finding, Severity
 from tests.conftest import run_git

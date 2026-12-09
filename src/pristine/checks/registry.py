@@ -2,100 +2,97 @@ from functools import cache, lru_cache
 
 from pristine.checks.definitions import FileCheck, PathCheck
 from pristine.services.grammars import SCRIPT_LANGUAGES
-lazy from pristine.checks.boundaries.backend import (
-    cache_and_queues,
-    fastapi_lifecycle,
-    loop_queries,
-    pydantic_perf,
-    resource_lifecycle,
-    sqlalchemy_async,
-)
-lazy from pristine.checks.boundaries.data_flow import (
-    boundary_parsing,
-    injection,
-    interpolated_logs,
-    pydantic_v1,
-    scattered_settings,
-    secret_logging,
-)
+lazy from pristine.checks.boundaries.backend import cache_and_queues, resource_lifecycle, sqlalchemy_async
+lazy from pristine.checks.boundaries.backend.fastapi_lifecycle import check as fastapi_lifecycle
+lazy from pristine.checks.boundaries.backend.loop_queries import check as loop_queries
+lazy from pristine.checks.boundaries.backend.pydantic_perf import check as pydantic_perf
+lazy from pristine.checks.boundaries.data_flow import interpolated_logs, pydantic_v1
+lazy from pristine.checks.boundaries.data_flow.boundary_parsing import check as boundary_parsing
+lazy from pristine.checks.boundaries.data_flow.injection import check as injection
+lazy from pristine.checks.boundaries.data_flow.scattered_settings import check as scattered_settings
+lazy from pristine.checks.boundaries.data_flow.secret_logging import check as secret_logging
 lazy from pristine.checks.boundaries.execution import (
     async_blocking,
-    http_responses,
     manual_retries,
-    swallowed_failures,
     task_ownership,
     tenacity_bounds,
     transport_safety,
-    unbounded_calls,
-    unbounded_fan_out,
 )
+lazy from pristine.checks.boundaries.execution.http_responses import check as http_responses
+lazy from pristine.checks.boundaries.execution.swallowed_failures import check as swallowed_failures
+lazy from pristine.checks.boundaries.execution.unbounded_calls import check as unbounded_calls
+lazy from pristine.checks.boundaries.execution.unbounded_fan_out import check as unbounded_fan_out
 lazy from pristine.checks.boundaries.frontend import (
     banned_use_effect,
-    component_complexity,
     hooks_rules,
     index_keys,
     jsx_accessibility,
-    query_safety,
+    vite_tailwind,
+)
+lazy from pristine.checks.boundaries.frontend.react import (
+    component_complexity,
     render_safety,
     router_and_ui,
     tailwind_tokens,
-    vite_tailwind,
     zod_type_drift,
 )
+lazy from pristine.checks.boundaries.frontend.react.query_safety import check as query_safety
 lazy from pristine.checks.composition import (
     concrete_inheritance,
-    contract_boundaries,
     directory_direction,
     edited_migrations,
     export_contract,
     import_cycles,
     import_time_work,
-    parameter_mutation,
     stateless_classes,
 )
 lazy from pristine.checks.composition.architecture import (
     bundle_hygiene,
     contract_strings,
     coupling_budgets,
-    dead_modules,
     declared_deps,
     facade_boundaries,
-    fullstack_parity,
-    singleton_resources,
 )
+lazy from pristine.checks.composition.architecture.dead_modules import check as dead_modules
+lazy from pristine.checks.composition.architecture.fullstack_parity import check as fullstack_parity
+lazy from pristine.checks.composition.architecture.singleton_resources import check as singleton_resources
+lazy from pristine.checks.composition.contract_boundaries import check as contract_boundaries
+lazy from pristine.checks.composition.parameter_mutation import check as parameter_mutation
 lazy from pristine.checks.core.placement import (
     asset_location,
-    directory_grouping,
     feature_cohesion,
-    global_placement,
     init_files,
     module_cohesion,
     module_gravity,
     path_ownership,
     service_location,
 )
+lazy from pristine.checks.core.placement.global_placement import check as global_placement
+lazy from pristine.checks.core.placement.layout import directory_grouping
 lazy from pristine.checks.core.readability import (
     comments,
     dispatch_chains,
+    empty_bodies,
     file_size,
-    function_clones,
     function_size,
     greppable_names,
     nested_components,
     nesting,
 )
-lazy from pristine.checks.core.values import global_mutation, model_settings_literals, naive_datetimes, type_escapes
+lazy from pristine.checks.core.readability.function_clones import check as function_clones
+lazy from pristine.checks.core.values import model_settings_literals, naive_datetimes, type_escapes
+lazy from pristine.checks.core.values.global_mutation import check as global_mutation
 lazy from pristine.checks.testing import (
-    dependent_oracles,
     location_of_tests,
     model_clients_in_tests,
-    nondeterministic_tests,
     private_access_in_tests,
     reachability_of_tests,
     rtl_craft,
     skipped_tests,
-    weak_tests,
 )
+lazy from pristine.checks.testing.dependent_oracles import check as dependent_oracles
+lazy from pristine.checks.testing.nondeterministic_tests import check as nondeterministic_tests
+lazy from pristine.checks.testing.weak_tests import check as weak_tests
 
 
 @cache
@@ -115,7 +112,10 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
 @cache
 def _python_only_file_checks() -> tuple[FileCheck, ...]:
     return (
-        *(m.CHECK for m in (init_files, naive_datetimes, tenacity_bounds, pydantic_v1, resource_lifecycle)),
+        *(
+            m.CHECK
+            for m in (init_files, empty_bodies, naive_datetimes, tenacity_bounds, pydantic_v1, resource_lifecycle)
+        ),
         *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, loop_queries, pydantic_perf)),
     )
 
@@ -143,7 +143,7 @@ def file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
         *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
-        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, concrete_inheritance)),
+        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies, concrete_inheritance)),
         *(m.CHECK for m in (stateless_classes, export_contract, import_time_work, bundle_hygiene, scattered_settings)),
         *(m.CHECK for m in (unbounded_calls, swallowed_failures, task_ownership, injection, async_blocking)),
         *(m.CHECK for m in (unbounded_fan_out, interpolated_logs, global_mutation, parameter_mutation)),

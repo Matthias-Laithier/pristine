@@ -1,4 +1,4 @@
-from pristine.checks.boundaries.backend.fastapi_lifecycle import CHECK
+from pristine.checks.boundaries.backend.fastapi_lifecycle.check import CHECK
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import parse_file
 

@@ -15,7 +15,9 @@ from pristine.checks.composition.architecture.fullstack_parity.python_facts impo
 from pristine.checks.definitions import PathCheck
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.import_cache import ImportCache
-from pristine.imports.repository import nearest_manifest_root, repository_import_graph, session_file_stats
+from pristine.imports.repository.graph import repository_import_graph
+from pristine.imports.repository.roots import nearest_manifest_root
+from pristine.imports.repository.session import session_file_stats
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-14"

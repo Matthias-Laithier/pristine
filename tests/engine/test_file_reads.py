@@ -6,7 +6,7 @@ import pytest
 
 from pristine.checks.definitions import FileCheck
 from pristine.engine import inspection
-from pristine.engine.read_digests import read_digest
+from pristine.files.read_digests import read_digest
 from pristine.reports.findings import Finding
 from pristine.reports.outcomes import Checked
 from pristine.syntax.parsing import ParsedFile

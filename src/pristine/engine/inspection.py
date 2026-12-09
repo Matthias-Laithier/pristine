@@ -7,19 +7,15 @@ from pristine.files.classification import BINARY_SNIFF_BYTES, is_generated, is_m
 from pristine.reports.outcomes import Checked, Outcome, Skipped, Unchecked, Unsupported
 from pristine.services.grammars import SCRIPT_LANGUAGES, GrammarError, language_for
 lazy from pristine.checks import registry as check_registry
-lazy from pristine.checks.composition.architecture import contract_strings, singleton_resources
+lazy from pristine.checks.composition.architecture.singleton_resources.file_facts import is_eligible, worker_facts
 lazy from pristine.checks.core.placement import module_cohesion
-lazy from pristine.checks.core.readability.function_clones import (
-    is_compared_python,
-    is_compared_script,
-    script_blocks_from_parsed,
-    text_blocks,
-)
+lazy from pristine.checks.core.readability.function_clones.bodies import script_blocks_from_parsed, text_blocks
+lazy from pristine.checks.core.readability.function_clones.check import is_compared_python, is_compared_script
 lazy from pristine.checks.definitions import FileCheck
-lazy from pristine.engine import file_reads, read_digests
+lazy from pristine.engine import file_reads
 lazy from pristine.engine.suppressions import apply_suppressions
 lazy from pristine.imports.python_statements import may_have_imports, parse_python_ast, python_imports
-lazy from pristine.imports.script_imports import raw_script_specifiers
+lazy from pristine.imports.script_imports.edges import raw_script_specifiers
 lazy from pristine.syntax.parsing import ParsedFile, parse_file
 
 _PYTHON = "python"
@@ -40,14 +36,14 @@ def _script_facts(outcome: Checked, path: str, text: str, parsed: ParsedFile, so
         clone_blocks=clones,
         script_specs=tuple(specs),
         cohesion_facts=module_cohesion.worker_facts(path, normalized, None, cohesion_specs),
-        contract_hits=contract_strings.worker_hits(path, normalized),
+        contract_hits=check_registry.contract_strings.worker_hits(path, normalized),
     )
 
 
 def _python_facts(outcome: Checked, path: str, text: str) -> Checked:
     normalized = _source_text(text)
     has_cohesion = module_cohesion.has_python_declarations(path, text)
-    has_singletons = "(" in text and singleton_resources.is_eligible(path)
+    has_singletons = "(" in text and is_eligible(path)
     tree = parse_python_ast(text) if has_cohesion or has_singletons or may_have_imports(text) else None
     imports = python_imports(text, tree=tree) if tree is not None else ()
     blocks = tuple((block.line, block.key) for block in text_blocks(path, text)) if is_compared_python(path) else ()
@@ -55,9 +51,9 @@ def _python_facts(outcome: Checked, path: str, text: str) -> Checked:
         outcome,
         py_imports=tuple((item.line, item.level, item.module, item.names) for item in imports),
         py_blocks=blocks,
-        singleton_facts=singleton_resources.worker_facts(path, normalized, tree),
+        singleton_facts=worker_facts(path, normalized, tree),
         cohesion_facts=module_cohesion.worker_facts(path, normalized, tree if has_cohesion else None, []),
-        contract_hits=contract_strings.worker_hits(path, normalized),
+        contract_hits=check_registry.contract_strings.worker_hits(path, normalized),
     )
 
 
@@ -77,9 +73,7 @@ def run_checks(shown_path: str, text: str, language: str, source_bytes: bytes | 
     observed = (
         None
         if untraceable
-        else {
-            p: read_digests.observed_read(p, listed=a.listed, signature=a.signature) for p, a in sorted(reads.items())
-        }
+        else {p: file_reads.observed_read(p, listed=a.listed, signature=a.signature) for p, a in sorted(reads.items())}
     )
     outcome = Checked(findings, observed, suppressed)
     if language == _PYTHON:

@@ -6,7 +6,7 @@ from pristine.checks.core.readability.function_clones.python_clones import clone
 from pristine.checks.core.readability.function_clones.scripts import SCRIPT_SUFFIXES, ScriptBody, script_groups
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, VENDORED_DIRECTORIES, holds_test_material
-from pristine.imports.repository import expand_repository_files, path_suffix
+from pristine.imports.repository.files import expand_repository_files, path_suffix
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "STR-10"

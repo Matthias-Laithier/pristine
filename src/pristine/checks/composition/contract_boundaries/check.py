@@ -7,17 +7,10 @@ from pristine.checks.composition.contract_boundaries.ownership import (
     ownership_findings,
 )
 from pristine.checks.definitions import PathCheck
-from pristine.contract import (
-    BoundaryRule,
-    ContractError,
-    ForbiddenImportRule,
-    RepoContract,
-    contract_relative,
-    load_contract,
-    matches_glob,
-)
+from pristine.contract.loading import contract_relative, load_contract, matches_glob
+from pristine.contract.schema import BoundaryRule, ContractError, ForbiddenImportRule, RepoContract
 from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports.findings import Finding, FindingKind, Severity
 
 CHECK_ID = "DEP-7"

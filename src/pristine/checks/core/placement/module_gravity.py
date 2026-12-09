@@ -3,13 +3,14 @@ from collections import defaultdict
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
-from pristine.checks.composition.directory_direction import is_ancestor
-from pristine.checks.core.readability.function_clones import is_test_directory, is_test_name
+from pristine.checks.core.readability.function_clones.check import is_test_directory, is_test_name
 from pristine.checks.definitions import PathCheck
-from pristine.contract import ContractError, RepoContract, contract_relative, load_contract, matches_glob
+from pristine.contract.loading import contract_relative, load_contract, matches_glob
+from pristine.contract.schema import ContractError, RepoContract
+from pristine.files.paths import is_ancestor
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, pure_barrels
 from pristine.imports.edges import ImportEdge
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "STR-15"

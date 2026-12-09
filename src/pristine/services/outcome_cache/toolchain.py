@@ -10,7 +10,7 @@ from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
 
-from pristine.engine.read_digests import signature_of
+from pristine.files.read_digests import signature_of
 from pristine.services.grammars import grammar_library_directory, library_language
 from pristine.services.outcome_cache.files import read_limited, write_atomically
 

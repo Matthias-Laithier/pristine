@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from types import FrameType
 
-from pristine.engine.read_digests import link_signature
+from pristine.files.read_digests import link_signature, observed_read
 from pristine.reports.outcomes import Signature
 
 READ_EVENTS = frozenset({"open"})
@@ -15,6 +15,8 @@ IMPORT_MACHINERY = "<frozen importlib"
 CURRENT_DIRECTORY = "."
 
 type StatFunction = Callable[..., os.stat_result]
+
+__all__ = ["RECORDER", "Access", "observed_read", "replace_stat_functions"]
 type Accesses = dict[str, Access]
 
 

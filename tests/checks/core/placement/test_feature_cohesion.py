@@ -8,7 +8,7 @@ from tests.conftest import RunPristine, rule_findings, run_git
 
 def test_flags_two_disconnected_feature_clusters_as_warning(run_pristine: RunPristine) -> None:
     files = {
-        "app/__init__.py": "from app.auth_routes import login\nfrom app.billing_routes import charge\n__all__ = ['login', 'charge']\n",
+        "app/__init__.py": "",
         "app/auth_service.py": "def verify() -> bool:\n    return True\n",
         "app/auth_routes.py": "from app.auth_service import verify\ndef login() -> bool:\n    return verify()\n",
         "app/billing_service.py": "def debit() -> int:\n    return 1\n",

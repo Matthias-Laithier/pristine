@@ -2,7 +2,8 @@ import os
 import stat
 from pathlib import Path
 
-from pristine.contract import ContractError, contract_relative, load_contract
+from pristine.contract.loading import contract_relative, load_contract
+from pristine.contract.schema import ContractError
 from pristine.files.discovery import IGNORED_DIRECTORY_NAMES, exclude_matcher
 from pristine.files.paths import discovered_file_stats
 from pristine.imports.repository.roots import project_scope_root_str

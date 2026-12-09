@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pristine.checks.composition.contract_boundaries import CHECK_ID, check_contract_boundaries
+from pristine.checks.composition.contract_boundaries.check import CHECK_ID, check_contract_boundaries
 from pristine.reports.findings import Finding, Severity
 
 

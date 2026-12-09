@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from pristine.cli import check_runner
 from pristine.cli import main as cli
 from pristine.reports.outcomes import Outcome
 from tests.conftest import parsed_report
@@ -26,11 +27,11 @@ def counting(workers: Workers, inspected: list[str]) -> Workers:
 @pytest.fixture
 def scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> Scan:
     monkeypatch.chdir(tmp_path)
-    real_workers = cli.worker_outcomes
+    real_workers = check_runner.worker_outcomes
 
     def run(*options: str) -> tuple[JsonReport, list[str]]:
         inspected: list[str] = []
-        monkeypatch.setattr(cli, "worker_outcomes", counting(real_workers, inspected))
+        monkeypatch.setattr(check_runner, "worker_outcomes", counting(real_workers, inspected))
         cli.main(["check", ".", "--json", "--jobs", "1", *options])
         return parsed_report(capsys.readouterr().out), sorted(inspected)
 

@@ -5,13 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from pristine.engine.read_digests import link_signature, observed_read
+from pristine.files.read_digests import link_signature, observed_read
 from pristine.reports.findings import Finding, Severity, finding_record
 from pristine.reports.outcomes import Checked, Outcome, Skipped, Unchecked, Unsupported
-from pristine.services.outcome_cache import OutcomeCache
 from pristine.services.outcome_cache.files import prepared_store
 from pristine.services.outcome_cache.inputs import FileInputs
-from pristine.services.outcome_cache.store import SEAL_SEPARATOR
+from pristine.services.outcome_cache.store import SEAL_SEPARATOR, OutcomeCache
 
 SECRET = bytes(range(32))
 FINDING = Finding("app.py", 1, "STR-1", Severity.ERROR, "too long")

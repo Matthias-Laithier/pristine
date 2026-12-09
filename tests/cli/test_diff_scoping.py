@@ -5,7 +5,7 @@ import pytest
 
 from pristine.cli.filters import _touches_function
 from pristine.cli.main import main
-from pristine.contract import cwd_exclude_patterns
+from pristine.contract.loading import cwd_exclude_patterns
 from pristine.reports.findings import Finding, Severity
 from pristine.services.git import _parse_unified_hunks
 from pristine.syntax.nodes import FunctionSpan

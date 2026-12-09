@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pristine.checks.composition.architecture.fullstack_parity import CHECK_ID, check_fullstack_parity
+from pristine.checks.composition.architecture.fullstack_parity.check import CHECK_ID, check_fullstack_parity
 from pristine.reports.findings import Finding, Severity
 
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pristine.files.discovery import IGNORED_DIRECTORY_NAMES, relative_to
 from pristine.imports.edges import SourceFile
-from pristine.imports.repository import project_scope_root, repository_root
+from pristine.imports.repository.roots import project_scope_root, repository_root
 from pristine.services.git import UNIGNORED_FILES, ls_files
 
 MANIFEST_NAMES = frozenset({"pyproject.toml", "package.json", "index.html"})

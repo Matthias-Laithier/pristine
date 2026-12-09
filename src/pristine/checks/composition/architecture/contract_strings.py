@@ -8,7 +8,7 @@ from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path
 from pristine.imports.edges import SourceFile
 from pristine.imports.import_cache import ImportCache, read_with_stat
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports import outcomes
 from pristine.reports.findings import Finding, Severity
 

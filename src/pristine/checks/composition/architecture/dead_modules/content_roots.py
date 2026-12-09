@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path
 from pristine.imports.edges import SourceFile
 from pristine.imports.import_cache import ImportCache, read_with_stat
-from pristine.imports.repository import StatMap, parsed_ast, session_file_stats
+from pristine.imports.repository.session import StatMap, parsed_ast, session_file_stats
 
 PYTHON_INIT, CACHE_NAME, FLAG_FIELDS = "__init__.py", "dead-modules-v2", 2
 ROOT_FILE_NAMES = frozenset(

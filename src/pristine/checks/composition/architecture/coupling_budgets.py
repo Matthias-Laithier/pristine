@@ -2,7 +2,6 @@ import posixpath
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from pristine.checks.composition.directory_direction import is_ancestor
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import (
     JEST_TEST_FOLDER,
@@ -11,9 +10,10 @@ from pristine.files.path_roles import (
     holds_test_material,
     is_test_path,
 )
+from pristine.files.paths import is_ancestor
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
 from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID, PYTHON_INIT = "DEP-9", "__init__.py"

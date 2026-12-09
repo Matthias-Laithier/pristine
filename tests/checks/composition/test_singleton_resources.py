@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pristine.checks.composition.architecture.singleton_resources import CHECK_ID, check_singleton_resources
+from pristine.checks.composition.architecture.singleton_resources.check import CHECK_ID, check_singleton_resources
 from pristine.reports.findings import Finding, Severity
 from tests.conftest import run_git
 

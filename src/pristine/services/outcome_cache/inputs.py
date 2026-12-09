@@ -3,9 +3,9 @@ import os
 import stat
 from collections.abc import Iterable
 
-from pristine.engine.read_digests import ABSENT as ABSENT_READ
-from pristine.engine.read_digests import file_signature, link_signature, read_digest, signature_of
 from pristine.files.paths import PathResolver, discovered_file_stats, discovery_resolver
+from pristine.files.read_digests import ABSENT as ABSENT_READ
+from pristine.files.read_digests import file_signature, link_signature, read_digest, signature_of
 from pristine.reports.outcome_lines import signature_from_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Signature
 

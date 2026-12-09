@@ -3,7 +3,7 @@ from collections import defaultdict
 from pristine.checks.definitions import PathCheck
 from pristine.imports.cycles import ImportCycle, shortest_cycle
 from pristine.imports.edges import ImportEdge
-from pristine.imports.repository import FULL_GRAPH_READERS, repository_import_graph
+from pristine.imports.repository.graph import FULL_GRAPH_READERS, repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-3"

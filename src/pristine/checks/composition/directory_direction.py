@@ -4,27 +4,15 @@ from pathlib import PurePosixPath
 
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path
+from pristine.files.paths import is_ancestor
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
 from pristine.imports.cycles import cyclic_components, shortest_cycle, trace_back
 from pristine.imports.edges import ImportEdge
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-6"
 DIRECTION_FIX = "keep imports flowing one way from broader modules to more specific ones; extract shared contracts into a lower-level directory or invert one dependency through an interface"
-
-
-def is_ancestor(first: str, second: str) -> bool:
-    if "//" in first or "//" in second or first.startswith("./") or second.startswith("./"):
-        first_parts, second_parts = PurePosixPath(first).parts, PurePosixPath(second).parts
-        return len(first_parts) < len(second_parts) and second_parts[: len(first_parts)] == first_parts
-    a = "/" if first == "/" else first.rstrip("/")
-    b = "/" if second == "/" else second.rstrip("/")
-    if a in {"", "."}:
-        return b not in {"", "."}
-    if a == "/":
-        return len(b) > 1 and b[0] == "/"
-    return len(b) > len(a) and b[len(a)] == "/" and b.startswith(a)
 
 
 def _test_directory(directory: str) -> bool:

@@ -14,7 +14,7 @@ from pristine.cli.architecture.graph import (
     load_safe_contract,
     scoped_graph,
 )
-from pristine.contract import RepoContract
+from pristine.contract.schema import RepoContract
 from pristine.imports.edges import ImportEdge
 
 TOP_HUB_LIMIT = 10

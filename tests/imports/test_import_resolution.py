@@ -7,7 +7,8 @@ import pytest
 from pristine.imports.edges import SourceFile
 from pristine.imports.python_modules import ModuleIndex, PythonModule
 from pristine.imports.python_statements import PythonImport
-from pristine.imports.repository import import_graph_session, repository_files
+from pristine.imports.repository.files import repository_files
+from pristine.imports.repository.session import import_graph_session
 from pristine.imports.script_imports.edges import read_script_edges, script_external_imports
 from pristine.imports.script_imports.tsconfig import TsConfigLookup, alias_targets, find_ts_config
 from tests.conftest import run_git

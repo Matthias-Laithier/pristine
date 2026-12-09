@@ -9,7 +9,7 @@ from pathlib import Path
 from pristine.files.classification import is_generated
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.python_statements import PythonImport, enter_import_cache, exit_import_cache, parse_python_ast
-from pristine.imports.script_imports import enter_tsconfig_cache, exit_tsconfig_cache
+from pristine.imports.script_imports.tsconfig import enter_tsconfig_cache, exit_tsconfig_cache
 
 type ImportGraph = tuple[dict[str, SourceFile], list[ImportEdge]]
 type StatMap = dict[str, os.stat_result | None]

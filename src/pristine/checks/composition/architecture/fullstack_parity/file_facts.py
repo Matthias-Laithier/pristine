@@ -18,7 +18,7 @@ from pristine.imports.import_cache import (
     encode_script_specifiers,
     read_with_stat,
 )
-from pristine.imports.repository import parsed_ast, session_file_stats
+from pristine.imports.repository.session import parsed_ast, session_file_stats
 
 CACHE_NAME = "fullstack-parity-v1"
 type FileStats = dict[str, os.stat_result | None]

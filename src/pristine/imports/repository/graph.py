@@ -24,7 +24,7 @@ from pristine.imports.repository.files import (
     with_repository_files,
 )
 from pristine.imports.repository.session import GRAPH_SESSION, ImportGraph, session_read_source
-from pristine.imports.script_imports import SCRIPT_SUFFIXES, raw_script_specifiers, read_script_edges
+from pristine.imports.script_imports.edges import SCRIPT_SUFFIXES, raw_script_specifiers, read_script_edges
 from pristine.reports.outcomes import Checked, Outcome
 lazy from pristine.reports import outcomes
 

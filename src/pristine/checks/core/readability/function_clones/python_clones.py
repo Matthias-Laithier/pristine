@@ -10,7 +10,7 @@ from pristine.checks.core.readability.function_clones.bodies import (
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache, read_stable_text
 from pristine.files.classification import is_generated
 from pristine.imports.import_cache import stat_signature
-from pristine.imports.repository import StatMap, session_read_source
+from pristine.imports.repository.session import StatMap, session_read_source
 from pristine.reports.outcomes import Checked, Outcome, Signature, Skipped, pending_worker_outcomes
 
 BLOCK_ENTRY_FIELDS = 2

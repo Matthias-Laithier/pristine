@@ -6,7 +6,8 @@ import pytest
 
 from pristine.checks.definitions import PathCheck
 from pristine.reports.findings import Finding, Severity
-from pristine.services.outcome_cache import CacheSession, cache_locations, open_cache_session, path_cache
+from pristine.services.outcome_cache import path_cache
+from pristine.services.outcome_cache.opening import CacheSession, cache_locations, open_cache_session
 from tests.conftest import run_git
 from tests.services.outcome_cache.conftest import write
 

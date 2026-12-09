@@ -8,7 +8,7 @@ from pristine.project.strictness.linting.eslint_configurations import (
     package_config,
     resolve_config,
 )
-from pristine.project.strictness.linting.eslint_flat import parse_flat_config
+from pristine.project.strictness.linting.eslint_flat.parser import parse_flat_config
 from pristine.project.strictness.strictness import (
     UnverifiedConfigError,
     read_json_config,

@@ -9,7 +9,7 @@ from pristine.checks.composition.architecture.dead_modules.entrypoint_roots impo
 from pristine.checks.definitions import PathCheck
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
 from pristine.imports.edges import ImportEdge
-from pristine.imports.repository import repository_import_graph
+from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-12"

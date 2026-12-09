@@ -2,12 +2,13 @@ import os
 from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 
-lazy from pristine.contract import ContractError, RepoContract, cwd_exclude_patterns, load_contract
+lazy from pristine.contract.loading import cwd_exclude_patterns, load_contract
+lazy from pristine.contract.schema import ContractError, RepoContract
 lazy from pristine.files.discovery import discover_files, relative_to
 lazy from pristine.files.path_roles import is_test_path
 lazy from pristine.imports.cycles import cyclic_components
 lazy from pristine.imports.edges import ImportEdge
-lazy from pristine.imports.repository import repository_import_graph
+lazy from pristine.imports.repository.graph import repository_import_graph
 
 EXIT_CLEAN = 0
 EXIT_THRESHOLD_EXCEEDED = 1

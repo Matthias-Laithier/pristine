@@ -8,7 +8,8 @@ from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_tes
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.import_cache import ImportCache, read_with_stat
-from pristine.imports.repository import StatMap, repository_import_graph, session_file_stats
+from pristine.imports.repository.graph import repository_import_graph
+from pristine.imports.repository.session import StatMap, session_file_stats
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.match_groups import group_text
 

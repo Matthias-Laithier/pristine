@@ -3,9 +3,23 @@ import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import PurePosixPath
 
 _FRESH_STATS: ContextVar[dict[str, os.stat_result] | None] = ContextVar("fresh_file_stats", default=None)
 _RESOLVER: ContextVar[tuple[str, PathResolver] | None] = ContextVar("path_resolver", default=None)
+
+
+def is_ancestor(first: str, second: str) -> bool:
+    if "//" in first or "//" in second or first.startswith("./") or second.startswith("./"):
+        first_parts, second_parts = PurePosixPath(first).parts, PurePosixPath(second).parts
+        return len(first_parts) < len(second_parts) and second_parts[: len(first_parts)] == first_parts
+    a = "/" if first == "/" else first.rstrip("/")
+    b = "/" if second == "/" else second.rstrip("/")
+    if a in {"", "."}:
+        return b not in {"", "."}
+    if a == "/":
+        return len(b) > 1 and b[0] == "/"
+    return len(b) > len(a) and b[len(a)] == "/" and b.startswith(a)
 
 
 @contextmanager

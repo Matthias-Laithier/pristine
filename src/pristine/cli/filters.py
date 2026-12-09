@@ -6,7 +6,8 @@ lazy from dataclasses import replace
 from pristine.reports.findings import Finding, FindingKind
 from pristine.reports.report import Report
 lazy from pristine.catalog.check_listing import select_entries
-lazy from pristine.contract import ContractError, cwd_exclude_patterns, load_contract
+lazy from pristine.contract.loading import cwd_exclude_patterns, load_contract
+lazy from pristine.contract.schema import ContractError
 lazy from pristine.files.discovery import discover_changed_files, discover_files
 lazy from pristine.services.grammars import GrammarError, language_for
 lazy from pristine.syntax.parsing import FunctionSpan, parse_file

@@ -2,23 +2,22 @@ import re
 from bisect import bisect_left
 from collections import defaultdict
 from itertools import accumulate
-from pathlib import Path, PurePath
 
 lazy from tree_sitter import Node
 
+from pristine.checks.core.placement.service_paths import SERVICES_DIRECTORY, is_in_service_dir
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import heads
-from pristine.clients.injection import python_injected_clients
+from pristine.clients.injection.python import python_injected_clients
 from pristine.clients.libraries import PYTHON_CLIENTS, PYTHON_ENTRY_POINTS, SCRIPT_CLIENTS, SCRIPT_ENTRY_POINTS
 from pristine.clients.python_imports import is_type_checking_only, qualified
 from pristine.clients.tables import ClientImport, ClientTable, client_table, library_names
-from pristine.contract import ContractError, contract_relative, load_contract
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 from pristine.syntax.python_calls import import_bindings, qualified_callee
 from pristine.syntax.python_scopes import ancestors
 
-CHECK_ID, SERVICES_DIRECTORY = "STR-6", "services"
+CHECK_ID = "STR-6"
 PYTHON_ALL = frozenset((*PYTHON_CLIENTS, *PYTHON_ENTRY_POINTS))
 PYTHON_ENTRY_PREFIXES = frozenset(
     ".".join(p[:i]) for n in PYTHON_ENTRY_POINTS for p in (n.split("."),) for i in range(1, len(p) + 1)
@@ -35,24 +34,6 @@ SCRIPT_HEAD_SET, DOTTED_PATH = frozenset(SCRIPT_HEADS), re.compile(r"[A-Za-z_$][
 COMPOSITION_ROOT_NAMES = frozenset(
     {"main.py", "__main__.py", "app.py", "main.ts", "index.ts", "server.ts", "main.js", "index.js", "server.js"}
 )
-
-
-def _matches_dir(path: str, entry: str, root_dir: str | None) -> bool:
-    if not (c := entry.strip().strip("/")):
-        return False
-    if "/" not in c and "*" not in c:
-        return c in PurePath(path).parent.parts
-    return (rel := PurePath(contract_relative(path, root_dir))).full_match(c) or rel.full_match(f"{c}/**")
-
-
-def is_in_service_dir(path: str) -> bool:
-    if SERVICES_DIRECTORY in PurePath(path).parent.parts:
-        return True
-    try:
-        contract = load_contract(Path(path))
-    except ContractError:
-        return False
-    return any(_matches_dir(path, e, contract.root_dir) for e in contract.service_dirs)
 
 
 def _python_called_refs(p: ParsedFile, roots: set[str]) -> set[str]:

@@ -6,7 +6,7 @@ from pristine.imports.edges import FileSignature, SourceFile
 from pristine.imports.import_cache import ImportCache, read_with_stat, stat_signature
 from pristine.imports.python_statements import PythonImport, python_imports
 from pristine.imports.repository.session import session_file_stats, session_python_imports, session_script_specifiers
-from pristine.imports.script_imports import encode_script_named_imports, script_named_at
+from pristine.imports.script_imports.specifiers import encode_script_named_imports, script_named_at
 
 ROW_FIELDS = 2
 type SlotRow = list[str | None]

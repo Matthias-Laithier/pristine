@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from pristine.cli.architecture import run_impact, run_init, run_map
-from pristine.contract import load_contract
+from pristine.contract.loading import load_contract
 from tests.conftest import json_list, json_object, run_git
+lazy from pristine.cli.architecture.atlas import run_map
+lazy from pristine.cli.architecture.impact import run_impact
+lazy from pristine.cli.architecture.init_contract import run_init
 
 INIT_SAMPLE_FILES = {
     "src/api/routes.py": "from src.services.users import get_user\n",

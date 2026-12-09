@@ -4,13 +4,13 @@ import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
-from pristine.checks.composition.directory_direction import is_ancestor
 from pristine.checks.definitions import PathCheck
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path
+from pristine.files.paths import is_ancestor
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.python_statements import PythonImport, python_imports
-from pristine.imports.repository import parsed_ast, repository_import_graph, session_python_imports
+from pristine.imports.repository import graph, session
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID, PYTHON_INIT, EMPTY_EXPORTS = "DEP-8", "__init__.py", frozenset[str]()
@@ -48,7 +48,7 @@ def _dir_of(p: str) -> str:
 
 
 def _py_exports(path: str, text: str, pkg: str) -> frozenset[str]:
-    if "__all__" not in text or (mod := parsed_ast(path, text)) is None:
+    if "__all__" not in text or (mod := session.parsed_ast(path, text)) is None:
         return EMPTY_EXPORTS
     exports, imports = set[str](), list[ast.ImportFrom]()
     for s in mod.body:
@@ -126,9 +126,9 @@ def _uses_py(edge: ImportEdge, fdir: str, exports: frozenset[str], ctx: Ctx) -> 
     if not child or child not in exports:
         return False
     srcs, cache = ctx[2], ctx[3]
-    if (imports := cache.get(src)) is None and (imports := session_python_imports(src)) is None:
+    if (imports := cache.get(src)) is None and (imports := session.session_python_imports(src)) is None:
         txt = srcs[src].text
-        imports = python_imports(txt, tree=parsed_ast(src, txt))
+        imports = python_imports(txt, tree=session.parsed_ast(src, txt))
     cache[src] = imports
     pkg = posixpath.basename(fdir)
     return any(
@@ -176,7 +176,7 @@ def _dst_info(dst: str, checked: dict[str, str], dt: dict[str, bool], pot: PotMa
 def check_facade_boundaries(paths: list[str]) -> list[Finding]:
     if not paths:
         return []
-    srcs, edges = repository_import_graph(paths)
+    srcs, edges = graph.repository_import_graph(paths)
     dt, dcache = dict[str, bool](), dict[str, DstInfo | None]()
     if not (checked := {p: _dir_of(p) for p in paths if p in srcs and not _is_test(p, dt)}):
         return []

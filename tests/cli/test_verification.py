@@ -7,7 +7,8 @@ from pristine.checks.definitions import PathCheck
 from pristine.cli import main as cli_main
 from pristine.cli.architecture.impact import ImpactReport, _exceeds_blast_radius
 from pristine.cli.main import main
-from pristine.contract import ContractError, load_contract
+from pristine.contract.loading import load_contract
+from pristine.contract.schema import ContractError
 from pristine.reports.findings import Finding
 from tests.conftest import RunPristine, parsed_report
 

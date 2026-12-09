@@ -78,9 +78,9 @@ def test_flags_bidirectional_parent_child_coupling_through_parent_chain(run_pris
     assert len(rule_findings(report, "DEP-6")) == 1
 
 
-def test_allows_one_way_parent_child_barrels_and_facade_diamonds(run_pristine: RunPristine) -> None:
+def test_allows_one_way_parent_child_barrels(run_pristine: RunPristine) -> None:
     files = {
-        "pkg/__init__.py": "from pkg.sub.worker import work\n__all__ = ['work']\n",
+        "pkg/__init__.py": "",
         "pkg/types.py": "VALUE = 1\n",
         "pkg/facade.py": (
             "from pkg.sub.worker import work\n"

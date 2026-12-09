@@ -7,8 +7,9 @@ from functools import lru_cache
 
 from pristine.checks.composition.ast_names import dotted_name as _dotted_name
 from pristine.files.path_roles import PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material
-from pristine.imports import import_cache, repository
+from pristine.imports import import_cache
 from pristine.imports.edges import FileSignature, SourceFile
+from pristine.imports.repository.session import parsed_ast
 from pristine.reports.outcomes import Checked, SingletonFacts
 
 BOTO3_CLIENT = "boto3.client"
@@ -145,7 +146,7 @@ def extract_tree(tree: ast.Module | None, text: str, *, classes_only: bool = Fal
 
 
 def extract(path: str, text: str, *, classes_only: bool = False) -> list[tuple[str, int]]:
-    tree = repository.parsed_ast(path, text) if "(" in text else None
+    tree = parsed_ast(path, text) if "(" in text else None
     return extract_tree(tree, text, classes_only=classes_only)
 
 

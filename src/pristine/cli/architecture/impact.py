@@ -17,7 +17,8 @@ from pristine.cli.architecture.graph import (
 from pristine.files.path_roles import is_test_path
 lazy from pristine.files.discovery import discover_changed_files, discover_files
 lazy from pristine.imports.edges import ImportEdge, SourceFile
-lazy from pristine.imports.repository import repository_import_graph, repository_root
+lazy from pristine.imports.repository.graph import repository_import_graph
+lazy from pristine.imports.repository.roots import repository_root
 
 GLOBAL_CONFIG_NAMES = frozenset({"pyproject.toml", "package.json", "pristine.toml", "conftest.py", "Makefile"})
 MIGRATION_DIRS = frozenset({"migrations", "alembic"})

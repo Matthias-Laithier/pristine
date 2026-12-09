@@ -2,7 +2,7 @@ import ast
 import posixpath
 
 from pristine.imports.edges import SourceFile
-from pristine.imports.repository import parsed_ast
+from pristine.imports.repository.session import parsed_ast
 
 SCRIPT_INDEX_NAMES = frozenset(
     {"index.ts", "index.tsx", "index.js", "index.jsx", "index.mts", "index.cts", "index.mjs", "index.cjs"}

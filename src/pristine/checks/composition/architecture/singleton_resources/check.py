@@ -9,10 +9,13 @@ from pristine.checks.composition.architecture.singleton_resources.file_facts imp
     may_call,
 )
 from pristine.checks.definitions import PathCheck
-from pristine.imports import import_cache, repository
 from pristine.imports.edges import SourceFile
+from pristine.imports.repository.graph import repository_import_graph
+from pristine.imports.repository.roots import nearest_manifest_root
+from pristine.imports.repository.session import session_file_stats
 from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcomes import Checked, Outcome, pending_worker_outcomes
+lazy from pristine.imports import import_cache
 
 CHECK_ID, CACHE_NAME = "DEP-10", "singleton-resources-v1"
 SUMMARY = "Detects heavyweight singleton resources (database engines/pools, Redis clients, HTTP client pools, AI/vector/cloud SDK clients, and pydantic-settings BaseSettings subclasses) constructed in more than one non-test Python module. Tests, migrations, alembic, scripts, and __main__.py are exempt."
@@ -44,7 +47,7 @@ def _collect(sources: dict[str, SourceFile]) -> dict[str, Facts]:
     eligible = _eligible_sources(sources, pending_worker_outcomes() or {})
     if (cache := import_cache.ImportCache.open(CACHE_NAME)) is None:
         return _collect_uncached(eligible)
-    stats = repository.session_file_stats()
+    stats = session_file_stats()
     result = {source.path: facts for source, worker in eligible if (facts := file_facts(source, cache, stats, worker))}
     cache.save()
     return result
@@ -75,7 +78,7 @@ def _sites(facts: dict[str, Facts]) -> _Sites:
             calls.extend(_settings_calls(path, packed, names, known))
         if not calls:
             continue
-        root = repository.nearest_manifest_root(path)
+        root = nearest_manifest_root(path)
         for key, is_settings, line in calls:
             modules = sites[root, (key, is_settings)]
             modules[path] = min(line, modules.get(path, line))
@@ -102,7 +105,7 @@ def _dup(path: str, line: int, key: tuple[str, bool], others: str) -> Finding:
 def check_singleton_resources(paths: list[str]) -> list[Finding]:
     if not any(p.endswith(".py") for p in paths):
         return []
-    checked, sites = set(paths), _sites(_collect(repository.repository_import_graph(paths)[0]))
+    checked, sites = set(paths), _sites(_collect(repository_import_graph(paths)[0]))
     duplicates = (
         _dup(p, m[p], k, ", ".join(sorted(m.keys() - {p})))
         for (_, k), m in sites.items()

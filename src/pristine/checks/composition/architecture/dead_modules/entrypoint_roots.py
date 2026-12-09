@@ -7,10 +7,11 @@ from pathlib import Path
 
 from pristine.checks.composition.architecture.dead_modules.content_roots import is_path_root, match_py_modules
 from pristine.checks.composition.architecture.dead_modules.manifests import discover_manifest_entries
-from pristine.contract import ContractError, contract_relative, load_contract, matches_glob
+from pristine.contract.loading import contract_relative, load_contract, matches_glob
+from pristine.contract.schema import ContractError
 from pristine.imports.edges import SourceFile
 from pristine.imports.import_cache import ImportCache, read_with_stat
-from pristine.imports.script_imports import candidate_paths
+from pristine.imports.script_imports.edges import candidate_paths
 
 MANIFEST_CACHE_NAME = "dead-modules-manifests-v1"
 BUILD_PREFIXES, EXTERNAL_PREFIXES = ("dist/", "build/"), ("http://", "https://", "//", "data:")

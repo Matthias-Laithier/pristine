@@ -1,13 +1,14 @@
 from collections import defaultdict
-from collections.abc import Iterator
 
-from pristine.checks.core.placement.directory_grouping import directory_status, is_fast_test_name
-from pristine.checks.core.readability.function_clones import source_path
+from pristine.checks.core.placement.clusters.cluster_graph import connected_clusters
+from pristine.checks.core.placement.layout.directory_grouping import directory_status, is_fast_test_name
+from pristine.checks.core.readability.function_clones import check as clones_check
 from pristine.checks.definitions import PathCheck
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel
 from pristine.imports.edges import ImportEdge, SourceFile
 from pristine.imports.import_cache import ImportCache, read_with_stat
-from pristine.imports.repository import StatMap, repository_import_graph, session_file_stats
+from pristine.imports.repository import graph as repository_graph
+from pristine.imports.repository import session as repository_session
 from pristine.reports.findings import Finding, Severity
 
 __all__ = ["CHECK", "CHECK_ID", "SCRIPT_INDEX_NAMES", "check_feature_cohesion", "is_pure_barrel"]
@@ -21,7 +22,9 @@ def _flag(raw: object) -> list[int] | None:
     return [raw[0]] if isinstance(raw, list) and len(raw) == 1 and type(raw[0]) is int else None
 
 
-def _is_init_barrel(path: str, source: SourceFile, cache: ImportCache | None, stats: StatMap) -> bool:
+def _is_init_barrel(
+    path: str, source: SourceFile, cache: ImportCache | None, stats: repository_session.StatMap
+) -> bool:
     if cache is None:
         return is_pure_barrel(path, source.text)
     in_stats = path in stats
@@ -47,7 +50,7 @@ def _find_barrels(sources: dict[str, SourceFile]) -> set[str]:
             inits.append(path)
     if not inits:
         return barrels
-    cache, stats = ImportCache.open(CACHE_NAME), session_file_stats()
+    cache, stats = ImportCache.open(CACHE_NAME), repository_session.session_file_stats()
     barrels.update(p for p in inits if _is_init_barrel(p, sources[p], cache, stats))
     if cache is not None:
         cache.save()
@@ -123,33 +126,6 @@ def _active_neighbors(
     return neighbors
 
 
-def _walk_component(start: str, neighbors: dict[str, set[str]]) -> set[str]:
-    component, pending, nbrs_get = {start}, [start], neighbors.get
-    while pending:
-        if next_nodes := nbrs_get(pending.pop(), set()) - component:
-            component.update(next_nodes)
-            pending.extend(next_nodes)
-    return component
-
-
-def connected_clusters(direct: set[str], neighbors: dict[str, set[str]]) -> Iterator[set[str]]:
-    seen: set[str] = set()
-    for file in sorted(direct):
-        if file in seen:
-            continue
-        component = {file} if file not in neighbors else (_walk_component(file, neighbors) & direct)
-        seen.update(component)
-        yield component
-
-
-def disjoint_group_count(groups: Iterator[set[str]]) -> int:
-    merged: list[set[str]] = []
-    for group in groups:
-        touching = [other for other in merged if not other.isdisjoint(group)]
-        merged = [other for other in merged if other.isdisjoint(group)] + [group.union(*touching)]
-    return len(merged)
-
-
 def _directory_finding(
     directory: str, files: list[str], outgoing: dict[str, list[str]], checked: set[str]
 ) -> Finding | None:
@@ -173,7 +149,7 @@ def _candidate_dirs(sources: dict[str, SourceFile], barrels: set[str], checked: 
         if path in barrels:
             continue
         weird = "//" in path or "/./" in path or path.startswith("./") or path.endswith(("/", "/."))
-        p = source_path(path) if weird else path
+        p = clones_check.source_path(path) if weird else path
         directory = "" if (s := p.rfind("/")) < 0 else ("/" if s == 0 else p[:s])
         if not directory_status(directory)[1]:
             continue
@@ -187,7 +163,7 @@ def _candidate_dirs(sources: dict[str, SourceFile], barrels: set[str], checked: 
 
 
 def check_feature_cohesion(paths: list[str]) -> list[Finding]:
-    checked, (sources, edges) = set(paths), repository_import_graph(paths)
+    checked, (sources, edges) = set(paths), repository_graph.repository_import_graph(paths)
     barrels = _find_barrels(sources)
     if not (candidates := _candidate_dirs(sources, barrels, checked)):
         return []

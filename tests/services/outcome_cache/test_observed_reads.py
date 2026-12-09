@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from pristine.checks.definitions import FileCheck
-from pristine.cli import main as cli
+from pristine.cli import check_runner
 from pristine.engine import inspection
 from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcomes import Outcome
@@ -47,7 +47,7 @@ def test_any_file_a_check_reads_invalidates_the_cached_outcome(
     tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, read: str
 ) -> None:
     monkeypatch.setattr(inspection, "file_checks", lambda: [reading_check(read)])
-    monkeypatch.setattr(cli, "worker_outcomes", in_process)
+    monkeypatch.setattr(check_runner, "worker_outcomes", in_process)
     scan: Scan = request.getfixturevalue("scan")
     write(tmp_path, {"app.py": "VALUE = 1\n", "other.py": "VALUE = 2\n"})
     first, _ = scan()

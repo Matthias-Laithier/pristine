@@ -1,4 +1,4 @@
-from pristine.checks.boundaries.frontend.react.query_safety import CHECK, CHECK_ID
+from pristine.checks.boundaries.frontend.react.query_safety.check import CHECK, CHECK_ID
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import parse_file
 

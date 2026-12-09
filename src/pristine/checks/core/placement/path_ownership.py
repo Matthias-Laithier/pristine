@@ -6,7 +6,8 @@ from pathlib import Path
 lazy from tree_sitter import Node
 
 from pristine.checks.definitions import FileCheck
-from pristine.contract import ContractError, contract_relative, load_contract, matches_glob
+from pristine.contract.loading import contract_relative, load_contract, matches_glob
+from pristine.contract.schema import ContractError
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import compact_str

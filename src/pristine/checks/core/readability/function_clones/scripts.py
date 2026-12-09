@@ -7,7 +7,7 @@ from operator import itemgetter
 from pristine.checks.core.readability.function_clones.extraction_cache import ExtractionCache, _read_header
 from pristine.files.classification import is_generated
 from pristine.imports.import_cache import stat_signature
-from pristine.imports.repository import StatMap
+from pristine.imports.repository.session import StatMap
 from pristine.reports.findings import Finding, FindingKind, Severity
 from pristine.reports.outcomes import (
     Checked,
