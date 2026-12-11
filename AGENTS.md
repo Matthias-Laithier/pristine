@@ -29,9 +29,18 @@
 ## Quality gate and pins
 
 - `make check` checks formatting, lint, types, tests, and pristine's own Python/JS/TS source and tests; it must pass with zero findings. `pristine project .` checks the Makefile and manifests and must report zero findings.
-- Run `make check-all` before pushing; it adds a gitleaks history scan. CI syncs locked dependencies, caches grammars, and runs this gate.
+- Run `make check-all` before pushing; it adds a gitleaks history scan. No continuous CI workflow runs on pushes or PRs (the repository is private); run the gate locally before pushing.
 - Tests parse real grammars, so first use needs network access. Native scanner tests replay reviewed responses and fake process/download boundaries; live advisory lookup and release downloads stay outside the gate.
 - Keep `tree-sitter<0.26`: 0.26.0 segfaulted or bus-faulted on TSX/TypeScript trees, while 0.25.2 parsed them cleanly. Lift the pin only after large-codebase validation.
 - Native compatibility is pinned to OSV-Scanner 2.7.0. Update hashes, boundary tests, and compatibility evidence together when changing this release.
 - Keep lint exceptions narrow in `pyproject.toml`: test assertions, bounded argument-list subprocess calls at service/test boundaries, and CLI output. Each exception must match intended behavior, not hide a defect.
 - Commits use one-line conventional messages, `type(scope): summary`, and pass `make check`.
+
+## Releases
+
+- Distribution name on PyPI is `pristine-cli` (CLI command stays `pristine`, package module stays `pristine`). Do not add private GitHub URLs to `[project.urls]` in `pyproject.toml`, and keep README images on public URLs (PyPI does not serve files from the wheel or private repo).
+- To publish a release from `main`:
+  1. Bump `version` in `pyproject.toml`, run `uv lock && uv sync`, then pass `make check-all` and `pristine project .`.
+  2. Commit `chore(release): prepare vX.Y.Z`, create an annotated tag `git tag -a vX.Y.Z -m "vX.Y.Z"` on `main`, and push `git push origin main vX.Y.Z`.
+  3. `.github/workflows/publish.yml` runs on `v*` tag pushes (and manual `workflow_dispatch` on `main`), verifies the commit is an ancestor of `origin/main` and matches `pyproject.toml`'s version, builds with `uv build`, and publishes to PyPI via OIDC Trusted Publishing (`environment: pypi`, `attestations: false` because the repo is private).
+  4. Verify the workflow run and `https://pypi.org/project/pristine-cli/`, then create the matching GitHub Release (`gh release create vX.Y.Z ...`).
