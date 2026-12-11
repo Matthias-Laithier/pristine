@@ -8,9 +8,9 @@
 <p align="center">Predictable code structure and defect checks for AI coding agents.</p>
 
 <p align="center">
-  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/pypi/v/pristine-cli" alt="PyPI"></a>
-  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/pypi/l/pristine-cli" alt="License"></a>
-  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/pypi/pyversions/pristine-cli" alt="Python 3.15+"></a>
+  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/badge/PyPI-pristine--cli-blue" alt="PyPI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B-blue" alt="Python 3.15+"></a>
 </p>
 
 Pristine checks code structure and defect patterns in Python, JavaScript and TypeScript. Findings include a stable ID, location and fix. A seven-bullet guide handles decisions that need judgment.
