@@ -42,5 +42,5 @@
 - To publish a release from `main`:
   1. Bump `version` in `pyproject.toml`, run `uv lock && uv sync`, then pass `make check-all` and `pristine project .`.
   2. Commit `chore(release): prepare vX.Y.Z`, create an annotated tag `git tag -a vX.Y.Z -m "vX.Y.Z"` on `main`, and push `git push origin main vX.Y.Z`.
-  3. `.github/workflows/publish.yml` runs on `v*` tag pushes (and manual `workflow_dispatch` on `main`), verifies the commit is an ancestor of `origin/main` and matches `pyproject.toml`'s version, builds with `uv build`, and publishes to PyPI via OIDC Trusted Publishing (`environment: pypi`, `attestations: false` because the repo is private).
+  3. `.github/workflows/publish.yml` runs on `v*` tag pushes (and manual `workflow_dispatch` on `main`), verifies the commit is on `origin/main`, builds with `uv build`, and publishes to PyPI via OIDC Trusted Publishing (`environment: pypi`, `attestations: false` because the repo is private).
   4. Verify the workflow run and `https://pypi.org/project/pristine-cli/`, then create the matching GitHub Release (`gh release create vX.Y.Z ...`).
