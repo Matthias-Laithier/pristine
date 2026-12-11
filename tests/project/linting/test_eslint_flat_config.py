@@ -23,7 +23,10 @@ export default tseslint.config(
     files: ['**/*.{ts,tsx}'],
     languageOptions: { ecmaVersion: 2020, globals: globals.browser },
     plugins: { 'react-refresh': reactRefresh },
-    rules: { 'react-refresh/only-export-components': ['warn', { allowConstantExport: true }] },
+    rules: {
+      'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
+      '@typescript-eslint/switch-exhaustiveness-check': 'error',
+    },
   },
 );
 """
@@ -38,6 +41,7 @@ export default defineConfig([
   ...tseslint.configs.recommendedTypeChecked,
   reactHooks.configs.flat.recommended,
   jsxA11y.flatConfigs.strict,
+  { rules: { '@typescript-eslint/switch-exhaustiveness-check': 'error' } },
 ]) satisfies unknown[];
 """
 VALID_CJS_FLAT_CONFIG = """
@@ -51,6 +55,7 @@ module.exports = tseslint.config(
     rules: {
       ...reactHooks.configs.recommended.rules,
       ...jsxA11y.configs.recommended.rules,
+      '@typescript-eslint/switch-exhaustiveness-check': 'error',
     },
   },
 );
@@ -58,7 +63,8 @@ module.exports = tseslint.config(
 VALID_MJS_FLAT_CONFIG = (
     "import ts from 'typescript-eslint';\nimport hooks from 'eslint-plugin-react-hooks';\n"
     "import a11y from 'eslint-plugin-jsx-a11y';\n"
-    "const cfg = [...ts.configs.strictTypeChecked, hooks.configs['recommended-latest'], a11y.flatConfigs.recommended];\n"
+    "const cfg = [...ts.configs.strictTypeChecked, hooks.configs['recommended-latest'], a11y.flatConfigs.recommended, "
+    "{ rules: { '@typescript-eslint/switch-exhaustiveness-check': 'error' } }];\n"
     "export default cfg;\n"
 )
 
@@ -91,7 +97,7 @@ def test_static_flat_configs_pass_when_required_presets_are_enabled(
                 "import jsxA11y from 'eslint-plugin-jsx-a11y';\n"
                 "export default tseslint.config(...tseslint.configs.strictTypeChecked, "
                 "reactHooks.configs['recommended-latest'], jsxA11y.flatConfigs.recommended, "
-                "{ rules: { '@typescript-eslint/no-explicit-any': 'off' } });\n"
+                "{ rules: { '@typescript-eslint/no-explicit-any': 'off', '@typescript-eslint/switch-exhaustiveness-check': 'error' } });\n"
             ),
             "@typescript-eslint/no-explicit-any",
         ),
@@ -105,7 +111,8 @@ def test_static_flat_configs_pass_when_required_presets_are_enabled(
         (
             (
                 "import tseslint from 'typescript-eslint';\nimport reactHooks from 'eslint-plugin-react-hooks';\n"
-                "export default [...tseslint.configs.strictTypeChecked, reactHooks.configs.recommended];\n"
+                "export default [...tseslint.configs.strictTypeChecked, reactHooks.configs.recommended, "
+                "{ rules: { '@typescript-eslint/switch-exhaustiveness-check': 'error' } }];\n"
             ),
             "jsx-a11y",
         ),
@@ -159,6 +166,7 @@ def test_flat_config_typed_binding_no_semicolon_scoped_override_and_supported_pr
         "  ...ts.configs.strictTypeChecked,\n"
         "  hooks.configs['recommended-latest'],\n"
         "  a11y.flatConfigs.recommended,\n"
+        "  { rules: { '@typescript-eslint/switch-exhaustiveness-check': 'error' } },\n"
         "  { files: ['**/*.test.ts'], rules: { '@typescript-eslint/no-explicit-any': 'off' } },\n"
         "]\n"
         "export default cfg\n"

@@ -19,6 +19,8 @@ PACKAGE = json.dumps(
 )
 JAVASCRIPT_MAKEFILE = "dev:\n\tnpm start\ncheck:\n\tnpm run check\ncheck-all: check\n"
 ANY_RULE = "@typescript-eslint/no-explicit-any"
+SWITCH_RULE = "@typescript-eslint/switch-exhaustiveness-check"
+STRICT_RULES: dict[str, object] = {SWITCH_RULE: "error"}
 STRICT_PRESET = "plugin:@typescript-eslint/strict-type-checked"
 REACT_PRESETS = ["plugin:react-hooks/recommended", "plugin:jsx-a11y/recommended"]
 ANNOTATIONS = '[tool.ruff.lint]\nextend-select = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "ANN"]\n'

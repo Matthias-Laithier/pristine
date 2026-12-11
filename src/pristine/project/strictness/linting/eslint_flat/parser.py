@@ -106,34 +106,33 @@ class FlatParser:
     def parse_object(self, target_rules: dict[str, object] | None = None) -> None:
         self.enter_nested()
         self.consume(bindings.LBRACE)
-        has_files, local_rules, local_options = False, ({} if target_rules is None else target_rules), {}
+        has_files, has_extends, local_options = False, False, {}
+        local_rules = {} if target_rules is None else target_rules
         while (token := self.peek()) is not None and token != bindings.RBRACE:
             if target_rules is not None and token == bindings.SPREAD:
                 self.index += 1
                 self.classify_preset(self.read_member_chain(), allow_rules_suffix=True)
             else:
-                has_files = self.parse_property(self.read_key(), target_rules, local_rules, local_options) or has_files
+                key = self.read_key()
+                has_extends = has_extends or (target_rules is None and key == "extends")
+                has_files = self.parse_property(key, target_rules, local_rules, local_options) or has_files
             self.index += int(self.peek() == bindings.COMMA)
         self.consume(bindings.RBRACE)
         self.depth -= 1
-        if target_rules is None and not has_files:
+        if target_rules is None and (not has_files or has_extends):
             self.rules.update(local_rules)
             self.linter_options.update(local_options)
 
     def parse_property(
-        self,
-        key: str,
-        target_rules: dict[str, object] | None,
-        local_rules: dict[str, object],
-        local_options: dict[str, object],
+        self, key: str, target_rules: dict[str, object] | None, rules: dict[str, object], options: dict[str, object]
     ) -> bool:
         if target_rules is not None:
             target_rules[key] = self.parse_rule_value()
             return False
         handlers: dict[str, Callable[[], None]] = {
             "extends": self.parse_item,
-            "rules": lambda: self.parse_object(local_rules),
-            "linterOptions": lambda: self.parse_linter_options(local_options),
+            "rules": lambda: self.parse_object(rules),
+            "linterOptions": lambda: self.parse_linter_options(options),
         }
         handler = handlers.get(key)
         if handler is not None:

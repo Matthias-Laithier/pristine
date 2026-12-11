@@ -34,6 +34,23 @@ def test_flags_manual_loading_state_shadowing_use_mutation() -> None:
     assert all("mutation.isPending" in f.message for f in findings)
 
 
+def test_flags_manual_loading_state_shadowing_use_query() -> None:
+    source = (
+        "import { useState } from 'react';\n"
+        "import { useQuery } from '@tanstack/react-query';\n"
+        "export function UsersPanel() {\n"
+        "  const [isLoading, setIsLoading] = useState(false);\n"
+        "  const [isFetching, setIsFetching] = useState(false);\n"
+        "  const [isSubmitting, setIsSubmitting] = useState(false);\n"
+        "  const query = useQuery({ queryKey: ['users'], queryFn: async () => [] });\n"
+        "  return <div>{String(Boolean(isLoading && setIsLoading && isFetching && setIsFetching && isSubmitting && setIsSubmitting && query))}</div>;\n"
+        "}\n"
+    )
+    findings = _run(source)
+    assert _lines(findings) == [(4, Severity.WARNING), (5, Severity.WARNING)]
+    assert all("query.isPending" in f.message for f in findings)
+
+
 def test_flags_jsx_element_maps_in_render_and_allows_hoisted_or_lazy_maps() -> None:
     source = (
         "const STATIC_MAP = { a: <span />, b: <div /> };\n"

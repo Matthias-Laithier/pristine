@@ -8,15 +8,18 @@ from pristine.syntax import parsing as sp
 from pristine.syntax.parsing import JSX_KINDS
 
 USE_STATE_CALLEES = frozenset({"useState", "React.useState"})
+QUERY_HOOKS = frozenset({"useQuery", "useSuspenseQuery", "useInfiniteQuery"})
 LOADING_STATE_NAMES = frozenset(
     {"isLoading", "loading", "isSubmitting", "submitting", "isSaving", "saving", "isPending", "pending"}
 )
+QUERY_LOADING_NAMES = frozenset({"isLoading", "loading", "isFetching", "fetching"})
 STATIC_INDEX_KINDS = frozenset({"string", "number"})
 DOM_MUTATION_CALLS = frozenset({"document.body.appendChild"})
 DOM_QUERY_CALLS = frozenset({"document.getElementById", "document.querySelector", "document.querySelectorAll"})
 DOM_TOKENS = ("getElementById", "querySelector", "appendChild", "innerHTML")
 MIN_JSX_MAP_PROPS = 2
 MUTATION_STATE_MSG = "use mutation.isPending instead of duplicating loading state with useState"
+QUERY_STATE_MSG = "use query.isPending or query.isFetching instead of duplicating loading state with useState"
 JSX_MAP_MSG = (
     "building a JSX element map in render eagerly creates every branch; "
     "use a switch/helper component or hoist static elements to module scope"
@@ -41,7 +44,7 @@ def _inside_component(parsed: sp.ParsedFile, node: Node, cache: dict[int, bool])
     return False
 
 
-def _loading_state_name(parsed: sp.ParsedFile, decl: Node) -> str:
+def _false_state_name(parsed: sp.ParsedFile, decl: Node) -> str:
     pat = decl.child_by_field_name("name")
     if pat is None or pat.type != "array_pattern":
         return ""
@@ -52,25 +55,27 @@ def _loading_state_name(parsed: sp.ParsedFile, decl: Node) -> str:
     name = (parsed.text_of(slots[0]) or "") if slots and slots[0].type == "identifier" else ""
     args = val.child_by_field_name("arguments")
     arg_nodes = jn.non_comment_children(args) if args is not None else []
-    return name if name in LOADING_STATE_NAMES and arg_nodes and arg_nodes[0].type == "false" else ""
+    return name if name and arg_nodes and arg_nodes[0].type == "false" else ""
 
 
 def _mutation_state_findings(parsed: sp.ParsedFile, check_id: str) -> Iterator[Finding]:
-    mutation_fns: set[int] = set()
+    mutation_fns, query_fns = set[int](), set[int]()
     for call in parsed.nodes_of("call_expression"):
-        if jn.callee_text(parsed, call).rsplit(".", 1)[-1] != "useMutation":
+        tail = jn.callee_text(parsed, call).rsplit(".", 1)[-1]
+        if tail != "useMutation" and tail not in QUERY_HOOKS:
             continue
         fn = jn.enclosing_body_function(call)
         if fn is not None and jn.scope_role(parsed, fn, require_jsx_for_named=False)[0] is not None:
-            mutation_fns.add(fn.id)
-    if not mutation_fns:
+            (mutation_fns if tail == "useMutation" else query_fns).add(fn.id)
+    if not mutation_fns and not query_fns:
         return
     for decl in parsed.nodes_of("variable_declarator"):
-        if not (name := _loading_state_name(parsed, decl)):
+        if not (name := _false_state_name(parsed, decl)) or (fn := jn.enclosing_body_function(decl)) is None:
             continue
-        fn = jn.enclosing_body_function(decl)
-        if fn is not None and fn.id in mutation_fns:
+        if fn.id in mutation_fns and name in LOADING_STATE_NAMES:
             yield Finding(parsed.path, sp.line_of(decl), check_id, Severity.WARNING, f"'{name}': {MUTATION_STATE_MSG}")
+        elif fn.id in query_fns and name in QUERY_LOADING_NAMES:
+            yield Finding(parsed.path, sp.line_of(decl), check_id, Severity.WARNING, f"'{name}': {QUERY_STATE_MSG}")
 
 
 def _jsx_prop_count(obj: Node) -> int:
@@ -183,7 +188,7 @@ def _imperative_dom_findings(parsed: sp.ParsedFile, comp_cache: dict[int, bool],
 
 def react_slop_findings(parsed: sp.ParsedFile, check_id: str) -> Iterator[Finding]:
     text = parsed.text
-    if "useMutation" in text and "useState" in text:
+    if "useState" in text and ("useMutation" in text or "Query" in text):
         yield from _mutation_state_findings(parsed, check_id)
     if parsed.language not in jn.JSX_LANGUAGES or "<" not in text or not jn.has_jsx(parsed):
         return

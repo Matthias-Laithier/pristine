@@ -25,11 +25,8 @@ JSX_A11Y_PRESETS = frozenset({"plugin:jsx-a11y/recommended", "plugin:jsx-a11y/st
 REACT_HOOKS_RULES = ("react-hooks/rules-of-hooks", "react-hooks/exhaustive-deps")
 JSX_A11Y_RULE = "jsx-a11y/alt-text"
 CORE_PRESET_RULES = ("@typescript-eslint/no-floating-promises", "@typescript-eslint/no-explicit-any")
-BASE_PRESET_RULES = (
-    *CORE_PRESET_RULES,
-    "@typescript-eslint/no-misused-promises",
-    "@typescript-eslint/switch-exhaustiveness-check",
-)
+BASE_PRESET_RULES = (*CORE_PRESET_RULES, "@typescript-eslint/no-misused-promises")
+REQUIRED_EXPLICIT_RULES = ("@typescript-eslint/switch-exhaustiveness-check",)
 ESLINT_FIX = (
     "enable @typescript-eslint/strict-type-checked, no-floating-promises, no-explicit-any, "
     "no-misused-promises, and switch-exhaustiveness-check (plus react-hooks and jsx-a11y in React projects)"
@@ -69,7 +66,11 @@ def react_declared(project: Project) -> bool:
 
 def base_shortfall(extends: list[str], rules: dict[str, object]) -> tuple[list[str], str]:
     if has_preset(extends, STRICT_PRESETS):
-        return [rule for rule in BASE_PRESET_RULES if rule in rules and not rule_enabled(rules[rule])], ""
+        disabled = [rule for rule in BASE_PRESET_RULES if rule in rules and not rule_enabled(rules[rule])]
+        missing_explicit = [
+            rule for rule in REQUIRED_EXPLICIT_RULES if rule not in rules or not rule_enabled(rules[rule])
+        ]
+        return [*disabled, *missing_explicit], ""
     if extends:
         return [], UNKNOWN_EXTENDS
     if all(rule in rules and rule_enabled(rules[rule]) for rule in CORE_PRESET_RULES):

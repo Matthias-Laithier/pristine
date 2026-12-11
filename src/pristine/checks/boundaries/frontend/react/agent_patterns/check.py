@@ -20,10 +20,10 @@ CHECK = FileCheck(
     title="React, Next.js, and Frontend Agent Patterns",
     summary=(
         "Frontend agent anti-patterns in JS/TS/JSX/TSX: manual loading/pending useState(false) duplicating "
-        "useMutation.isPending, JSX element maps built and dynamically indexed inside component render bodies, "
-        "imperative DOM queries or innerHTML writes inside React components, 'use client' on Next.js App Router "
-        "page/layout files, server-only module imports in 'use client' files, and unvalidated 'use server' Server "
-        "Actions mutating state without schema parsing. Tests and .d.ts are exempt."
+        "useMutation.isPending or useQuery.isPending/isFetching, JSX element maps built and dynamically indexed "
+        "inside component render bodies, imperative DOM queries or innerHTML writes inside React components, "
+        "'use client' on Next.js App Router page/layout files, server-only module imports in 'use client' files, "
+        "and unvalidated 'use server' Server Actions mutating state without schema parsing. Tests and .d.ts are exempt."
     ),
     run=check_agent_patterns,
 )
