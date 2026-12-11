@@ -162,7 +162,7 @@ def test_inline_imports_and_legacy_packages() -> None:
     findings = _check(IMPORTS_SOURCE)
     assert [(f.line, f.severity) for f in findings] == [
         *[(line, Severity.ERROR) for line in range(2, 8)],
-        (9, Severity.WARNING),
+        (9, Severity.ERROR),
     ]
     assert len(_check(IMPORTS_SOURCE, "tests/test_legacy.py")) == 6
 

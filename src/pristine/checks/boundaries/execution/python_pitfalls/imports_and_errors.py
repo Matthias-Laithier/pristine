@@ -95,7 +95,7 @@ def _import_findings(parsed: ParsedFile, check_id: str) -> Iterator[Finding]:
         enclosing = next((holder for holder in ancestors(node) if holder.type == "function_definition"), None)
         if enclosing is not None and not _is_exempt_inline_import(node):
             msg = f"inline import inside function '{function_name(enclosing)}'; move imports to module top level"
-            yield Finding(parsed.path, line_of(node), check_id, Severity.WARNING, msg)
+            yield Finding(parsed.path, line_of(node), check_id, Severity.ERROR, msg)
 
 
 def _unchained_raises(parsed: ParsedFile, check_id: str, clause: Node) -> Iterator[Finding]:

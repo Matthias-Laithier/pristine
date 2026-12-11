@@ -22,8 +22,8 @@ CHECK = FileCheck(
     title="TypeScript & JavaScript Async, Runtime, and Type Hygiene",
     summary=(
         "JS/TS async, runtime, and type pitfalls: forEach(async ...), new Promise(async ...), module-level /g or /y "
-        "RegExp .test()/.exec() in functions, O(n^2) accumulator spread in reduce(), and non-unknown chained double "
-        "casts (error); 0-arg sort(), mutating sort()/reverse() inside React components or use* hooks, runtime "
+        "RegExp .test()/.exec() in functions, O(n^2) accumulator spread in reduce(), 0-arg sort(), and non-unknown "
+        "chained double casts (error); mutating sort()/reverse() inside React components or use* hooks, runtime "
         "TypeScript enum/namespace, object-literal type assertions, redundant pass-through catch blocks, and wrapped "
         "Error throws that drop the caught cause (warning). Test files and declaration files (.d.ts/.d.mts/.d.cts) "
         "are exempt."

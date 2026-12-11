@@ -67,7 +67,7 @@ def test_flags_zero_arg_sort_and_mutating_react_sort_reverse() -> None:
     )
     findings = _run(source, path="src/UserList.tsx", language="tsx")
     assert [(f.line, f.severity) for f in findings] == [
-        (2, Severity.WARNING),
+        (2, Severity.ERROR),
         (3, Severity.WARNING),
         (4, Severity.WARNING),
         (12, Severity.WARNING),

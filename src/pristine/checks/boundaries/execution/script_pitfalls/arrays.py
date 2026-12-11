@@ -82,7 +82,7 @@ def _sort_and_reverse_findings(parsed: ParsedFile) -> Iterator[Finding]:
             and (args is None or args.named_child_count == 0)
             and (obj is None or not _is_object_keys_call(obj))
         ):
-            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, SORT_NO_CMP_MSG)
+            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, SORT_NO_CMP_MSG)
             continue
         if obj is None or _is_fresh_copy(obj):
             continue
