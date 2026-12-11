@@ -1,6 +1,6 @@
 [project]
 name = "pristine-cli"
-version = "0.17.0"
+version = "0.17.1"
 description = "Predictable code structure and defect checks for AI coding agents."
 readme = "README.md"
 authors = [{name = "Matthias Laithier", email = "matthias.laithier@gmail.com"}]
@@ -18,11 +18,6 @@ dependencies = [
     "tree-sitter>=0.25,<0.26",
     "tree-sitter-language-pack>=1.29,<2",
 ]
-
-[project.urls]
-Homepage = "https://github.com/Matthias-Laithier/pristine"
-Repository = "https://github.com/Matthias-Laithier/pristine"
-Issues = "https://github.com/Matthias-Laithier/pristine/issues"
 
 [project.scripts]
 pristine = "pristine.cli.main:main"
