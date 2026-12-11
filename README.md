@@ -8,10 +8,9 @@
 <p align="center">Predictable code structure and defect checks for AI coding agents.</p>
 
 <p align="center">
-  <a href="https://github.com/Matthias-Laithier/pristine/actions/workflows/check.yml"><img src="https://github.com/Matthias-Laithier/pristine/actions/workflows/check.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Matthias-Laithier/pristine/releases/latest"><img src="https://img.shields.io/github/v/release/Matthias-Laithier/pristine" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Matthias-Laithier/pristine?branch=main" alt="License"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B-blue" alt="Python 3.15+"></a>
+  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/pypi/v/pristine-cli" alt="PyPI"></a>
+  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/pypi/l/pristine-cli" alt="License"></a>
+  <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/pypi/pyversions/pristine-cli" alt="Python 3.15+"></a>
 </p>
 
 Pristine checks code structure and defect patterns in Python, JavaScript and TypeScript. Findings include a stable ID, location and fix. A seven-bullet guide handles decisions that need judgment.
@@ -19,7 +18,7 @@ Pristine checks code structure and defect patterns in Python, JavaScript and Typ
 ## Quick start
 
 ```sh
-uv tool install --python 3.15 git+https://github.com/Matthias-Laithier/pristine
+uv tool install --python 3.15 pristine-cli
 ```
 
 ```sh
@@ -127,7 +126,7 @@ OSV-Scanner 2.7.0 uses a compatible installed binary or a verified official rele
 
 Audit input/output is capped at 8 MiB with a 300-second deadline. Downloads have a 64 MiB cap and finite deadline. Leaf symlinks are refused. Verification requires matching source evidence and a positive package count. Unknown diagnostics, skips, filters and contradictory exits remain failures. Advisory freshness, installed dependencies, package origins and reachability are outside the audit scope.
 
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.15+. The PyPI package named `pristine` is unrelated. `tree-sitter<0.26` avoids known parser crashes. Live advisory lookups and release downloads stay outside the test gate.
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.15+. Published on PyPI as `pristine-cli` (the PyPI package named `pristine` is unrelated). `tree-sitter<0.26` avoids known parser crashes. Live advisory lookups and release downloads stay outside the test gate.
 
 </details>
 

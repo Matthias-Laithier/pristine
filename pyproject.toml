@@ -1,5 +1,5 @@
 [project]
-name = "pristine"
+name = "pristine-cli"
 version = "0.17.0"
 description = "Predictable code structure and defect checks for AI coding agents."
 readme = "README.md"
@@ -26,10 +26,14 @@ Issues = "https://github.com/Matthias-Laithier/pristine/issues"
 
 [project.scripts]
 pristine = "pristine.cli.main:main"
+pristine-cli = "pristine.cli.main:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.13"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "pristine"
 
 [dependency-groups]
 dev = [

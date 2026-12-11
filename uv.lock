@@ -39,7 +39,7 @@ wheels = [
 ]
 
 [[package]]
-name = "pristine"
+name = "pristine-cli"
 version = "0.17.0"
 source = { editable = "." }
 dependencies = [

@@ -28,7 +28,7 @@ class _VersionAction(argparse.Action):
         option_string: str | None = None,
     ) -> None:
         del namespace, values, option_string
-        sys.stdout.write(f"{parser.prog} {version('pristine')}\n")
+        sys.stdout.write(f"{parser.prog} {version('pristine-cli')}\n")
         parser.exit()
 
 
