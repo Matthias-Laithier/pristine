@@ -29,12 +29,14 @@ def _source_text(text: str) -> str:
 def _script_facts(outcome: Checked, path: str, text: str, parsed: ParsedFile, source_bytes: bytes | None) -> Checked:
     normalized = _source_text(text)
     clones = script_blocks_from_parsed(parsed, source_bytes) if is_compared_script(path) else ()
+    structural = check_registry.structural_clones.script_worker_records(path, parsed, source_bytes)
     specs = raw_script_specifiers(text)
     cohesion_specs = raw_script_specifiers(normalized) if normalized is not text else specs
     return replace(
         outcome,
         clone_blocks=clones,
         script_specs=tuple(specs),
+        structural_blocks=structural,
         cohesion_facts=module_cohesion.worker_facts(path, normalized, None, cohesion_specs),
         contract_hits=check_registry.contract_strings.worker_hits(path, normalized),
     )
@@ -44,13 +46,17 @@ def _python_facts(outcome: Checked, path: str, text: str) -> Checked:
     normalized = _source_text(text)
     has_cohesion = module_cohesion.has_python_declarations(path, text)
     has_singletons = "(" in text and is_eligible(path)
-    tree = parse_python_ast(text) if has_cohesion or has_singletons or may_have_imports(text) else None
+    compared_python = is_compared_python(path)
+    need_ast = has_cohesion or has_singletons or may_have_imports(text) or (compared_python and "def " in text)
+    tree = parse_python_ast(text) if need_ast else None
     imports = python_imports(text, tree=tree) if tree is not None else ()
-    blocks = tuple((block.line, block.key) for block in text_blocks(path, text)) if is_compared_python(path) else ()
+    blocks = tuple((block.line, block.key) for block in text_blocks(path, text)) if compared_python else ()
+    structural = check_registry.structural_clones.python_worker_records(path, tree) if compared_python else ()
     return replace(
         outcome,
         py_imports=tuple((item.line, item.level, item.module, item.names) for item in imports),
         py_blocks=blocks,
+        structural_blocks=structural,
         singleton_facts=worker_facts(path, normalized, tree),
         cohesion_facts=module_cohesion.worker_facts(path, normalized, tree if has_cohesion else None, []),
         contract_hits=check_registry.contract_strings.worker_hits(path, normalized),

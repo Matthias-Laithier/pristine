@@ -80,6 +80,7 @@ lazy from pristine.checks.core.readability import (
     nesting,
 )
 lazy from pristine.checks.core.readability.function_clones import check as function_clones
+lazy from pristine.checks.core.readability.structural_clones import check as structural_clones
 lazy from pristine.checks.core.values import model_settings_literals, naive_datetimes, type_escapes
 lazy from pristine.checks.core.values.global_mutation import check as global_mutation
 lazy from pristine.checks.testing import (
@@ -161,10 +162,10 @@ def file_checks() -> tuple[FileCheck, ...]:
 def path_checks() -> tuple[PathCheck, ...]:
     return (
         *(m.CHECK for m in (asset_location, directory_grouping, function_clones, feature_cohesion, module_gravity)),
-        *(m.CHECK for m in (module_cohesion, import_cycles, directory_direction, contract_boundaries)),
-        *(m.CHECK for m in (facade_boundaries, coupling_budgets, singleton_resources, dead_modules, contract_strings)),
-        *(m.CHECK for m in (fullstack_parity, declared_deps, edited_migrations, location_of_tests)),
-        reachability_of_tests.CHECK,
+        *(m.CHECK for m in (module_cohesion, structural_clones, import_cycles, directory_direction)),
+        *(m.CHECK for m in (contract_boundaries, facade_boundaries, coupling_budgets, singleton_resources)),
+        *(m.CHECK for m in (dead_modules, contract_strings, fullstack_parity, declared_deps, edited_migrations)),
+        *(m.CHECK for m in (location_of_tests, reachability_of_tests)),
     )
 
 

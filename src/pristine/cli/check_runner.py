@@ -65,7 +65,9 @@ def _run_workers(
         if cache is not None:
             cache.save()
         return _run_with_path_checks(checks, files, lambda: reused)
-    clones = clone_outcomes_session() if any(check.check_id == "STR-10" for check in checks) else nullcontext()
+    clones = (
+        clone_outcomes_session() if any(check.check_id in {"STR-10", "STR-22"} for check in checks) else nullcontext()
+    )
     with clones as publish, worker_outcomes(unchecked, jobs) as completed:
 
         def collect() -> dict[str, Outcome]:

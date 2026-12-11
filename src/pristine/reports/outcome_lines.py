@@ -84,6 +84,7 @@ def checked_metadata(outcome: Checked) -> dict[str, object]:
         ("pi", outcome.py_imports),
         ("ss", outcome.script_specs),
         ("pb", outcome.py_blocks),
+        ("sb", outcome.structural_blocks),
     ):
         if rows:
             record[key] = rows
@@ -155,6 +156,7 @@ def decoded_body(document: dict[str, object], *, path: str | None = None) -> Out
             decoded_py_imports(document.get("pi", [])),
             decoded_pairs(document.get("ss", []), str, int),
             decoded_pairs(document.get("pb", []), int, str),
+            decoded_pairs(document.get("sb", []), int, str),
             decoded_pairs(document["sf"], str, int) if "sf" in document else None,
             decoded_cohesion(document["ch"]) if "ch" in document else None,
             decoded_contract_hits(document["cs"]) if "cs" in document else None,

@@ -75,7 +75,7 @@ def _from_outcome(outcome: Checked) -> list[BodyRecord]:
     return records
 
 
-def _read_signature(path: str, outcome: Outcome) -> Signature | None:
+def read_signature(path: str, outcome: Outcome) -> Signature | None:
     if isinstance(outcome, Checked) and outcome.reads is not None and (observed := outcome.reads.get(path)) is not None:
         return observed.signature
     return None
@@ -100,7 +100,7 @@ def _script_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResult]
             results[path] = SYNTAX_RECOVERY_REASON if recovery else _from_outcome(outcome)
         else:
             results[path] = outcome.reason
-        if cache is not None and (sig := _read_signature(path, outcome)) is not None and sig == pending[path]:
+        if cache is not None and (sig := read_signature(path, outcome)) is not None and sig == pending[path]:
             cache.record(path, sig, results[path])
     if cache is not None:
         cache.save()
@@ -117,13 +117,13 @@ def _harvested_result(outcome: Outcome) -> ScriptResult | None:
     return SYNTAX_RECOVERY_REASON if isinstance(outcome, Unchecked) and outcome.reason in _PARSE_FAILURES else None
 
 
-def _stat_signature(path: str, stats: StatMap) -> Signature | None:
+def stat_signature_of(path: str, stats: StatMap) -> Signature | None:
     meta = stats.get(path)
     return None if meta is None else stat_signature(meta)
 
 
-def _has_generated_header(path: str, stats: StatMap) -> bool:
-    signature = _stat_signature(path, stats)
+def has_generated_header(path: str, stats: StatMap) -> bool:
+    signature = stat_signature_of(path, stats)
     if signature is None or (raw := _read_header(path, signature, GENERATED_HEADER_BYTES)) is None:
         return False
     if len(raw) < signature[2]:
@@ -144,13 +144,13 @@ def _combined_results(paths: list[str], stats: StatMap) -> dict[str, ScriptResul
     results, missing = dict[str, ScriptResult](), list[str]()
     for path in paths:
         outcome = outcomes.get(path)
-        if isinstance(outcome, Skipped) and outcome.reason == "generated file" and _has_generated_header(path, stats):
+        if isinstance(outcome, Skipped) and outcome.reason == "generated file" and has_generated_header(path, stats):
             continue
         if outcome is None or (harvested := _harvested_result(outcome)) is None:
             missing.append(path)
             continue
         results[path] = harvested
-        if cache is not None and (sig := _read_signature(path, outcome) or _stat_signature(path, stats)) is not None:
+        if cache is not None and (sig := read_signature(path, outcome) or stat_signature_of(path, stats)) is not None:
             cache.record(path, sig, harvested)
     if cache is not None:
         cache.save()

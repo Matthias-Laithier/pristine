@@ -116,6 +116,7 @@ class Checked:
     py_imports: tuple[PythonImportRecord, ...] = ()
     script_specs: tuple[ScriptSpecifierRecord, ...] = ()
     py_blocks: tuple[CloneBlockRecord, ...] = ()
+    structural_blocks: tuple[CloneBlockRecord, ...] = ()
     singleton_facts: SingletonFacts | None = None
     cohesion_facts: CohesionFacts | None = None
     contract_hits: tuple[ContractHit, ...] | None = None

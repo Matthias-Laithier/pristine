@@ -18,7 +18,7 @@ from pristine.services.outcome_cache.store import RACY_WINDOW_NS
 
 LIVE_PATH_CHECK_IDS = frozenset({"SAFE-12"})
 PURE_PATH_CHECK_IDS = frozenset(
-    {"STR-7", "STR-9", "STR-10", "STR-12", "STR-15", "STR-19", "TEST-2", "TEST-9"}
+    {"STR-7", "STR-9", "STR-10", "STR-12", "STR-15", "STR-19", "STR-22", "TEST-2", "TEST-9"}
     | {"DEP-3", "DEP-6", "DEP-7", "DEP-8", "DEP-9", "DEP-10", "DEP-12", "DEP-13", "DEP-14", "DEP-15"}
 )
 STORE_NAME, ENTRY_LIMIT, ENTRY_FIELDS = "path-results-v1", 8, 4
@@ -133,7 +133,7 @@ def _run_and_record[T](
 
 def _unstable_finding(finding: Finding) -> bool:
     return finding.kind is FindingKind.VERIFICATION and (
-        finding.check_id != "STR-10" or finding.message != STABLE_VERIFICATION_MESSAGE
+        finding.check_id not in {"STR-10", "STR-22"} or finding.message != STABLE_VERIFICATION_MESSAGE
     )
 
 

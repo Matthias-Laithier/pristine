@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -20,12 +21,13 @@ from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcome_lines import encoded_outcome
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Unchecked
 from pristine.services.grammars import SCRIPT_LANGUAGES, GrammarError, language_for, parser_for
+from pristine.syntax.nodes import SyntaxNode
 
 _SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
 
 
 @lru_cache(maxsize=len(SCRIPT_LANGUAGES))
-def _function_query(language: str) -> Query:
+def function_query(language: str) -> Query:
     grammar = parser_for(language).language
     if grammar is None:
         raise GrammarError(f"parser for {language} has no language attached")
@@ -36,7 +38,7 @@ def _function_query(language: str) -> Query:
     return Query(grammar, f"[{patterns}] @function")
 
 
-def _read_script(path: str) -> tuple[bytes, dict[str, FileRead] | None]:
+def read_script(path: str) -> tuple[bytes, dict[str, FileRead] | None]:
     with Path(path).open("rb") as source:
         before = stat_signature(os.fstat(source.fileno()))
         raw = source.read()
@@ -46,10 +48,12 @@ def _read_script(path: str) -> tuple[bytes, dict[str, FileRead] | None]:
     return raw, reads
 
 
-def inspect(path: str) -> Outcome:
+def parse_script_functions(
+    path: str, check_id: str
+) -> tuple[str, bytes, list[SyntaxNode], dict[str, FileRead] | None] | Outcome:
     try:
         file_path = Path(path)
-        raw, reads = _read_script(path)
+        raw, reads = read_script(path)
         if not raw:
             return Checked([], reads)
         try:
@@ -66,21 +70,33 @@ def inspect(path: str) -> Outcome:
     except (OSError, GrammarError, RecursionError) as error:
         return Unchecked(f"clone extraction failed: {error}")
     if tree.root_node.has_error:
-        return Checked([Finding(path, 1, "STR-10", Severity.ERROR, SYNTAX_RECOVERY_REASON)], reads)
-    functions = QueryCursor(_function_query(language)).captures(tree.root_node).get("function", [])
+        return Checked([Finding(path, 1, check_id, Severity.ERROR, SYNTAX_RECOVERY_REASON)], reads)
+    functions = QueryCursor(function_query(language)).captures(tree.root_node).get("function", [])
+    return language, content, functions, reads
+
+
+def inspect(path: str) -> Outcome:
+    parsed = parse_script_functions(path, "STR-10")
+    if not isinstance(parsed, tuple):
+        return parsed
+    language, content, functions, reads = parsed
     table = table_for(language)
     bodies = long_script_bodies(functions, table, full_count=False)
     bodies.sort(key=lambda pair: (pair[0].start_byte, -pair[0].end_byte))
     return Checked([], reads, clone_blocks=script_body_records(bodies, content, table))
 
 
-def main() -> None:
+def run_worker_loop(inspector: Callable[[str], Outcome]) -> None:
     for line in sys.stdin:
         path: object = json.loads(line)
         if not isinstance(path, str):
             raise TypeError("worker input must be a JSON string")
-        sys.stdout.write(encoded_outcome(path, inspect(path)))
+        sys.stdout.write(encoded_outcome(path, inspector(path)))
         sys.stdout.flush()
+
+
+def main() -> None:
+    run_worker_loop(inspect)
 
 
 if __name__ == "__main__":
