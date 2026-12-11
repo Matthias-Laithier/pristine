@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/soap-bar-dark.svg">
-    <img src="assets/brand/soap-bar-light.svg" alt="pristine" width="400">
+    <source media="(prefers-color-scheme: dark)" srcset="https://gist.githubusercontent.com/Matthias-Laithier/c7285c0ee93d2471b2cf6161615e0930/raw/soap-bar-dark.svg">
+    <img src="https://gist.githubusercontent.com/Matthias-Laithier/c7285c0ee93d2471b2cf6161615e0930/raw/soap-bar-light.svg" alt="pristine" width="400">
   </picture>
 </p>
 
