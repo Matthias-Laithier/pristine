@@ -111,3 +111,26 @@ async function local() { if (enabled) { var fs = fake; } fs.readFileSync('data')
 """
     _, report = run_pristine({"services/files.ts": source})
     assert rule_findings(report, "SAFE-7") == [(3, "error")]
+
+
+def test_flags_sync_child_process_crypto_and_zlib_in_async_functions(run_pristine: RunPristine) -> None:
+    source = """import { execSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import zlib from 'zlib';
+async function handler() {
+  execSync('ls');
+  spawnSync('ls');
+  crypto.pbkdf2Sync('p', 's', 100, 32, 'sha256');
+  crypto.scryptSync('p', 's', 32);
+  zlib.gzipSync('hello');
+  zlib.gunzipSync(buf);
+  zlib.deflateSync('hello');
+  zlib.inflateSync(buf);
+}
+function syncHelper() {
+  execSync('ls');
+  zlib.gzipSync('hello');
+}
+"""
+    _, report = run_pristine({"services/node_ops.ts": source})
+    assert rule_findings(report, "SAFE-7") == [(line, "error") for line in range(5, 13)]

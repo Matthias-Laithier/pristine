@@ -1,5 +1,43 @@
 from tests.conftest import RunPristine, rule_findings
 
+BAD_RESOURCES = """import subprocess
+import tempfile
+def bad_open(path: str) -> str:
+    handle = open(path)
+    return handle.read()
+def bad_temp() -> str:
+    tmp = tempfile.NamedTemporaryFile()
+    return tmp.name
+def bad_popen() -> object:
+    proc = subprocess.Popen(['ls'])
+    return proc.pid
+def bad_lock(lock) -> None:
+    lock.acquire()
+    work()
+    lock.release()
+"""
+
+GOOD_RESOURCES = """from contextlib import ExitStack
+import subprocess
+import tempfile
+def good_all(path: str, lock, stack: ExitStack) -> object:
+    with open(path) as handle:
+        _ = handle.read()
+    tmp = stack.enter_context(tempfile.NamedTemporaryFile())
+    proc = subprocess.Popen(['ls'])
+    try:
+        lock.acquire()
+        try:
+            return tmp.name
+        finally:
+            lock.release()
+    finally:
+        proc.wait()
+class Holder:
+    def __init__(self, path: str) -> None:
+        self.handle = open(path)
+"""
+
 
 def test_flags_disabled_tls_and_unmanaged_python_clients(run_pristine: RunPristine) -> None:
     source = (
@@ -89,3 +127,29 @@ def test_exempts_as_pattern_and_client_factory_functions(run_pristine: RunPristi
     exit_code, report = run_pristine({"services/factories.py": source})
     assert exit_code == 0
     assert rule_findings(report, "SAFE-19") == []
+
+
+def test_flags_unmanaged_python_resources_and_exempts_managed_patterns(run_pristine: RunPristine) -> None:
+    _, report = run_pristine({"services/bad_res.py": BAD_RESOURCES, "services/good_res.py": GOOD_RESOURCES})
+    assert rule_findings(report, "SAFE-19") == [(4, "warning"), (7, "warning"), (10, "warning"), (13, "warning")]
+
+
+def test_exempts_nonblocking_and_timed_acquire_in_conditional_tests(run_pristine: RunPristine) -> None:
+    source = (
+        "class Pool:\n"
+        "    def try_work(self, lock) -> int:\n"
+        "        if not self._capacity.acquire(blocking=False):\n"
+        "            return 0\n"
+        "        if lock.acquire(False):\n"
+        "            pass\n"
+        "        while lock.acquire(timeout=0.5):\n"
+        "            break\n"
+        "        taken = 1 if lock.acquire(blocking=False) else 0\n"
+        "        return taken\n"
+        "    def bad_acquire(self, lock) -> None:\n"
+        "        if not lock.acquire():\n"
+        "            return\n"
+        "        lock.acquire(blocking=False)\n"
+    )
+    _, report = run_pristine({"services/pool.py": source})
+    assert rule_findings(report, "SAFE-19") == [(12, "warning"), (14, "warning")]

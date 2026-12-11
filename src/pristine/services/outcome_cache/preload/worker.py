@@ -1,3 +1,4 @@
+import hmac
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -130,7 +131,8 @@ class CachePreloader:
 
     def consume_path(self, location: Path, secret: bytes) -> PreloadedPath | None:
         cfg = self._config
-        if self._consumed[0] or location != cfg.path_location or secret != cfg.path_secret:
+        matched = cfg.path_secret is not None and hmac.compare_digest(secret, cfg.path_secret)
+        if self._consumed[0] or location != cfg.path_location or not matched:
             return None
         self._consumed[0] = True
         self._path_ready.wait()
@@ -146,7 +148,7 @@ class CachePreloader:
 
     def consume_outcome(self, location: Path, secret: bytes) -> PreloadedOutcome | None:
         cfg = self._config
-        if self._consumed[2] or location != cfg.outcome_location or secret != cfg.outcome_secret:
+        if self._consumed[2] or location != cfg.outcome_location or not hmac.compare_digest(secret, cfg.outcome_secret):
             return None
         self._consumed[2] = True
         self._stop_probes.set()
@@ -180,18 +182,15 @@ def active_preloader(preloader: CachePreloader) -> Generator[CachePreloader]:
 
 
 def consume_preloaded_outcome(location: Path, secret: bytes) -> PreloadedOutcome | None:
-    preloader = _ACTIVE_PRELOAD.get()
-    return None if preloader is None else preloader.consume_outcome(location, secret)
+    return None if (p := _ACTIVE_PRELOAD.get()) is None else p.consume_outcome(location, secret)
 
 
 def consume_preloaded_path(location: Path, secret: bytes) -> PreloadedPath | None:
-    preloader = _ACTIVE_PRELOAD.get()
-    return None if preloader is None else preloader.consume_path(location, secret)
+    return None if (p := _ACTIVE_PRELOAD.get()) is None else p.consume_path(location, secret)
 
 
 def consume_preloaded_probes(entry_key: str, cutoff: int, check_ids: tuple[str, ...]) -> PreloadedProbes | None:
-    preloader = _ACTIVE_PRELOAD.get()
-    return None if preloader is None else preloader.consume_probes(entry_key, cutoff, check_ids)
+    return None if (p := _ACTIVE_PRELOAD.get()) is None else p.consume_probes(entry_key, cutoff, check_ids)
 
 
 def cancel_preloaded_probes() -> None:

@@ -98,3 +98,54 @@ def test_script_generator_function_acts_as_sync_boundary_inside_async_function(r
     )
     _, report = run_pristine({"services/gen.ts": source})
     assert rule_findings(report, CHECK_ID) == [(7, "error")]
+
+
+def test_flags_thread_primitives_file_io_and_password_hashing_in_async_def(run_pristine: RunPristine) -> None:
+    source = (
+        "import asyncio\n"
+        "import bcrypt\n"
+        "import concurrent.futures\n"
+        "import hashlib\n"
+        "import queue\n"
+        "import threading\n"
+        "from pathlib import Path\n"
+        "LOCK = threading.Lock()\n"
+        "Q = queue.Queue()\n"
+        "async def bad(fut: concurrent.futures.Future[int], p: Path) -> None:\n"
+        "    LOCK.acquire()\n"
+        "    Q.get()\n"
+        "    Q.put(1)\n"
+        "    fut.result()\n"
+        "    open('a.txt')\n"
+        "    p.read_text()\n"
+        "    p.write_bytes(b'x')\n"
+        "    bcrypt.hashpw(b'p', b's')\n"
+        "    bcrypt.checkpw(b'p', b'h')\n"
+        "    hashlib.pbkdf2_hmac('sha256', b'p', b's', 100)\n"
+        "    hashlib.scrypt(b'p', salt=b's', n=16, r=8, p=1)\n"
+        "async def good(p: Path) -> None:\n"
+        "    Q.get(block=False)\n"
+        "    await asyncio.to_thread(p.read_text)\n"
+        "    await asyncio.to_thread(open, 'a.txt')\n"
+    )
+    _, report = run_pristine({"services/ops.py": source})
+    assert rule_findings(report, CHECK_ID) == [(line, "error") for line in range(11, 22)]
+
+
+def test_exempts_asyncio_primitives_and_test_file_io(run_pristine: RunPristine) -> None:
+    source = (
+        "import asyncio\n"
+        "from pathlib import Path\n"
+        "async def clean() -> None:\n"
+        "    lock = asyncio.Lock()\n"
+        "    q = asyncio.Queue()\n"
+        "    await lock.acquire()\n"
+        "    await q.get()\n"
+    )
+    _, report = run_pristine({"services/clean.py": source})
+    assert rule_findings(report, CHECK_ID) == []
+    test_io = (
+        "from pathlib import Path\nasync def helper(p: Path) -> str:\n    open('a.txt')\n    return p.read_text()\n"
+    )
+    _, report2 = run_pristine({"tests/test_helper.py": test_io})
+    assert rule_findings(report2, CHECK_ID) == []

@@ -122,3 +122,56 @@ def test_loop_queries_handles_two_line_select_session_with_tab_for_non_db_fetch_
     )
     findings = _run(sa_source)
     assert [(f.line, f.severity) for f in findings] == [(7, Severity.ERROR), (8, Severity.ERROR)]
+
+
+def _run_ts(source: str, path: str = "src/service.ts") -> list[Finding]:
+    return CHECK.run(parse_file(path, source, "typescript"))
+
+
+def test_flags_ts_prisma_drizzle_sql_redis_and_fetch_in_loops() -> None:
+    source = (
+        "async function hydrate(ids: string[]) {\n"
+        "  for (const id of ids) {\n"
+        "    await prisma.user.findUnique({ where: { id } });\n"
+        "    await db.select().from(users).where(eq(users.id, id));\n"
+        "    await pool.query('SELECT * FROM u WHERE id = $1', [id]);\n"
+        "    await redis.get(`user:${id}`);\n"
+        "    await fetch(`/api/users/${id}`);\n"
+        "  }\n"
+        "  for (let i = 0; i < ids.length; i++) {\n"
+        "    await prisma.user.findFirst({ where: { id: ids[i] } });\n"
+        "  }\n"
+        "  while (queue.length > 0) {\n"
+        "    const item = queue.pop();\n"
+        "    await prisma.item.count({ where: { id: item } });\n"
+        "  }\n"
+        "}\n"
+    )
+    findings = _run_ts(source)
+    assert [(f.line, f.severity) for f in findings] == [
+        (3, Severity.ERROR),
+        (4, Severity.ERROR),
+        (5, Severity.ERROR),
+        (6, Severity.ERROR),
+        (7, Severity.WARNING),
+        (10, Severity.ERROR),
+        (14, Severity.ERROR),
+    ]
+
+
+def test_flags_unbounded_prisma_find_many_in_route_handlers_and_exempts_bounded() -> None:
+    source = (
+        "export async function GET() {\n"
+        "  const all = await prisma.user.findMany();\n"
+        "  const filtered = await prisma.user.findMany({ where: { active: true } });\n"
+        "  const bounded = await prisma.user.findMany({ where: { active: true }, take: 50 });\n"
+        "  const spread = await prisma.user.findMany({ ...opts });\n"
+        "  return Response.json({ all, filtered, bounded, spread });\n"
+        "}\n"
+    )
+    findings = _run_ts(source, path="src/app/api/users/route.ts")
+    assert [(f.line, f.severity) for f in findings] == [
+        (2, Severity.WARNING),
+        (3, Severity.WARNING),
+    ]
+    assert _run_ts(source, path="src/app/api/users/route.test.ts") == []

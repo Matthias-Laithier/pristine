@@ -13,17 +13,11 @@ UNIGNORED_FILES = ("--cached", "--others", "--exclude-standard")
 DEFAULT_BRANCH_HEAD = "refs/remotes/origin/HEAD"
 DEFAULT_BRANCH_FALLBACKS = ("refs/remotes/origin/main", "refs/remotes/origin/master")
 UNCHANGED_LINE_COUNTS = ("0", "0")
-EDITED_DIFF_OPTIONS = ("--numstat", "-z", "--no-renames", "--no-textconv") + (
-    "--ignore-all-space",
-    "--ignore-blank-lines",
-    "--diff-filter=M",
-)
+_DIFF_COMMON = ("--numstat", "-z", "--no-renames", "--no-textconv")
+EDITED_DIFF_OPTIONS = (*_DIFF_COMMON, "--ignore-all-space", "--ignore-blank-lines", "--diff-filter=M")
 CHANGED_DIFF_OPTIONS = ("--name-only", "-z", "--diff-filter=ACMR")
-LINE_DIFF_OPTIONS = ("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff") + (
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "--diff-filter=ACMR",
-)
+_LINE_COMMON = ("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff")
+LINE_DIFF_OPTIONS = (*_LINE_COMMON, "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=ACMR")
 HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(?P<old>\d+))? \+(?P<start>\d+)(?:,(?P<new>\d+))? @@")
 OCTAL_BASE = 8
 _GIT_ESCAPES = {bytes([k]): bytes([v]) for k, v in zip(b'abfnrtv\\"', b'\a\b\f\n\r\t\v\\"', strict=True)}

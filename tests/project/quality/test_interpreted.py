@@ -6,17 +6,19 @@ from tests.project.quality_manifests import ESLINT_CONFIG, PACKAGE
 PYPROJECT = (
     '[project]\nname = "app"\nrequires-python = ">=3.13"\n\n[dependency-groups]\n'
     'dev = ["ruff>=0.6", "MyPy[reports]==1.0"]\n\n[tool.ruff.lint]\n'
-    'extend-select = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\n'
+    'extend-select = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PLC0415"]\n'
 )
 PYTHON_MAKEFILE = (
     "RUN := uv run --project app\n"
     "dev:\n\t./run\n"
-    "check: format-check lint\n\t$(RUN) mypy --strict app\n"
+    "check: format-check lint\n\t$(RUN) mypy --strict app\n\tpristine check .\n"
     "check-all: check\n"
     "format-check:\n\t@$(RUN) ruff format {format_mode} app\n"
     "lint:\n\tcd app && $(RUN) ruff check .\n"
 )
-JAVASCRIPT_MAKEFILE = "dev:\n\tnpm start\ncheck:\n\tnpm run verify\n\tpnpm typecheck\ncheck-all: check\n"
+JAVASCRIPT_MAKEFILE = (
+    "dev:\n\tnpm start\ncheck:\n\tnpm run verify\n\tpnpm typecheck\n\tpristine check .\ncheck-all: check\n"
+)
 
 
 def test_python_gate_followed_through_targets_and_variables(run_project: RunProject) -> None:

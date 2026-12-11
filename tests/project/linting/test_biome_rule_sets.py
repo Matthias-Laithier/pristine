@@ -19,7 +19,7 @@ def biome_files(config: str, filename: str = "biome.json", extra: dict[str, str]
     return {
         "package.json": BIOME_PACKAGE,
         "Makefile": JAVASCRIPT_MAKEFILE,
-        "tsconfig.json": json.dumps({"compilerOptions": {"strict": True}}),
+        "tsconfig.json": json.dumps({"compilerOptions": {"strict": True, "noUncheckedIndexedAccess": True}}),
         filename: config,
         **(extra or {}),
     }

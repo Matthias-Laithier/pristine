@@ -6,6 +6,14 @@ SEVERITY_DIGITS: dict[str, int] = {"0": 0, "1": 1, "2": 2}
 CLOSE_BY_OPEN = {"{": "}", "[": "]", "(": ")"}
 CJS_EXPORT_SPAN = 4
 EXPORT_DEFAULT_SPAN = 2
+MEMBER_DOT_SPAN = 2
+LBRACE, RBRACE = ("PUNCT", "{"), ("PUNCT", "}")
+LBRACK, RBRACK = ("PUNCT", "["), ("PUNCT", "]")
+LPAREN, COMMA, COLON, DOT = ("PUNCT", "("), ("PUNCT", ","), ("PUNCT", ":"), ("PUNCT", ".")
+SPREAD = ("SPREAD", "...")
+PROP_STOPS = frozenset({COMMA, RBRACE})
+LIST_STOP = frozenset({RBRACK})
+CONTAINER_OPENS = frozenset({LBRACK, LBRACE})
 
 
 def scalar_literal(token: Token) -> tuple[bool, object]:
@@ -47,6 +55,31 @@ def skip_until_end(tokens: list[Token], index: int, stops: frozenset[Token]) -> 
             return pos
         pos = skip_balanced_end(tokens, pos, token[1]) if token[0] == "PUNCT" and token[1] in CLOSE_BY_OPEN else pos + 1
     return None
+
+
+def _member_step(tokens: list[Token], pos: int) -> tuple[str | None, int] | None:
+    total = len(tokens)
+    current = tokens[pos]
+    nxt = tokens[pos + 1] if pos + 1 < total else None
+    if current == DOT and nxt is not None and nxt[0] == "ID":
+        return nxt[1], pos + MEMBER_DOT_SPAN
+    if current != LBRACK or nxt is None or nxt[0] != "STR":
+        return None
+    if pos + MEMBER_DOT_SPAN >= total or tokens[pos + MEMBER_DOT_SPAN] != RBRACK:
+        return None, pos
+    return nxt[1], pos + MEMBER_DOT_SPAN + 1
+
+
+def read_member_chain(tokens: list[Token], index: int) -> tuple[list[str], int] | None:
+    if index >= len(tokens) or tokens[index][0] != "ID":
+        return None
+    parts, pos = [tokens[index][1]], index + 1
+    while pos < len(tokens) and (step := _member_step(tokens, pos)) is not None:
+        if step[0] is None:
+            return None
+        parts.append(step[0])
+        pos = step[1]
+    return parts, pos
 
 
 def is_trailing_delimiter(token: Token | None) -> bool:

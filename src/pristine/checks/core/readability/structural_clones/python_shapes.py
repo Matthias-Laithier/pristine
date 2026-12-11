@@ -125,11 +125,8 @@ class _PyEmitter:
         self.out.append(f"({type(node).__name__}")
         for field in node._fields:
             value = getattr(node, field)
-            if (
-                isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
-                and field == "name"
-                or isinstance(node, ast.MatchMapping)
-                and field == "rest"
+            if (isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and field == "name") or (
+                isinstance(node, ast.MatchMapping) and field == "rest"
             ):
                 self._bound(value, scope)
             else:

@@ -2,12 +2,18 @@ from dataclasses import dataclass
 
 from pristine.project import automation
 from pristine.project.commands.runners import hanging_reason, test_runner_calls
+from pristine.project.commands.shell import guarded_program_calls, program_calls
 from pristine.project.repository.loading import Project
 from pristine.project.repository.makefile import COMPLETE_GATE, FAST_GATE, reach
-from pristine.project.repository.tools import Ecosystem
+from pristine.project.repository.tools import Ecosystem, subcommand
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "PROJ-2"
+PRISTINE_PROGRAMS = frozenset({"pristine", "pristine-cli"})
+PRISTINE_CHECK = subcommand("check", "project")
+MISSING_PRISTINE_MESSAGE = (
+    "make check does not run pristine; invoke 'pristine check' or 'pristine project' in make check"
+)
 
 
 @dataclass(frozen=True)
@@ -83,4 +89,21 @@ def interactive_test_runners(project: Project) -> list[Finding]:
     return [Finding(path, gate.rule.line, CHECK_ID, Severity.ERROR, reason) for reason in reasons]
 
 
-CHECKS = (complete_gate_runs_fast_gate, omitted_checks, interactive_test_runners)
+def pristine_in_fast_gate(project: Project) -> list[Finding]:
+    gate = automation.fast_gate(project)
+    if gate is None:
+        return []
+    calls = (
+        arguments
+        for command in gate.commands
+        for _, arguments in (
+            *program_calls(command, PRISTINE_PROGRAMS),
+            *guarded_program_calls(command, PRISTINE_PROGRAMS),
+        )
+    )
+    if any(PRISTINE_CHECK(arguments) for arguments in calls):
+        return []
+    return [Finding(project.shown(gate.rule.path), gate.rule.line, CHECK_ID, Severity.ERROR, MISSING_PRISTINE_MESSAGE)]
+
+
+CHECKS = (complete_gate_runs_fast_gate, omitted_checks, interactive_test_runners, pristine_in_fast_gate)

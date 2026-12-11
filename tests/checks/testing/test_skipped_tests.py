@@ -83,3 +83,28 @@ def test_handles_shadowed_globals_concurrent_skipif_mjs_and_python_mark_variants
         ("tests/test_more.py", 2),
         ("tests/test_more.py", 3),
     ]
+
+
+def test_flags_non_strict_xfail_and_allows_strict_true(run_pristine: RunPristine) -> None:
+    source = (
+        "import pytest\n"
+        "pytestmark = pytest.mark.xfail(reason='module stealth skip')\n"
+        "@pytest.mark.xfail\n"
+        "def test_bare_xfail() -> None:\n"
+        "    assert 1 == 2\n"
+        "@pytest.mark.xfail(reason='known bug')\n"
+        "def test_call_xfail() -> None:\n"
+        "    assert 1 == 2\n"
+        "@pytest.mark.xfail(strict=False)\n"
+        "def test_explicit_false_xfail() -> None:\n"
+        "    assert 1 == 2\n"
+        "@pytest.mark.xfail(strict=True)\n"
+        "def test_strict_xfail() -> None:\n"
+        "    assert 1 == 2\n"
+        "@pytest.mark.xfail(reason='tracked', strict=True)\n"
+        "def test_strict_with_reason() -> None:\n"
+        "    assert 1 == 2\n"
+    )
+    exit_code, report = run_pristine({"tests/test_xfails.py": source})
+    assert exit_code == 1
+    assert rule_findings(report, "TEST-6") == [(2, "error"), (3, "error"), (6, "error"), (9, "error")]

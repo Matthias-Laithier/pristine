@@ -92,3 +92,23 @@ def test_checks_default_hoc_and_ignores_callbacks_in_nested_ternaries() -> None:
         "export const useNested = () => useState(useState(useState(useState(useState(0)))));\n"
     )
     assert _lines_and_severities(_run(source)) == [(2, "warning"), (8, "warning")]
+
+
+def test_flags_boolean_prop_explosion_on_props_interfaces_and_types() -> None:
+    source = (
+        "interface SmallProps { a?: boolean; b?: boolean; c?: boolean; req: boolean; label?: string; }\n"
+        "interface FeatureFlags { a?: boolean; b?: boolean; c?: boolean; d?: boolean; e?: boolean; f?: boolean; }\n"
+        "interface ButtonProps {\n"
+        "  primary?: boolean;\n"
+        "  secondary?: boolean | undefined;\n"
+        "  ghost?: undefined | boolean;\n"
+        "  danger?: boolean;\n"
+        "  disabled: boolean;\n"
+        "}\n"
+        "type ModalProps = {\n"
+        "  a?: boolean; b?: boolean; c?: boolean; d?: boolean; e?: boolean; f?: boolean | undefined;\n"
+        "};\n"
+    )
+    findings = _run(source)
+    assert _lines_and_severities(findings) == [(3, "warning"), (10, "error")]
+    assert all("boolean prop explosion" in f.message for f in findings)

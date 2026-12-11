@@ -11,7 +11,7 @@ PYTHON_PROJECT = {
     ),
     "Makefile": (
         "dev:\n\t./dev\n"
-        "check: format-check lint typecheck\n"
+        "check: format-check lint typecheck\n\tpristine check .\n"
         "check-all: check\n"
         "format-check:\n\truff format --check .\n"
         "lint:\n\truff check .\n"
@@ -29,11 +29,14 @@ JAVASCRIPT_PACKAGE = {
 @pytest.mark.parametrize(
     ("files", "line", "source"),
     [
-        (PYTHON_PROJECT, 11, "Makefile target 'quality'"),
+        (PYTHON_PROJECT, 12, "Makefile target 'quality'"),
         (
             {
                 "package.json": json.dumps(JAVASCRIPT_PACKAGE),
-                "Makefile": "dev:\n\tnpm start\ncheck:\n\tnpm run lint\n\tnpm run typecheck\ncheck-all: check\n",
+                "Makefile": (
+                    "dev:\n\tnpm start\ncheck:\n\tnpm run lint\n\tnpm run typecheck\n\tpristine check .\n"
+                    "check-all: check\n"
+                ),
             },
             1,
             "package script 'strict-lint'",
@@ -69,7 +72,10 @@ def test_reachable_aliases_and_multiple_tools_are_not_omitted(run_project: RunPr
     _, report = run_project(
         {
             "package.json": json.dumps(package),
-            "Makefile": "dev:\n\tnpm start\ncheck:\n\tnpm run verify\n\tnpm run typecheck\ncheck-all: check\n",
+            "Makefile": (
+                "dev:\n\tnpm start\ncheck:\n\tnpm run verify\n\tnpm run typecheck\n\tpristine check .\n"
+                "check-all: check\n"
+            ),
         }
     )
     assert rule_findings(report, "PROJ-2") == []
@@ -78,8 +84,8 @@ def test_reachable_aliases_and_multiple_tools_are_not_omitted(run_project: RunPr
 @pytest.mark.parametrize(
     "makefile",
     [
-        "dev:\n\tnpm start\ncheck:\n\tnpm run typecheck\ncheck-all: check\n",
-        "dev:\n\tnpm start\ncheck:\n\tnpm run typecheck\ncheck-all: check\nlint:\n\tnpm run lint\n",
+        "dev:\n\tnpm start\ncheck:\n\tnpm run typecheck\n\tpristine check .\ncheck-all: check\n",
+        "dev:\n\tnpm start\ncheck:\n\tnpm run typecheck\n\tpristine check .\ncheck-all: check\nlint:\n\tnpm run lint\n",
     ],
 )
 def test_alias_origins_do_not_own_expanded_tool_calls(run_project: RunProject, makefile: str) -> None:
@@ -103,7 +109,7 @@ def test_mentions_and_dependencies_are_not_configured_checks(
         "pyproject.toml": PYTHON_PROJECT["pyproject.toml"],
         "Makefile": (
             "dev:\n\t./dev\n"
-            "check: format-check lint typecheck\n"
+            "check: format-check lint typecheck\n\tpristine check .\n"
             "check-all: check\n"
             "format-check:\n\truff format --check .\n"
             "lint:\n\truff check .\n"

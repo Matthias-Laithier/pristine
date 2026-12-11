@@ -10,22 +10,24 @@ from pristine.checks.boundaries.frontend.react.query_safety.scope import (
     pattern_names,
     refs,
 )
+from pristine.checks.boundaries.frontend.react.query_safety.v5_rules import (
+    deprecated_callback_findings,
+    query_fetch_findings,
+    unhandled_mutate_async_finding,
+    void_query_fn_finding,
+)
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax import parsing as sp
-from pristine.syntax.calls import has_unknown_argument
 from pristine.syntax.nodes import FUNCTION_KINDS
 
 CHECK_ID = "SAFE-35"
-FETCH_INIT_ARGS = 2
 QUERY_CALLS = frozenset({"useQuery", "useSuspenseQuery", "useInfiniteQuery", "queryOptions"})
 QUERY_FN_KINDS = frozenset({"function_declaration", "arrow_function", "function_expression", "method_definition"})
-REQUEST_CTORS = frozenset({"Request", "window.Request", "globalThis.Request"})
 FN_VALUE_KINDS = frozenset({"arrow_function", "function_expression", "method_definition"})
 KEY_FIX = "include every local variable used in queryFn inside queryKey so the cache invalidates on change"
 WATERFALL_FIX = "combine independent useSuspenseQuery calls into useSuspenseQueries to avoid serial waterfalls"
 INVALIDATE_FIX = "pass a specific queryKey or predicate to invalidateQueries instead of clearing the entire cache"
-SIGNAL_FIX = "pass the queryFn AbortSignal to fetch(..., { signal }) so cancelled queries abort in flight"
 
 
 def _finding(path: str, node: Node, severity: Severity, message: str) -> Finding:
@@ -124,46 +126,21 @@ def _invalidate_finding(parsed: sp.ParsedFile, call: Node) -> Finding | None:
     )
 
 
-def _init_has_signal(parsed: sp.ParsedFile, init: Node) -> bool:
-    if init.type != "object":
-        return True
-    opts, spread = object_props(parsed, init)
-    sig = opts.get("signal")
-    return spread or (sig is not None and parsed.text_of(sig) != "undefined")
-
-
-def _request_has_signal(parsed: sp.ParsedFile, arg: Node) -> bool:
-    ctor = jn.compact_of(parsed, arg.child_by_field_name("constructor")) if arg.type == "new_expression" else ""
-    if ctor not in REQUEST_CTORS:
-        return False
-    req_args = [] if (a := arg.child_by_field_name("arguments")) is None else a.named_children
-    return has_unknown_argument(req_args) or (
-        len(req_args) >= FETCH_INIT_ARGS and _init_has_signal(parsed, req_args[1])
-    )
-
-
-def _query_fetch_findings(parsed: sp.ParsedFile, fn_node: Node) -> Iterator[Finding]:
-    for call in sp.typed_nodes(fn_node, "call_expression"):
-        if jn.callee_text(parsed, call) not in jn.FETCH_CALLEES:
-            continue
-        args = [] if (a := call.child_by_field_name("arguments")) is None else a.named_children
-        if has_unknown_argument(args):
-            continue
-        has_sig = (
-            _init_has_signal(parsed, args[1])
-            if len(args) >= FETCH_INIT_ARGS
-            else bool(args) and _request_has_signal(parsed, args[0])
-        )
-        if not has_sig:
-            yield _finding(parsed.path, call, Severity.WARNING, f"fetch() in queryFn omits AbortSignal; {SIGNAL_FIX}")
+def _query_option_findings(parsed: sp.ParsedFile, props: dict[str, Node], *, check_fetch: bool) -> Iterator[Finding]:
+    yield from deprecated_callback_findings(parsed, props, CHECK_ID)
+    if (void_f := void_query_fn_finding(parsed, props, CHECK_ID)) is not None:
+        yield void_f
+    if check_fetch and (qfn := props.get("queryFn")) is not None:
+        yield from query_fetch_findings(parsed, qfn, CHECK_ID)
 
 
 def check_query_safety(parsed: sp.ParsedFile) -> list[Finding]:
     if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET, skip_tests=True):
         return []
     text = parsed.text
-    has_query, has_inv = any(token in text for token in QUERY_CALLS), "invalidateQueries" in text
-    if not has_query and not has_inv:
+    has_query = any(token in text for token in QUERY_CALLS)
+    has_inv, has_mutate = "invalidateQueries" in text, "mutateAsync" in text
+    if not has_query and not has_inv and not has_mutate:
         return []
     has_fetch, has_suspense = "fetch" in text, "useSuspenseQuery" in text
     findings, fns_with_queries = list[Finding](), dict[int, Node]()
@@ -171,17 +148,18 @@ def check_query_safety(parsed: sp.ParsedFile) -> list[Finding]:
         callee = jn.callee_text(parsed, call)
         if has_inv and callee.endswith(".invalidateQueries") and (inv := _invalidate_finding(parsed, call)) is not None:
             findings.append(inv)
+        if (
+            has_mutate
+            and callee.endswith(".mutateAsync")
+            and (mut := unhandled_mutate_async_finding(parsed, call, CHECK_ID))
+        ):
+            findings.append(mut)
         if not has_query or (tail := callee.rsplit(".", 1)[-1]) not in QUERY_CALLS:
             continue
         if (fn := jn.enclosing_body_function(call)) is not None and fn.type in QUERY_FN_KINDS:
             fns_with_queries[fn.id] = fn
-        if (
-            has_fetch
-            and tail != "useSuspenseQuery"
-            and (props := _first_object_props(parsed, call)) is not None
-            and (qfn := props.get("queryFn")) is not None
-        ):
-            findings.extend(_query_fetch_findings(parsed, qfn))
+        if (props := _first_object_props(parsed, call)) is not None:
+            findings.extend(_query_option_findings(parsed, props, check_fetch=has_fetch and tail != "useSuspenseQuery"))
     for fn in sorted(fns_with_queries.values(), key=lambda node: (node.start_byte, -node.end_byte)):
         if (body := fn.child_by_field_name("body")) is not None:
             findings.extend(_fn_findings(parsed, fn, body, has_suspense=has_suspense))
@@ -194,7 +172,8 @@ CHECK = FileCheck(
     summary=(
         "TanStack Query checks in JS/TS/JSX/TSX: local values referenced in queryFn but missing from queryKey, "
         "independent serial useSuspenseQuery waterfalls, broad invalidateQueries() calls lacking queryKey or "
-        "predicate, and fetch() calls inside queryFn omitting AbortSignal. Tests and .d.ts are exempt."
+        "predicate, fetch() calls inside queryFn omitting AbortSignal, removed v4 onSuccess/onError/onSettled "
+        "query callbacks, void queryFn blocks, and unhandled mutateAsync() calls. Tests and .d.ts are exempt."
     ),
     run=check_query_safety,
 )

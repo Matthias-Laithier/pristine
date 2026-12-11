@@ -130,7 +130,7 @@ def test_clean_reports_are_concise(
     run_pristine: RunPristine, tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
     run_pristine({"invoice.py": "invoice_total = 1\n"})
-    (tmp_path / "Makefile").write_text("dev:\n\ttrue\ncheck:\n\ttrue\ncheck-all: check\n", encoding="utf-8")
+    (tmp_path / "Makefile").write_text("dev:\n\ttrue\ncheck:\n\tpristine check .\ncheck-all: check\n", encoding="utf-8")
     arguments = [command, "invoice.py" if command == "check" else "."]
     assert main([*arguments, "--json"]) == 0
     document = json.loads(capsys.readouterr().out)

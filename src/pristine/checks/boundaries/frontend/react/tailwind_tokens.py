@@ -48,7 +48,7 @@ BG_NON_COLOR_EXACT = frozenset(
 BG_STYLE_PREFIXES = tuple(
     f"{p}-" for p in ("opacity", "gradient", "linear", "radial", "conic", "clip", "origin", "blend", "size", "position")
 )
-BG_NON_COLOR_PREFIXES = BG_STYLE_PREFIXES + ("[url(", "[length:", "[position:")
+BG_NON_COLOR_PREFIXES = (*BG_STYLE_PREFIXES, "[url(", "[length:", "[position:")
 STATIC_STYLE_PROPS = frozenset(
     {"color", "backgroundColor", "background", "padding", "paddingTop", "paddingBottom", "paddingLeft"}
     | {"paddingRight", "margin", "marginTop", "marginBottom", "marginLeft", "marginRight"}

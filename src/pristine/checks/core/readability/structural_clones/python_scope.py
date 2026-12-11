@@ -140,11 +140,8 @@ def _record_local_binding(node: ast.AST, locals_found: set[str], nonlocals: set[
         return True
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
         locals_found.add(node.id)
-    elif (
-        isinstance(node, ast.ExceptHandler)
-        and node.name is not None
-        or isinstance(node, (ast.MatchAs, ast.MatchStar))
-        and node.name is not None
+    elif (isinstance(node, ast.ExceptHandler) and node.name is not None) or (
+        isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None
     ):
         locals_found.add(node.name)
     elif isinstance(node, ast.MatchMapping) and node.rest is not None:

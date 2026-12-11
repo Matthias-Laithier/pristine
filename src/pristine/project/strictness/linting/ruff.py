@@ -13,8 +13,9 @@ from pristine.project.strictness.strictness import (
 from pristine.reports.findings import Finding, Severity
 
 RUFF = TOOLS_BY_NAME["ruff"]
-REQUIRED_RULES = ("S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA")
-RUFF_FIX = 'select or extend-select the S, ASYNC, DTZ, G, T20, FBT, BLE, ARG, and ERA rule sets (or "ALL")'
+REQUIRED_RULES = ("S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PLC0415")
+RULE_SATISFIERS = {"PLC0415": ("PLC0415", "PLC", "PL")}
+RUFF_FIX = 'select or extend-select the S, ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA, B, UP, RUF, and PLC0415 rule sets (or "ALL")'
 UNIVERSAL_PER_FILE_PATTERNS = frozenset({"*", "**", "**/*.py"})
 PYPROJECT = "pyproject.toml"
 RESET_BY_SELECT = frozenset({"ignore", "extend-select", "extend-ignore"})
@@ -94,6 +95,11 @@ def _merge_per_file(parent: dict[str, object], child: dict[str, object]) -> dict
     return accumulated
 
 
+def _rule_satisfied(rule: str, selected: set[str], ignored: set[str], *, select_all: bool) -> bool:
+    codes = RULE_SATISFIERS.get(rule, (rule,))
+    return (select_all or not selected.isdisjoint(codes)) and ignored.isdisjoint(codes)
+
+
 def missing_rules(settings: dict[str, object]) -> list[str]:
     lint = table(settings, "lint")
     selected = {r for r in (*array(lint, "select"), *array(lint, "extend-select")) if isinstance(r, str)}
@@ -107,9 +113,8 @@ def missing_rules(settings: dict[str, object]) -> list[str]:
         for rule in rules
         if isinstance(rule, str)
     )
-    if "ALL" in selected:
-        selected = set() if "ALL" in ignored else set(REQUIRED_RULES)
-    return [rule for rule in REQUIRED_RULES if rule not in selected or rule in ignored]
+    select_all = "ALL" in selected and "ALL" not in ignored
+    return [rule for rule in REQUIRED_RULES if not _rule_satisfied(rule, selected, ignored, select_all=select_all)]
 
 
 def ruff_shortfall(project: Project) -> list[Finding]:

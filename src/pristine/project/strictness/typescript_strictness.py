@@ -16,8 +16,7 @@ TYPESCRIPT_CONFIG = "tsconfig.json"
 CONFIG_SUFFIXES = ("", ".json", f"/{TYPESCRIPT_CONFIG}")
 TYPESCRIPT_FIX = 'set "strict": true in compilerOptions'
 UNCHECKED_INDEX_WARNING = (
-    'TypeScript explicitly disables "noUncheckedIndexedAccess"; '
-    'remove "noUncheckedIndexedAccess": false or set it to true in compilerOptions'
+    'TypeScript does not enable "noUncheckedIndexedAccess"; set "noUncheckedIndexedAccess": true in compilerOptions'
 )
 VERBATIM_MODULE_WARNING = (
     'TypeScript explicitly disables "verbatimModuleSyntax"; '
@@ -26,6 +25,18 @@ VERBATIM_MODULE_WARNING = (
 VITE_MODULE_WARNING = (
     'Vite TypeScript project explicitly disables both "verbatimModuleSyntax" and "isolatedModules"; '
     'enable "verbatimModuleSyntax": true in compilerOptions'
+)
+ERASABLE_SYNTAX_WARNING = (
+    'TypeScript explicitly disables "erasableSyntaxOnly"; '
+    'remove "erasableSyntaxOnly": false or set it to true in compilerOptions'
+)
+IMPLICIT_OVERRIDE_WARNING = (
+    'TypeScript explicitly disables "noImplicitOverride"; '
+    'remove "noImplicitOverride": false or set it to true in compilerOptions'
+)
+EXPLICIT_FALSE_ADVISORIES = (
+    ("erasableSyntaxOnly", ERASABLE_SYNTAX_WARNING),
+    ("noImplicitOverride", IMPLICIT_OVERRIDE_WARNING),
 )
 
 
@@ -78,24 +89,32 @@ def _is_vite_project(project: Project) -> bool:
     return any(entry.startswith("vite.config.") for entry in project.entries)
 
 
-def _safe_compiler_option(project: Project, path: str, option: str) -> bool | None:
+def _safe_compiler_option(project: Project, path: str, option: str) -> tuple[bool | None, bool]:
     try:
-        return compiler_option(project, path, option, frozenset())
+        return compiler_option(project, path, option, frozenset()), True
     except UnverifiedConfigError:
-        return None
+        return None, False
 
 
 def _config_advisories(project: Project, path: str, *, vite: bool) -> list[tuple[str, str]]:
-    if _safe_compiler_option(project, path, "strict") is not True:
+    strict, _ = _safe_compiler_option(project, path, "strict")
+    if strict is not True:
         return []
     advisories: list[tuple[str, str]] = []
-    if _safe_compiler_option(project, path, "noUncheckedIndexedAccess") is False:
+    unchecked, verified = _safe_compiler_option(project, path, "noUncheckedIndexedAccess")
+    if verified and unchecked is not True:
         advisories.append((path, UNCHECKED_INDEX_WARNING))
-    verbatim = _safe_compiler_option(project, path, "verbatimModuleSyntax")
-    if vite and verbatim is False and _safe_compiler_option(project, path, "isolatedModules") is False:
+    verbatim, _ = _safe_compiler_option(project, path, "verbatimModuleSyntax")
+    isolated, _ = _safe_compiler_option(project, path, "isolatedModules")
+    if vite and verbatim is False and isolated is False:
         advisories.append((path, VITE_MODULE_WARNING))
     elif verbatim is False:
         advisories.append((path, VERBATIM_MODULE_WARNING))
+    advisories.extend(
+        (path, warning)
+        for option, warning in EXPLICIT_FALSE_ADVISORIES
+        if _safe_compiler_option(project, path, option)[0] is False
+    )
     return advisories
 
 

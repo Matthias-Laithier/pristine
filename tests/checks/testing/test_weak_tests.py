@@ -109,3 +109,61 @@ def test_scopes_python_tests_supports_self_helpers_and_vitest_expect_element(run
     assert [(f["path"], f["line"], f["severity"]) for f in report["findings"] if f["check_id"] == "TEST-7"] == [
         ("tests/test_scoped.py", 15, "error")
     ]
+
+
+def test_flags_mock_only_and_guarded_assertions_in_python(run_pristine: RunPristine) -> None:
+    source = (
+        "import pytest\n"
+        "def test_mock_only(client) -> None:\n"
+        "    client.send()\n"
+        "    client.send.assert_called_once()\n"
+        "def test_mock_and_value(client) -> None:\n"
+        "    res = client.send()\n"
+        "    client.send.assert_called_once()\n"
+        "    assert res == 200\n"
+        "def test_if_guarded(flag: bool) -> None:\n"
+        "    if flag:\n"
+        "        assert 1 == 1\n"
+        "def test_loop_guarded(items: list[int]) -> None:\n"
+        "    for item in items:\n"
+        "        assert item > 0\n"
+        "def test_raises_and_inline_if(flag: bool, items: list[int]) -> None:\n"
+        "    with pytest.raises(ValueError):\n"
+        "        raise ValueError('bad')\n"
+        "def test_inline_comprehension(flag: bool, items: list[int]) -> None:\n"
+        "    assert (1 if flag else 2) > 0\n"
+        "    assert all(x > 0 for x in items)\n"
+        "def test_top_level_plus_loop(items: list[int]) -> None:\n"
+        "    assert len(items) > 0\n"
+        "    for item in items:\n"
+        "        assert item > 0\n"
+    )
+    _, report = run_pristine({"tests/test_weak_more.py": source})
+    assert rule_findings(report, "TEST-7") == [(2, "warning"), (9, "warning"), (12, "warning")]
+
+
+def test_flags_mock_only_and_guarded_assertions_in_typescript(run_pristine: RunPristine) -> None:
+    source = (
+        "import { test, expect } from 'vitest';\n"
+        "test('mock only', () => {\n"
+        "  send();\n"
+        "  expect(send).toHaveBeenCalledTimes(1);\n"
+        "});\n"
+        "test('mock plus value', () => {\n"
+        "  const res = send();\n"
+        "  expect(send).toBeCalledWith('a');\n"
+        "  expect(res).toBe(200);\n"
+        "});\n"
+        "test('if guarded', () => {\n"
+        "  if (ready) { expect(1).toBe(1); }\n"
+        "});\n"
+        "test('loop guarded', () => {\n"
+        "  for (const x of items) { expect(x).toBeGreaterThan(0); }\n"
+        "});\n"
+        "test('top level plus loop', () => {\n"
+        "  expect(items.length).toBeGreaterThan(0);\n"
+        "  for (const x of items) { expect(x).toBeGreaterThan(0); }\n"
+        "});\n"
+    )
+    _, report = run_pristine({"tests/weak_more.test.ts": source})
+    assert rule_findings(report, "TEST-7") == [(2, "warning"), (11, "warning"), (14, "warning")]

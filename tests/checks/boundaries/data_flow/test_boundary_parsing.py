@@ -92,7 +92,7 @@ def test_catches_wrapped_dict_routes_two_step_casts_zod_any_and_exempts_depends(
         "  return (raw as User) ?? stored;\n"
         "}\n"
     )
-    exit_code, report = run_pristine({"wrapped.py": py_source, "two_step.ts": ts_source})
+    exit_code, report = run_pristine({"wrapped.py": py_source, "two_step.ts": ts_source}, "--only", "SAFE-16")
     assert exit_code == 1
     assert rule_findings(report, "SAFE-16") == [(3, "error"), (6, "error"), (7, "error"), (6, "error"), (7, "error")]
 

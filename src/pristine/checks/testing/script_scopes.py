@@ -18,7 +18,7 @@ LEXICAL_SCOPES = frozenset({"statement_block", "catch_clause", "for_statement", 
 SCOPES = FUNCTION_KINDS | LEXICAL_SCOPES | {"program"}
 FRAMEWORKS = frozenset({"vitest", "@jest/globals"})
 GLOBALS = frozenset(
-    {"test", "it", "expect", "vi", "jest", "describe", "beforeEach", "beforeAll", "Math", "setTimeout"}
+    {"test", "it", "expect", "vi", "jest", "describe", "beforeEach", "beforeAll", "Math", "setTimeout", "Date"}
 ) | {"fit", "fdescribe", "xit", "xtest", "xdescribe"}
 TEST_NAMES = frozenset({"test", "it"})
 MODIFIERS = frozenset({"only", "skip", "todo", "concurrent", "sequential"})

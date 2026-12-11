@@ -24,11 +24,20 @@ REACT_HOOKS_PRESET = frozenset({"plugin:react-hooks/recommended"})
 JSX_A11Y_PRESETS = frozenset({"plugin:jsx-a11y/recommended", "plugin:jsx-a11y/strict"})
 REACT_HOOKS_RULES = ("react-hooks/rules-of-hooks", "react-hooks/exhaustive-deps")
 JSX_A11Y_RULE = "jsx-a11y/alt-text"
-BASE_PRESET_RULES = ("@typescript-eslint/no-floating-promises", "@typescript-eslint/no-explicit-any")
-ESLINT_FIX = (
-    "enable @typescript-eslint/strict-type-checked, no-floating-promises, and no-explicit-any"
-    " (plus react-hooks and jsx-a11y in React projects)"
+CORE_PRESET_RULES = ("@typescript-eslint/no-floating-promises", "@typescript-eslint/no-explicit-any")
+BASE_PRESET_RULES = (
+    *CORE_PRESET_RULES,
+    "@typescript-eslint/no-misused-promises",
+    "@typescript-eslint/switch-exhaustiveness-check",
 )
+ESLINT_FIX = (
+    "enable @typescript-eslint/strict-type-checked, no-floating-promises, no-explicit-any, "
+    "no-misused-promises, and switch-exhaustiveness-check (plus react-hooks and jsx-a11y in React projects)"
+)
+UNUSED_DISABLE_WARNING = (
+    'ESLint explicitly disables "reportUnusedDisableDirectives"; remove the override or set it to "warn" or "error"'
+)
+DIRECTIVE_OPTION = "reportUnusedDisableDirectives"
 UNPROVED_PRESET = "the explicit rules do not prove the @typescript-eslint/strict-type-checked preset"
 UNKNOWN_EXTENDS = "the extends configuration does not include a supported strict preset"
 ENABLED_SEVERITIES = ("error", "warn", 1, 2)
@@ -63,9 +72,20 @@ def base_shortfall(extends: list[str], rules: dict[str, object]) -> tuple[list[s
         return [rule for rule in BASE_PRESET_RULES if rule in rules and not rule_enabled(rules[rule])], ""
     if extends:
         return [], UNKNOWN_EXTENDS
-    if all(rule in rules and rule_enabled(rules[rule]) for rule in BASE_PRESET_RULES):
+    if all(rule in rules and rule_enabled(rules[rule]) for rule in CORE_PRESET_RULES):
         return [], UNPROVED_PRESET
     return [STRICT_PRESET_NAME], ""
+
+
+def _is_disabled_directive(value: object) -> bool:
+    return value is False or value == "off" or (not isinstance(value, bool) and value == 0)
+
+
+def _unused_disable_findings(project: Project, path: str, document: dict[str, object]) -> list[Finding]:
+    values = (document.get(DIRECTIVE_OPTION), table(document, "linterOptions").get(DIRECTIVE_OPTION))
+    if any(_is_disabled_directive(value) for value in values):
+        return [Finding(project.shown(path), 1, CHECK_ID, Severity.WARNING, UNUSED_DISABLE_WARNING)]
+    return []
 
 
 def react_shortfall(project: Project, extends: list[str], rules: dict[str, object]) -> list[str]:
@@ -103,9 +123,10 @@ def eslint_shortfall(project: Project) -> list[Finding]:
             missing.extend(react_shortfall(project, extends, rules))
     except UnverifiedConfigError as error:
         return [unverified_finding(project, error.path, f"{UNVERIFIED_PREFIX} {error.reason}")]
+    findings = _unused_disable_findings(project, path, document)
     if not missing and reason:
-        return [unverified_finding(project, path, f"{UNVERIFIED_PREFIX} {reason}")]
+        return [unverified_finding(project, path, f"{UNVERIFIED_PREFIX} {reason}"), *findings]
     if not missing:
-        return []
+        return findings
     message = f"ESLint does not enable the required rule sets ({', '.join(missing)}); {ESLINT_FIX}"
-    return [Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message)]
+    return [Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message), *findings]

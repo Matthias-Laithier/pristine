@@ -1,5 +1,9 @@
 lazy from tree_sitter import Node
 
+from pristine.checks.boundaries.backend.sqlalchemy_queries.rules import (
+    repository_commit_findings,
+    unbounded_route_all_findings,
+)
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.calls import callee_of
@@ -109,9 +113,7 @@ def _call_finding(
     return _sessionmaker_finding(parsed, call, raw, qualified, keywords, bindings)
 
 
-def check_sqlalchemy_async(parsed: ParsedFile) -> list[Finding]:
-    if parsed.language != "python" or parsed.is_test:
-        return []
+def _core_sa_findings(parsed: ParsedFile) -> list[Finding]:
     text = parsed.text
     if "sqlalchemy" not in text or not any(tok in text for tok in SA_TOKENS) or not (calls := parsed.nodes_of("call")):
         return []
@@ -131,13 +133,23 @@ def check_sqlalchemy_async(parsed: ParsedFile) -> list[Finding]:
     ]
 
 
+def check_sqlalchemy_async(parsed: ParsedFile) -> list[Finding]:
+    if parsed.language != "python" or parsed.is_test:
+        return []
+    findings = _core_sa_findings(parsed)
+    findings.extend(unbounded_route_all_findings(parsed, CHECK_ID))
+    findings.extend(repository_commit_findings(parsed, CHECK_ID))
+    return sorted(findings, key=lambda finding: finding.line) if len(findings) > 1 else findings
+
+
 CHECK = FileCheck(
     check_id=CHECK_ID,
     title="SQLAlchemy Async Session and Pool Safety",
     summary=(
         "SQLAlchemy async_sessionmaker or sessionmaker(class_=AsyncSession) missing expire_on_commit=False, "
-        "create_engine / create_async_engine missing pool_pre_ping=True (non-SQLite), and relationship() using "
-        "implicit lazy loading. Calls unpacking **kwargs and tests are exempt."
+        "create_engine / create_async_engine missing pool_pre_ping=True (non-SQLite), relationship() using "
+        "implicit lazy loading, unbounded .all() queries in API route handlers, and session.commit() inside "
+        "repository/DAL modules. Calls unpacking **kwargs and tests are exempt."
     ),
     run=check_sqlalchemy_async,
 )

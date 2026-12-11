@@ -3,34 +3,31 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
+from pristine.checks.testing.weak_tests import shared as sh
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 from pristine.syntax.python_calls import import_bindings, qualified_callee
 from pristine.syntax.python_scopes import ancestors
 from pristine.syntax.python_tests import is_python_test_module
 
-CHECK_ID = "TEST-7"
 PAIR_SIZE = 2
 PYTEST_ASSERTION_CALLS = frozenset({"pytest.raises", "pytest.warns", "pytest.fail"})
 HELPER_PREFIXES = ("assert_", "expect_")
+GUARD_KINDS = frozenset({"if_statement", "for_statement", "while_statement"})
 MOCK_ASSERT_METHODS = frozenset(
     {"assert_called", "assert_called_once", "assert_called_with", "assert_called_once_with", "assert_any_call"}
     | {"assert_has_calls", "assert_not_called", "assert_awaited", "assert_awaited_once"}
     | {"assert_awaited_with", "assert_awaited_once_with"}
 )
 EMPTY_FIX = "assert observable outputs, state transitions, or expected errors"
-WEAK_FIX = "assert the expected value or contract invariant instead of bare existence or truthiness"
 
 
-def _fast_callee(parsed: ParsedFile, call: Node) -> str:
-    text = parsed.text_of(call.child_by_field_name("function")) or ""
-    return "".join(text.split()) if (" " in text or "\n" in text or "\t" in text or "\r" in text) else text
-
-
-def _unwrap(node: Node) -> Node:
-    while node.type == "parenthesized_expression" and node.named_child_count == 1:
-        node = node.named_children[0]
-    return node
+class _PyEvidence:
+    def __init__(self) -> None:
+        self.asserts: dict[int, list[Node]] = defaultdict(list)
+        self.direct: dict[int, list[Node]] = defaultdict(list)
+        self.mocks: dict[int, list[Node]] = defaultdict(list)
+        self.others: dict[int, list[tuple[Node, str]]] = defaultdict(list)
 
 
 def _pytest_assertion_callees(bindings: dict[str, str]) -> frozenset[str]:
@@ -43,37 +40,29 @@ def _pytest_assertion_callees(bindings: dict[str, str]) -> frozenset[str]:
     return frozenset(callees)
 
 
-def _is_direct_assertion_callee(callee: str, pytest_callees: frozenset[str]) -> bool:
+def _direct_kind(callee: str, pytest_callees: frozenset[str]) -> str | None:
     if callee in pytest_callees:
-        return True
+        return "direct"
     if "assert" not in callee and "expect" not in callee and not callee.endswith(".fail"):
-        return False
+        return None
     dot = callee.rfind(".")
     method = callee if dot == -1 else callee[dot + 1 :]
+    if method in MOCK_ASSERT_METHODS:
+        return "mock"
     if callee.startswith("self.") and (method.startswith("assert") or method == "fail"):
-        return True
-    return method in MOCK_ASSERT_METHODS or method.lstrip("_").startswith(HELPER_PREFIXES)
+        return "direct"
+    return "direct" if method.lstrip("_").startswith(HELPER_PREFIXES) else None
 
 
 def _enclosing_fn_ids(node: Node) -> list[int]:
-    ids: list[int] = []
-    parent = node.parent
-    while parent is not None:
-        if parent.type == "function_definition":
-            ids.append(parent.id)
-        parent = parent.parent
-    return ids
+    return [holder.id for holder in ancestors(node) if holder.type == "function_definition"]
 
 
 def _direct_enclosing_class(function: Node) -> Node | None:
     parent = function.parent
     stmt = parent if parent is not None and parent.type == "decorated_definition" else function
     box = stmt.parent
-    return (
-        box.parent
-        if box is not None and box.type == "block" and box.parent and box.parent.type == "class_definition"
-        else None
-    )
+    return box.parent if box and box.type == "block" and box.parent and box.parent.type == "class_definition" else None
 
 
 def _test_owner(parsed: ParsedFile, function: Node, name: str) -> tuple[bool, Node | None]:
@@ -93,7 +82,9 @@ def _test_owner(parsed: ParsedFile, function: Node, name: str) -> tuple[bool, No
 def _is_existence_only_assert(parsed: ParsedFile, statement: Node) -> bool:
     if not statement.named_child_count:
         return False
-    condition = _unwrap(statement.named_children[0])
+    condition = statement.named_children[0]
+    while condition.type == "parenthesized_expression" and condition.named_child_count == 1:
+        condition = condition.named_children[0]
     if condition.type == "identifier":
         return True
     if condition.type != "comparison_operator" or condition.named_child_count != PAIR_SIZE:
@@ -105,7 +96,7 @@ def _is_existence_only_assert(parsed: ParsedFile, statement: Node) -> bool:
     return (
         operators == [">="]
         and left.type == "call"
-        and _fast_callee(parsed, left) == "len"
+        and sh.fast_callee(parsed, left) == "len"
         and right.type == "integer"
         and parsed.text_of(right) == "0"
     )
@@ -119,64 +110,68 @@ def _is_fixture_decorated(parsed: ParsedFile, function: Node, bindings: dict[str
         if child.type != "decorator" or not child.named_child_count:
             continue
         expr = child.named_children[0]
-        raw = _fast_callee(parsed, expr) if expr.type == "call" else (parsed.text_of(expr) or "")
+        raw = sh.fast_callee(parsed, expr) if expr.type == "call" else (parsed.text_of(expr) or "")
         qualified = qualified_callee(raw, bindings) or raw
         if qualified in {"pytest.fixture", "pytest_asyncio.fixture"} or raw.rsplit(".", 1)[-1] == "fixture":
             return True
     return False
 
 
-def _index_function_evidence(
-    parsed: ParsedFile, pytest_callees: frozenset[str], candidate_helpers: set[str]
-) -> tuple[dict[int, list[Node]], set[int], dict[int, set[str]]]:
-    asserts_by_fn: dict[int, list[Node]] = defaultdict(list)
+def _record_call(
+    ev: _PyEvidence, call: Node, callee: str, pytest_callees: frozenset[str], candidate_helpers: set[str]
+) -> None:
+    kind = _direct_kind(callee, pytest_callees)
+    if kind is not None:
+        bucket = ev.direct if kind == "direct" else ev.mocks
+        for owner in _enclosing_fn_ids(call):
+            bucket[owner].append(call)
+        return
+    if callee in candidate_helpers:
+        for owner in _enclosing_fn_ids(call):
+            ev.others[owner].append((call, callee))
+
+
+def _index_evidence(parsed: ParsedFile, pytest_callees: frozenset[str], candidate_helpers: set[str]) -> _PyEvidence:
+    ev = _PyEvidence()
     for stmt in parsed.nodes_of("assert_statement"):
         for owner in _enclosing_fn_ids(stmt):
-            asserts_by_fn[owner].append(stmt)
-    direct, others = set[int](), defaultdict[int, set[str]](set)
+            ev.asserts[owner].append(stmt)
     for call in parsed.nodes_of("call"):
-        callee = _fast_callee(parsed, call)
-        if _is_direct_assertion_callee(callee, pytest_callees):
-            direct.update(_enclosing_fn_ids(call))
-            continue
-        if callee not in candidate_helpers:
-            continue
-        for owner in _enclosing_fn_ids(call):
-            others[owner].add(callee)
-    return asserts_by_fn, direct, others
+        _record_call(ev, call, sh.fast_callee(parsed, call), pytest_callees, candidate_helpers)
+    return ev
 
 
-def _local_helpers(
-    functions: list[tuple[Node, str]], asserts_by_fn: dict[int, list[Node]], direct_call_fns: set[int]
-) -> tuple[set[str], dict[int, set[str]]]:
+def _local_helpers(functions: list[tuple[Node, str]], ev: _PyEvidence) -> tuple[set[str], dict[int, set[str]]]:
     module_helpers, class_helpers = set[str](), defaultdict[int, set[str]](set)
     for fn, fn_name in functions:
-        if not fn_name or fn_name.startswith("test_") or (fn.id not in asserts_by_fn and fn.id not in direct_call_fns):
+        if (
+            not fn_name
+            or fn_name.startswith("test_")
+            or (fn.id not in ev.asserts and fn.id not in ev.direct and fn.id not in ev.mocks)
+        ):
             continue
         cls = _direct_enclosing_class(fn)
         (class_helpers[cls.id] if cls is not None else module_helpers).add(f"self.{fn_name}" if cls else fn_name)
     return module_helpers, class_helpers
 
 
-def _evaluate_test(parsed: ParsedFile, fn: Node, name: str, asserts: list[Node], *, has_call: bool) -> Finding | None:
-    if not asserts and not has_call:
-        return Finding(
-            parsed.path, line_of(fn), CHECK_ID, Severity.ERROR, f"test '{name}' has no assertions; {EMPTY_FIX}"
-        )
-    if asserts and not has_call and all(_is_existence_only_assert(parsed, stmt) for stmt in asserts):
-        msg = f"test '{name}' only asserts existence or truthiness; {WEAK_FIX}"
-        return Finding(parsed.path, line_of(fn), CHECK_ID, Severity.WARNING, msg)
+def _evaluate_test(parsed: ParsedFile, fn: Node, name: str, ev: _PyEvidence, asserting: set[str]) -> Finding | None:
+    asserts, direct, mocks = ev.asserts.get(fn.id, []), ev.direct.get(fn.id, []), ev.mocks.get(fn.id, [])
+    non_mock = [*direct, *(node for node, callee in ev.others.get(fn.id, []) if callee in asserting)]
+    all_nodes = [*asserts, *non_mock, *mocks]
+    if not all_nodes:
+        msg = f"test '{name}' has no assertions; {EMPTY_FIX}"
+        return Finding(parsed.path, line_of(fn), sh.CHECK_ID, Severity.ERROR, msg)
+    if asserts and not non_mock and not mocks and all(_is_existence_only_assert(parsed, s) for s in asserts):
+        msg = f"test '{name}' only asserts existence or truthiness; {sh.WEAK_FIX}"
+        return Finding(parsed.path, line_of(fn), sh.CHECK_ID, Severity.WARNING, msg)
+    if mocks and not asserts and not non_mock:
+        msg = f"test '{name}' only asserts mock calls; {sh.MOCK_ONLY_FIX}"
+        return Finding(parsed.path, line_of(fn), sh.CHECK_ID, Severity.WARNING, msg)
+    if all(sh.is_guarded(node, fn.id, GUARD_KINDS) for node in all_nodes):
+        msg = f"test '{name}' guards every assertion inside a conditional or loop; {sh.GUARDED_FIX}"
+        return Finding(parsed.path, line_of(fn), sh.CHECK_ID, Severity.WARNING, msg)
     return None
-
-
-def _test_targets(
-    parsed: ParsedFile, fns: list[tuple[Node, str]], bindings: dict[str, str]
-) -> list[tuple[Node, str, Node | None]]:
-    return [
-        (fn, name, owned[1])
-        for fn, name in fns
-        if (owned := _test_owner(parsed, fn, name))[0] and not _is_fixture_decorated(parsed, fn, bindings)
-    ]
 
 
 def python_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
@@ -185,14 +180,17 @@ def python_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
         return
     fns = [(fn, parsed.text_of(fn.child_by_field_name("name")) or "") for fn in parsed.nodes_of("function_definition")]
     bindings = import_bindings(parsed)
-    if not (targets := _test_targets(parsed, fns, bindings)):
+    targets = [
+        (fn, n, owned[1])
+        for fn, n in fns
+        if (owned := _test_owner(parsed, fn, n))[0] and not _is_fixture_decorated(parsed, fn, bindings)
+    ]
+    if not targets:
         return
     helpers = {f"self.{n}" if _direct_enclosing_class(fn) else n for fn, n in fns if n and not n.startswith("test_")}
-    asserts, direct, others = _index_function_evidence(parsed, _pytest_assertion_callees(bindings), helpers)
-    module_helpers, class_helpers = _local_helpers(fns, asserts, direct)
+    ev = _index_evidence(parsed, _pytest_assertion_callees(bindings), helpers)
+    module_helpers, class_helpers = _local_helpers(fns, ev)
     for fn, fn_name, owner_cls in targets:
         asserting = module_helpers | (class_helpers[owner_cls.id] if owner_cls is not None else set())
-        has_call = fn.id in direct or not asserting.isdisjoint(others.get(fn.id, ()))
-        finding = _evaluate_test(parsed, fn, fn_name, asserts.get(fn.id, []), has_call=has_call)
-        if finding is not None:
+        if (finding := _evaluate_test(parsed, fn, fn_name, ev, asserting)) is not None:
             yield finding

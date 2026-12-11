@@ -34,6 +34,7 @@ class Wrapper:
 WRAPPERS = {
     "npx": Wrapper(options=frozenset({"-p", "--package"}), flags=frozenset(_NPX_FLAGS)),
     "uv": Wrapper(options=frozenset(_UV_OPTIONS), flags=frozenset(_UV_FLAGS), consumes_run=True),
+    "uvx": Wrapper(options=frozenset(_UV_OPTIONS | {"--from"}), flags=frozenset(_UV_FLAGS)),
     "poetry": Wrapper(
         options=frozenset({"-P", "--project", "-C", "--directory"}),
         flags=frozenset({"--no-plugins", "--no-cache"}),

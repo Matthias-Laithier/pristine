@@ -6,20 +6,23 @@ lazy from pristine.checks.boundaries.backend import cache_and_queues, resource_l
 lazy from pristine.checks.boundaries.backend.fastapi_lifecycle import check as fastapi_lifecycle
 lazy from pristine.checks.boundaries.backend.loop_queries import check as loop_queries
 lazy from pristine.checks.boundaries.backend.pydantic_perf import check as pydantic_perf
-lazy from pristine.checks.boundaries.data_flow import interpolated_logs, pydantic_v1
+lazy from pristine.checks.boundaries.data_flow import interpolated_logs, production_test_backdoors, pydantic_v1
 lazy from pristine.checks.boundaries.data_flow.boundary_parsing import check as boundary_parsing
 lazy from pristine.checks.boundaries.data_flow.injection import check as injection
 lazy from pristine.checks.boundaries.data_flow.scattered_settings import check as scattered_settings
 lazy from pristine.checks.boundaries.data_flow.secret_logging import check as secret_logging
+lazy from pristine.checks.boundaries.data_flow.security_hygiene import check as security_hygiene
 lazy from pristine.checks.boundaries.execution import (
     async_blocking,
     manual_retries,
     task_ownership,
     tenacity_bounds,
-    transport_safety,
 )
 lazy from pristine.checks.boundaries.execution.http_responses import check as http_responses
+lazy from pristine.checks.boundaries.execution.python_pitfalls import check as python_pitfalls
+lazy from pristine.checks.boundaries.execution.script_pitfalls import check as script_pitfalls
 lazy from pristine.checks.boundaries.execution.swallowed_failures import check as swallowed_failures
+lazy from pristine.checks.boundaries.execution.transport_safety import check as transport_safety
 lazy from pristine.checks.boundaries.execution.unbounded_calls import check as unbounded_calls
 lazy from pristine.checks.boundaries.execution.unbounded_fan_out import check as unbounded_fan_out
 lazy from pristine.checks.boundaries.frontend import (
@@ -36,6 +39,7 @@ lazy from pristine.checks.boundaries.frontend.react import (
     tailwind_tokens,
     zod_type_drift,
 )
+lazy from pristine.checks.boundaries.frontend.react.agent_patterns import check as agent_patterns
 lazy from pristine.checks.boundaries.frontend.react.query_safety import check as query_safety
 lazy from pristine.checks.composition import (
     concrete_inheritance,
@@ -79,6 +83,7 @@ lazy from pristine.checks.core.readability import (
     nested_components,
     nesting,
 )
+lazy from pristine.checks.core.readability.duplicate_types import check as duplicate_types
 lazy from pristine.checks.core.readability.function_clones import check as function_clones
 lazy from pristine.checks.core.readability.structural_clones import check as structural_clones
 lazy from pristine.checks.core.values import model_settings_literals, naive_datetimes, type_escapes
@@ -92,6 +97,7 @@ lazy from pristine.checks.testing import (
     skipped_tests,
 )
 lazy from pristine.checks.testing.dependent_oracles import check as dependent_oracles
+lazy from pristine.checks.testing.mock_discipline import check as mock_discipline
 lazy from pristine.checks.testing.nondeterministic_tests import check as nondeterministic_tests
 lazy from pristine.checks.testing.weak_tests import check as weak_tests
 
@@ -105,8 +111,9 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
         *(m.CHECK for m in (swallowed_failures, task_ownership, injection, async_blocking, unbounded_fan_out)),
         *(m.CHECK for m in (interpolated_logs, global_mutation, parameter_mutation, model_settings_literals)),
         *(m.CHECK for m in (type_escapes, boundary_parsing, http_responses, manual_retries, transport_safety)),
-        *(m.CHECK for m in (secret_logging, private_access_in_tests, nondeterministic_tests, dependent_oracles)),
-        *(m.CHECK for m in (model_clients_in_tests, skipped_tests, weak_tests)),
+        *(m.CHECK for m in (secret_logging, loop_queries, production_test_backdoors, security_hygiene)),
+        *(m.CHECK for m in (private_access_in_tests, nondeterministic_tests, dependent_oracles)),
+        *(m.CHECK for m in (model_clients_in_tests, skipped_tests, weak_tests, mock_discipline)),
     )
 
 
@@ -117,7 +124,7 @@ def _python_only_file_checks() -> tuple[FileCheck, ...]:
             m.CHECK
             for m in (init_files, empty_bodies, naive_datetimes, tenacity_bounds, pydantic_v1, resource_lifecycle)
         ),
-        *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, loop_queries, pydantic_perf)),
+        *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, pydantic_perf, python_pitfalls)),
     )
 
 
@@ -126,7 +133,7 @@ def _script_only_file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (nested_components, zod_type_drift, tailwind_tokens, component_complexity, bundle_hygiene)),
         *(m.CHECK for m in (banned_use_effect, index_keys, jsx_accessibility, hooks_rules, vite_tailwind)),
-        *(m.CHECK for m in (render_safety, query_safety, router_and_ui, rtl_craft)),
+        *(m.CHECK for m in (render_safety, query_safety, router_and_ui, script_pitfalls, agent_patterns, rtl_craft)),
     )
 
 
@@ -152,9 +159,10 @@ def file_checks() -> tuple[FileCheck, ...]:
         *(m.CHECK for m in (manual_retries, transport_safety, banned_use_effect, index_keys, jsx_accessibility)),
         *(m.CHECK for m in (tenacity_bounds, pydantic_v1, hooks_rules, vite_tailwind, secret_logging)),
         *(m.CHECK for m in (resource_lifecycle, cache_and_queues, fastapi_lifecycle, sqlalchemy_async, loop_queries)),
-        *(m.CHECK for m in (pydantic_perf, render_safety, query_safety, router_and_ui, private_access_in_tests)),
-        *(m.CHECK for m in (nondeterministic_tests, dependent_oracles, model_clients_in_tests, skipped_tests)),
-        *(m.CHECK for m in (weak_tests, rtl_craft)),
+        *(m.CHECK for m in (pydantic_perf, render_safety, query_safety, router_and_ui, production_test_backdoors)),
+        *(m.CHECK for m in (security_hygiene, script_pitfalls, python_pitfalls, agent_patterns)),
+        *(m.CHECK for m in (private_access_in_tests, nondeterministic_tests, dependent_oracles)),
+        *(m.CHECK for m in (model_clients_in_tests, skipped_tests, weak_tests, rtl_craft, mock_discipline)),
     )
 
 
@@ -162,7 +170,7 @@ def file_checks() -> tuple[FileCheck, ...]:
 def path_checks() -> tuple[PathCheck, ...]:
     return (
         *(m.CHECK for m in (asset_location, directory_grouping, function_clones, feature_cohesion, module_gravity)),
-        *(m.CHECK for m in (module_cohesion, structural_clones, import_cycles, directory_direction)),
+        *(m.CHECK for m in (module_cohesion, structural_clones, duplicate_types, import_cycles, directory_direction)),
         *(m.CHECK for m in (contract_boundaries, facade_boundaries, coupling_budgets, singleton_resources)),
         *(m.CHECK for m in (dead_modules, contract_strings, fullstack_parity, declared_deps, edited_migrations)),
         *(m.CHECK for m in (location_of_tests, reachability_of_tests)),

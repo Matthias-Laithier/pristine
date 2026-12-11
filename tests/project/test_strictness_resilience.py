@@ -37,3 +37,17 @@ def test_typescript_advisories_survive_unverified_extended_option(run_project: R
     _, report = run_project(files)
     warnings = [message for severity, message, _ in rule_findings(report, "PROJ-3") if severity == "warning"]
     assert any("noUncheckedIndexedAccess" in message for message in warnings)
+
+
+def test_typescript_advisories_skip_unverified_omitted_unchecked_indexed_access(run_project: RunProject) -> None:
+    files = {
+        "package.json": json.dumps(PACKAGE),
+        ".eslintrc.json": ESLINT_CONFIG,
+        "Makefile": TS_MAKEFILE,
+        "tsconfig.json": json.dumps(
+            {"extends": "@tsconfig/strictest/tsconfig.json", "compilerOptions": {"strict": True}}
+        ),
+    }
+    _, report = run_project(files)
+    warnings = [message for severity, message, _ in rule_findings(report, "PROJ-3") if severity == "warning"]
+    assert not any("noUncheckedIndexedAccess" in message for message in warnings)

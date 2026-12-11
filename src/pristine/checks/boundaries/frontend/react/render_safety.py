@@ -1,9 +1,11 @@
 from collections.abc import Iterator
+from functools import partial
 from operator import itemgetter
 
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.frontend import jsx_nodes as jn
+from pristine.checks.boundaries.frontend.react.render_refs import collect_ref_accesses, collect_setters
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax import parsing as sp
@@ -11,30 +13,33 @@ from pristine.syntax.nodes import FUNCTION_KINDS
 
 CHECK_ID = "SAFE-34"
 CREATE_CONTEXT_CALLEES = frozenset({"createContext", "React.createContext"})
-USE_STATE_CALLEES = frozenset({"useState", "React.useState"})
 INSERTION_CALLEES = frozenset({"useInsertionEffect", "React.useInsertionEffect"})
 UNSTABLE_KINDS = frozenset({"object", "array", "arrow_function", "function_expression", "new_expression"})
 NEW_TOKENS = ("QueryClient", "WebSocket", "EventSource", "Worker", "BroadcastChannel", "Intl")
 NEW_ALLOCATIONS = frozenset(NEW_TOKENS[:-1]) | {
     f"Intl.{n}" for n in ("NumberFormat", "DateTimeFormat", "Collator", "RelativeTimeFormat")
 }
-CALL_ALLOCATIONS = (
-    CREATE_CONTEXT_CALLEES
-    | {"createBrowserRouter", "createHashRouter", "axios.create"}
-    | {"z.object", "z.union", "z.discriminatedUnion"}
-)
-SIDE_EFFECT_CALLS = (
-    jn.FETCH_CALLEES
-    | {"setTimeout", "window.setTimeout", "queueMicrotask", "window.scrollTo"}
-    | {f"{s}.{m}" for s in ("localStorage", "sessionStorage") for m in ("setItem", "removeItem", "clear")}
-)
+CALL_ALLOCATIONS = CREATE_CONTEXT_CALLEES | {
+    "createBrowserRouter",
+    "createHashRouter",
+    "axios.create",
+    "z.object",
+    "z.union",
+    "z.discriminatedUnion",
+}
+SIDE_EFFECT_CALLS = jn.FETCH_CALLEES | {
+    "setTimeout",
+    "window.setTimeout",
+    "queueMicrotask",
+    "window.scrollTo",
+    *(f"{s}.{m}" for s in ("localStorage", "sessionStorage") for m in ("setItem", "removeItem", "clear")),
+}
 MUTATE_SUFFIXES = (".mutate", ".mutateAsync")
 CALL_ALLOC_TOKENS = ("Router", "createContext", "axios", "z.", "useInsertionEffect")
 SIDE_EFFECT_TOKENS = ("fetch", "mutate", "Storage", "setTimeout", "queueMicrotask", "scrollTo")
 PROVIDER_FIX = "memoize the Context Provider value with useMemo/useCallback or lift static values to module scope"
 ALLOC_FIX = "move this allocation to module scope, a lazy useState initializer, or useMemo"
 EFFECT_FIX = "move render-body side effects into event handlers or a dedicated data/store primitive"
-SETTER_FIX = "do not call a useState setter unconditionally during render; derive state or guard the update"
 INSERTION_FIX = "avoid useInsertionEffect in application code; reserve it for CSS-in-JS libraries"
 
 type _Roles = dict[int, tuple[bool, bool]]
@@ -50,15 +55,6 @@ def _fn_role(parsed: sp.ParsedFile, fn: Node, cache: _Roles) -> tuple[bool, bool
         ok = body is not None and body.type not in FUNCTION_KINDS
         role = cache[fn.id] = jn.scope_role(parsed, fn, require_jsx_for_named=True)[1:] if ok else (False, False)
     return role
-
-
-def _second_array_slot(pat: Node) -> Node | None:
-    slot = 0
-    for child in pat.children:
-        slot += child.type == ","
-        if child.is_named and child.type != "comment" and slot == 1:
-            return child
-    return None
 
 
 def _unstable_locals(parsed: sp.ParsedFile, fn: Node) -> set[str]:
@@ -110,32 +106,6 @@ def _provider_findings(parsed: sp.ParsedFile, roles: _Roles) -> Iterator[Finding
             yield _err(parsed.path, elem, f"unstable value passed to '{tag}'; {PROVIDER_FIX}")
 
 
-def _unconditional_setters(parsed: sp.ParsedFile, fn: Node, setters: set[str]) -> list[Finding]:
-    body = fn.child_by_field_name("body")
-    found: list[Finding] = []
-    for s in body.named_children if body is not None and body.type == "statement_block" else ():
-        is_expr = s.type == "expression_statement" and s.named_child_count == 1
-        expr = jn.unwrap_parens(s.named_child(0)) if is_expr else None
-        if expr is not None and expr.type == "call_expression" and (c := jn.callee_text(parsed, expr)) in setters:
-            found.append(_err(parsed.path, expr, f"unconditional '{c}()' call in render body; {SETTER_FIX}"))
-    return found
-
-
-def _collect_setters(parsed: sp.ParsedFile, roles: _Roles, fns: dict[int, Node]) -> dict[int, list[Finding]]:
-    by_fn: dict[int, set[str]] = {}
-    for d in parsed.nodes_of("variable_declarator"):
-        p = d.child_by_field_name("name")
-        v = jn.unwrap_parens(d.child_by_field_name("value")) if p is not None and p.type == "array_pattern" else None
-        if p is None or v is None or v.type != "call_expression" or jn.callee_text(parsed, v) not in USE_STATE_CALLEES:
-            continue
-        slot = _second_array_slot(p)
-        sname = parsed.text_of(slot) or "" if slot is not None and slot.type == "identifier" else ""
-        if sname and (fn := jn.enclosing_body_function(d)) is not None and _fn_role(parsed, fn, roles)[0]:
-            by_fn.setdefault(fn.id, set()).add(sname)
-            fns[fn.id] = fn
-    return {fid: found for fid, s in by_fn.items() if (found := _unconditional_setters(parsed, fns[fid], s))}
-
-
 def _call_message(callee: str, *, alloc: bool, fx: bool) -> tuple[str, bool] | None:
     if alloc and callee in CALL_ALLOCATIONS:
         return f"calls '{callee}()' during render; {ALLOC_FIX}", False
@@ -176,11 +146,17 @@ def check_render_safety(parsed: sp.ParsedFile) -> list[Finding]:
         if is_comp or (is_hook and not comp_only):
             fns[fn.id] = fn
             body_by_fn.setdefault(fn.id, []).append((node.start_byte, _err(parsed.path, node, msg)))
-    setters_by_fn = _collect_setters(parsed, roles, fns) if has_jsx and "useState" in text else {}
+    role_lookup = partial(_fn_role, cache=roles)
+    setter_fns, setters_by_fn = (
+        collect_setters(parsed, role_lookup, CHECK_ID) if has_jsx and "useState" in text else ({}, {})
+    )
+    ref_fns, refs_by_fn = collect_ref_accesses(parsed, role_lookup, CHECK_ID)
+    fns.update(setter_fns)
+    fns.update(ref_fns)
     findings: list[Finding] = []
     for fid in sorted(fns, key=lambda i: (fns[i].start_byte, -fns[i].end_byte)):
-        findings.extend(map(itemgetter(1), sorted(body_by_fn.get(fid, ()), key=itemgetter(0))))
-        findings.extend(setters_by_fn.get(fid, ()))
+        items = sorted([*body_by_fn.get(fid, ()), *refs_by_fn.get(fid, ())], key=itemgetter(0))
+        findings.extend((*map(itemgetter(1), items), *setters_by_fn.get(fid, ())))
     if has_jsx and ("Provider" in text or "createContext" in text):
         findings.extend(_provider_findings(parsed, roles))
     return findings
@@ -193,8 +169,9 @@ CHECK = FileCheck(
         "Unstable Context Provider values (inline or unmemoized local objects/arrays/functions/new expressions), "
         "stateful or expensive allocations in component/hook render bodies (QueryClient, routers, createContext, Zod "
         "schemas, Intl formatters, axios.create, WebSocket/EventSource/Worker/BroadcastChannel), direct render-body "
-        "side effects (fetch, mutate, web storage writes, timers, scrollTo, document.title), unconditional render "
-        "useState setters, and useInsertionEffect in JS/TS/JSX/TSX. Tests and .d.ts are exempt."
+        "side effects (fetch, mutate, web storage writes, timers, scrollTo, document.title), reading or writing "
+        "useRef().current during render, unconditional render useState setters, and useInsertionEffect in "
+        "JS/TS/JSX/TSX. Tests and .d.ts are exempt."
     ),
     run=check_render_safety,
 )

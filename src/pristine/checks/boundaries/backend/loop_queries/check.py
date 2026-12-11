@@ -9,8 +9,10 @@ from pristine.checks.boundaries.backend.loop_queries.scopes import (
     is_var_ref,
     target_names,
 )
+from pristine.checks.boundaries.backend.loop_queries.scripts import script_loop_findings
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
+from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
 from pristine.syntax.parsing import ParsedFile, compact_text, is_async, line_of, subtree_nodes
 from pristine.syntax.python_calls import import_bindings, qualified_callee
@@ -153,6 +155,8 @@ def _loop_findings(ctx: _ScanCtx, loop: Node) -> Iterator[Finding]:
 
 
 def check_loop_queries(parsed: ParsedFile) -> list[Finding]:
+    if parsed.language in SCRIPT_LANGUAGES:
+        return script_loop_findings(parsed)
     if parsed.language != "python" or not (loops := parsed.nodes_of("for_statement")) or parsed.is_test:
         return []
     text = parsed.text
@@ -179,9 +183,10 @@ CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Loop N+1 Database and Redis Queries",
     summary=(
-        "Database and Redis read queries inside synchronous Python for loops referencing loop targets: "
-        "SQLAlchemy execute/scalar/scalars(select(...)) and Session.get(), asyncpg/psycopg fetch/fetchrow/fetchval, "
-        "and Redis get/hget/hgetall/exists/smembers outside pipeline() blocks. Tests are exempt."
+        "Database and Redis read queries inside Python for loops referencing loop targets (SQLAlchemy, asyncpg/psycopg, "
+        "Redis outside pipeline()), plus JS/TS awaited Prisma, Drizzle/SQL, Redis (error), and fetch (warning) N+1 "
+        "calls inside for/for..of/while loops, and unbounded prisma.findMany() without take in route handlers "
+        "(warning). Tests are exempt."
     ),
     run=check_loop_queries,
 )

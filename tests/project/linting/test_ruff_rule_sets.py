@@ -3,17 +3,20 @@ import pytest
 from tests.project.conftest import RunProject
 from tests.project.linting.lint_cases import lint_messages, with_python_lint_config
 
+ALL_REQUIRED = '"S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PLC0415"'
+MISSING_AFTER_S = "ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA, B, UP, RUF, PLC0415"
+
 
 def shortfall(missing: str) -> str:
     return (
         f"Ruff does not enable the required rule sets ({missing}); select or extend-select the S, ASYNC, DTZ, G, "
-        'T20, FBT, BLE, ARG, and ERA rule sets (or "ALL")'
+        'T20, FBT, BLE, ARG, ERA, B, UP, RUF, and PLC0415 rule sets (or "ALL")'
     )
 
 
 def test_ruff_requires_all_required_rule_sets(run_project: RunProject) -> None:
     assert lint_messages(with_python_lint_config('[tool.ruff.lint]\nselect = ["S"]\n'), run_project) == [
-        shortfall("ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA")
+        shortfall(MISSING_AFTER_S)
     ]
 
 
@@ -22,7 +25,11 @@ def test_ruff_accepts_all_targeted_ignores_and_inheritance(run_project: RunProje
         **with_python_lint_config(
             '[tool.ruff]\nextend = "./ruff-base.toml"\n[tool.ruff.lint]\nextend-select = ["S"]\n'
         ),
-        "ruff-base.toml": 'extend = "./ruff-defaults.toml"\n[lint]\nextend-select = ["ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\n[lint.per-file-ignores]\n"tests/**" = ["S101"]\n',
+        "ruff-base.toml": (
+            'extend = "./ruff-defaults.toml"\n[lint]\nextend-select = ['
+            '"ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PLC0415"]\n'
+            '[lint.per-file-ignores]\n"tests/**" = ["S101"]\n'
+        ),
         "ruff-defaults.toml": '[lint]\nextend-select = ["S"]\n',
     }
     assert lint_messages(files, run_project) == []
@@ -86,11 +93,9 @@ def test_ruff_dynamic_config_is_explicitly_unverifiable(run_project: RunProject)
         (
             with_python_lint_config(
                 '[tool.ruff]\nextend = "./ruff-base.toml"\n[tool.ruff.lint]\nselect = ["S"]\n',
-                {
-                    "ruff-base.toml": '[lint]\nselect = ["S"]\nextend-select = ["ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\n'
-                },
+                {"ruff-base.toml": f'[lint]\nselect = ["S"]\nextend-select = [{ALL_REQUIRED}]\n'},
             ),
-            [shortfall("ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA")],
+            [shortfall(MISSING_AFTER_S)],
         ),
         (
             with_python_lint_config(
@@ -101,12 +106,10 @@ def test_ruff_dynamic_config_is_explicitly_unverifiable(run_project: RunProject)
         ),
         (
             with_python_lint_config('[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["ALL"]\n'),
-            [shortfall("S, ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA")],
+            [shortfall(f"S, {MISSING_AFTER_S}")],
         ),
         (
-            with_python_lint_config(
-                '[tool.ruff.lint]\nselect = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\nignore = ["ALL"]\n'
-            ),
+            with_python_lint_config(f'[tool.ruff.lint]\nselect = [{ALL_REQUIRED}]\nignore = ["ALL"]\n'),
             [],
         ),
         (
@@ -115,7 +118,7 @@ def test_ruff_dynamic_config_is_explicitly_unverifiable(run_project: RunProject)
         ),
         (
             with_python_lint_config(
-                '[tool.ruff.lint]\nselect = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\nper-file-ignores = {"*" = ["S"]}\n'
+                f'[tool.ruff.lint]\nselect = [{ALL_REQUIRED}]\nper-file-ignores = {{"*" = ["S"]}}\n'
             ),
             [shortfall("S")],
         ),
@@ -129,11 +132,29 @@ def test_ruff_extends_nested_pyproject_and_preserves_child_top_level_settings(ru
     files = {
         **with_python_lint_config(
             '[tool.ruff]\nextend = "config/pyproject.toml"\nexclude = ["generated"]\n',
-            {
-                "config/pyproject.toml": (
-                    '[tool.ruff.lint]\nselect = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA"]\n'
-                )
-            },
+            {"config/pyproject.toml": f"[tool.ruff.lint]\nselect = [{ALL_REQUIRED}]\n"},
         )
     }
     assert lint_messages(files, run_project) == []
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (
+            '[tool.ruff.lint]\nselect = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PLC"]\n',
+            [],
+        ),
+        (
+            '[tool.ruff.lint]\nselect = ["S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PL"]\n',
+            [],
+        ),
+        ('[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["PLC0415"]\n', [shortfall("PLC0415")]),
+        ('[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["PLC"]\n', [shortfall("PLC0415")]),
+        ('[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["PL"]\n', [shortfall("PLC0415")]),
+    ],
+)
+def test_ruff_plc0415_prefix_satisfaction_and_ignores(
+    run_project: RunProject, config: str, expected: list[str]
+) -> None:
+    assert lint_messages(with_python_lint_config(config), run_project) == expected

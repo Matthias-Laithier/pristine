@@ -26,9 +26,13 @@ def test_flags_request_scoped_dependencies_in_background_tasks() -> None:
         "    return {'id': user_id}\n"
     )
     findings = _run(source)
-    assert [(f.line, f.severity) for f in findings] == [(12, Severity.ERROR), (13, Severity.ERROR)]
-    assert "passes request-scoped dependency 'db' into BackgroundTasks" in findings[0].message
-    assert "passes request-scoped dependency 'client' into BackgroundTasks" in findings[1].message
+    assert [(f.line, f.severity) for f in findings] == [
+        (9, Severity.WARNING),
+        (12, Severity.ERROR),
+        (13, Severity.ERROR),
+    ]
+    assert "passes request-scoped dependency 'db' into BackgroundTasks" in findings[1].message
+    assert "passes request-scoped dependency 'client' into BackgroundTasks" in findings[2].message
 
 
 def test_flags_depends_default_with_scoped_type_and_ignores_non_route() -> None:
@@ -42,7 +46,7 @@ def test_flags_depends_default_with_scoped_type_and_ignores_non_route() -> None:
         "    bg.add_task(work, db)\n"
     )
     findings = _run(source)
-    assert [(f.line, f.severity) for f in findings] == [(5, Severity.ERROR)]
+    assert [(f.line, f.severity) for f in findings] == [(4, Severity.WARNING), (5, Severity.ERROR)]
 
 
 def test_flags_deprecated_on_event_only_when_fastapi_imported() -> None:

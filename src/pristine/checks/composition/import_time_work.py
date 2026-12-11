@@ -82,7 +82,7 @@ def _allows(par: Node, ch: Node, n: Node, *, py: bool) -> bool:
     if not py:
         if pk in JS_CLASS:
             return ch.type in {"class_heritage", "class_body", "decorator"}
-        ok = pk not in JS_FIELD and pk != "method_definition" or ch.type == "decorator"
+        ok = (pk not in JS_FIELD and pk != "method_definition") or ch.type == "decorator"
         ok = ok or (ch.type == "computed_property_name" and ch == par.child_by_field_name("name"))
         st = pk in JS_FIELD and ch == par.child_by_field_name("value") and any(c.type == "static" for c in par.children)
         return ok or st

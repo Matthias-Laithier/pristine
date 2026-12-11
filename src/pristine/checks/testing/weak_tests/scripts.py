@@ -1,6 +1,5 @@
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
 
 lazy from tree_sitter import Node
 
@@ -11,32 +10,35 @@ from pristine.checks.testing.script_scopes import (
     imported_names,
     script_tests,
 )
+from pristine.checks.testing.weak_tests.shared import (
+    CHECK_ID,
+    GUARDED_FIX,
+    MOCK_ONLY_FIX,
+    WEAK_FIX,
+    fast_callee,
+    is_guarded,
+)
 from pristine.clients.literals import string_content
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 
-CHECK_ID = "TEST-7"
 EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
 NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined"})
+MOCK_MATCHER_PREFIXES = ("toHaveBeenCalled", "toBeCalled")
+GUARD_KINDS = frozenset({"if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement"})
 EXPECT_CALLEES = frozenset({"expect", "expect.soft", "expect.poll", "expect.element"})
 TEST_IMPORT_ROOTS = FRAMEWORKS | TEST_NAMES
 HELPER_PREFIXES = ("assert", "expect")
 FN_VALUE_KINDS = frozenset({"function_declaration", "arrow_function", "function_expression"})
 EMPTY_FIX = "assert observable outputs, state transitions, or thrown errors"
-WEAK_FIX = "assert the expected value or contract invariant instead of bare existence or truthiness"
 
 
-@dataclass
 class _ScriptEvidence:
-    asserting_locals: set[str] = field(default_factory=set)
-    cb_expects: dict[int, list[list[str]]] = field(default_factory=lambda: defaultdict(list))
-    cb_has_other: set[int] = field(default_factory=set)
-    cb_local_calls: dict[int, set[str]] = field(default_factory=lambda: defaultdict(set))
-
-
-def _fast_callee(parsed: ParsedFile, call: Node) -> str:
-    text = parsed.text_of(call.child_by_field_name("function")) or ""
-    return "".join(text.split()) if (" " in text or "\n" in text or "\t" in text or "\r" in text) else text
+    def __init__(self) -> None:
+        self.asserting_locals: set[str] = set()
+        self.cb_expects: dict[int, list[tuple[Node, list[str]]]] = defaultdict(list)
+        self.cb_other_nodes: dict[int, list[Node]] = defaultdict(list)
+        self.cb_local_calls: dict[int, list[tuple[Node, str]]] = defaultdict(list)
 
 
 def _expect_matcher_chain(parsed: ParsedFile, expect_call: Node) -> list[str]:
@@ -58,6 +60,10 @@ def _is_existence_matcher(chain: list[str]) -> bool:
     return (matcher in EXISTENCE_MATCHERS and "not" not in chain) or (
         matcher in NEGATED_EXISTENCE_MATCHERS and "not" in chain
     )
+
+
+def _is_mock_matcher(chain: list[str]) -> bool:
+    return bool(chain) and chain[-1].startswith(MOCK_MATCHER_PREFIXES)
 
 
 def _is_named_helper(callee: str) -> bool:
@@ -104,11 +110,11 @@ def _record_call(
             ancestor = ancestor.parent
             continue
         if chain is not None:
-            evidence.cb_expects[aid].append(chain)
+            evidence.cb_expects[aid].append((call, chain))
         elif kind in {"assert", "named"}:
-            evidence.cb_has_other.add(aid)
+            evidence.cb_other_nodes[aid].append(call)
         else:
-            evidence.cb_local_calls[aid].add(callee)
+            evidence.cb_local_calls[aid].append((call, callee))
         ancestor = ancestor.parent
 
 
@@ -126,15 +132,22 @@ def _call_kind(callee: str, helper_names: set[str]) -> str | None:
 
 def _callback_finding(path: str, cb: Node, evidence: _ScriptEvidence) -> Finding | None:
     expects = evidence.cb_expects.get(cb.id, ())
-    has_other = cb.id in evidence.cb_has_other or not evidence.asserting_locals.isdisjoint(
-        evidence.cb_local_calls.get(cb.id, ())
-    )
-    if not expects and not has_other:
+    other_nodes = [
+        *evidence.cb_other_nodes.get(cb.id, ()),
+        *(node for node, name in evidence.cb_local_calls.get(cb.id, ()) if name in evidence.asserting_locals),
+    ]
+    all_nodes = [*(node for node, _ in expects), *other_nodes]
+    if not all_nodes:
         return Finding(path, line_of(cb), CHECK_ID, Severity.ERROR, f"test has no assertions; {EMPTY_FIX}")
-    if expects and not has_other and all(_is_existence_matcher(chain) for chain in expects):
-        return Finding(
-            path, line_of(cb), CHECK_ID, Severity.WARNING, f"test only asserts existence or truthiness; {WEAK_FIX}"
-        )
+    if expects and not other_nodes and all(_is_existence_matcher(chain) for _, chain in expects):
+        msg = f"test only asserts existence or truthiness; {WEAK_FIX}"
+        return Finding(path, line_of(cb), CHECK_ID, Severity.WARNING, msg)
+    if expects and not other_nodes and all(_is_mock_matcher(chain) for _, chain in expects):
+        msg = f"test only asserts mock calls; {MOCK_ONLY_FIX}"
+        return Finding(path, line_of(cb), CHECK_ID, Severity.WARNING, msg)
+    if all(is_guarded(node, cb.id, GUARD_KINDS) for node in all_nodes):
+        msg = f"test guards every assertion inside a conditional or loop; {GUARDED_FIX}"
+        return Finding(path, line_of(cb), CHECK_ID, Severity.WARNING, msg)
     return None
 
 
@@ -165,7 +178,7 @@ def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
     helper_names = set(helper_bodies.values())
     evidence = _ScriptEvidence()
     for call in parsed.nodes_of("call_expression"):
-        callee = _fast_callee(parsed, call)
+        callee = fast_callee(parsed, call)
         if (kind := _call_kind(callee, helper_names)) is not None:
             _record_call(parsed, call, callee, helper_bodies, callback_ids, evidence, kind=kind)
     for cb in callbacks:

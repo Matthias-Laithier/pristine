@@ -54,8 +54,14 @@ def test_declarations_and_stories_do_not_count(run_pristine: RunPristine) -> Non
 
 @pytest.mark.parametrize(
     "folder",
-    ["billing/tests/ledger", "billing/migrations/versions", "billing/node_modules/ledger", "billing/generated"]
-    + ["billing/dist", "billing/.github/scripts"],
+    [
+        "billing/tests/ledger",
+        "billing/migrations/versions",
+        "billing/node_modules/ledger",
+        "billing/generated",
+        "billing/dist",
+        "billing/.github/scripts",
+    ],
 )
 def test_crowded_exempt_folder_is_not_reported(run_pristine: RunPristine, folder: str) -> None:
     _, report = run_pristine(tree(folder, LEDGER_FILES))

@@ -15,18 +15,30 @@ from pristine.syntax.python_tests import is_python_test_module
 
 CHECK_ID = "TEST-3"
 MENTIONS_NONDETERMINISTIC = mentions_any(
-    {"python": ("sleep", "random"), **dict.fromkeys(SCRIPT_LANGUAGES, ("random", "setTimeout"))}
+    {
+        "python": ("sleep", "random", "now", "today"),
+        **dict.fromkeys(SCRIPT_LANGUAGES, ("random", "setTimeout", "Date")),
+    }
 )
 UNSEEDED_EXEMPT = frozenset(
     {"random.seed", "random.Random", "random.SystemRandom", "random.getstate", "random.setstate"}
 )
 SEEDING_CALLS = frozenset({"random.seed", "random.Random"})
+WALL_CLOCK_CALLS = frozenset({"datetime.datetime.now", "datetime.datetime.today", "datetime.date.today"})
+PATCH_CALLEES = frozenset({"patch", "patch.object", "monkeypatch.setattr"})
 IMPLICIT_MODULES = frozenset({"time", "random"})
 PATCHED_SLEEP = re.compile(r"[\"'][\w.]*sleep[\"']")
+CLOCK_FREEZE_RE = re.compile(r"\b(?:freezegun|freeze_time|time_machine)\b")
+CLOCK_TARGET_RE = re.compile(r"\b(?:datetime|date|time)\b")
 LOOP_KINDS = frozenset({"while_statement", "for_statement"})
 FIXES = {
     "sleep": "wait on an explicit signal from a fake, or poll for the condition with a deadline, instead of guessing a delay",
     "random": "seed it with random.seed or random.Random(seed), or inject fixed values",
+    "clock": "freeze the clock with freezegun or time_machine, or inject a fixed timestamp instead of reading wall-clock time",
+}
+SCRIPT_FIXES = {
+    "random": "inject fixed values or a seeded random generator",
+    "clock": "use fake timers, setSystemTime, or an explicit fixed Date instead of reading wall-clock time",
 }
 
 
@@ -38,6 +50,11 @@ def implicit_module_names(source: ParsedFile, heads: set[str]) -> frozenset[str]
         if (name := source.text_of(node)) in uses:
             uses[name] &= node.parent is not None and node.parent.child_by_field_name("object") == node
     return frozenset(head for head, is_module in uses.items() if is_module)
+
+
+def _in_test_function(call: Node) -> bool:
+    fn = next(enclosing_functions(call), None)
+    return fn is not None and (node_text(fn.child_by_field_name("name")) or "").startswith("test")
 
 
 def is_tolerated_sleep(call: Node) -> bool:
@@ -54,9 +71,23 @@ def is_tolerated_sleep(call: Node) -> bool:
     return False
 
 
-def kind_of(qualified: str, *, seeded: bool) -> str | None:
+def _is_clock_frozen(parsed: ParsedFile, raw_calls: list[tuple[Node, str]]) -> bool:
+    if CLOCK_FREEZE_RE.search(parsed.text) is not None:
+        return True
+    for node, callee in raw_calls:
+        if callee not in PATCH_CALLEES and not callee.endswith((".patch", ".patch.object")):
+            continue
+        args = node.child_by_field_name("arguments")
+        if args is not None and CLOCK_TARGET_RE.search(parsed.text_of(args) or "") is not None:
+            return True
+    return False
+
+
+def kind_of(qualified: str, *, seeded: bool, clock_frozen: bool) -> str | None:
     if qualified == "time.sleep":
         return "sleep"
+    if qualified in WALL_CLOCK_CALLS and not clock_frozen:
+        return "clock"
     if (
         qualified.partition(".")[0] == "random"
         and "(" not in qualified
@@ -82,11 +113,13 @@ def nondeterministic_calls(parsed: ParsedFile) -> list[tuple[Node, str, str]]:
         for n, _, q in calls
     )
     sleep_patched = PATCHED_SLEEP.search(parsed.text) is not None
+    clock_frozen = _is_clock_frozen(parsed, raw_calls)
     return [
         (node, callee, kind)
         for node, callee, qualified in calls
-        if (kind := kind_of(qualified, seeded=seeded)) is not None
+        if (kind := kind_of(qualified, seeded=seeded, clock_frozen=clock_frozen)) is not None
         and not (kind == "sleep" and (sleep_patched or is_tolerated_sleep(node)))
+        and not (kind == "clock" and not _in_test_function(node))
     ]
 
 
@@ -104,11 +137,7 @@ def check_nondeterministic_tests(parsed: ParsedFile) -> list[Finding]:
             CHECK_ID,
             Severity.WARNING,
             f"test reads the outside world through '{callee}()'; "
-            + (
-                "inject fixed values or a seeded random generator"
-                if parsed.language in SCRIPT_LANGUAGES and kind == "random"
-                else FIXES[kind]
-            ),
+            + (SCRIPT_FIXES.get(kind, FIXES[kind]) if parsed.language in SCRIPT_LANGUAGES else FIXES[kind]),
         )
         for node, callee, kind in calls
     ]
@@ -127,10 +156,12 @@ CHECK = FileCheck(
     title="Nondeterministic Test Patterns",
     summary=(
         "Python test modules (test paths that define test functions or classes, and conftest.py) that sleep "
-        "directly in a test function outside loops, or call module-level random functions without a seed. "
+        "directly in a test function outside loops, call module-level random functions without a seed, or read "
+        "wall-clock time via datetime.now/datetime.today/date.today without clock freezing or patching. "
         "Files that patch sleep exempt sleeps, a zero sleep is a yield, and a seeded file exempts randomness. "
-        "JS/TS/TSX .test/.spec callbacks check global Math.random and setTimeout; proven Jest/Vitest fake timers "
-        "in the same callback or enclosing beforeEach/beforeAll hook exempt timers only."
+        "JS/TS/JSX/TSX .test/.spec callbacks check global Math.random, setTimeout, Date.now(), and zero-arg "
+        "new Date(); proven Jest/Vitest fake timers in the same callback or enclosing beforeEach/beforeAll hook "
+        "exempt timers and wall-clock time, while setSystemTime and spyOn(Date, ...) exempt wall-clock time."
     ),
     run=requiring(_needs_check, check_nondeterministic_tests),
 )

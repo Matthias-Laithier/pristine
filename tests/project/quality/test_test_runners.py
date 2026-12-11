@@ -6,7 +6,7 @@ from tests.project.conftest import RunProject, rule_findings
 
 
 def gate_files(check_recipe: str, scripts: dict[str, str] | None = None) -> dict[str, str]:
-    files = {"Makefile": f"dev:\n\t./dev\ncheck:\n\t{check_recipe}\ncheck-all: check\n"}
+    files = {"Makefile": f"dev:\n\t./dev\ncheck:\n\t{check_recipe}\n\tpristine check .\ncheck-all: check\n"}
     if scripts is not None:
         files["package.json"] = json.dumps({"engines": {"node": ">=22"}, "scripts": scripts})
     return files

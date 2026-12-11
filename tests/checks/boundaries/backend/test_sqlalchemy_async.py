@@ -94,3 +94,66 @@ def test_exempts_null_pool_static_pool_and_write_only_mapped_relationships() -> 
         "    items: WriteOnlyMapped['Item'] = relationship()\n"
     )
     assert _run(source) == []
+
+
+def test_flags_unbounded_all_queries_in_route_handlers_and_allows_bounded() -> None:
+    source = (
+        "from fastapi import APIRouter\n"
+        "from sqlalchemy import select\n"
+        "router = APIRouter()\n"
+        "@router.get('/users')\n"
+        "async def list_users(session):\n"
+        "    a = (await session.scalars(select(User))).all()\n"
+        "    b = session.query(User).filter(User.active).all()\n"
+        "    stmt = select(User)\n"
+        "    res = await session.execute(stmt)\n"
+        "    c = res.scalars().all()\n"
+        "    ok_a = (await session.scalars(select(User).limit(50))).all()\n"
+        "    bounded = select(User)\n"
+        "    bounded = bounded.limit(20)\n"
+        "    ok_b = (await session.scalars(bounded)).all()\n"
+        "    ok_c = session.query(User).first()\n"
+        "    return (a, b, c, ok_a, ok_b, ok_c)\n"
+        "def background_job(session):\n"
+        "    return session.query(User).all()\n"
+    )
+    findings = _run(source, path="app/api/users.py")
+    assert [(f.line, f.severity) for f in findings] == [
+        (6, Severity.WARNING),
+        (7, Severity.WARNING),
+        (10, Severity.WARNING),
+    ]
+    assert "unbounded .all() query" in findings[0].message
+
+
+def test_flags_session_commit_in_repository_paths_and_allows_services() -> None:
+    source = (
+        "class UserRepo:\n"
+        "    async def save(self, session, db, user) -> None:\n"
+        "        session.add(user)\n"
+        "        await session.commit()\n"
+        "        await db.commit()\n"
+        "        await session.flush()\n"
+    )
+    for path in (
+        "app/repositories/users.py",
+        "app/repos/users.py",
+        "app/dal/users.py",
+        "app/dao/users.py",
+        "app/repository.py",
+        "app/repo.py",
+    ):
+        findings = _run(source, path=path)
+        assert [(f.line, f.severity) for f in findings] == [(4, Severity.WARNING), (5, Severity.WARNING)]
+        assert "flush()" in findings[0].message
+    assert _run(source, path="app/services/users.py") == []
+    assert _run(source, path="tests/repositories/test_users.py") == []
+
+
+def test_ignores_ancestor_repos_directory_above_project_root() -> None:
+    source = "async def login(session) -> None:\n    await session.commit()\n"
+    assert _run(source, path="repos/myproject/src/services/auth.py") == []
+    assert _run(source, path="/Users/alice/repos/myproject/src/services/auth.py") == []
+    assert _run(source, path="/Users/alice/repos/myproject/services/auth.py") == []
+    findings = _run(source, path="repos/myproject/src/repositories/users.py")
+    assert [(f.line, f.severity) for f in findings] == [(2, Severity.WARNING)]

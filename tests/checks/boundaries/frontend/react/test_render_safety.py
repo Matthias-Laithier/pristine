@@ -170,3 +170,28 @@ def test_exempts_plain_pascal_utils_and_module_jsx_and_catches_omitted_slot_and_
         "});\n"
     )
     assert _lines(_run(tsx)) == [(6, Severity.ERROR)]
+
+
+def test_flags_ref_current_render_access_and_exempts_callbacks_effects_and_lazy_init() -> None:
+    source = (
+        "import React, { useEffect, useRef } from 'react';\n"
+        "export function Counter({ other }: { other: { current: number } }) {\n"
+        "  const countRef = useRef(0);\n"
+        "  const lazyRef = React.useRef<number | null>(null);\n"
+        "  if (lazyRef.current === null) { lazyRef.current = 1; }\n"
+        "  if (!lazyRef.current) { lazyRef.current = 2; }\n"
+        "  countRef.current = countRef.current + 1;\n"
+        "  const snap = countRef.current;\n"
+        "  useEffect(() => { countRef.current += 1; }, []);\n"
+        "  return <button onClick={() => { countRef.current = 0; }}>{snap + other.current}</button>;\n"
+        "}\n"
+        "export function useRenderCount() {\n"
+        "  const r = useRef(0);\n"
+        "  r.current++;\n"
+        "  return r.current;\n"
+        "}\n"
+    )
+    findings = _run(source)
+    assert _lines(findings) == [(7, Severity.ERROR), (8, Severity.ERROR), (14, Severity.ERROR), (15, Severity.ERROR)]
+    assert "writes 'countRef.current'" in findings[0].message
+    assert "reads 'countRef.current'" in findings[1].message
