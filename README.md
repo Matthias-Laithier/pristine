@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Fast structural, architectural, and defect checks for Python, JavaScript, and TypeScript — built for AI coding agents and the humans reviewing their code.</p>
+<p align="center">Code structure, architecture, and defect checks for Python, JavaScript, and TypeScript.</p>
 
 <p align="center">
   <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/badge/PyPI-pristine--cli-blue" alt="PyPI"></a>
@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/python-3.15%2B-blue" alt="Python 3.15+">
 </p>
 
-Pristine catches the structural drift, copy-pasted logic, architectural shortcuts, and subtle runtime hazards that slip past standard formatters and linters. Every finding comes with a stable ID, exact location, and concrete fix.
+Pristine checks codebases for structural decay, duplicated logic, architectural boundary violations, and common runtime bugs. Each finding reports a stable check ID, file and line, and the fix.
 
 ## Install
 
@@ -23,21 +23,19 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.15+:
 uv tool install --python 3.15 pristine-cli
 ```
 
-Upgrade later with `uv tool upgrade pristine-cli`. The installed command is `pristine`.
+To update later, run `uv tool upgrade pristine-cli`. The installed command is `pristine`.
 
 ## Quick start
 
 ```sh
 pristine check src tests            # scan source and tests
 pristine check --changed --context  # check git-modified files with source lines
-pristine project .                  # verify Makefile, lint/type strictness, and lockfiles
-pristine guide                      # print the 7-line coding guide for agents
+pristine project .                  # check Makefile, lint/type config, and lockfiles
+pristine guide                      # print the 7-line guide for coding agents
 pristine checks                     # list all 85 checks
 ```
 
-### Use with AI coding agents
-
-Add this to your `AGENTS.md` or `CLAUDE.md`:
+To use Pristine with an AI coding agent, add this to `AGENTS.md` or `CLAUDE.md`:
 
 ```text
 Before coding, run `pristine guide`. Run `pristine check` on touched directories and `pristine project` on the root, then the project's gate before finishing. Report failures, meaningful exceptions, and unverified behavior.
@@ -45,26 +43,26 @@ Before coding, run `pristine guide`. Run `pristine check` on touched directories
 
 ## What it checks
 
-85 high-precision checks across `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts` — designed to run alongside your formatter, linter, type checker, and test suite:
+85 checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts`. Run Pristine alongside your formatter, linter, type checker, and test suite.
 
-- **Structure (`STR`)** — file and function size, nesting depth, noise comments, exact and structural (renamed-variable) logic clones, directory layout, and module cohesion.
-- **Dependencies & Architecture (`DEP`)** — import cycles, unidirectional directory flow, public facades, fan-out and unstable hubs, dead modules, scattered contract strings, full-stack API parity, and declared package dependencies.
-- **Runtime Safety (`SAFE`)** — swallowed failures, missing timeouts, injection patterns, blocking async calls, unbounded fan-out, N+1 queries, secret logging, unvalidated boundary parsing (Pydantic/Zod), and FastAPI / SQLAlchemy / React / TanStack Query / Vite / Tailwind hazards.
-- **Tests (`TEST`)** — test placement, assertion-free or existence-only tests, nondeterministic sleeps and unseeded randomness, skipped/focused tests, private state access, React Testing Library craft, and untested production modules.
-- **Project & Dependencies (`PROJ`, `audit`)** — Makefile targets, verification gates, strict formatter/lint/type-checker config, reproducible lockfiles, and optional `pristine audit` vulnerability checks via OSV-Scanner.
+- **Structure (`STR`)** - file and function size, nesting depth, comments, exact and structural (renamed-variable) function clones, directory layout, and module cohesion.
+- **Dependencies (`DEP`)** - import cycles, unidirectional directory flow, public facades, fan-out and unstable hubs, dead modules, scattered contract strings, full-stack API parity, and declared package dependencies.
+- **Safety (`SAFE`)** - swallowed errors, missing timeouts, injection patterns, blocking async calls, unbounded fan-out, N+1 queries, secret logging, unvalidated boundary parsing (Pydantic and Zod), and FastAPI, SQLAlchemy, React, TanStack Query, Vite, and Tailwind issues.
+- **Tests (`TEST`)** - test placement, assertion-free or existence-only tests, sleeps and unseeded randomness, skipped or focused tests, private state access, React Testing Library patterns, and untested production modules.
+- **Project (`PROJ`, `audit`)** - Makefile targets, verification gates, strict formatter/lint/type-checker config, lockfiles, and optional `pristine audit` checks via OSV-Scanner.
 
-Run `pristine checks [ID|GROUP]` to see exact coverage and exemptions.
+Run `pristine checks [ID|GROUP]` to print exact coverage and exemptions.
 
-## Everyday workflow
+## Common flags
 
-- **Scope to your diff**: `pristine check --changed` or `--diff main` (add `--diff-lines` to report only touched lines).
-- **Filter or prioritize**: `--only SAFE`, `--only STR-22`, `--triage topo` (fix foundations before callers), `--fail-on-warning`, `--json`.
-- **Architecture tools**: `pristine init` generates a starter `pristine.toml`, `pristine map` prints an architectural atlas, and `pristine impact --changed --tests-only` lists the minimal tests affected by your changes.
-- **Suppress one line**: add `# pristine: ignore` (or `// pristine: ignore` in JS/TS) inline or on the line above a declaration.
+- Scope to a diff with `--changed` or `--diff main` (add `--diff-lines` to report only touched lines).
+- Filter or order output with `--only SAFE`, `--only STR-22`, `--triage topo`, `--fail-on-warning`, or `--json`.
+- Inspect repo architecture with `pristine init` (starter `pristine.toml`), `pristine map` (dependency atlas), and `pristine impact --changed --tests-only` (affected tests).
+- Suppress a line with `# pristine: ignore` (or `// pristine: ignore` in JS/TS), either inline or on the line above a declaration.
 
-## Optional architecture contract (`pristine.toml`)
+## Architecture contract (`pristine.toml`)
 
-Drop a `pristine.toml` at your repo root (or `[tool.pristine]` in `pyproject.toml`) to enforce layers, isolated features, forbidden imports, and ownership rules:
+Add `pristine.toml` at the repo root (or `[tool.pristine]` in `pyproject.toml`) to enforce layers, isolated features, forbidden imports, and ownership rules:
 
 ```toml
 exclude = ["generated/**"]
@@ -87,9 +85,9 @@ calls = ["pathlib.Path", "os.path.join"]
 reason = "centralize filesystem paths"
 ```
 
-## Fast by default
+## Performance
 
-Pristine runs in parallel across isolated workers and automatically caches unchanged files in `.pristine_cache/` (disable with `--no-cache`):
+Pristine runs across parallel worker processes and caches unchanged files in `.pristine_cache/` (pass `--no-cache` to bypass it).
 
 | Repository | Language | Files | Lines | First run | Repeat run |
 | --- | --- | ---: | ---: | ---: | ---: |
