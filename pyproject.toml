@@ -6,13 +6,41 @@ readme = "README.md"
 authors = [{name = "Matthias Laithier", email = "matthias.laithier@gmail.com"}]
 license = "MIT"
 requires-python = ">=3.15"
-keywords = ["ai-agents", "coding-standards", "code-quality", "static-analysis", "linter", "tree-sitter"]
+keywords = [
+    "software-factory",
+    "ai-coding-agents",
+    "ai-agents",
+    "agentic-coding",
+    "harness-engineering",
+    "guardrails",
+    "agents-md",
+    "claude-code",
+    "codex",
+    "cursor",
+    "opencode",
+    "static-analysis",
+    "linter",
+    "code-quality",
+    "coding-standards",
+    "architecture",
+    "dependency-graph",
+    "code-duplication",
+    "tree-sitter",
+    "python",
+    "typescript",
+    "javascript",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: JavaScript",
     "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Security",
 ]
 dependencies = [
     "tree-sitter>=0.25,<0.26",
