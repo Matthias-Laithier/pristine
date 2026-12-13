@@ -1,5 +1,4 @@
 import argparse
-import os
 from collections.abc import Callable, Sequence
 lazy from concurrent.futures import Future, ThreadPoolExecutor
 lazy from contextlib import nullcontext
@@ -19,15 +18,16 @@ lazy from pristine.services.isolated_inspection import WORKER_COMMAND, worker_ou
 lazy from pristine.services.outcome_cache import opening as cache_opening
 lazy from pristine.services.outcome_cache import path_cache
 
-CACHE_DIRECTORY_SETTING, GRAMMAR_CACHE_SETTING = "PRISTINE_CACHE_DIR", "TSLP_CACHE_DIR"
 MAX_PATH_CHECK_WORKERS = 4
 
 
-def cache_session(arguments: argparse.Namespace) -> cache_opening.CacheSession | None:
+def cache_session(
+    arguments: argparse.Namespace, cache_dir: str | None = None, grammar_cache_dir: str | None = None
+) -> cache_opening.CacheSession | None:
     if arguments.no_cache:
         return None
-    locs = cache_opening.cache_locations(arguments.paths or [Path(".")], os.environ.get(CACHE_DIRECTORY_SETTING))
-    return None if locs is None else cache_opening.open_cache_session(locs, os.environ.get(GRAMMAR_CACHE_SETTING))
+    locs = cache_opening.cache_locations(arguments.paths or [Path(".")], cache_dir)
+    return None if locs is None else cache_opening.open_cache_session(locs, grammar_cache_dir)
 
 
 def _collect_path_findings(pending: list[tuple[PathCheck, Future[list[Finding]]]]) -> list[Finding]:

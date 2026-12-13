@@ -110,8 +110,8 @@ def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
         if not sep or not hmac.compare_digest(seal, _seal(secret, payload)):
             return {}, 0
         if payload.startswith(MARSHAL_MAGIC):
-            view = memoryview(payload)[len(MARSHAL_MAGIC) :]
-            doc: object = marshal.loads(view, allow_code=False)  # noqa: S302 — authenticated above; code objects disabled
+            authenticated_payload = memoryview(payload)[len(MARSHAL_MAGIC) :]
+            doc: object = marshal.loads(authenticated_payload, allow_code=False)  # noqa: S302
         else:
             doc = json.loads(payload)
     except (OSError, ValueError, EOFError, RecursionError):  # fmt: skip

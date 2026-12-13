@@ -2,13 +2,8 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.data_flow.injection.scripts.values import (
-    DEFAULT,
-    NAMESPACE,
-    is_built,
-    is_trusted,
-    script_imports,
-)
+from pristine.checks.boundaries.data_flow.injection.scripts.imports import DEFAULT, NAMESPACE, script_imports
+from pristine.checks.boundaries.data_flow.injection.scripts.values import is_built, is_trusted
 from pristine.syntax.parsing import ParsedFile, node_text
 
 EVAL_LENGTH = 4
@@ -62,9 +57,9 @@ def scan_processes(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
     for node in parsed.nodes_by_type.get("call_expression", ()):
         if is_ascii and text[node.start_byte] not in first_chars:
             continue
-        fn = node.named_child(0)
-        if fn is None:
+        if not node.named_child_count:
             continue
+        fn = node.named_child(0)
         raw = text_of(fn) or ""
         callee = "".join(raw.split()) if (" " in raw or "\n" in raw or "\t" in raw or "\r" in raw) else raw
         receiver, _, member = callee.rpartition(".")
@@ -96,8 +91,7 @@ def _all_trusted(parsed: ParsedFile, nodes: list[Node]) -> bool:
 def _scan_jsx_markup(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
     text_of = parsed.text_of
     for node in parsed.nodes_by_type.get("jsx_attribute", ()):
-        first = node.named_child(0)
-        if first is None or text_of(first) != DANGEROUS_ATTRIBUTE:
+        if not node.named_child_count or text_of(node.named_child(0)) != DANGEROUS_ATTRIBUTE:
             continue
         if not _all_trusted(parsed, html_values(node)):
             yield node, f"'{DANGEROUS_ATTRIBUTE}' renders non-literal markup; {MARKUP_FIX}"
@@ -119,9 +113,9 @@ def _scan_assignment_markup(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
 
 
 def _eval_or_raw_message(parsed: ParsedFile, node: Node, *, has_raw: bool, has_eval: bool) -> str | None:
-    fn = node.named_child(0)
-    if fn is None:
+    if not node.named_child_count:
         return None
+    fn = node.named_child(0)
     text, is_ascii, text_of = parsed.text, parsed.is_ascii, parsed.text_of
     if has_eval and fn.type == "identifier" and (not is_ascii or fn.end_byte - fn.start_byte == EVAL_LENGTH):
         args_node = node.child_by_field_name("arguments") if text_of(fn) == "eval" else None

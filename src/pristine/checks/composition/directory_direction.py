@@ -38,7 +38,7 @@ def _production_dirs(paths: Iterable[str], barrels: set[str]) -> dict[str, str]:
 
 
 def _partition_edges(
-    edges: list[ImportEdge], directories: dict[str, str]
+    edges: list[ImportEdge], directories: dict[str, str], barrels: set[str]
 ) -> tuple[
     dict[str, list[str]],
     dict[tuple[str, str], list[ImportEdge]],
@@ -50,6 +50,8 @@ def _partition_edges(
     cross_dir = defaultdict[str, defaultdict[str, list[ImportEdge]]](lambda: defaultdict(list))
     for edge in edges:
         src, dst = edge.source, edge.target
+        if src in barrels:
+            continue
         if (source_dir := directories.get(src)) is None or (target_dir := directories.get(dst)) is None:
             continue
         if source_dir == target_dir:
@@ -153,9 +155,7 @@ def check_directory_direction(paths: list[str]) -> list[Finding]:
     if candidates := {p for p in sources if p in directories and p.endswith("__init__.py")}:
         used = {p for e in edges for p in (e.source, e.target) if p in candidates}
         barrels.update(p for p in used if is_pure_barrel_source(sources[p]))
-    graph, by_pair, ancestor_pairs, same_dir = _partition_edges(
-        edges, {p: d for p, d in directories.items() if p not in barrels}
-    )
+    graph, by_pair, ancestor_pairs, same_dir = _partition_edges(edges, directories, barrels)
     findings = [
         finding
         for component in sorted(cyclic_components(graph), key=min)

@@ -15,6 +15,7 @@ HTTP_EXC_MSG = (
     "re-raise HTTPException first or catch specific exceptions"
 )
 LEGACY_MSG = "legacy FastAPI default-argument syntax '= {name}(...)'; use Annotated[T, {name}(...)]"
+UPLOAD_GUARDS = ("max_size", "content-length", "content_length")
 
 
 def type_names(parsed: ParsedFile, node: Node | None) -> set[str]:
@@ -134,3 +135,27 @@ def depends_helper_findings(
         params = [param_info(parsed, p) for p in pnode.named_children]
         if _is_depends_helper(params, bindings):
             yield from legacy_param_findings(parsed, params, bindings, check_id)
+
+
+def is_unbounded_upload_read(parsed: ParsedFile, args: Node | None) -> bool:
+    if args is None:
+        return False
+    items = [c for c in args.named_children if c.type != "comment"]
+    if not items:
+        return True
+    val = items[0].child_by_field_name("value") if items[0].type == "keyword_argument" else items[0]
+    return len(items) == 1 and (parsed.text_of(val) or "").strip("() ") == "-1"
+
+
+def _is_upload_guard_node(parsed: ParsedFile, node: Node) -> bool:
+    if node.type == "identifier":
+        name = parsed.text_of(node) or ""
+        return name.startswith("MAX_") or any(k in name.lower() for k in UPLOAD_GUARDS)
+    if node.type == "string":
+        text = (parsed.text_of(node) or "").lower()
+        return any(k in text for k in UPLOAD_GUARDS)
+    return False
+
+
+def has_upload_guard(parsed: ParsedFile, body: Node) -> bool:
+    return any(_is_upload_guard_node(parsed, node) for node in owned_nodes(body, SCOPE_BREAK))

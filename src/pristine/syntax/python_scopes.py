@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 
 lazy from tree_sitter import Node
 
@@ -43,7 +44,7 @@ def enclosing_scope(node: Node) -> Node:
 
 
 def own_nodes(
-    scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS, *, kinds: frozenset[str] | None = None
+    scope: Node, boundaries: frozenset[str] = NESTED_SCOPE_KINDS, *, kinds: AbstractSet[str] | None = None
 ) -> Iterator[Node]:
     if not scope.named_child_count:
         return
@@ -58,8 +59,8 @@ def own_nodes(
         if kind in boundaries:
             continue
         count = node.named_child_count
-        if count == 1 and (child := node.named_child(0)) is not None:
-            append(child)
+        if count == 1:
+            append(node.named_child(0))
         elif count > 1:
             children = node.named_children
             children.reverse()
@@ -69,7 +70,7 @@ def own_nodes(
 def _first_identifier(group: Node) -> Node | None:
     if group.type == "identifier":
         return group
-    if group.named_child_count and (first := group.named_child(0)) is not None and first.type == "identifier":
+    if group.named_child_count and (first := group.named_child(0)).type == "identifier":
         return first
     return next((node for node in all_nodes(group) if node.type == "identifier"), None)
 

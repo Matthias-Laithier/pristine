@@ -171,4 +171,6 @@ def function_scope(
     scope_id = counter.next_id()
     params = {name: f"S{scope_id}:p{index}" for index, name in enumerate(arg_names(function.args))}
     locals_pool, verbatim = _collect_scope_bindings(statements)
-    return PythonScope(scope_id, params, locals_pool - params.keys(), verbatim - params.keys(), parent)
+    return PythonScope(
+        scope_id, params, frozenset(locals_pool - params.keys()), frozenset(verbatim - params.keys()), parent
+    )

@@ -2,7 +2,8 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
-from pristine.checks.boundaries.data_flow.injection.python.execution import scan_execution, scan_sql
+from pristine.checks.boundaries.data_flow.injection.python.execution import scan_execution
+from pristine.checks.boundaries.data_flow.injection.python.sql import scan_sql
 from pristine.checks.boundaries.data_flow.injection.scripts.injection import scan_script
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity

@@ -11,7 +11,10 @@ USE_STATE_CALLEES = frozenset({"useState", "React.useState"})
 NULLISH_LITERALS = frozenset({"null", "undefined"})
 NULL_EQ_OPS = frozenset({"==", "==="})
 ASSIGN_KINDS = frozenset({"assignment_expression", "augmented_assignment_expression"})
-REF_FIX = "do not read or write ref.current during render; move ref access into an effect or event handler"
+REF_FIX = (
+    "do not read or write ref.current during render; move ref access into an event handler, ref callback, "
+    "or external-store subscriber (never useEffect)"
+)
 SETTER_FIX = "do not call a useState setter unconditionally during render; derive state or guard the update"
 
 type RoleLookup = Callable[[sp.ParsedFile, Node], tuple[bool, bool]]

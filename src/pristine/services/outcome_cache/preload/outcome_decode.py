@@ -5,7 +5,7 @@ from typing import Protocol, TypeGuard
 
 from pristine.files.paths import PathResolver
 from pristine.reports.findings import Finding
-from pristine.reports.outcome_lines import decoded_body, decoded_checked, decoded_suppressed
+from pristine.reports.outcome_lines import decoded_body, decoded_checked
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Skipped, Unsupported
 from pristine.services.outcome_cache.preload.compact import IFMT_MASK, PredecodedOutcome, compact_findings
 
@@ -36,9 +36,9 @@ def valid_outcome(entry: dict[str, object], path: str, key: str, stored_reads: R
         if reads is None:
             return None
         if "cf" in entry:
-            return Checked(compact_findings(path, entry["cf"]), reads, decoded_suppressed(entry.get("suppressed")))
+            return Checked(compact_findings(path, entry["cf"]), reads)
         findings = entry.get("findings")
-        checked = decoded_checked(findings, reads, entry.get("suppressed")) if _is_json_array(findings) else None
+        checked = decoded_checked(findings, reads) if _is_json_array(findings) else None
         return checked if checked is not None and all(finding.path == path for finding in checked.findings) else None
     except (KeyError, ValueError, TypeError):  # fmt: skip
         return None
@@ -80,8 +80,7 @@ def _decode_fast_checked(
         findings = pre_cf.get(path)
         if findings is None:
             findings = compact_findings(path, entry["cf"])
-        sup_raw = entry.get("suppressed")
-        return Checked(findings, reads, 0 if sup_raw is None else decoded_suppressed(sup_raw))
+        return Checked(findings, reads)
     except (KeyError, ValueError, TypeError):  # fmt: skip
         return None
 

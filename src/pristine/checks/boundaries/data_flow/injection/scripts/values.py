@@ -1,15 +1,14 @@
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 lazy from tree_sitter import Node
 
-from pristine.clients.literals import string_content
-from pristine.clients.script_imports import binding_targets, import_bindings, is_type_only_import
+from pristine.checks.boundaries.data_flow.injection.scripts.imports import DEFAULT, NAMESPACE, script_imports
+from pristine.clients.script_calls import bound_names
+from pristine.syntax.nodes import FUNCTION_KINDS
 from pristine.syntax.parsing import ParsedFile, module_statements, node_text
 from pristine.syntax.python_scopes import ancestors
 
-DEFAULT = "default"
-NAMESPACE = "*"
 NUMBER_CONVERSIONS = frozenset(["Number", "parseInt", "parseFloat"])
 ESCAPING_EXPORTS = frozenset(
     {("dompurify", "sanitize"), ("isomorphic-dompurify", "sanitize"), ("sanitize-html", DEFAULT)}
@@ -22,50 +21,6 @@ REQUEST_ATTRIBUTES = frozenset(["GET", "POST", "META", "FILES", "COOKIES", "REQU
 LITERAL_KINDS = frozenset(["string", "number", "true", "false", "null", "undefined"])
 BUILT_KINDS = frozenset({"template_string", "binary_expression"})
 TEXT_KINDS = frozenset({"string_fragment", "escape_sequence"})
-
-
-def _required_imports(declarator: Node) -> Iterator[tuple[str, tuple[str, str]]]:
-    value = declarator.child_by_field_name("value")
-    if (
-        value is None
-        or value.type != "call_expression"
-        or node_text(value.child_by_field_name("function")) != "require"
-    ):
-        return
-    arguments = value.child_by_field_name("arguments")
-    source = string_content(arguments.named_children[0]) if arguments and arguments.named_children else None
-    pattern = declarator.child_by_field_name("name")
-    if source is None or pattern is None:
-        return
-    if pattern.type == "identifier":
-        yield node_text(pattern) or "", (source, DEFAULT)
-    for child in pattern.named_children if pattern.type == "object_pattern" else ():
-        local = child.child_by_field_name("value") or child
-        yield node_text(local) or "", (source, node_text(child.child_by_field_name("key") or child) or "")
-
-
-def _esm_imports(node: Node) -> Iterator[tuple[str, tuple[str, str]]]:
-    source = string_content(node.child_by_field_name("source"))
-    if source is None or is_type_only_import(node):
-        return
-    for binding in import_bindings(node):
-        for local, target in binding_targets(binding, source, runtime_only=True):
-            yield local, (source, NAMESPACE if binding.type == "namespace_import" else target[len(source) + 1 :])
-
-
-def _compute_script_imports(parsed: ParsedFile) -> dict[str, tuple[str, str]]:
-    by_type = parsed.nodes_by_type
-    imports: dict[str, tuple[str, str]] = {}
-    for node in by_type.get("import_statement", ()):
-        imports.update(_esm_imports(node))
-    if "require" in parsed.text:
-        for node in by_type.get("variable_declarator", ()):
-            imports.update(_required_imports(node))
-    return imports
-
-
-def script_imports(parsed: ParsedFile) -> dict[str, tuple[str, str]]:
-    return parsed.shared(dict, _compute_script_imports)
 
 
 def is_escaping_api(call: Node, parsed: ParsedFile) -> bool:
@@ -119,16 +74,36 @@ def _compute_module_literal_names(parsed: ParsedFile) -> frozenset[str]:
     )
 
 
+def _is_script_constant_ref(text: str) -> bool:
+    parts = text.split(".")
+    tail = parts[-1]
+    if not CONSTANT_NAME.fullmatch(tail) or tail in REQUEST_ATTRIBUTES:
+        return False
+    return len(parts) == 1 or (bool(parts[0]) and parts[0][0].isupper())
+
+
+def _is_script_param(node: Node, name: str) -> bool:
+    for scope in ancestors(node):
+        if scope.type not in FUNCTION_KINDS:
+            continue
+        params = scope.child_by_field_name("parameters") or scope.child_by_field_name("parameter")
+        if name in bound_names(params):
+            return True
+    return False
+
+
 def is_constant_name(node: Node, parsed: ParsedFile) -> bool:
     text = parsed.text_of(node) or ""
-    if any(CONSTANT_NAME.fullmatch(s) for s in text.split(".") if s not in REQUEST_ATTRIBUTES) or text in parsed.shared(
-        frozenset, _compute_module_literal_names
-    ):
+    if text in parsed.shared(frozenset, _compute_module_literal_names):
         return True
     if node.type != "identifier":
+        return _is_script_constant_ref(text)
+    if _is_script_param(node, text):
         return False
     values = next((found for scope in ancestors(node) if (found := declared_values(scope, node))), [])
-    return bool(values) and all(is_trusted(value, parsed) for value in values)
+    if values:
+        return all(is_trusted(value, parsed) for value in values)
+    return _is_script_constant_ref(text)
 
 
 def call_parts(node: Node) -> tuple[Node | None, str | None, list[Node]]:
@@ -177,4 +152,9 @@ _TRUST_RULES: dict[str, Callable[[Node, ParsedFile], bool]] = {
 
 
 def is_built(node: Node, parsed: ParsedFile) -> bool:
-    return node.type in BUILT_KINDS and not is_trusted(node, parsed)
+    if node.type in BUILT_KINDS:
+        return not is_trusted(node, parsed)
+    if node.type == "identifier":
+        values = next((found for scope in ancestors(node) if (found := declared_values(scope, node))), [])
+        return any(val.type in BUILT_KINDS and not is_trusted(val, parsed) for val in values)
+    return False

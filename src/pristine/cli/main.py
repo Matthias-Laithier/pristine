@@ -1,4 +1,5 @@
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 lazy from contextlib import ExitStack
@@ -61,7 +62,9 @@ def run_check(arguments: argparse.Namespace) -> int:
     extra_excludes, contract_error = filters.contract_excludes(arguments.paths)
     if contract_error is not None:
         return print_report(contract_error, arguments)
-    session = cache_session(arguments)
+    cache_dir = os.environ.get("PRISTINE_CACHE_DIR")
+    grammar_cache_dir = os.environ.get("TREE_SITTER_LANGUAGE_PACK_CACHE_DIR") or os.environ.get("TSLP_CACHE_DIR")
+    session = cache_session(arguments, cache_dir, grammar_cache_dir)
     use_path = getattr(arguments, "triage", "density") != "topo" and path_checks is check_registry.path_checks
     with fresh_file_stats(), ExitStack() as stack:
         stack.enter_context(cache_ls_files())

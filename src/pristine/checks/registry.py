@@ -74,7 +74,6 @@ lazy from pristine.checks.core.placement import (
 lazy from pristine.checks.core.placement.global_placement import check as global_placement
 lazy from pristine.checks.core.placement.layout import directory_grouping
 lazy from pristine.checks.core.readability import (
-    comments,
     dispatch_chains,
     empty_bodies,
     file_size,
@@ -83,6 +82,7 @@ lazy from pristine.checks.core.readability import (
     nested_components,
     nesting,
 )
+lazy from pristine.checks.core.readability.comments import check as comments
 lazy from pristine.checks.core.readability.duplicate_types import check as duplicate_types
 lazy from pristine.checks.core.readability.function_clones import check as function_clones
 lazy from pristine.checks.core.readability.structural_clones import check as structural_clones

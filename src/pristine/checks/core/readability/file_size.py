@@ -10,7 +10,11 @@ def check_file_size(parsed: ParsedFile) -> list[Finding]:
     line_count = len(parsed.lines)
     if line_count <= FILE_LINE_LIMIT:
         return []
-    message = f"file has {line_count} lines (hard limit {FILE_LINE_LIMIT}); split it along clean boundaries"
+    message = (
+        f"file has {line_count} lines (hard limit {FILE_LINE_LIMIT}); "
+        "split along cohesive responsibilities with small interfaces — "
+        "do NOT compress formatting, strip blank lines, or slice into vague '_helpers'/'_part2' files"
+    )
     return [Finding(parsed.path, 1, CHECK_ID, Severity.ERROR, message)]
 
 

@@ -1,8 +1,19 @@
-import re
 from operator import itemgetter
 
 lazy from tree_sitter import Node
 
+from pristine.checks.core.readability.comments.directives import (
+    CHECKED_JAVASCRIPT_SUFFIXES,
+    COMMENT_REMEDIATION,
+    DIRECTIVE_COMMENT_PATTERN,
+    DOC_REMEDIATION,
+    DOC_TEXT_HINT,
+    FRAMEWORK_DECORATOR_NAMES,
+    JSDOC_DECORATION,
+    SCRIPT_METADATA,
+    SCRIPT_METADATA_MARKER,
+    TYPE_TAG,
+)
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax.nodes import COMMENT_KINDS, DOCUMENTATION_PREFIXES, is_first_docstring
@@ -10,30 +21,6 @@ from pristine.syntax.parsing import ParsedFile, is_docstring, line_of
 
 CHECK_ID, PYTHON, PREVIEW_LENGTH = "STR-4", "python", 60
 PREVIEW_WORD_LIMIT = PREVIEW_LENGTH // 2 + 1
-DOC_TEXT_HINT = "allowed only on units a framework or published reference generator reads (STR-4 exceptions)"
-SCRIPT_METADATA_MARKER = "# /// "
-SCRIPT_METADATA = re.compile(r"(?m)^# /// (?P<type>[a-zA-Z0-9-]+)$\s(?P<content>(^#(| .*)$\s)+)^# ///$")
-DIRECTIVE_COMMENT_PATTERN = re.compile(
-    r"^\s*+(?>(?:#+|//+!?|/\*+!?|--+|;+|%+)?)?\s*+(?:"
-    r"noqa\b|pristine\s*:\s*ignore\b|type:\s|fmt:\s*(off|on|skip)\b|pragma\b|(-\*-\s*)?(en)?coding[:=]"
-    r"|(pyright|mypy|ty|pyrefly|pylint|ruff|flake8|isort|jshint|jscs)\s*:"
-    r"|(eslint|stylelint|oxlint)-(disable|enable)|@ts-(ignore|expect-error|nocheck|check)\b"
-    r"|(prettier|biome|deno-lint|dprint)-ignore|(istanbul|c8|v8)\s+ignore\b|<reference\s"
-    r"|@(jsx|jsxImportSource|vitest-environment|jest-environment)\b|SPDX-License-Identifier:"
-    r")",
-    re.IGNORECASE,
-)
-CHECKED_JAVASCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
-JSDOC_DECORATION = re.compile(r"^\s*(/\*\*|\*/|\*)?|\*/\s*$")
-TYPE, NAME = r"\{.+\}", r"\[?[\w$.]+(=[^\]]*)?\]?"
-TYPE_TAG = re.compile(
-    rf"@(type|satisfies)\s*{TYPE}|@(param|property)\s*{TYPE}\s*{NAME}|@returns?\s*{TYPE}"
-    rf"|@typedef\s*({TYPE}\s*)?[\w$]+|@template\s+({TYPE}\s+)?[\w$]+(\s*,\s*[\w$]+)*"
-)
-FRAMEWORK_DECORATOR_NAMES = frozenset(
-    {"tool", "tool_plain", "function_tool", "resource", "prompt", "command", "group"}
-    | {"get", "post", "put", "patch", "delete", "api_route"}
-)
 NON_READING_FIELDS = {"attribute": "attribute", "keyword_argument": "name", "assignment": "left"}
 QUOTE_CHARS, STRING_PREFIXES = frozenset({'"', "'"}), frozenset("rRuUbBfF")
 
@@ -120,8 +107,7 @@ def _python_docstrings(parsed: ParsedFile) -> list[Node]:
         for block in by_type.get("block", ())
         if (not is_ascii or _starts_with_string(text, block.start_byte, length))
         and block.named_child_count
-        and (first := block.named_child(0)) is not None
-        and is_first_docstring(first)
+        and is_first_docstring(first := block.named_child(0))
     )
     return docs
 
@@ -146,9 +132,9 @@ def _build_findings(
         shown = text.strip() if simple else " ".join(text.split(None, PREVIEW_WORD_LIMIT)[:PREVIEW_WORD_LIMIT])
         shown = shown[:PREVIEW_LENGTH]
         msg = (
-            f"documentation text '{shown}' is {DOC_TEXT_HINT}"
+            f"documentation text '{shown}' is {DOC_TEXT_HINT}; {DOC_REMEDIATION}"
             if is_doc
-            else f"comment '{shown}'; make the code say it, then delete the comment"
+            else f"comment '{shown}'; {COMMENT_REMEDIATION}"
         )
         findings.append(Finding(path, line, CHECK_ID, Severity.ERROR, msg))
     return findings

@@ -106,7 +106,7 @@ def _unchained_raises(parsed: ParsedFile, check_id: str, clause: Node) -> Iterat
         if node.type != "raise_statement" or node.named_child_count == 0 or _has_from_clause(node):
             continue
         raised = node.named_child(0)
-        if raised is None or raised.type != "call":
+        if raised.type != "call":
             continue
         msg = "raises a new exception inside except without chaining; use 'raise ... from err' (or 'from None')"
         yield Finding(parsed.path, line_of(node), check_id, Severity.WARNING, msg)

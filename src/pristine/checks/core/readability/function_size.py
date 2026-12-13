@@ -89,7 +89,7 @@ def check_function_size(parsed: ParsedFile) -> list[Finding]:
             CHECK_ID,
             sev,
             f"function '{_function_name(parsed, node)}' has {count} non-blank lines ({FUNCTION_LINE_LIMIT.describe()}); "
-            "extract named helpers along real jobs",
+            "extract cohesive named helpers — do NOT compress lines, chain statements with ';', or pass 6+ params to mechanical wrappers",
         )
         for node, count, sev in oversized
         if not (check_match and node.type == "function_definition" and is_exhaustive_match_function(node))

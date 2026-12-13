@@ -57,7 +57,7 @@ def _py_env_read_key(node: Node, bindings: dict[str, str]) -> str | None:
         if callee not in PYTHON_ENV_CALLS and qualified_callee(callee, bindings) not in PYTHON_ENV_CALLS:
             return None
         args = node.child_by_field_name("arguments")
-        return _py_string(args.named_child(0)) if args is not None else None
+        return _py_string(args.named_child(0)) if args is not None and args.named_child_count else None
     if node.type != "subscript":
         return None
     value = compact_text(node.child_by_field_name("value"))

@@ -125,7 +125,8 @@ def check_nesting(parsed: ParsedFile) -> list[Finding]:
         name = "module level code" if scope.parent is None else f"function '{function_name(scope)}'"
         message = (
             f"{name} nests {depth} levels deep ({NESTING_LIMIT.describe()}); "
-            "use guard clauses or extract the deepest block into a named helper"
+            "invert checks into guard clauses or extract the deepest block into a named helper — "
+            "do NOT flatten into nested ternaries or inline IIFEs"
         )
         findings.append(Finding(parsed.path, line_of(node), CHECK_ID, severity, message))
     return findings

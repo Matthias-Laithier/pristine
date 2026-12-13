@@ -84,8 +84,8 @@ class _Emitter:
         body = node.child_by_field_name("body")
         scope_id = self.counter.next_id()
         params = {name: f"S{scope_id}:p{idx}" for idx, name in enumerate(param_names)}
-        locals_pool = collect_function_locals(body, self.content) if body is not None else frozenset()
-        child_scope = ScriptScope(scope_id, params, locals_pool - params.keys(), scope)
+        locals_pool: frozenset[str] = collect_function_locals(body, self.content) if body is not None else frozenset()
+        child_scope = ScriptScope(scope_id, params, frozenset(locals_pool - params.keys()), scope)
         self.out.append(f"({node.type}:{header}")
         if (name := node.child_by_field_name("name")) is not None and name.type == "identifier":
             self._emit_identifier(name, scope)
@@ -154,7 +154,7 @@ def _record_for(
     emitter = _Emitter(content, header)
     scope_id = emitter.counter.next_id()
     params = {name: f"S{scope_id}:p{idx}" for idx, name in enumerate(param_names)}
-    locals_pool = collect_function_locals(body, content) - params.keys()
+    locals_pool = frozenset(collect_function_locals(body, content) - params.keys())
     scope = ScriptScope(scope_id, params, locals_pool, None)
     try:
         emitter.emit(body, scope, is_root_block=True)

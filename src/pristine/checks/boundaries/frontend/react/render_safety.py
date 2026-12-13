@@ -116,19 +116,34 @@ def _call_message(callee: str, *, alloc: bool, fx: bool) -> tuple[str, bool] | N
     return None
 
 
-def _body_hits(parsed: sp.ParsedFile, *, has_jsx: bool) -> Iterator[tuple[Node, str, bool]]:
+def _body_hits(parsed: sp.ParsedFile, *, has_jsx: bool) -> Iterator[tuple[Node, str, bool, bool]]:
     text = parsed.text
     for n in parsed.nodes_of("new_expression") if "new" in text and any(t in text for t in NEW_TOKENS) else ():
         if (ctor := jn.compact_of(parsed, n.child_by_field_name("constructor"))) in NEW_ALLOCATIONS:
-            yield n, f"allocates 'new {ctor}()' during render; {ALLOC_FIX}", False
+            yield n, f"allocates 'new {ctor}()' during render; {ALLOC_FIX}", False, False
     alloc, fx = any(t in text for t in CALL_ALLOC_TOKENS), has_jsx and any(t in text for t in SIDE_EFFECT_TOKENS)
     for n in parsed.nodes_of("call_expression") if alloc or fx else ():
-        if (hit := _call_message(jn.callee_text(parsed, n), alloc=alloc, fx=fx)) is not None:
-            yield n, hit[0], hit[1]
+        callee = jn.callee_text(parsed, n)
+        if (hit := _call_message(callee, alloc=alloc, fx=fx)) is not None:
+            yield n, hit[0], hit[1], callee in jn.FETCH_CALLEES
     has_doc = has_jsx and "document" in text and "title" in text
     for n in parsed.nodes_of("assignment_expression", "augmented_assignment_expression") if has_doc else ():
         if jn.compact_of(parsed, n.child_by_field_name("left")) == "document.title":
-            yield n, f"mutates 'document.title' during render; {EFFECT_FIX}", True
+            yield n, f"mutates 'document.title' during render; {EFFECT_FIX}", True, False
+
+
+def _collect_body_findings(
+    parsed: sp.ParsedFile, roles: _Roles, *, has_jsx: bool
+) -> tuple[dict[int, Node], dict[int, list[tuple[int, Finding]]]]:
+    fns, body_by_fn = dict[int, Node](), dict[int, list[tuple[int, Finding]]]()
+    for node, msg, comp_only, is_fetch in _body_hits(parsed, has_jsx=has_jsx):
+        if (fn := jn.enclosing_body_function(node)) is None or (is_fetch and sp.is_async(fn)):
+            continue
+        is_comp, is_hook = _fn_role(parsed, fn, roles)
+        if is_comp or (is_hook and not comp_only):
+            fns[fn.id] = fn
+            body_by_fn.setdefault(fn.id, []).append((node.start_byte, _err(parsed.path, node, msg)))
+    return fns, body_by_fn
 
 
 def check_render_safety(parsed: sp.ParsedFile) -> list[Finding]:
@@ -138,14 +153,8 @@ def check_render_safety(parsed: sp.ParsedFile) -> list[Finding]:
     has_jsx = "<" in text and jn.has_jsx(parsed)
     if not has_jsx and not jn.has_hook_token(parsed):
         return []
-    roles, fns, body_by_fn = dict[int, tuple[bool, bool]](), dict[int, Node](), dict[int, list[tuple[int, Finding]]]()
-    for node, msg, comp_only in _body_hits(parsed, has_jsx=has_jsx):
-        if (fn := jn.enclosing_body_function(node)) is None:
-            continue
-        is_comp, is_hook = _fn_role(parsed, fn, roles)
-        if is_comp or (is_hook and not comp_only):
-            fns[fn.id] = fn
-            body_by_fn.setdefault(fn.id, []).append((node.start_byte, _err(parsed.path, node, msg)))
+    roles: _Roles = {}
+    fns, body_by_fn = _collect_body_findings(parsed, roles, has_jsx=has_jsx)
     role_lookup = partial(_fn_role, cache=roles)
     setter_fns, setters_by_fn = (
         collect_setters(parsed, role_lookup, CHECK_ID) if has_jsx and "useState" in text else ({}, {})

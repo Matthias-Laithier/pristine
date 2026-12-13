@@ -55,13 +55,10 @@ def _is_stub_statement(stmt: Node) -> bool:
     if stmt.type == "pass_statement":
         return True
     if stmt.type == "expression_statement" and stmt.named_child_count == 1:
-        child = stmt.named_child(0)
-        return child is not None and child.type == "ellipsis"
+        return stmt.named_child(0).type == "ellipsis"
     if stmt.type != "raise_statement" or stmt.named_child_count != 1:
         return False
     raised = stmt.named_child(0)
-    if raised is None:
-        return False
     head = callee_of(raised) if raised.type == "call" else (node_text(raised) or "")
     return head.rsplit(".", 1)[-1] == "NotImplementedError"
 

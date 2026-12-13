@@ -167,11 +167,7 @@ def _inline_style_findings(parsed: ParsedFile) -> Iterator[Finding]:
         if attr.named_child_count < MIN_PAIR or parsed.text_of(attr.named_child(0)) != "style":
             continue
         expr = attr.named_child(1)
-        obj = (
-            expr.named_child(0)
-            if expr is not None and expr.type == "jsx_expression" and expr.named_child_count
-            else None
-        )
+        obj = expr.named_child(0) if expr.type == "jsx_expression" and expr.named_child_count else None
         if obj is None or obj.type != "object":
             continue
         yield from (f for pair in obj.named_children if (f := _style_pair_finding(parsed, pair)))

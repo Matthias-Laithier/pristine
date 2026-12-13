@@ -25,10 +25,7 @@ LITERALS = frozenset(
 
 def unwrap(node: Node) -> Node:
     while node.type == "parenthesized_expression" and node.named_child_count == 1:
-        child = node.named_child(0)
-        if child is None:
-            break
-        node = child
+        node = node.named_child(0)
     return node
 
 
@@ -55,21 +52,20 @@ def same_value(parsed: ParsedFile, left: Node, right: Node) -> bool:
 def _pair_from(args: Node | None) -> tuple[Node, Node] | None:
     if args is None or args.named_child_count < PAIR_SIZE:
         return None
-    first, second = args.named_child(0), args.named_child(1)
-    return None if first is None or second is None else (unwrap(first), unwrap(second))
+    return unwrap(args.named_child(0)), unwrap(args.named_child(1))
 
 
 def _expect_candidate(parsed: ParsedFile, call: Node, fn: Node, prop: str) -> tuple[Node, Node, bool] | None:
+    if not fn.named_child_count:
+        return None
     recv = fn.named_child(0)
     args = call.child_by_field_name("arguments")
-    if recv is None or recv.type != "call_expression" or args is None or args.named_child_count != 1:
+    if recv.type != "call_expression" or args is None or args.named_child_count != 1:
         return None
     expected = recv.child_by_field_name("arguments")
     if expected is None or expected.named_child_count != 1:
         return None
     first, second = expected.named_child(0), args.named_child(0)
-    if first is None or second is None:
-        return None
     left = unwrap(first) if first.type == "parenthesized_expression" else first
     right = unwrap(second) if second.type == "parenthesized_expression" else second
     if left.type != right.type:
@@ -111,9 +107,9 @@ def _collect_matcher_candidates(parsed: ParsedFile) -> list[tuple[Node, Node, No
 
 
 def _candidate_for_call(parsed: ParsedFile, call: Node) -> tuple[Node, Node, Node, bool] | None:
-    fn = call.named_child(0)
-    if fn is None:
+    if not call.named_child_count:
         return None
+    fn = call.named_child(0)
     if fn.type == "member_expression":
         prop = parsed.text_of(fn.child_by_field_name("property"))
         if prop in MATCHERS:

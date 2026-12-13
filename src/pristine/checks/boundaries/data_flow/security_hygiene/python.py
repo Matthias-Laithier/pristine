@@ -92,8 +92,13 @@ def _py_env_fallback_findings(parsed: ParsedFile, bindings: dict[str, str]) -> I
 
 
 def _settings_field_finding(parsed: ParsedFile, stmt: Node) -> Finding | None:
-    assign = stmt.named_child(0) if stmt.type == "expression_statement" else stmt
-    if assign is None or assign.type != "assignment":
+    if stmt.type == "expression_statement":
+        if not stmt.named_child_count:
+            return None
+        assign = stmt.named_child(0)
+    else:
+        assign = stmt
+    if assign.type != "assignment":
         return None
     left = assign.child_by_field_name("left")
     name = node_text(left) if left is not None and left.type == "identifier" else None
@@ -121,5 +126,9 @@ def scan_python_defaults_and_errors(parsed: ParsedFile, bindings: dict[str, str]
         yield from _py_env_fallback_findings(parsed, bindings)
     if "BaseSettings" in text:
         yield from _py_settings_fallback_findings(parsed, bindings)
-    if "HTTPException" in text or "format_exc" in text:
+    if (
+        "HTTPException" in text
+        or "format_exc" in text
+        or ("except" in text and any(t in text for t in ("Response", "jsonify", "make_response")))
+    ):
         yield from scan_python_http_errors(parsed, bindings)

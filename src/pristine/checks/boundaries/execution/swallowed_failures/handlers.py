@@ -7,8 +7,14 @@ from pristine.syntax.nodes import CALL_KINDS, COMMENT_KINDS
 from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "SAFE-4"
-PROPAGATE_HINT = "handle it, translate it while keeping the cause, or let it propagate"
-NARROW_HINT = "narrow the catch to the expected error, or let the failure propagate"
+PROPAGATE_HINT = (
+    "handle a specific recoverable case, translate it while keeping the cause, or let it propagate — "
+    "do NOT silence it by logging before returning a fallback or listing broad exception tuples"
+)
+NARROW_HINT = (
+    "narrow the catch to the expected error, or let the failure propagate — "
+    "do NOT silence it by logging and returning a fallback"
+)
 RETURN_KEYWORD = "return "
 EXPRESSION_STATEMENT = "expression_statement"
 EXPECTED_EXCEPTIONS = frozenset(
@@ -60,7 +66,7 @@ def is_default_return_candidate(parsed: ParsedFile, last: Node, defaults: frozen
     result = normalized(parsed, last)
     if result in defaults:
         return result
-    if last.named_child_count == 1 and (child := last.named_child(0)) is not None and child.type == "identifier":
+    if last.named_child_count == 1 and last.named_child(0).type == "identifier":
         return result
     return None
 

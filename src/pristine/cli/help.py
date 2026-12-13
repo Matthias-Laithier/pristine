@@ -14,7 +14,6 @@ CHECK_DESCRIPTION = (
     "Use --changed or --diff REF to scope checks to git-modified and untracked files. "
     "Known grammars are downloaded on first use. Files are checked in isolated parallel workers. "
     "Results of unchanged files are reused from .pristine_cache/ at the repository root; --no-cache checks every file. "
-    "A 'pristine: ignore' comment suppresses findings on its line, and on the next line when the comment stands alone. "
     "--only filters reported findings to specific check IDs or groups, --context shows offending lines, and "
     "--fail-on-warning exits 1 on warnings. --max caps findings while summaries retain full counts. "
     "--json includes coverage and verification status. Deleted paths are reported as missing. "

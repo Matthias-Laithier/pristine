@@ -158,7 +158,7 @@ def _imports_server_runtime(parsed: ParsedFile) -> bool:
         if callee_of(call) != "require":
             continue
         args = call.child_by_field_name("arguments")
-        first = args.named_child(0) if args is not None else None
+        first = args.named_child(0) if args is not None and args.named_child_count else None
         if string_content(first) in SERVER_IMPORT_SPECIFIERS:
             return True
     return False

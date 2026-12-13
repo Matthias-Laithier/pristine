@@ -140,17 +140,17 @@ def test_diff_lines_scopes_findings_to_added_and_modified_lines(
     assert main(["check", ".", "--diff-lines"]) == 2
 
 
-def test_suppressed_findings_are_counted_in_text_and_json_reports(
+def test_ignore_comments_do_not_suppress_findings(
     run_pristine: RunPristine, capsys: pytest.CaptureFixture[str]
 ) -> None:
     source = "from typing import Any\nvalue: Any = 1  # pristine: ignore\n"
-    run_pristine({"suppressed.py": source})
-    assert main(["check", "suppressed.py", "--json"]) == 0
+    run_pristine({"ignored.py": source})
+    assert main(["check", "ignored.py", "--json"]) == 1
     document = json_object(json.loads(capsys.readouterr().out))
-    assert json_object(document["summary"])["suppressed"] == 1
-
-    assert main(["check", "suppressed.py"]) == 0
-    assert "\nsuppressed: 1 finding\n" in capsys.readouterr().out
+    assert "suppressed" not in json_object(document["summary"])
+    findings = document["findings"]
+    assert isinstance(findings, list)
+    assert {json_object(entry)["check_id"] for entry in findings} >= {"SAFE-14", "STR-4"}
 
 
 def test_project_validates_pristine_contract(

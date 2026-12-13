@@ -86,8 +86,8 @@ def _signature_references(node: Node, params: dict[str, Node], read_text: TextRe
 
 
 def _push_children(node: Node, pending: list[Node]) -> None:
-    if (count := node.named_child_count) == 1 and (only := node.named_child(0)) is not None:
-        pending.append(only)
+    if (count := node.named_child_count) == 1:
+        pending.append(node.named_child(0))
     elif count > 1:
         children = node.named_children
         children.reverse()

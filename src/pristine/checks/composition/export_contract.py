@@ -110,8 +110,7 @@ def _plain_string_text(parsed: ParsedFile, entry: Node) -> str | None:
     if entry.child_count != STRING_CHILD_COUNT:
         return None
     p0, p1, p2 = entry.child(0), entry.child(1), entry.child(2)
-    types = (None if p0 is None else p0.type, None if p1 is None else p1.type, None if p2 is None else p2.type)
-    if p1 is None or types != ("string_start", "string_content", "string_end"):
+    if (p0.type, p1.type, p2.type) != ("string_start", "string_content", "string_end"):
         return None
     return parsed.text[p1.start_byte : p1.end_byte] if parsed.is_ascii else (parsed.text_of(p1) or "")
 

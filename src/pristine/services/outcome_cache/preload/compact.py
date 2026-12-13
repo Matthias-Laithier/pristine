@@ -4,7 +4,7 @@ from threading import Event
 
 from pristine.files.path_probes import probe_stamp
 from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcome_lines import decoded_suppressed, signature_from_record
+from pristine.reports.outcome_lines import signature_from_record
 from pristine.reports.outcomes import Checked, Outcome, Signature, Skipped, Unsupported
 
 SIGNATURE_FIELDS = 5
@@ -94,10 +94,8 @@ def _predecode_checked(
     try:
         findings = compact_findings(path, entry["cf"])
         if not co:
-            sup_raw = entry.get("suppressed")
-            sup = 0 if sup_raw is None else decoded_suppressed(sup_raw)
             location = path if path.startswith("/") else prefix + path
-            return (location, location.rpartition("/")[0], sig, stored_res, Checked(findings, {}, sup)), None
+            return (location, location.rpartition("/")[0], sig, stored_res, Checked(findings, {})), None
     except (KeyError, ValueError, TypeError):  # fmt: skip
         return None, None
     return None, findings

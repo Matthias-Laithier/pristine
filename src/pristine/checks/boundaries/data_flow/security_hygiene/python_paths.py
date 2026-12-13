@@ -86,8 +86,23 @@ def _route_path_param(node: Node, params: set[str], path_vars: set[str], binding
     return _first_param_ref(args, params) if callee.endswith(".joinpath") else None
 
 
-def _has_py_containment(fn_text: str) -> bool:
-    return ("resolve" in fn_text and "is_relative_to" in fn_text) or "startswith" in fn_text or "commonpath" in fn_text
+def _has_py_containment(fn: Node, params: set[str]) -> bool:
+    has_resolve = False
+    has_relative = False
+    for node in owned_nodes(fn, SCOPE_BREAK_KINDS):
+        if node.type != "call":
+            continue
+        callee = callee_of(node)
+        receiver, _, tail = callee.rpartition(".")
+        if tail == "commonpath":
+            return True
+        if tail == "resolve":
+            has_resolve = True
+        elif tail == "is_relative_to":
+            has_relative = True
+        elif tail == "startswith" and receiver not in params:
+            return True
+    return has_resolve and has_relative
 
 
 def _track_path_var(node: Node, path_vars: set[str], bindings: dict[str, str]) -> None:
@@ -132,5 +147,5 @@ def scan_python_paths(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[
             or not _is_route_decorated(decorated, bindings, has_web=has_web)
         ):
             continue
-        if not _has_py_containment(parsed.text_of(fn) or "") and (params := _route_param_names(fn)):
+        if (params := _route_param_names(fn)) and not _has_py_containment(fn, params):
             yield from _scan_route_body(parsed, fn, params, module_paths, bindings)

@@ -85,8 +85,9 @@ def _is_optional_boolean_prop(parsed: ParsedFile, prop: Node) -> bool:
     if not any(child.type == "?" for child in prop.children):
         return False
     ann = prop.child_by_field_name("type")
-    if ann is None or ann.named_child_count != 1 or (ty := ann.named_child(0)) is None:
+    if ann is None or ann.named_child_count != 1:
         return False
+    ty = ann.named_child(0)
     if ty.type == "predefined_type":
         return parsed.text_of(ty) == "boolean"
     if ty.type != "union_type":

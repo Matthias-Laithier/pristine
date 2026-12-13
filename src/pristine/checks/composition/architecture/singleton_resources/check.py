@@ -24,14 +24,18 @@ type _Sites = dict[tuple[str, tuple[str, bool]], dict[str, int]]
 
 
 def _settings(rows: list[tuple[str, str]]) -> tuple[set[str], set[tuple[str, str]]]:
-    known = {(p, row[2:]) for p, row in rows if row.startswith("D:")}
-    edges = [(p, row[0], *row[2:].split(":")) for p, row in rows if row[0] != "D"]
+    known: set[tuple[str, str]] = {(p, row[2:]) for p, row in rows if row.startswith("D:")}
+    edges: list[tuple[str, str, str, str]] = [
+        (p, row[0], name, base) for p, row in rows if row[0] != "D" for name, base in (row[2:].split(":", 1),)
+    ]
     while True:
-        names = {name for _, name in known}
-        added = {(p, name) for p, kind, name, base in edges if ((p, base) in known if kind == "L" else base in names)}
+        names: set[str] = {name for _, name in known}
+        added: set[tuple[str, str]] = {
+            (p, name) for p, kind, name, base in edges if ((p, base) in known if kind == "L" else base in names)
+        }
         if added <= known:
             return names, known
-        known |= added
+        known.update(added)
 
 
 def _eligible_sources(

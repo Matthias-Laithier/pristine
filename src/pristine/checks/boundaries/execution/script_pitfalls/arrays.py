@@ -25,9 +25,7 @@ REDUCE_SPREAD_MSG = (
 
 def _unwrap_parens(node: Node) -> Node:
     while node.type == "parenthesized_expression" and node.named_child_count:
-        if (inner := node.named_child(0)) is None:
-            break
-        node = inner
+        node = node.named_child(0)
     return node
 
 
@@ -102,8 +100,6 @@ def _first_param_name(parsed: ParsedFile, callback: Node) -> str | None:
     if not params.named_child_count:
         return None
     first = params.named_child(0)
-    if first is None:
-        return None
     if first.type == "identifier":
         return parsed.text_of(first)
     pattern = first.child_by_field_name("pattern")
@@ -118,7 +114,7 @@ def _spreads_acc(parsed: ParsedFile, expr: Node, acc: str) -> bool:
         if child.type != "spread_element" or not child.named_child_count:
             continue
         inner = child.named_child(0)
-        if inner is not None and inner.type == "identifier" and parsed.text_of(inner) == acc:
+        if inner.type == "identifier" and parsed.text_of(inner) == acc:
             return True
     return False
 
@@ -132,7 +128,7 @@ def _callback_spreads_acc(parsed: ParsedFile, callback: Node, acc: str) -> bool:
     for node in owned_nodes(body, SCRIPT_FUNC_KINDS):
         if node.type != "return_statement" or not node.named_child_count:
             continue
-        if (value := node.named_child(0)) is not None and _spreads_acc(parsed, value, acc):
+        if _spreads_acc(parsed, node.named_child(0), acc):
             return True
     return False
 
@@ -149,10 +145,7 @@ def _reduce_findings(parsed: ParsedFile) -> Iterator[Finding]:
         args = call.child_by_field_name("arguments")
         if args is None or not args.named_child_count:
             continue
-        first = args.named_child(0)
-        if first is None:
-            continue
-        callback = _unwrap_parens(first)
+        callback = _unwrap_parens(args.named_child(0))
         if callback.type not in CALLBACK_KINDS:
             continue
         if (acc := _first_param_name(parsed, callback)) is not None and _callback_spreads_acc(parsed, callback, acc):

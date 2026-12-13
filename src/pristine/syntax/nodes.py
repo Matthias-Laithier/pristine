@@ -28,7 +28,10 @@ NAMED_FUNCTION_KINDS = frozenset(
 )
 FUNCTION_KINDS = NAMED_FUNCTION_KINDS | ANONYMOUS_FUNCTION_KINDS
 NESTED_SCOPE_KINDS = FUNCTION_KINDS | {"class_definition"}
-ASYNC_KINDS = frozenset({"function_definition", "for_statement", "with_statement"})
+ASYNC_KINDS = frozenset(
+    {"function_definition", "for_statement", "with_statement"}
+    | {"function_declaration", "function_expression", "arrow_function", "method_definition"}
+)
 CALL_KINDS = frozenset({"call", "call_expression"})
 COMMENT_KINDS = frozenset({"comment", "line_comment", "block_comment"})
 DOCUMENTATION_PREFIXES = ("///", "//!", "/**", "/*!")
@@ -71,8 +74,8 @@ def _index_nodes(root: SyntaxNode) -> dict[str, list[SyntaxNode]]:
             group = by_id[kind_id] = by_type[node.type]
         group.append(node)
         count = node.named_child_count
-        if count == 1 and (child := node.named_child(0)) is not None:
-            append_p(child)
+        if count == 1:
+            append_p(node.named_child(0))
         elif count > 1:
             children = node.named_children
             children.reverse()
@@ -130,8 +133,8 @@ class ParsedFile:
             node = pop()
             append_o(node)
             count = node.named_child_count
-            if count == 1 and (child := node.named_child(0)) is not None:
-                append_p(child)
+            if count == 1:
+                append_p(node.named_child(0))
             elif count > 1:
                 children = node.named_children
                 children.reverse()
@@ -168,7 +171,7 @@ class ParsedFile:
             items.extend(
                 CommentText(node.start_point.row + 1, self.text_of(node) or "", is_documentation=True)
                 for node in firsts
-                if node is not None and is_first_docstring(node)
+                if is_first_docstring(node)
             )
         return sorted(items, key=lambda comment: comment.line) if len(items) > 1 else items
 

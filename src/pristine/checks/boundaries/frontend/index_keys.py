@@ -29,8 +29,7 @@ def _second_param_name(parsed: ParsedFile, callback: Node) -> str | None:
     params = callback.child_by_field_name("parameters")
     if params is None or params.named_child_count < MIN_MAP_PARAMS:
         return None
-    second = params.named_child(1)
-    return None if second is None else _parameter_name(parsed, second)
+    return _parameter_name(parsed, params.named_child(1))
 
 
 def _map_callback(parsed: ParsedFile, call: Node) -> Node | None:
@@ -46,7 +45,7 @@ def _index_key_value(parsed: ParsedFile, value: Node | None, index_name: str) ->
     if value is None or value.type != "jsx_expression" or value.named_child_count != 1:
         return False
     inner = value.named_child(0)
-    return inner is not None and inner.type == "identifier" and parsed.text_of(inner) == index_name
+    return inner.type == "identifier" and parsed.text_of(inner) == index_name
 
 
 def _callback_jsx_elements(callback: Node) -> Iterator[Node]:

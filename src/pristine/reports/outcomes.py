@@ -111,7 +111,6 @@ def decoded_pairs[A, B](value: object, first_type: type[A], second_type: type[B]
 class Checked:
     findings: list[Finding]
     reads: dict[str, FileRead] | None = field(default=None, compare=False)
-    suppressed: int = 0
     clone_blocks: tuple[CloneBlockRecord, ...] = ()
     py_imports: tuple[PythonImportRecord, ...] = ()
     script_specs: tuple[ScriptSpecifierRecord, ...] = ()

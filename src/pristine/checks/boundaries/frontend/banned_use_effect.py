@@ -14,7 +14,7 @@ BANNED_EFFECTS = frozenset({"useEffect", "useLayoutEffect"})
 OTHER_IMPORT_TOKENS = ("useEffect", "useLayoutEffect", "React")
 USE_EFFECT_FIX = (
     "derive state during render, run side effects in event handlers, or use query/external-store primitives "
-    "(useSyncExternalStore, TanStack Query, router loaders)"
+    "(useSyncExternalStore, TanStack Query, router loaders) — do NOT move side effects into the render body"
 )
 
 

@@ -41,8 +41,9 @@ def _python_called_refs(p: ParsedFile, roots: set[str]) -> set[str]:
     for call in p.nodes_by_type.get("call", ()):
         if (is_ascii and text[call.start_byte] not in first) or call.parent is None:
             continue
-        if call.parent.type == "raise_statement" or (fn := call.named_child(0)) is None:
+        if call.parent.type == "raise_statement" or not call.named_child_count:
             continue
+        fn = call.named_child(0)
         raw = p.text_of(fn) or ""
         parts = ("".join(raw.split()) if " " in raw or "\n" in raw else raw).split("(", 1)[0].split(".")
         if parts[0] not in roots:
@@ -92,7 +93,7 @@ def _param_called(p: ParsedFile, fn: Node, param: str, calls: list[Node], starts
     idx, end, pref = bisect_left(starts, fn.start_byte), fn.end_byte, f"{param}."
     while idx < len(calls) and starts[idx] < end:
         call, idx = calls[idx], idx + 1
-        if (callee := call.named_child(0)) is None or callee.type != "attribute":
+        if not call.named_child_count or (callee := call.named_child(0)).type != "attribute":
             continue
         s = p.text_of(callee) or ""
         raw = "".join(s.split()) if " " in s or "\n" in s else s

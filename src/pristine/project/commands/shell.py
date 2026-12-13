@@ -113,6 +113,6 @@ def with_package_scripts(commands: Iterable[str], scripts: Mapping[str, str]) ->
             for runner, arguments in program_calls(pending.pop(), SCRIPT_RUNNERS)
             if (name := invoked_script(runner, arguments)) is not None and name in scripts and name not in visited
         }
-        visited |= names
+        visited.update(names)
         pending.extend(scripts[name] for name in sorted(names))
     return [*expanded, *(scripts[name] for name in sorted(visited))]

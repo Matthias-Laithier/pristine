@@ -27,7 +27,6 @@ __all__ = [
     "decoded_outcome",
     "decoded_read",
     "decoded_signature",
-    "decoded_suppressed",
     "encoded_outcome",
     "outcome_record",
     "signature_from_record",
@@ -77,8 +76,6 @@ def checked_metadata(outcome: Checked) -> dict[str, object]:
             path: {"listed": read.listed, "digest": read.digest, "signature": read.signature}
             for path, read in outcome.reads.items()
         }
-    if outcome.suppressed:
-        record["suppressed"] = outcome.suppressed
     for key, rows in (
         ("blocks", outcome.clone_blocks),
         ("pi", outcome.py_imports),
@@ -137,21 +134,12 @@ def _decoded_findings(document: dict[str, object], path: str | None) -> list[Fin
     return findings
 
 
-def decoded_suppressed(value: object) -> int:
-    if value is None:
-        return 0
-    if type(value) is not int or value < 0:
-        raise MalformedOutcomeLine("suppressed count must be a non-negative integer")
-    return value
-
-
 def decoded_body(document: dict[str, object], *, path: str | None = None) -> Outcome:
     kind, reason = document.get("kind"), document.get("reason")
     if kind == "checked":
         return Checked(
             _decoded_findings(document, path),
             decoded_reads(document.get("reads")),
-            decoded_suppressed(document.get("suppressed")),
             decoded_pairs(document.get("blocks", []), int, str),
             decoded_py_imports(document.get("pi", [])),
             decoded_pairs(document.get("ss", []), str, int),
@@ -185,8 +173,8 @@ def decoded_py_imports(value: object) -> tuple[out.PythonImportRecord, ...]:
     return tuple(_decoded_py_import(item) for item in value)
 
 
-def decoded_checked(findings: list[object], reads: dict[str, FileRead] | None, suppressed: object) -> Checked:
-    return Checked([decoded_finding(entry) for entry in findings], reads, decoded_suppressed(suppressed))
+def decoded_checked(findings: list[object], reads: dict[str, FileRead] | None) -> Checked:
+    return Checked([decoded_finding(entry) for entry in findings], reads)
 
 
 def decoded_outcome(line: str) -> tuple[str, Outcome]:

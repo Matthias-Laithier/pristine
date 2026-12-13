@@ -31,7 +31,7 @@
 - `make check` checks formatting, lint, types, tests, and pristine's own Python/JS/TS source and tests; it must pass with zero findings. `pristine project .` checks the Makefile and manifests and must report zero findings.
 - Run `make check-all` before pushing; it adds a gitleaks history scan. No continuous CI workflow runs on pushes or PRs (the repository is private); run the gate locally before pushing.
 - Tests parse real grammars, so first use needs network access. Native scanner tests replay reviewed responses and fake process/download boundaries; live advisory lookup and release downloads stay outside the gate.
-- Keep `tree-sitter<0.26`: 0.26.0 segfaulted or bus-faulted on TSX/TypeScript trees, while 0.25.2 parsed them cleanly. Lift the pin only after large-codebase validation.
+- `tree-sitter>=0.27,<0.28` and `tree-sitter-language-pack>=2.1,<3` are validated across large TS/TSX/Python codebases; keep `named_child(i)` / `child(i)` calls guarded by `named_child_count` / `child_count` because 0.27 raises `IndexError` on out-of-range indices.
 - Native compatibility is pinned to OSV-Scanner 2.7.0. Update hashes, boundary tests, and compatibility evidence together when changing this release.
 - Keep lint exceptions narrow in `pyproject.toml`: test assertions, bounded argument-list subprocess calls at service/test boundaries, and CLI output. Each exception must match intended behavior, not hide a defect.
 - Commits use one-line conventional messages, `type(scope): summary`, and pass `make check`.

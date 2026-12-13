@@ -19,9 +19,7 @@ PROMISE_MSG = "async Promise executor swallows rejections; use an async function
 
 def _unwrap_parens(node: Node) -> Node:
     while node.type == "parenthesized_expression" and node.named_child_count:
-        if (inner := node.named_child(0)) is None:
-            break
-        node = inner
+        node = node.named_child(0)
     return node
 
 
@@ -50,7 +48,7 @@ def _is_stateful_regex(parsed: ParsedFile, value: Node) -> bool:
     if args is None or args.named_child_count < REGEXP_FLAGS_ARG_COUNT:
         return False
     flags_arg = args.named_child(1)
-    if flags_arg is None or flags_arg.type != "string":
+    if flags_arg.type != "string":
         return False
     flags = parsed.text_of(flags_arg) or ""
     return any(flag in flags for flag in STATEFUL_FLAGS)

@@ -81,6 +81,8 @@ def _is_zod_schema(node: Node | None, zod_vars: set[str], aliases: set[str]) -> 
 
 
 def discarded_parse_callee(node: Node) -> Node | None:
+    if not node.named_child_count:
+        return None
     call = unwrap_script_expr(node.named_child(0))
     callee_node = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
     if callee_node is None or callee_node.type != "member_expression":

@@ -6,7 +6,7 @@ lazy import tokenize
 
 lazy from tree_sitter import Node
 
-from pristine.services.grammars import parser_for
+from pristine.services.grammars import parse_tree
 from pristine.syntax import nodes as sn
 
 MODULE_WRAPPER_FIELDS = {"export_statement": "declaration", "decorated_definition": "definition"}
@@ -43,8 +43,8 @@ def subtree_nodes(source: Node) -> Iterator[Node]:
     pop, append, extend = pending.pop, pending.append, pending.extend
     while pending:
         yield (node := pop())
-        if (count := node.named_child_count) == 1 and (child := node.named_child(0)) is not None:
-            append(child)
+        if (count := node.named_child_count) == 1:
+            append(node.named_child(0))
         elif count > 1:
             children = node.named_children
             children.reverse()
@@ -94,7 +94,7 @@ def function_name(node: Node) -> str:
 
 
 def is_async(node: Node) -> bool:
-    return node.type in sn.ASYNC_KINDS and node.children[0].type == ASYNC_KEYWORD
+    return node.type in sn.ASYNC_KINDS and any(child.type == ASYNC_KEYWORD for child in node.children[:2])
 
 
 def is_docstring(node: Node) -> bool:
@@ -144,7 +144,7 @@ def comment_text(node: Node) -> CommentText:
 
 
 def parse_file(path: str, text: str, language: str, source_bytes: bytes | None = None) -> ParsedFile:
-    tree = parser_for(language).parse(_parser_bytes(text, language, source_bytes))
+    tree = parse_tree(text, language, _parser_bytes(text, language, source_bytes))
     parsed = ParsedFile(path, language, text, tree)
     if not parsed.root.has_error:
         _ = parsed.nodes_by_type
@@ -180,8 +180,8 @@ def owned_nodes(scope: Node, stop_kinds: frozenset[str]) -> Iterator[Node]:
         if (node := pending.pop()).type in stop_kinds:
             continue
         yield node
-        if (count := node.named_child_count) == 1 and (child := node.named_child(0)) is not None:
-            pending.append(child)
+        if (count := node.named_child_count) == 1:
+            pending.append(node.named_child(0))
         elif count > 1:
             children = node.named_children
             children.reverse()

@@ -37,9 +37,7 @@ PASSTHROUGH_MSG = "redundant catch clause only rethrows the caught error; remove
 
 def _unwrap_parens(node: Node) -> Node:
     while node.type == "parenthesized_expression" and node.named_child_count:
-        if (inner := node.named_child(0)) is None:
-            break
-        node = inner
+        node = node.named_child(0)
     return node
 
 
@@ -77,7 +75,7 @@ def _has_css_custom_prop(parsed: ParsedFile, obj: Node) -> bool:
             continue
         if key.type == "computed_property_name" and key.named_child_count:
             key = key.named_child(0)
-        if key is not None and (parsed.text_of(key) or "").strip("\"'`").startswith("--"):
+        if (parsed.text_of(key) or "").strip("\"'`").startswith("--"):
             return True
     return False
 
@@ -106,7 +104,7 @@ def _is_passthrough_catch(parsed: ParsedFile, body: Node, err_name: str) -> bool
     if len(stmts) != 1 or stmts[0].type != "throw_statement" or not stmts[0].named_child_count:
         return False
     thrown = stmts[0].named_child(0)
-    return thrown is not None and thrown.type == "identifier" and parsed.text_of(thrown) == err_name
+    return thrown.type == "identifier" and parsed.text_of(thrown) == err_name
 
 
 def _is_err_ref(parsed: ParsedFile, node: Node, err_name: str) -> bool:

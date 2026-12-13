@@ -10,7 +10,6 @@ TOP_LEVEL_KEYS = frozenset(
         "forbidden_imports",
         "path_files",
         "entrypoints",
-        "shared_dirs",
         "ownership",
     }
 )
@@ -60,7 +59,6 @@ class RepoContract:
     forbidden_imports: tuple[ForbiddenImportRule, ...] = ()
     path_files: tuple[str, ...] = ()
     entrypoints: tuple[str, ...] = ()
-    shared_dirs: tuple[str, ...] = ()
     ownership: tuple[OwnershipRule, ...] = ()
 
     @property
@@ -169,6 +167,5 @@ def parse_contract(raw: dict[str, object], path: str, root_dir: str | None = Non
         forbidden_imports=forbidden,
         path_files=_string_list(raw, "path_files", path, "pristine contract"),
         entrypoints=_string_list(raw, "entrypoints", path, "pristine contract"),
-        shared_dirs=_string_list(raw, "shared_dirs", path, "pristine contract"),
         ownership=ownership,
     )

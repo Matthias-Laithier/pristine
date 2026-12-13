@@ -25,7 +25,10 @@ SUPPRESSIONS = {
     "typescript": SCRIPT_SUPPRESSION,
     "tsx": SCRIPT_SUPPRESSION,
 }
-ANY_FIX = "annotate the real type, or 'object' or 'unknown' narrowed by parsing"
+ANY_FIX = (
+    "annotate the real type, or 'object'/'unknown' narrowed by parsing — "
+    "do NOT trade Any/any for cast, 'as unknown as T', or ignore pragmas"
+)
 CAST_FIX = "narrow with a runtime check, or parse the value"
 SUPPRESSION_FIX = "fix the type error, or name its error code inside the service wrapping the untyped dependency"
 ASSERTION_FIX = "narrow with an explicit check that handles the missing value"

@@ -69,7 +69,7 @@ def read_key(node: Node, bindings: dict[str, str]) -> Node | None:
             if qualified_callee(callee_of(node), bindings) in ENVIRONMENT_CALLS
             else None
         )
-        return None if args is None else args.named_child(0)
+        return args.named_child(0) if args is not None and args.named_child_count else None
     subject = node_text(node.child_by_field_name("value")) or ""
     if qualified_callee(subject, bindings) != "os.environ":
         return None

@@ -19,7 +19,6 @@ class Report:
     checked_files: int
     missing: tuple[str, ...]
     unsupported: dict[str, str] = field(default_factory=dict)
-    suppressed: int = 0
 
     def count(self, severity: Severity) -> int:
         return sum(1 for finding in self.findings if finding[3] is severity)
@@ -141,12 +140,11 @@ def _merge_sorted_buckets(by_path: dict[str, list[Finding]]) -> list[Finding]:
 
 def _collect_outcomes(
     outcomes: dict[str, Outcome],
-) -> tuple[dict[str, list[Finding]], list[Finding], dict[str, str], dict[str, str], dict[str, str], int]:
+) -> tuple[dict[str, list[Finding]], list[Finding], dict[str, str], dict[str, str], dict[str, str]]:
     by_path, foreign = dict[str, list[Finding]](), list[Finding]()
-    unchecked, unsupported, skipped, suppressed = dict[str, str](), dict[str, str](), dict[str, str](), 0
+    unchecked, unsupported, skipped = dict[str, str](), dict[str, str](), dict[str, str]()
     for path, outcome in outcomes.items():
         if isinstance(outcome, Checked):
-            suppressed += outcome.suppressed
             _bucket_checked(by_path, foreign, path, outcome.findings)
         elif isinstance(outcome, Unsupported):
             unchecked[path] = unsupported[path] = outcome.reason
@@ -154,11 +152,11 @@ def _collect_outcomes(
             unchecked[path] = outcome.reason
         else:
             skipped[path] = outcome.reason
-    return by_path, foreign, unchecked, unsupported, skipped, suppressed
+    return by_path, foreign, unchecked, unsupported, skipped
 
 
 def build_report(outcomes: dict[str, Outcome], path_findings: list[Finding], missing: tuple[str, ...] = ()) -> Report:
-    by_path, foreign, unchecked, unsupported, skipped, suppressed = _collect_outcomes(outcomes)
+    by_path, foreign, unchecked, unsupported, skipped = _collect_outcomes(outcomes)
     if foreign:
         _append_findings(by_path, foreign)
     if path_findings:
@@ -172,5 +170,4 @@ def build_report(outcomes: dict[str, Outcome], path_findings: list[Finding], mis
         checked_files,
         missing,
         dict(sorted(unsupported.items())),
-        suppressed,
     )

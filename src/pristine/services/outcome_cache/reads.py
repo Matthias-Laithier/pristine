@@ -15,10 +15,7 @@ def _encode_finding(finding: Finding) -> tuple[object, ...]:
 
 
 def compact_record(outcome: Checked) -> dict[str, object]:
-    entry: dict[str, object] = {"kind": "checked", "cf": [_encode_finding(finding) for finding in outcome.findings]}
-    if outcome.suppressed:
-        entry["suppressed"] = outcome.suppressed
-    return entry
+    return {"kind": "checked", "cf": [_encode_finding(finding) for finding in outcome.findings]}
 
 
 def verbose_record(outcome: Checked) -> dict[str, object]:

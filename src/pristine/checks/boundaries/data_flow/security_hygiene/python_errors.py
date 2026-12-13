@@ -31,9 +31,12 @@ def _is_broad_except_clause(clause: Node) -> bool:
     value = clause.child_by_field_name("value")
     if value is None:
         return True
-    target = value.named_child(0) if value.type == "as_pattern" else value
-    if target is None:
-        return True
+    if value.type == "as_pattern":
+        if not value.named_child_count:
+            return True
+        target = value.named_child(0)
+    else:
+        target = value
     items = target.named_children if target.type == "tuple" else (target,)
     return any((node_text(item) or "").rsplit(".", 1)[-1] in BROAD_EXCEPTIONS for item in items)
 
@@ -106,25 +109,42 @@ def _http_exception_args(call: Node) -> tuple[Node | None, Node | None]:
     return status, detail
 
 
+def _response_status(call: Node) -> Node | None:
+    args_node = call.child_by_field_name("arguments")
+    if args_node is None:
+        return None
+    kw = keyword_values(args_node.named_children)
+    return kw.get("status_code") or kw.get("status")
+
+
+def _http_exception_exposure(parsed: ParsedFile, call: Node, bindings: dict[str, str]) -> Finding | None:
+    status_node, detail = _http_exception_args(call)
+    if detail is None:
+        return None
+    exc_vars, in_broad = _enclosing_except_context(call)
+    exposed = (
+        _has_format_exc(detail, bindings)
+        or _has_repr_of_exc(detail, exc_vars)
+        or ((_is_5xx_status(status_node) or in_broad) and _embeds_exception_var(detail, exc_vars))
+    )
+    if not exposed:
+        return None
+    return error_finding(parsed.path, call, f"exposes raw exception details in HTTPException; {ERROR_EXPOSURE_FIX}")
+
+
 def _http_call_exposure(parsed: ParsedFile, call: Node, bindings: dict[str, str]) -> Finding | None:
     tail = callee_of(call).rsplit(".", 1)[-1]
     if tail == "HTTPException":
-        status_node, detail = _http_exception_args(call)
-        if detail is None:
-            return None
-        exc_vars, in_broad = _enclosing_except_context(call)
-        exposed = (
-            _has_format_exc(detail, bindings)
-            or _has_repr_of_exc(detail, exc_vars)
-            or ((_is_5xx_status(status_node) or in_broad) and _embeds_exception_var(detail, exc_vars))
-        )
-        if exposed:
-            return error_finding(
-                parsed.path, call, f"exposes raw exception details in HTTPException; {ERROR_EXPOSURE_FIX}"
-            )
+        return _http_exception_exposure(parsed, call, bindings)
+    if tail not in HTTP_RESPONSE_TYPES:
         return None
-    if tail in HTTP_RESPONSE_TYPES and _has_format_exc(call, bindings):
+    if _has_format_exc(call, bindings):
         return error_finding(parsed.path, call, f"exposes raw traceback in '{tail}'; {ERROR_EXPOSURE_FIX}")
+    exc_vars, in_broad = _enclosing_except_context(call)
+    if _has_repr_of_exc(call, exc_vars) or (
+        (_is_5xx_status(_response_status(call)) or in_broad) and _embeds_exception_var(call, exc_vars)
+    ):
+        return error_finding(parsed.path, call, f"exposes raw exception details in '{tail}'; {ERROR_EXPOSURE_FIX}")
     return None
 
 

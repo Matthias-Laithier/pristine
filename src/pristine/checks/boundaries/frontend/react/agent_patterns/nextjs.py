@@ -27,6 +27,9 @@ SERVER_ACTION_CALLS = (
     frozenset({"revalidatePath", "revalidateTag", "db.insert", "db.update", "db.delete"}) | jn.FETCH_CALLEES
 )
 PARSE_METHODS = frozenset({"parse", "safeParse", "parseAsync", "safeParseAsync"})
+NON_SCHEMA_PARSE_RECEIVERS = frozenset(
+    {"JSON", "Date", "URL", "path", "querystring", "qs", "cookie", "toml", "yaml", "YAML", "ini", "Number"}
+)
 CLIENT_ROUTE_MSG = (
     "avoid marking Next.js App Router page/layout files as 'use client'; "
     "keep routes as Server Components and push 'use client' down to interactive leaf components"
@@ -127,13 +130,23 @@ def _inline_server_actions(parsed: sp.ParsedFile) -> Iterator[Node]:
             yield fn
 
 
+def _is_schema_parse_call(callee: str) -> bool:
+    receiver, dot, method = callee.rpartition(".")
+    if method not in PARSE_METHODS:
+        return False
+    if method == "parse":
+        tail = receiver.rsplit(".", 1)[-1]
+        return bool(dot) and tail not in NON_SCHEMA_PARSE_RECEIVERS
+    return True
+
+
 def _action_needs_validation(parsed: sp.ParsedFile, fn: Node) -> bool:
     if not _has_params(fn) or (body := fn.child_by_field_name("body")) is None:
         return False
     has_mut = False
     for call in sp.typed_nodes(body, "call_expression"):
         callee = jn.callee_text(parsed, call)
-        if callee.rsplit(".", 1)[-1] in PARSE_METHODS:
+        if _is_schema_parse_call(callee):
             return False
         if _is_mutation_callee(callee):
             has_mut = True

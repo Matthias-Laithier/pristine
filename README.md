@@ -58,7 +58,6 @@ Run `pristine checks [ID|GROUP]` to print exact coverage and exemptions.
 - Scope to a diff with `--changed` or `--diff main` (add `--diff-lines` to report only touched lines).
 - Filter or order output with `--only SAFE`, `--only STR-22`, `--triage topo`, `--fail-on-warning`, or `--json`.
 - Inspect repo architecture with `pristine init` (starter `pristine.toml`), `pristine map` (dependency atlas), and `pristine impact --changed --tests-only` (affected tests).
-- Suppress a line with `# pristine: ignore` (or `// pristine: ignore` in JS/TS), either inline or on the line above a declaration.
 
 ## Architecture contract (`pristine.toml`)
 

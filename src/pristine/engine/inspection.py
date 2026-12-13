@@ -13,7 +13,6 @@ lazy from pristine.checks.core.readability.function_clones.bodies import script_
 lazy from pristine.checks.core.readability.function_clones.check import is_compared_python, is_compared_script
 lazy from pristine.checks.definitions import FileCheck
 lazy from pristine.engine import file_reads
-lazy from pristine.engine.suppressions import apply_suppressions
 lazy from pristine.imports.python_statements import may_have_imports, parse_python_ast, python_imports
 lazy from pristine.imports.script_imports.edges import raw_script_specifiers
 lazy from pristine.syntax.parsing import ParsedFile, parse_file
@@ -72,16 +71,14 @@ def run_checks(shown_path: str, text: str, language: str, source_bytes: bytes | 
         return Unchecked(f"could not parse as {language}: the parser recovered from a syntax error")
     checks = check_registry.file_checks_for(language) if file_checks is None else file_checks()
     with file_reads.RECORDER.recording() as reads:
-        raw_findings = [finding for check in checks for finding in check.run(parsed)]
-        findings = apply_suppressions(parsed, raw_findings)
+        findings = [finding for check in checks for finding in check.run(parsed)]
     untraceable = file_reads.RECORDER.untraceable
-    suppressed = len(raw_findings) - len(findings)
     observed = (
         None
         if untraceable
         else {p: file_reads.observed_read(p, listed=a.listed, signature=a.signature) for p, a in sorted(reads.items())}
     )
-    outcome = Checked(findings, observed, suppressed)
+    outcome = Checked(findings, observed)
     if language == _PYTHON:
         return _python_facts(outcome, shown_path, text)
     return _script_facts(outcome, shown_path, text, parsed, source_bytes) if language in SCRIPT_LANGUAGES else outcome

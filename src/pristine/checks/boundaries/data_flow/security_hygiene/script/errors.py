@@ -94,7 +94,9 @@ def _express_response_status(call: Node) -> tuple[bool, int | None]:
     if inner_method not in EXPRESS_STATUS_METHODS or inner_obj not in EXPRESS_RECEIVERS:
         return False, None
     inner_args = obj.child_by_field_name("arguments")
-    return True, _int_literal(inner_args.named_child(0)) if inner_args is not None else None
+    return True, _int_literal(
+        inner_args.named_child(0)
+    ) if inner_args is not None and inner_args.named_child_count else None
 
 
 def _http_response_info(node: Node) -> tuple[bool, int | None]:
@@ -129,7 +131,7 @@ def _is_string_of_catch(sub: Node, catch_vars: set[str]) -> bool:
     if sub.type != "call_expression" or callee_of(sub) != "String":
         return False
     call_args = sub.child_by_field_name("arguments")
-    first = call_args.named_child(0) if call_args is not None else None
+    first = call_args.named_child(0) if call_args is not None and call_args.named_child_count else None
     return first is not None and first.type == "identifier" and (node_text(first) or "") in catch_vars
 
 

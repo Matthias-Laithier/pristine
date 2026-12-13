@@ -55,8 +55,6 @@ def _static_string_attr(parsed: sp.ParsedFile, value: Node | None) -> str | None
     if value is None:
         return None
     inner = value.named_child(0) if value.type == "jsx_expression" and value.named_child_count == 1 else value
-    if inner is None:
-        return None
     if inner.type == "string":
         return (parsed.text_of(inner) or "").strip("\"'")
     if value.type == "jsx_expression" and inner.type == "template_string" and jn.is_static_template(inner):

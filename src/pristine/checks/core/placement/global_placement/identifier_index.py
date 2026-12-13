@@ -17,7 +17,7 @@ def _identifier_groups(parsed: ParsedFile) -> tuple[list[Node], ...]:
 def indexed_identifiers(node: Node, parsed: ParsedFile, names: AbstractSet[str] | None = None) -> set[str]:
     if node.named_child_count == 0:
         found = identifiers(node, parsed.text_of)
-        return found if names is None else found & names
+        return found if names is None else set(found & names)
     start, end = node.start_byte, node.end_byte
     check_attributes = "attribute" in parsed.nodes_by_type
     return {

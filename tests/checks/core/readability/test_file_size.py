@@ -18,9 +18,9 @@ def test_file_size_limits(
     assert report["summary"]["checked_files"] == 1
     assert report["verification_status"] == "complete"
     if expected:
-        assert report["findings"][0]["message"] == (
-            "file has 201 lines (hard limit 200); split it along clean boundaries"
-        )
+        msg = report["findings"][0]["message"]
+        assert msg.startswith("file has 201 lines (hard limit 200);")
+        assert "do NOT compress formatting" in msg
 
 
 @pytest.mark.parametrize("ending", ["", "\n"])

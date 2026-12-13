@@ -7,7 +7,9 @@ from pristine.checks.boundaries.backend.fastapi_lifecycle.orm_returns import ORM
 from pristine.checks.boundaries.backend.fastapi_lifecycle.routes import (
     LEGACY_PARAM_FUNCS,
     depends_helper_findings,
+    has_upload_guard,
     http_exception_findings,
+    is_unbounded_upload_read,
     legacy_param_findings,
     param_info,
     type_names,
@@ -28,7 +30,6 @@ GENERIC_SCOPED_ROOTS = {
     "Connection": frozenset({"sqlalchemy", "asyncpg", "psycopg", "psycopg2", "aiosqlite", "sqlite3"}),
 }
 ALL_SCOPED = SPECIFIC_SCOPED | frozenset(GENERIC_SCOPED_ROOTS)
-UPLOAD_GUARDS = ("max_size", "content-length", "content_length")
 IDENT_SET = frozenset({"identifier"})
 EV_MSG = "deprecated '@on_event' hook (silently ignored when lifespan is set); use an '@asynccontextmanager' lifespan"
 CORS_MSG = "CORSMiddleware sets allow_credentials=True with wildcard allow_origins '*'; list explicit origins"
@@ -61,16 +62,6 @@ def _is_scoped(
     )
 
 
-def _is_unbounded_upload_read(parsed: ParsedFile, args: Node | None) -> bool:
-    if args is None:
-        return False
-    items = [c for c in args.named_children if c.type != "comment"]
-    if not items:
-        return True
-    val = items[0].child_by_field_name("value") if items[0].type == "keyword_argument" else items[0]
-    return len(items) == 1 and (parsed.text_of(val) or "").strip("() ") == "-1"
-
-
 def _route_findings(
     parsed: ParsedFile,
     body: Node,
@@ -83,8 +74,7 @@ def _route_findings(
     if not bg and not uploads:
         return
     scoped = {n for n, t, d in params if n and _is_scoped(parsed, t, d, bindings, roots)} if bg else set[str]()
-    body_text = parsed.text_of(body) or "" if uploads else ""
-    guarded = "MAX_" in body_text or any(k in body_text.lower() for k in UPLOAD_GUARDS) if uploads else True
+    guarded = has_upload_guard(parsed, body) if uploads else True
     if not (bg and scoped) and guarded:
         return
     for node in owned_nodes(body, SCOPE_BREAK):
@@ -95,7 +85,7 @@ def _route_findings(
         for name in arg_targets(parsed, node, IDENT_SET, scoped) if is_bg else ():
             yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.ERROR, BG_MSG.format(name=name))
         is_up = not guarded and callee.endswith(".read") and callee.removesuffix(".read") in uploads
-        if is_up and _is_unbounded_upload_read(parsed, args):
+        if is_up and is_unbounded_upload_read(parsed, args):
             yield Finding(parsed.path, line_of(node), CHECK_ID, Severity.WARNING, UP_MSG.format(callee=callee))
 
 
