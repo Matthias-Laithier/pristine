@@ -55,10 +55,34 @@ def _pair_from(args: Node | None) -> tuple[Node, Node] | None:
     return unwrap(args.named_child(0)), unwrap(args.named_child(1))
 
 
+def _is_pure_literal(node: Node) -> bool:
+    return node.type in LITERALS and all(n.type in LITERALS for n in all_nodes(node))
+
+
+def _unwrap_not(parsed: ParsedFile, recv: Node) -> tuple[Node, bool]:
+    if (
+        recv.type == "member_expression"
+        and recv.named_child_count
+        and parsed.text_of(recv.child_by_field_name("property")) == "not"
+    ):
+        return recv.named_child(0), True
+    return recv, False
+
+
+def _is_tautological_expect(parsed: ParsedFile, left: Node, right: Node, prop: str, *, negated: bool) -> bool:
+    if negated:
+        return _is_pure_literal(left) and _is_pure_literal(right) and not same_value(parsed, left, right)
+    return (
+        left.type == right.type
+        and (prop == "toEqual" or left.type not in COMPOUND_LITERALS)
+        and same_value(parsed, left, right)
+    )
+
+
 def _expect_candidate(parsed: ParsedFile, call: Node, fn: Node, prop: str) -> tuple[Node, Node, bool] | None:
     if not fn.named_child_count:
         return None
-    recv = fn.named_child(0)
+    recv, negated = _unwrap_not(parsed, fn.named_child(0))
     args = call.child_by_field_name("arguments")
     if recv.type != "call_expression" or args is None or args.named_child_count != 1:
         return None
@@ -68,11 +92,7 @@ def _expect_candidate(parsed: ParsedFile, call: Node, fn: Node, prop: str) -> tu
     first, second = expected.named_child(0), args.named_child(0)
     left = unwrap(first) if first.type == "parenthesized_expression" else first
     right = unwrap(second) if second.type == "parenthesized_expression" else second
-    if left.type != right.type:
-        return None
-    if (prop == "toEqual" or left.type not in COMPOUND_LITERALS) and same_value(parsed, left, right):
-        return recv, left, True
-    return None
+    return (recv, left, True) if _is_tautological_expect(parsed, left, right, prop, negated=negated) else None
 
 
 def _matcher_name(text: str, *, is_ascii: bool, prop_node: Node) -> str | None:

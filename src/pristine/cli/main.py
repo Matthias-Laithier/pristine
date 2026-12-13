@@ -54,33 +54,58 @@ def _scope_error(diff: str | None) -> report_models.Report:
     return report_models.Report([], {".": f"could not resolve git changes for {scope}"}, {}, 0, ())
 
 
-def run_check(arguments: argparse.Namespace) -> int:
+def _open_check_session(arguments: argparse.Namespace) -> cache_opening.CacheSession | None:
+    cache_dir = os.environ.get("PRISTINE_CACHE_DIR")
+    grammar_cache_dir = os.environ.get("TREE_SITTER_LANGUAGE_PACK_CACHE_DIR") or os.environ.get("TSLP_CACHE_DIR")
+    return cache_session(arguments, cache_dir, grammar_cache_dir)
+
+
+def _enter_check_context(
+    stack: ExitStack, session: cache_opening.CacheSession | None, arguments: argparse.Namespace, *, use_path: bool
+) -> object:
+    stack.enter_context(cache_ls_files())
+    stack.enter_context(cache_opening.active_cache_session(session))
+    stack.enter_context(use_known_grammar_dir(None if session is None else session.grammars))
+    only = arguments.only if use_path else None
+    return stack.enter_context(path_cache.preload_cache(session, WORKER_COMMAND, only, matches_selector))
+
+
+def _validate_check_request(arguments: argparse.Namespace) -> tuple[int | None, list[str]]:
     known = arguments.only and path_cache.known_path_selectors(arguments.only, matches_selector)
     validation = argparse.Namespace(**(vars(arguments) | {"only": []})) if known else arguments
     if (error_code := filters.validate_check_args(validation)) is not None:
-        return error_code
+        return error_code, []
     extra_excludes, contract_error = filters.contract_excludes(arguments.paths)
     if contract_error is not None:
-        return print_report(contract_error, arguments)
-    cache_dir = os.environ.get("PRISTINE_CACHE_DIR")
-    grammar_cache_dir = os.environ.get("TREE_SITTER_LANGUAGE_PACK_CACHE_DIR") or os.environ.get("TSLP_CACHE_DIR")
-    session = cache_session(arguments, cache_dir, grammar_cache_dir)
+        return print_report(contract_error, arguments), []
+    return None, [*extra_excludes, *arguments.exclude]
+
+
+def run_check(arguments: argparse.Namespace) -> int:
+    error_code, all_excludes = _validate_check_request(arguments)
+    if error_code is not None:
+        return error_code
+    session = _open_check_session(arguments)
     use_path = getattr(arguments, "triage", "density") != "topo" and path_checks is check_registry.path_checks
     with fresh_file_stats(), ExitStack() as stack:
-        stack.enter_context(cache_ls_files())
-        stack.enter_context(cache_opening.active_cache_session(session))
-        stack.enter_context(use_known_grammar_dir(None if session is None else session.grammars))
-        only = arguments.only if use_path else None
-        finish = stack.enter_context(path_cache.preload_cache(session, WORKER_COMMAND, only, matches_selector))
-        files = filters.target_files(arguments, [*extra_excludes, *arguments.exclude])
-        finish()
+        finish = _enter_check_context(stack, session, arguments, use_path=use_path)
+        files = filters.target_files(arguments, all_excludes)
+        if callable(finish):
+            finish()
         line_ranges = discover_changed_lines(arguments.paths, arguments.diff) if arguments.diff_lines else None
         if files is None or (arguments.diff_lines and line_ranges is None):
             return print_report(_scope_error(arguments.diff), arguments)
+        graph_files = filters.graph_context_files(arguments, all_excludes) if files else None
         for notice in grammar_download_notices(files):
             print(notice, file=sys.stderr)
         outcomes, path_findings, edges = execute_checks(
-            files, arguments.jobs or default_jobs(), arguments, session, path_checks, cacheable=use_path
+            files,
+            arguments.jobs or default_jobs(),
+            arguments,
+            session,
+            path_checks,
+            cacheable=use_path,
+            graph_files=graph_files,
         )
     report = report_models.build_report(outcomes, path_findings, missing_paths(arguments.paths))
     return print_report(filters.filter_by_diff_lines(report, line_ranges), arguments, edges=edges)

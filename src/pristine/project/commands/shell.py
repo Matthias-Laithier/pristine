@@ -16,6 +16,8 @@ RUN_COMMANDS = frozenset({"run", "run-script"})
 DIRECT_SCRIPT_RUNNERS = frozenset({"pnpm", "yarn"})
 NPM_SCRIPT_ALIASES = {"test": "test", "t": "test", "start": "start"}
 OTHER_PACKAGE_OPTIONS = ("--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "-w", "--workspace", "-r", "--recursive")
+MAKE_PREFIX_CHARS = frozenset("@+-")
+SWALLOW_FALLBACKS = frozenset({"true", ":"})
 
 
 @lru_cache(maxsize=512)
@@ -55,9 +57,66 @@ def call_words(words: tuple[str, ...]) -> list[tuple[str, tuple[str, ...]]]:
     return calls
 
 
+def _strip_make_prefix(command: str) -> tuple[str, bool]:
+    stripped = command.lstrip()
+    idx = 0
+    while idx < len(stripped) and stripped[idx] in MAKE_PREFIX_CHARS:
+        idx += 1
+    return stripped[idx:], "-" in stripped[:idx]
+
+
+def _is_swallow_fallback(segment: Sequence[str]) -> bool:
+    if not segment:
+        return False
+    head = program_name(segment[0])
+    if head in SWALLOW_FALLBACKS:
+        return True
+    return head == "exit" and (len(segment) == 1 or segment[1] == "0")
+
+
+def _segment_after(words: Sequence[str], start: int) -> list[str]:
+    rest: list[str] = []
+    for nxt in words[start:]:
+        if is_operator(nxt):
+            break
+        rest.append(nxt)
+    return rest
+
+
+def command_swallows_failure(command: str) -> bool:
+    cleaned, ignores_exit = _strip_make_prefix(command)
+    if ignores_exit:
+        return True
+    words = words_of(cleaned)
+    return any(_is_swallow_fallback(_segment_after(words, idx + 1)) for idx, word in enumerate(words) if word == "||")
+
+
+def _unescaped_segments(command: str) -> tuple[tuple[str, ...], ...]:
+    cleaned, ignores_exit = _strip_make_prefix(command)
+    if ignores_exit:
+        return ()
+    words = words_of(cleaned)
+    segments: list[tuple[list[str], str]] = [([], "")]
+    for word in words:
+        if is_operator(word):
+            segments[-1] = (segments[-1][0], word)
+            segments.append(([], ""))
+        else:
+            segments[-1][0].append(word)
+    kept: list[tuple[str, ...]] = []
+    for idx, (seg, op) in enumerate(segments):
+        if not seg:
+            continue
+        nxt = segments[idx + 1][0] if idx + 1 < len(segments) else []
+        if op == "||" and _is_swallow_fallback(nxt):
+            continue
+        kept.append(tuple(seg))
+    return tuple(kept)
+
+
 @lru_cache(maxsize=512)
 def _command_calls(command: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    return tuple(call for words in command_segments(command) for call in call_words(words))
+    return tuple(call for words in _unescaped_segments(command) for call in call_words(words))
 
 
 def program_calls(command: str, programs: frozenset[str]) -> Iterator[tuple[str, list[str]]]:

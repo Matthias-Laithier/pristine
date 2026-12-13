@@ -138,8 +138,9 @@ class FlatParser:
         if handler is not None:
             handler()
             return False
+        start = self.index
         self.skip_until(bindings.PROP_STOPS)
-        return key == "files"
+        return key == "files" and bindings.is_narrow_files_filter(self.tokens, start, self.index)
 
     def parse_sequence(self, open_char: str) -> None:
         self.enter_nested()

@@ -14,7 +14,8 @@ lazy from pristine.syntax.parsing import FunctionSpan, parse_file
 
 EXIT_USAGE = 2
 WHOLE_FILE_DIFF_CHECKS = frozenset(
-    {"STR-1", "STR-7", "STR-9", "STR-12", "STR-15", "STR-19", "DEP-6", "DEP-9", "DEP-12", "SAFE-12", "TEST-9"}
+    {"STR-1", "STR-7", "STR-9", "STR-12", "STR-15", "STR-19", "SAFE-12", "TEST-9"}
+    | {"DEP-3", "DEP-6", "DEP-7", "DEP-8", "DEP-9", "DEP-10", "DEP-12", "DEP-13", "DEP-14", "DEP-15"}
 )
 FUNCTION_ANCHORED_CHECKS = frozenset({"STR-2", "STR-3", "TEST-7"})
 
@@ -23,6 +24,12 @@ def target_files(arguments: argparse.Namespace, excludes: list[str]) -> list[str
     if arguments.changed or arguments.diff is not None:
         return discover_changed_files(arguments.paths, excludes, arguments.diff)
     return discover_files(arguments.paths, excludes)
+
+
+def graph_context_files(arguments: argparse.Namespace, excludes: list[str]) -> list[str] | None:
+    if not arguments.changed and arguments.diff is None:
+        return None
+    return discover_files(arguments.paths or [Path(".")], excludes)
 
 
 def validate_check_args(arguments: argparse.Namespace) -> int | None:

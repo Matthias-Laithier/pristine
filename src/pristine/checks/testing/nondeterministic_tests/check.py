@@ -26,9 +26,9 @@ UNSEEDED_EXEMPT = frozenset(
 SEEDING_CALLS = frozenset({"random.seed", "random.Random"})
 WALL_CLOCK_CALLS = frozenset({"datetime.datetime.now", "datetime.datetime.today", "datetime.date.today"})
 PATCH_CALLEES = frozenset({"patch", "patch.object", "monkeypatch.setattr"})
-IMPLICIT_MODULES = frozenset({"time", "random"})
-PATCHED_SLEEP = re.compile(r"[\"'][\w.]*sleep[\"']")
-CLOCK_FREEZE_RE = re.compile(r"\b(?:freezegun|freeze_time|time_machine)\b")
+IMPLICIT_MODULES = frozenset({"time", "random", "asyncio"})
+SLEEP_CALLS = frozenset({"time.sleep", "asyncio.sleep"})
+CLOCK_FREEZE_NAMES = frozenset({"freezegun", "freeze_time", "time_machine"})
 CLOCK_TARGET_RE = re.compile(r"\b(?:datetime|date|time)\b")
 LOOP_KINDS = frozenset({"while_statement", "for_statement"})
 FIXES = {
@@ -71,11 +71,30 @@ def is_tolerated_sleep(call: Node) -> bool:
     return False
 
 
-def _is_clock_frozen(parsed: ParsedFile, raw_calls: list[tuple[Node, str]]) -> bool:
-    if CLOCK_FREEZE_RE.search(parsed.text) is not None:
+def _is_patch_call(callee: str) -> bool:
+    return callee in PATCH_CALLEES or callee.endswith((".patch", ".patch.object"))
+
+
+def _is_sleep_patched(parsed: ParsedFile, raw_calls: list[tuple[Node, str]]) -> bool:
+    for node, callee in raw_calls:
+        if not _is_patch_call(callee):
+            continue
+        args = node.child_by_field_name("arguments")
+        if args is not None and "sleep" in (parsed.text_of(args) or ""):
+            return True
+    return False
+
+
+def _is_clock_frozen(parsed: ParsedFile, bindings: dict[str, str], raw_calls: list[tuple[Node, str]]) -> bool:
+    if any(
+        t.partition(".")[0] in CLOCK_FREEZE_NAMES or t.rsplit(".", 1)[-1] in CLOCK_FREEZE_NAMES
+        for t in bindings.values()
+    ):
+        return True
+    if any(callee.rsplit(".", 1)[-1] in CLOCK_FREEZE_NAMES for _, callee in raw_calls):
         return True
     for node, callee in raw_calls:
-        if callee not in PATCH_CALLEES and not callee.endswith((".patch", ".patch.object")):
+        if not _is_patch_call(callee):
             continue
         args = node.child_by_field_name("arguments")
         if args is not None and CLOCK_TARGET_RE.search(parsed.text_of(args) or "") is not None:
@@ -84,7 +103,7 @@ def _is_clock_frozen(parsed: ParsedFile, raw_calls: list[tuple[Node, str]]) -> b
 
 
 def kind_of(qualified: str, *, seeded: bool, clock_frozen: bool) -> str | None:
-    if qualified == "time.sleep":
+    if qualified in SLEEP_CALLS:
         return "sleep"
     if qualified in WALL_CLOCK_CALLS and not clock_frozen:
         return "clock"
@@ -112,8 +131,8 @@ def nondeterministic_calls(parsed: ParsedFile) -> list[tuple[Node, str, str]]:
         q in SEEDING_CALLS and (args := n.child_by_field_name("arguments")) is not None and args.named_child_count > 0
         for n, _, q in calls
     )
-    sleep_patched = PATCHED_SLEEP.search(parsed.text) is not None
-    clock_frozen = _is_clock_frozen(parsed, raw_calls)
+    sleep_patched = _is_sleep_patched(parsed, raw_calls)
+    clock_frozen = _is_clock_frozen(parsed, bindings, raw_calls)
     return [
         (node, callee, kind)
         for node, callee, qualified in calls

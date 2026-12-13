@@ -14,6 +14,15 @@ SPREAD = ("SPREAD", "...")
 PROP_STOPS = frozenset({COMMA, RBRACE})
 LIST_STOP = frozenset({RBRACK})
 CONTAINER_OPENS = frozenset({LBRACK, LBRACE})
+BROAD_ESLINT_FILES = frozenset(
+    {"*", "**", "**/*.ts", "**/*.tsx", "**/*.{ts,tsx}", "**/*.{js,jsx,ts,tsx}", "src/**", "src/**/*.ts", "src/**/*.tsx"}
+    | {"app/**", "app/**/*.ts", "app/**/*.tsx"}
+)
+
+
+def is_narrow_files_filter(tokens: list[Token], start: int, end: int) -> bool:
+    values = [tok[1] for tok in tokens[start:end] if tok[0] == "STR"]
+    return not (values and any(v in BROAD_ESLINT_FILES for v in values))
 
 
 def scalar_literal(token: Token) -> tuple[bool, object]:

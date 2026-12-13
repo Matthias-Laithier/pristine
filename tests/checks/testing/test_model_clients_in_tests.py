@@ -23,11 +23,17 @@ def test_tests_calling_real_model_clients_are_warnings(run_pristine: RunPristine
 
 def test_the_key_is_traced_from_the_environment_into_the_client(run_pristine: RunPristine) -> None:
     traced = "from os import environ\nimport openai\n\ntoken = environ.get('LLM_TOKEN')\nopenai.OpenAI(api_key=token).chat.completions.create()\n"
-    implicit = "import os\nimport openai\n\nos.getenv('OPENAI_API_KEY')\nopenai.OpenAI().chat.completions.create()\n"
-    _, report = run_pristine({"tests/test_traced.py": traced, "tests/test_implicit.py": implicit})
+    implicit = "import openai\n\nopenai.OpenAI().chat.completions.create()\n"
+    local_fake = "import openai\n\nopenai.OpenAI(base_url='http://localhost:8000').chat.completions.create()\n"
+    _, report = run_pristine(
+        {"tests/test_traced.py": traced, "tests/test_implicit.py": implicit, "tests/test_local.py": local_fake}
+    )
     findings = [finding for finding in report["findings"] if finding["check_id"] == CHECK_ID]
-    assert [(finding["path"], finding["line"]) for finding in findings] == [("tests/test_traced.py", 5)]
-    assert "the LLM_TOKEN key" in findings[0]["message"]
+    assert [(finding["path"], finding["line"]) for finding in findings] == [
+        ("tests/test_implicit.py", 3),
+        ("tests/test_traced.py", 5),
+    ]
+    assert "the LLM_TOKEN key" in findings[1]["message"]
 
 
 def test_evals_production_code_fakes_and_non_client_imports_are_exempt(run_pristine: RunPristine) -> None:

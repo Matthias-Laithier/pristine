@@ -3,8 +3,14 @@ lazy from tree_sitter import Node
 from pristine.syntax.parsing import ParsedFile
 
 CHECK_ID = "TEST-7"
-WEAK_FIX = "assert the expected value or contract invariant instead of bare existence or truthiness"
-MOCK_ONLY_FIX = "assert observable return values, outputs, or state instead of only mock interactions"
+WEAK_FIX = (
+    "assert the expected value or contract invariant instead of bare existence or truthiness — "
+    "do NOT add dummy/tautological assertions like assert True or assert x == x"
+)
+MOCK_ONLY_FIX = (
+    "assert observable return values, outputs, or state instead of only mock interactions — "
+    "do NOT add dummy assertions to silence this"
+)
 GUARDED_FIX = "add an unconditional assertion so the test cannot pass silently when the branch or loop is skipped"
 NON_EMPTY_ITERABLES = frozenset({"tuple", "list", "set", "dictionary", "array"})
 ITERABLE_WRAPPERS = frozenset({"enumerate", "reversed"})

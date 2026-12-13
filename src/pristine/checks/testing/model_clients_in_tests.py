@@ -28,6 +28,12 @@ MODEL_SURFACE = re.compile(
 PYTHON_ENV_READERS = frozenset({"os.getenv", "os.environ.get"})
 SCRIPT_ENVIRONMENTS = frozenset({"process.env", "import.meta.env"})
 CONSTRUCTING_KINDS = {"new_expression": "constructor", "call_expression": "function"}
+IMPLICIT_ENV_PY_CLIENTS = frozenset(
+    {"openai.OpenAI", "openai.AsyncOpenAI", "anthropic.Anthropic", "anthropic.AsyncAnthropic"}
+    | {"mistralai.Mistral", "mistralai.client.Mistral", "cohere.Client", "cohere.ClientV2", "cohere.AsyncClient"}
+)
+PY_LOCAL_CLIENT_KWS = frozenset({"base_url", "http_client", "server_url", "client", "async_client"})
+SCRIPT_LOCAL_CLIENT_KEYS = frozenset({"baseURL", "fetch", "serverURL", "httpClient"})
 
 
 def is_within(module: str, packages: tuple[str, ...], separator: str) -> bool:
@@ -62,6 +68,16 @@ def read_python_key(value: Node, bindings: dict[str, str], assigned: dict[str, l
     )
 
 
+def _is_implicit_py_live_client(qualified: str, arguments: Node | None) -> bool:
+    if qualified not in IMPLICIT_ENV_PY_CLIENTS:
+        return False
+    args = [] if arguments is None else arguments.named_children
+    if any(a.type != "keyword_argument" for a in args):
+        return False
+    kws = keyword_values(args)
+    return "api_key" not in kws and kws.keys().isdisjoint(PY_LOCAL_CLIENT_KWS)
+
+
 def python_live_clients(source: ParsedFile) -> Iterator[tuple[int, str | None]]:
     bindings = python_import_bindings(source)
     assigned: dict[str, list[Node]] = {}
@@ -69,12 +85,15 @@ def python_live_clients(source: ParsedFile) -> Iterator[tuple[int, str | None]]:
         if (value := node.child_by_field_name("right")) is not None:
             assigned.setdefault(source.text_of(node.child_by_field_name("left")) or "", []).append(value)
     for call in source.nodes_of("call"):
-        if not is_within(qualified_callee(callee_of(call), bindings) or "", PYTHON_MODEL_CLIENTS, "."):
+        qualified = qualified_callee(callee_of(call), bindings) or ""
+        if not is_within(qualified, PYTHON_MODEL_CLIENTS, "."):
             continue
         arguments = call.child_by_field_name("arguments")
         key = None if arguments is None else keyword_values(arguments.named_children).get("api_key")
         if key is not None and (read := read_python_key(key, bindings, assigned))[0]:
             yield line_of(call), read[1]
+        elif key is None and _is_implicit_py_live_client(qualified, arguments):
+            yield line_of(call), None
 
 
 def script_env_key(value: Node, declared: dict[str, list[Node]]) -> tuple[bool, str | None]:
@@ -100,6 +119,23 @@ def script_api_key(call: Node) -> Node | None:
     return None
 
 
+def _is_implicit_script_live_client(call: Node) -> bool:
+    if call.type != "new_expression":
+        return False
+    arguments = call.child_by_field_name("arguments")
+    options = next(iter(arguments.named_children), None) if arguments is not None else None
+    if options is None:
+        return True
+    if options.type != "object" or any(e.type == "spread_element" for e in options.named_children):
+        return False
+    keys = {
+        node_text(e if e.type == "shorthand_property_identifier" else e.child_by_field_name("key"))
+        for e in options.named_children
+        if e.type in {"shorthand_property_identifier", "pair"}
+    }
+    return "apiKey" not in keys and keys.isdisjoint(SCRIPT_LOCAL_CLIENT_KEYS)
+
+
 def script_live_clients(source: ParsedFile) -> Iterator[tuple[int, str | None]]:
     clients = {
         local
@@ -115,24 +151,24 @@ def script_live_clients(source: ParsedFile) -> Iterator[tuple[int, str | None]]:
             declared.setdefault(source.text_of(decl.child_by_field_name("name")) or "", []).append(value)
     for call in source.nodes_of(*CONSTRUCTING_KINDS):
         callee = source.text_of(call.child_by_field_name(CONSTRUCTING_KINDS[call.type])) or ""
-        key = script_api_key(call) if callee.split(".")[0] in clients else None
+        if callee.split(".")[0] not in clients:
+            continue
+        key = script_api_key(call)
         if key is not None and (read := script_env_key(key, declared))[0]:
             yield line_of(call), read[1]
+        elif key is None and _is_implicit_script_live_client(call):
+            yield line_of(call), None
 
 
 def check_model_clients_in_tests(parsed: ParsedFile) -> list[Finding]:
-    if not parsed.is_test:
-        return []
     location = parsed.pure_path
-    is_test = (is_test_file(location) or location.name == PYTEST_CONFTEST) and "evals" not in location.parts
-    table = client_table(parsed.language)
-    if (
-        table is None
-        or (parsed.language != "python" and parsed.language not in SCRIPT_LANGUAGES)
-        or not is_test
-        or not MENTIONS_CLIENTS(parsed)
-        or MODEL_SURFACE.search(parsed.text) is None
-    ):
+    is_test = (
+        parsed.is_test
+        and (is_test_file(location) or location.name == PYTEST_CONFTEST)
+        and "evals" not in location.parts
+    )
+    table = client_table(parsed.language) if is_test else None
+    if table is None or not MENTIONS_CLIENTS(parsed) or not MODEL_SURFACE.search(parsed.text):
         return []
     clients = table.model_clients(parsed)
     reader = python_live_clients if parsed.language == "python" else script_live_clients

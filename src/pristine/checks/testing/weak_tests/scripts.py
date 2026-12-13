@@ -23,7 +23,7 @@ from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 
 EXISTENCE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy"})
-NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined"})
+NEGATED_EXISTENCE_MATCHERS = frozenset({"toBeNull", "toBeUndefined", "toBeFalsy"})
 MOCK_MATCHER_PREFIXES = ("toHaveBeenCalled", "toBeCalled")
 GUARD_KINDS = frozenset({"if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement"})
 EXPECT_CALLEES = frozenset({"expect", "expect.soft", "expect.poll", "expect.element"})
@@ -62,6 +62,20 @@ def _is_existence_matcher(chain: list[str]) -> bool:
     )
 
 
+def _is_existence_expect(parsed: ParsedFile, call: Node, chain: list[str]) -> bool:
+    if _is_existence_matcher(chain):
+        return True
+    if not chain or chain[-1] not in {"toEqual", "toStrictEqual", "toMatchObject"}:
+        return False
+    outer = call.parent
+    while outer is not None and outer.type != "call_expression":
+        outer = outer.parent
+    args = None if outer is None else outer.child_by_field_name("arguments")
+    return (
+        args is not None and args.named_child_count == 1 and parsed.text_of(args.named_child(0)) == "expect.anything()"
+    )
+
+
 def _is_mock_matcher(chain: list[str]) -> bool:
     return bool(chain) and chain[-1].startswith(MOCK_MATCHER_PREFIXES)
 
@@ -77,15 +91,11 @@ def _candidate_helpers(parsed: ParsedFile) -> dict[int, str]:
     helpers: dict[int, str] = {}
     for node in parsed.nodes_of("function_declaration", "variable_declarator"):
         name_node = node.child_by_field_name("name")
-        body_owner = node if node.type == "function_declaration" else node.child_by_field_name("value")
-        if (
-            name_node is not None
-            and name_node.type == "identifier"
-            and body_owner is not None
-            and body_owner.type in FN_VALUE_KINDS
-            and (name := parsed.text_of(name_node)) is not None
-        ):
-            helpers[body_owner.id] = name
+        owner = node if node.type == "function_declaration" else node.child_by_field_name("value")
+        if owner is None or owner.type not in FN_VALUE_KINDS or name_node is None or name_node.type != "identifier":
+            continue
+        if (name := parsed.text_of(name_node)) is not None:
+            helpers[owner.id] = name
     return helpers
 
 
@@ -119,18 +129,19 @@ def _record_call(
 
 
 def _call_kind(callee: str, helper_names: set[str]) -> str | None:
+    if callee in helper_names:
+        return "local"
     if "expect" not in callee and "assert" not in callee:
-        return "local" if callee in helper_names else None
+        return None
     if callee in EXPECT_CALLEES:
         return "expect"
     if callee == "assert" or callee.startswith("assert."):
         return "assert"
-    if _is_named_helper(callee):
-        return "named"
-    return "local" if callee in helper_names else None
+    return "named" if _is_named_helper(callee) else None
 
 
-def _callback_finding(path: str, cb: Node, evidence: _ScriptEvidence) -> Finding | None:
+def _callback_finding(parsed: ParsedFile, cb: Node, evidence: _ScriptEvidence) -> Finding | None:
+    path = parsed.path
     expects = evidence.cb_expects.get(cb.id, ())
     other_nodes = [
         *evidence.cb_other_nodes.get(cb.id, ()),
@@ -139,7 +150,7 @@ def _callback_finding(path: str, cb: Node, evidence: _ScriptEvidence) -> Finding
     all_nodes = [*(node for node, _ in expects), *other_nodes]
     if not all_nodes:
         return Finding(path, line_of(cb), CHECK_ID, Severity.ERROR, f"test has no assertions; {EMPTY_FIX}")
-    if expects and not other_nodes and all(_is_existence_matcher(chain) for _, chain in expects):
+    if expects and not other_nodes and all(_is_existence_expect(parsed, c, chain) for c, chain in expects):
         msg = f"test only asserts existence or truthiness; {WEAK_FIX}"
         return Finding(path, line_of(cb), CHECK_ID, Severity.WARNING, msg)
     if expects and not other_nodes and all(_is_mock_matcher(chain) for _, chain in expects):
@@ -182,5 +193,5 @@ def script_weak_tests(parsed: ParsedFile) -> Iterator[Finding]:
         if (kind := _call_kind(callee, helper_names)) is not None:
             _record_call(parsed, call, callee, helper_bodies, callback_ids, evidence, kind=kind)
     for cb in callbacks:
-        if (finding := _callback_finding(parsed.path, cb, evidence)) is not None:
+        if (finding := _callback_finding(parsed, cb, evidence)) is not None:
             yield finding

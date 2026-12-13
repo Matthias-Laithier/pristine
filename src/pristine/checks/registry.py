@@ -94,11 +94,11 @@ lazy from pristine.checks.testing import (
     private_access_in_tests,
     reachability_of_tests,
     rtl_craft,
-    skipped_tests,
 )
 lazy from pristine.checks.testing.dependent_oracles import check as dependent_oracles
 lazy from pristine.checks.testing.mock_discipline import check as mock_discipline
 lazy from pristine.checks.testing.nondeterministic_tests import check as nondeterministic_tests
+lazy from pristine.checks.testing.skipped_tests import check as skipped_tests
 lazy from pristine.checks.testing.weak_tests import check as weak_tests
 
 

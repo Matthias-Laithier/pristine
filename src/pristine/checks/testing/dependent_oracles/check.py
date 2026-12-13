@@ -28,7 +28,23 @@ LITERAL_KINDS = (
 )
 WRAPPER_KINDS = frozenset({"expression_statement", "parenthesized_expression"})
 SCRIPT_ASSERT_MARKERS = ("toBe", "toEqual", "equal", "strictEqual")
-FIX = "compare against a hand-checked value or an independent invariant derived from the contract"
+FIX = "compare against a hand-checked value or an independent invariant derived from the contract — do NOT use dummy assertions like assert True"
+ALWAYS_TRUTHY_KINDS = frozenset({"true", "ellipsis"})
+
+
+def _is_always_truthy_assert(node: Node) -> str | None:
+    if node.type != "assert_statement" or not node.named_child_count:
+        return None
+    cond = unwrapped(node.named_children[0])
+    if cond.type in ALWAYS_TRUTHY_KINDS:
+        return f"assertion condition is always truthy literal '{normalized(cond)}'"
+    if cond.type == "integer" and (txt := normalized(cond)).lstrip("+-") not in {"0", "0x0", "0b0", "0o0"}:
+        return f"assertion condition is always truthy literal '{txt}'"
+    if cond.type == "call" and callee_of(cond) == "isinstance":
+        args = cond.child_by_field_name("arguments")
+        if args is not None and args.named_child_count == PAIR_SIZE and normalized(args.named_child(1)) == "object":
+            return "isinstance(..., object) is always true"
+    return None
 
 
 def normalized(node: Node) -> str:
@@ -114,6 +130,18 @@ def cannot_differ(side: Node, operator: str) -> bool:
     )
 
 
+def _tautology_reason(node: Node) -> str | None:
+    if (always := _is_always_truthy_assert(node)) is not None:
+        return always
+    if (pair := compared_pair(node)) is None:
+        return None
+    left, right, operator = pair
+    left_text = normalized(left)
+    if left_text != normalized(right) or not cannot_differ(left, operator):
+        return None
+    return f"both sides of the assertion are the same expression '{left_text}'"
+
+
 def dependent_assertions(source: ParsedFile) -> Iterator[tuple[Node, str]]:
     if "assert" not in source.text:
         return
@@ -127,15 +155,11 @@ def dependent_assertions(source: ParsedFile) -> Iterator[tuple[Node, str]]:
     )
     contexts: RaisingContexts | None = None
     for node in nodes_in_spans(raw, tests):
-        if (pair := compared_pair(node)) is None:
-            continue
-        left, right, operator = pair
-        left_text = normalized(left)
-        if left_text != normalized(right) or not cannot_differ(left, operator):
+        if (reason := _tautology_reason(node)) is None:
             continue
         contexts = contexts or RaisingContexts(source)
         if not contexts.encloses(node):
-            yield node, f"both sides of the assertion are the same expression '{left_text}'"
+            yield node, reason
 
 
 def _assertions_for(parsed: ParsedFile) -> Iterator[tuple[Node, str]] | None:

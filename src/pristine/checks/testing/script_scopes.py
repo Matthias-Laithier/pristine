@@ -21,7 +21,7 @@ GLOBALS = frozenset(
     {"test", "it", "expect", "vi", "jest", "describe", "beforeEach", "beforeAll", "Math", "setTimeout", "Date"}
 ) | {"fit", "fdescribe", "xit", "xtest", "xdescribe"}
 TEST_NAMES = frozenset({"test", "it"})
-MODIFIERS = frozenset({"only", "skip", "todo", "concurrent", "sequential"})
+MODIFIERS = frozenset({"only", "skip", "todo", "concurrent", "sequential", "each", "for"})
 SCRIPT_TEST_SUFFIXES = tuple(
     f".{kind}.{ext}" for kind in ("test", "spec") for ext in ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs")
 )
@@ -101,13 +101,23 @@ def resolve(name: str, at: Node, resolution: ScriptResolution) -> str | None:
     return name if name in GLOBALS else None
 
 
+def _call_target_for_framework(call: Node) -> Node:
+    fn = call.child_by_field_name("function")
+    if fn is not None and fn.type == "call_expression":
+        inner = fn.child_by_field_name("function")
+        if inner is not None and (callee_of(fn).rsplit(".", 1)[-1] in {"each", "for"}):
+            return fn
+    return call
+
+
 def framework_call(call: Node, names: frozenset[str], resolution: ScriptResolution) -> bool:
-    _, sep, tail = callee_of(call).partition(".")
+    target = _call_target_for_framework(call)
+    _, sep, tail = callee_of(target).partition(".")
     if sep:
         members = tail.split(".")
         if members[0] not in names | MODIFIERS or not MODIFIERS.issuperset(members[1:]):
             return False
-    parts = resolution.qualified(call).split(".")
+    parts = resolution.qualified(target).split(".")
     if parts[0] in FRAMEWORKS:
         parts = parts[1:]
     return bool(parts) and parts[0] in names and MODIFIERS.issuperset(parts[1:])

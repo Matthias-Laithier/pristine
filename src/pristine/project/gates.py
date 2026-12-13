@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 from pristine.project import automation
 from pristine.project.commands.runners import hanging_reason, test_runner_calls
-from pristine.project.commands.shell import guarded_program_calls, program_calls
+from pristine.project.commands.shell import command_swallows_failure, guarded_program_calls, program_calls
 from pristine.project.repository.loading import Project
 from pristine.project.repository.makefile import COMPLETE_GATE, FAST_GATE, reach
 from pristine.project.repository.tools import Ecosystem, subcommand
@@ -13,6 +13,10 @@ PRISTINE_PROGRAMS = frozenset({"pristine", "pristine-cli"})
 PRISTINE_CHECK = subcommand("check", "project")
 MISSING_PRISTINE_MESSAGE = (
     "make check does not run pristine; invoke 'pristine check' or 'pristine project' in make check"
+)
+SWALLOWED_GATE_MESSAGE = (
+    "make check swallows a non-zero exit code (leading '-' or '|| true' / '|| :' / '|| exit 0'); "
+    "let every gate check fail the build"
 )
 
 
@@ -106,4 +110,17 @@ def pristine_in_fast_gate(project: Project) -> list[Finding]:
     return [Finding(project.shown(gate.rule.path), gate.rule.line, CHECK_ID, Severity.ERROR, MISSING_PRISTINE_MESSAGE)]
 
 
-CHECKS = (complete_gate_runs_fast_gate, omitted_checks, interactive_test_runners, pristine_in_fast_gate)
+def swallowed_gate_failures(project: Project) -> list[Finding]:
+    gate = automation.fast_gate(project)
+    if gate is None or not any(command_swallows_failure(cmd) for cmd in gate.commands):
+        return []
+    return [Finding(project.shown(gate.rule.path), gate.rule.line, CHECK_ID, Severity.ERROR, SWALLOWED_GATE_MESSAGE)]
+
+
+CHECKS = (
+    complete_gate_runs_fast_gate,
+    omitted_checks,
+    interactive_test_runners,
+    swallowed_gate_failures,
+    pristine_in_fast_gate,
+)

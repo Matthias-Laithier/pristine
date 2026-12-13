@@ -20,6 +20,7 @@ SNAPSHOT_MATCHERS = frozenset({"toMatchSnapshot", "toMatchInlineSnapshot"})
 WHOLE_DOM_NAMES = frozenset({"container", "baseElement"})
 CALLBACK_KINDS = frozenset({"arrow_function", "function_expression"})
 EXPECT_CALLEES = frozenset({"expect", "expect.soft"})
+RTL_MARKERS = ("fireEvent", "userEvent", "waitFor(", "screen.")
 DOM_QUERY_MESSAGE = "query by accessible role/label (getByRole, getByLabelText) instead of fragile DOM selectors"
 WAITFOR_EVENT_MESSAGE = "do not fire user/DOM events inside waitFor(); waitFor retries and re-triggers side effects"
 SNAPSHOT_MESSAGE = "avoid whole-DOM snapshots that couple tests to markup and Tailwind classes; assert visible behavior"
@@ -159,12 +160,8 @@ def _snapshot_findings(parsed: ParsedFile) -> Iterator[Finding]:
         expect_call = _unwrap(fn.child_by_field_name("object"))
         if expect_call is None or expect_call.type != "call_expression" or callee_of(expect_call) not in EXPECT_CALLEES:
             continue
-        arguments = expect_call.child_by_field_name("arguments")
-        if (
-            arguments is not None
-            and arguments.named_child_count
-            and _is_whole_dom_target(arguments.named_children[0], parsed)
-        ):
+        args = expect_call.child_by_field_name("arguments")
+        if args is not None and args.named_child_count and _is_whole_dom_target(args.named_children[0], parsed):
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, SNAPSHOT_MESSAGE)
 
 
@@ -179,7 +176,10 @@ def check_rtl_craft(parsed: ParsedFile) -> list[Finding]:
 
 
 def _needs_check(parsed: ParsedFile) -> bool:
-    return parsed.is_test and parsed.language in SCRIPT_LANGUAGES and "@testing-library/" in parsed.text
+    has_rtl = "@testing-library/" in parsed.text or (
+        parsed.language == "tsx" and any(m in parsed.text for m in RTL_MARKERS)
+    )
+    return parsed.is_test and parsed.language in SCRIPT_LANGUAGES and has_rtl
 
 
 CHECK = FileCheck(

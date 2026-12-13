@@ -15,6 +15,16 @@ from pristine.project.strictness.strictness import (
 TYPESCRIPT_CONFIG = "tsconfig.json"
 CONFIG_SUFFIXES = ("", ".json", f"/{TYPESCRIPT_CONFIG}")
 TYPESCRIPT_FIX = 'set "strict": true in compilerOptions'
+STRICT_SUBFLAGS = (
+    "noImplicitAny",
+    "strictNullChecks",
+    "strictFunctionTypes",
+    "strictBindCallApply",
+    "strictPropertyInitialization",
+    "noImplicitThis",
+    "useUnknownInCatchVariables",
+    "alwaysStrict",
+)
 UNCHECKED_INDEX_WARNING = (
     'TypeScript does not enable "noUncheckedIndexedAccess"; set "noUncheckedIndexedAccess": true in compilerOptions'
 )
@@ -73,13 +83,23 @@ def checked_configs(project: Project) -> list[str]:
     return [resolve_local_relative(project, TYPESCRIPT_CONFIG, name, CONFIG_SUFFIXES) for name in names]
 
 
+def _config_shortfall(project: Project, path: str) -> Shortfall | None:
+    if compiler_option(project, path, "strict", frozenset()) is not True:
+        return Shortfall(path, TYPESCRIPT_FIX)
+    disabled = [opt for opt in STRICT_SUBFLAGS if compiler_option(project, path, opt, frozenset()) is False]
+    if disabled:
+        joined = ", ".join(disabled)
+        return Shortfall(path, f"remove explicit false overrides on strict sub-flags ({joined}) in compilerOptions")
+    return None
+
+
 def typescript_shortfall(project: Project, calls: Arguments) -> Shortfall | None:
     if passes_strict_flag(calls) or TYPESCRIPT_CONFIG not in project.entries:
         return None
-    lax = (
-        path for path in checked_configs(project) if compiler_option(project, path, "strict", frozenset()) is not True
-    )
-    return next((Shortfall(path, TYPESCRIPT_FIX) for path in lax), None)
+    for path in checked_configs(project):
+        if (shortfall := _config_shortfall(project, path)) is not None:
+            return shortfall
+    return None
 
 
 def _is_vite_project(project: Project) -> bool:

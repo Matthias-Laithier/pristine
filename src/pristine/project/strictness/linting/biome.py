@@ -15,6 +15,7 @@ from pristine.reports.findings import Finding, Severity
 BIOME = TOOLS_BY_NAME["biome"]
 BIOME_CONFIGS = ("biome.json", "biome.jsonc")
 ENABLED_LEVELS = frozenset({"error", "warn", "on"})
+BROAD_BIOME_IGNORES = frozenset({"*", "**", "**/*", "src", "src/*", "src/**", "app", "app/*", "app/**"})
 BIOME_FIX = (
     "enable linter.rules.recommended = true with noExplicitAny "
     "(plus useExhaustiveDependencies and a11y in React projects)"
@@ -94,6 +95,13 @@ def _missing_biome_rules(project: Project, document: dict[str, object]) -> list[
     return missing
 
 
+def _has_broad_biome_ignore(document: dict[str, object]) -> bool:
+    ignores = (*string_list(table(document, "files"), "ignore"), *string_list(table(document, "linter"), "ignore"))
+    includes = string_list(table(document, "files"), "includes")
+    negated = [p[1:] for p in includes if p.startswith("!")]
+    return any(p.strip().rstrip("/") in BROAD_BIOME_IGNORES for p in (*ignores, *negated))
+
+
 def biome_shortfall(project: Project) -> list[Finding]:
     if not _biome_configured(project):
         return []
@@ -102,14 +110,19 @@ def biome_shortfall(project: Project) -> list[Finding]:
         message = f"Biome has no biome.json or biome.jsonc enabling the required rule sets; {BIOME_FIX}"
         return [Finding(project.shown("package.json"), 1, CHECK_ID, Severity.ERROR, message)]
     try:
-        missing = _missing_biome_rules(project, _load_biome_config(project, path, frozenset()))
+        config = _load_biome_config(project, path, frozenset())
+        missing = _missing_biome_rules(project, config)
     except UnverifiedConfigError as error:
         return [
             unverified_finding(
                 project, error.path, f"cannot verify that the Biome rule sets are configured: {error.reason}"
             )
         ]
-    if not missing:
-        return []
-    message = f"Biome does not enable the required rule sets ({', '.join(missing)}); {BIOME_FIX}"
-    return [Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message)]
+    findings: list[Finding] = []
+    if _has_broad_biome_ignore(config):
+        msg = "Biome ignores source directories broadly; remove broad source patterns from files/linter ignore"
+        findings.append(Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, msg))
+    if missing:
+        message = f"Biome does not enable the required rule sets ({', '.join(missing)}); {BIOME_FIX}"
+        findings.append(Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message))
+    return findings

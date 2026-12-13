@@ -1,5 +1,7 @@
 from collections.abc import Iterable
 
+from pristine.contract.loading import load_contract
+from pristine.contract.schema import ContractError
 from pristine.project.automation import (
     CHECK_ID,
     FastGate,
@@ -22,6 +24,9 @@ from pristine.reports.findings import Finding, Severity
 PROBES = PYTHON_PROBES | TYPESCRIPT_PROBES
 PROBED_NAMES = frozenset(PROBES)
 APPLIES = {Ecosystem.PYTHON: every_project, Ecosystem.JAVASCRIPT: is_typescript}
+BROAD_CONTRACT_EXCLUDES = frozenset(
+    {"*", "**", "**/*.py", "**/*.ts", "**/*.tsx", "**/*.js", "src", "src/*", "src/**", "app", "app/*", "app/**"}
+)
 
 
 def gate_calls(commands: Iterable[str]) -> dict[str, Arguments]:
@@ -82,4 +87,27 @@ def typescript_strict_advisories(project: Project) -> list[Finding]:
     ]
 
 
-CHECKS = (strict_type_checking, typescript_strict_advisories, *LINT_CHECKS, python_annotations)
+def contract_exclude_shortfall(project: Project) -> list[Finding]:
+    try:
+        contract = load_contract(project.root)
+    except ContractError:
+        return []
+    if contract.source_path is None:
+        return []
+    broad = [p for p in contract.exclude if p.strip().rstrip("/") in BROAD_CONTRACT_EXCLUDES]
+    if not broad:
+        return []
+    msg = (
+        f"pristine contract excludes broad source patterns ({', '.join(broad)}); "
+        "restrict exclude to generated or vendored paths"
+    )
+    return [Finding(contract.source_path, 1, CHECK_ID, Severity.ERROR, msg)]
+
+
+CHECKS = (
+    strict_type_checking,
+    typescript_strict_advisories,
+    contract_exclude_shortfall,
+    *LINT_CHECKS,
+    python_annotations,
+)

@@ -16,7 +16,10 @@ RUFF = TOOLS_BY_NAME["ruff"]
 REQUIRED_RULES = ("S", "ASYNC", "DTZ", "G", "T20", "FBT", "BLE", "ARG", "ERA", "B", "UP", "RUF", "PLC0415")
 RULE_SATISFIERS = {"PLC0415": ("PLC0415", "PLC", "PL")}
 RUFF_FIX = 'select or extend-select the S, ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA, B, UP, RUF, and PLC0415 rule sets (or "ALL")'
-UNIVERSAL_PER_FILE_PATTERNS = frozenset({"*", "**", "**/*.py"})
+UNIVERSAL_PER_FILE_PATTERNS = frozenset(
+    {"*", "**", "*.py", "**/*.py", "src/**", "src/**/*.py", "src/*.py", "app/**", "app/**/*.py", "app/*.py"}
+)
+BROAD_RUFF_EXCLUDES = frozenset({"*", "**", "*.py", "**/*.py", "src", "src/*", "src/**", "app", "app/*", "app/**"})
 PYPROJECT = "pyproject.toml"
 RESET_BY_SELECT = frozenset({"ignore", "extend-select", "extend-ignore"})
 
@@ -117,20 +120,30 @@ def missing_rules(settings: dict[str, object]) -> list[str]:
     return [rule for rule in REQUIRED_RULES if not _rule_satisfied(rule, selected, ignored, select_all=select_all)]
 
 
+def _has_broad_exclude(settings: dict[str, object]) -> bool:
+    excludes = (*array(settings, "exclude"), *array(settings, "extend-exclude"))
+    return any(isinstance(p, str) and p.strip().rstrip("/") in BROAD_RUFF_EXCLUDES for p in excludes)
+
+
 def ruff_shortfall(project: Project) -> list[Finding]:
     manifest = project.root_manifest(RUFF.ecosystem)
     if manifest is None or not is_configured(RUFF, [manifest], project.entries):
         return []
     path = config_path(project)
     try:
-        missing = missing_rules(lint_settings(project, path, frozenset()))
+        settings = lint_settings(project, path, frozenset())
+        missing = missing_rules(settings)
     except UnverifiedConfigError as error:
         return [
             unverified_finding(
                 project, error.path, f"cannot verify that the Ruff rule sets are configured: {error.reason}"
             )
         ]
-    if not missing:
-        return []
-    message = f"Ruff does not enable the required rule sets ({', '.join(missing)}); {RUFF_FIX}"
-    return [Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message)]
+    findings: list[Finding] = []
+    if _has_broad_exclude(settings):
+        msg = "Ruff excludes source directories broadly; remove broad source patterns from exclude/extend-exclude"
+        findings.append(Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, msg))
+    if missing:
+        message = f"Ruff does not enable the required rule sets ({', '.join(missing)}); {RUFF_FIX}"
+        findings.append(Finding(project.shown(path), 1, CHECK_ID, Severity.ERROR, message))
+    return findings

@@ -21,6 +21,14 @@ MYPY_FIX = "set strict = true in its configuration or pass --strict in make chec
 PYRIGHT_CONFIG = "pyrightconfig.json"
 MODE_KEY = "typeCheckingMode"
 PYRIGHT_FIX = f'set {MODE_KEY} to "strict"'
+PYRIGHT_CRITICAL_RULES = (
+    "reportGeneralTypeIssues",
+    "reportMissingImports",
+    "reportOptionalMemberAccess",
+    "reportOptionalSubscript",
+)
+TY_CRITICAL_RULES = ("unresolved-reference", "invalid-assignment", "invalid-return-type", "invalid-argument-type")
+BROAD_EXCLUDES = frozenset({"*", "**", "src", "src/*", "src/**", "app", "app/*", "app/**"})
 
 
 @dataclass(frozen=True)
@@ -81,23 +89,55 @@ def mypy_shortfall(project: Project, calls: Arguments) -> Shortfall | None:
     return None if strict else Shortfall(path, MYPY_FIX)
 
 
+def _pyright_section(project: Project, flavor: PyrightFlavor) -> tuple[str, dict[str, object]]:
+    if PYRIGHT_CONFIG in project.entries:
+        return PYRIGHT_CONFIG, read_json_config(project, PYRIGHT_CONFIG)
+    manifest = project.root_manifest(Ecosystem.PYTHON)
+    settings = manifest.settings if manifest else {}
+    section: dict[str, object] = next((table(settings, name) for name in flavor.sections if name in settings), {})
+    return (manifest.path if manifest else PYRIGHT_CONFIG), section
+
+
+def _has_broad_exclude(section: dict[str, object]) -> bool:
+    raw = section.get("exclude")
+    return isinstance(raw, list) and any(isinstance(p, str) and p.strip().rstrip("/") in BROAD_EXCLUDES for p in raw)
+
+
 def pyright_check(flavor: PyrightFlavor) -> StrictnessCheck:
     def check(project: Project, _: Arguments) -> Shortfall | None:
-        if PYRIGHT_CONFIG in project.entries:
-            path, mode = PYRIGHT_CONFIG, read_json_config(project, PYRIGHT_CONFIG).get(MODE_KEY)
-        else:
-            manifest = project.root_manifest(Ecosystem.PYTHON)
-            settings = manifest.settings if manifest else {}
-            section = next((table(settings, name) for name in flavor.sections if name in settings), {})
-            path, mode = manifest.path if manifest else PYRIGHT_CONFIG, section.get(MODE_KEY)
+        path, section = _pyright_section(project, flavor)
+        mode = section.get(MODE_KEY)
         strict = isinstance(mode, str) and mode in flavor.strict_modes if mode is not None else flavor.default_is_strict
-        return None if strict else Shortfall(path, PYRIGHT_FIX)
+        if not strict:
+            return Shortfall(path, PYRIGHT_FIX)
+        disabled = [r for r in PYRIGHT_CRITICAL_RULES if section.get(r) in {"none", False}]
+        if disabled:
+            return Shortfall(path, f"do not disable critical Pyright rules ({', '.join(disabled)})")
+        if _has_broad_exclude(section):
+            return Shortfall(path, "do not exclude source directories from Pyright type checking")
+        return None
 
     return check
+
+
+def ty_shortfall(project: Project, _: Arguments) -> Shortfall | None:
+    manifest = project.root_manifest(Ecosystem.PYTHON)
+    if manifest is None:
+        return None
+    ty_table = table(manifest.settings, "ty")
+    rules = table(ty_table, "rules")
+    disabled = [r for r in TY_CRITICAL_RULES if rules.get(r) == "ignore"]
+    if disabled:
+        return Shortfall(manifest.path, f"do not set critical ty rules ({', '.join(disabled)}) to 'ignore'")
+    src_table = table(ty_table, "src")
+    if _has_broad_exclude(src_table):
+        return Shortfall(manifest.path, "do not exclude source directories in [tool.ty.src]")
+    return None
 
 
 PYTHON_PROBES = {
     MYPY: Probe(MYPY, mypy_shortfall),
     "pyright": Probe("pyright", pyright_check(PYRIGHT)),
     "basedpyright": Probe("basedpyright", pyright_check(BASEDPYRIGHT)),
+    "ty": Probe("ty", ty_shortfall),
 }

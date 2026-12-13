@@ -79,13 +79,20 @@ def _test_owner(parsed: ParsedFile, function: Node, name: str) -> tuple[bool, No
     return (True, cls) if cls_name.startswith("Test") or cls_name.endswith("TestCase") else (False, None)
 
 
+def _is_trivial_len_check(parsed: ParsedFile, operators: list[str], left: Node, right: Node) -> bool:
+    if left.type != "call" or sh.fast_callee(parsed, left) != "len":
+        return False
+    right_text = (parsed.text_of(right) or "").replace(" ", "")
+    return (operators == [">="] and right_text == "0") or (operators == [">"] and right_text == "-1")
+
+
 def _is_existence_only_assert(parsed: ParsedFile, statement: Node) -> bool:
     if not statement.named_child_count:
         return False
     condition = statement.named_children[0]
     while condition.type == "parenthesized_expression" and condition.named_child_count == 1:
         condition = condition.named_children[0]
-    if condition.type == "identifier":
+    if condition.type in {"identifier", "true"}:
         return True
     if condition.type != "comparison_operator" or condition.named_child_count != PAIR_SIZE:
         return False
@@ -93,13 +100,9 @@ def _is_existence_only_assert(parsed: ParsedFile, statement: Node) -> bool:
     left, right = condition.named_children
     if operators == ["is not"] and right.type == "none":
         return True
-    return (
-        operators == [">="]
-        and left.type == "call"
-        and sh.fast_callee(parsed, left) == "len"
-        and right.type == "integer"
-        and parsed.text_of(right) == "0"
-    )
+    if operators == ["=="] and left.type == "identifier" and right.type == "identifier":
+        return parsed.text_of(left) == parsed.text_of(right)
+    return _is_trivial_len_check(parsed, operators, left, right)
 
 
 def _is_fixture_decorated(parsed: ParsedFile, function: Node, bindings: dict[str, str]) -> bool:
@@ -120,15 +123,15 @@ def _is_fixture_decorated(parsed: ParsedFile, function: Node, bindings: dict[str
 def _record_call(
     ev: _PyEvidence, call: Node, callee: str, pytest_callees: frozenset[str], candidate_helpers: set[str]
 ) -> None:
+    if callee in candidate_helpers:
+        for owner in _enclosing_fn_ids(call):
+            ev.others[owner].append((call, callee))
+        return
     kind = _direct_kind(callee, pytest_callees)
     if kind is not None:
         bucket = ev.direct if kind == "direct" else ev.mocks
         for owner in _enclosing_fn_ids(call):
             bucket[owner].append(call)
-        return
-    if callee in candidate_helpers:
-        for owner in _enclosing_fn_ids(call):
-            ev.others[owner].append((call, callee))
 
 
 def _index_evidence(parsed: ParsedFile, pytest_callees: frozenset[str], candidate_helpers: set[str]) -> _PyEvidence:
