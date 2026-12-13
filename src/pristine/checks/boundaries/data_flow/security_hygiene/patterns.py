@@ -48,6 +48,7 @@ AMBIGUOUS_COMPARE_WORDS = frozenset({"signature", "digest"})
 NON_CRYPTO_COMPARE_PREFIXES = frozenset(
     {"file", "link", "type", "func", "function", "method", "call", "cache", "content"}
 )
+ROTATION_COMPARE_PREFIXES = frozenset({"stale", "prev", "previous", "cached", "prior", "last"})
 COMPARISON_SECRET_PAIRS = frozenset(
     {
         ("api", "key"),
@@ -127,6 +128,11 @@ def is_comparison_secret_name(name: str) -> bool:
     if words[-1] in COMPARISON_SECRET_END_WORDS or words[-1] in COMPARISON_SECRET_COMPOUNDS:
         return True
     return len(words) >= MIN_PAIR_WORDS and (words[-2], words[-1]) in COMPARISON_SECRET_PAIRS
+
+
+def is_rotation_compare_name(name: str) -> bool:
+    words = split_identifier_words(name)
+    return bool(words) and words[0] in ROTATION_COMPARE_PREFIXES
 
 
 def is_random_secret_context(name: str) -> bool:

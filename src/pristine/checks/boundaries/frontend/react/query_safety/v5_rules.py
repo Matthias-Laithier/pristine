@@ -13,6 +13,13 @@ DEPRECATED_QUERY_CALLBACKS = ("onSuccess", "onError", "onSettled")
 FN_VALUE_KINDS = frozenset({"arrow_function", "function_expression", "method_definition"})
 AWAIT_UNHANDLED_PARENTS = frozenset({"variable_declarator", "assignment_expression"})
 REQUEST_CTORS = frozenset({"Request", "window.Request", "globalThis.Request"})
+DOM_EVENT_PROPS = frozenset(
+    {"onClick", "onDoubleClick", "onSubmit", "onChange", "onInput", "onFocus", "onBlur", "onKeyDown", "onKeyUp"}
+    | {"onKeyPress", "onMouseDown", "onMouseUp", "onMouseEnter", "onMouseLeave", "onPointerDown", "onPointerUp"}
+    | {"onTouchStart", "onTouchEnd", "onScroll", "onReset", "onContextMenu", "onDrag", "onDragStart", "onDragEnd"}
+    | {"onDrop", "onPaste", "onCopy", "onCut", "onLoad", "onError", "onAnimationEnd", "onTransitionEnd", "onToggle"}
+    | {"onClose", "onCancel", "onSelect", "onInvalid", "onWheel"}
+)
 FETCH_INIT_ARGS = 2
 MIN_THEN_HANDLERS = 2
 CALLBACK_FIX = (
@@ -137,16 +144,15 @@ def _enclosing_function(node: Node) -> Node | None:
     return None
 
 
-def _is_jsx_handler_fn(fn: Node) -> bool:
+def _is_dom_jsx_handler_fn(parsed: sp.ParsedFile, fn: Node) -> bool:
     cur = fn.parent
     while cur is not None and cur.type == "parenthesized_expression":
         cur = cur.parent
-    return (
-        cur is not None
-        and cur.type == "jsx_expression"
-        and cur.parent is not None
-        and cur.parent.type == "jsx_attribute"
-    )
+    if cur is None or cur.type != "jsx_expression" or cur.parent is None or cur.parent.type != "jsx_attribute":
+        return False
+    parts = jn.non_comment_children(cur.parent)
+    name = jn.text_of(parts[0], parsed) if parts else ""
+    return name.removesuffix("Capture") in DOM_EVENT_PROPS
 
 
 def _is_async_fn(fn: Node) -> bool:
@@ -178,7 +184,7 @@ def unhandled_mutate_async_finding(parsed: sp.ParsedFile, call: Node, check_id: 
     if (holder := top.parent) is None:
         return None
     enclosing = _enclosing_function(call)
-    if enclosing is not None and _is_jsx_handler_fn(enclosing):
+    if enclosing is not None and _is_dom_jsx_handler_fn(parsed, enclosing):
         unhandled = (
             holder.type in {"expression_statement", "return_statement"}
             or (is_awaited and holder.type in AWAIT_UNHANDLED_PARENTS)

@@ -107,6 +107,9 @@ def test_allows_awaited_mutate_async_in_async_callbacks_and_flags_jsx_handlers()
         "      <button onClick={() => { return mutation.mutateAsync({ a: 4 }); }} />\n"
         "      <button onClick={async () => { try { await mutation.mutateAsync({ a: 5 }); } catch {} }} />\n"
         "      <button onClick={() => mutation.mutateAsync({ a: 6 }).catch(() => {})} />\n"
+        "      <Modal onRecordDecision={async () => { await mutation.mutateAsync({ a: 7 }); }} />\n"
+        "      <Modal onConfirm={() => mutation.mutateAsync({ a: 8 })} />\n"
+        "      <Modal onConfirm={() => { mutation.mutateAsync({ a: 9 }); }} />\n"
         "    </form>\n"
         "  );\n"
         "}\n"
@@ -117,5 +120,6 @@ def test_allows_awaited_mutate_async_in_async_callbacks_and_flags_jsx_handlers()
         (5, Severity.WARNING),
         (6, Severity.WARNING),
         (7, Severity.WARNING),
+        (12, Severity.WARNING),
     ]
     assert all("mutateAsync" in f.message for f in findings)

@@ -128,7 +128,7 @@ def _regex_findings(parsed: ParsedFile) -> Iterator[Finding]:
         if (name, line) in seen:
             continue
         seen.add((name, line))
-        msg = f"module-level /g or /y RegExp '{name}' mutates lastIndex across calls"
+        msg = f"module-level /g or /y RegExp '{name}' mutates lastIndex across calls; use matchAll() or a local RegExp"
         yield Finding(parsed.path, line, CHECK_ID, Severity.ERROR, msg)
 
 

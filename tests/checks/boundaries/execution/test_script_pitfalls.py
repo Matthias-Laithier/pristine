@@ -43,6 +43,7 @@ def test_flags_stateful_module_level_regex_in_functions() -> None:
         (8, Severity.ERROR),
         (8, Severity.ERROR),
     ]
+    assert all("matchAll()" in f.message for f in findings)
 
 
 def test_flags_zero_arg_sort_and_mutating_react_sort_reverse() -> None:

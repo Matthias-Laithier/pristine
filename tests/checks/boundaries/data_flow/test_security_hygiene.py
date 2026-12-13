@@ -85,10 +85,11 @@ def test_flags_script_raw_exception_and_stack_exposure(run_pristine: RunPristine
 def test_flags_python_timing_comparison_and_randomness(run_pristine: RunPristine) -> None:
     py_source = (
         "import hmac, random, secrets\n"
-        "def verify(api_key: str, expected_signature: str, token: object) -> bool:\n"
+        "def verify(api_key: str, expected_signature: str, token: object, previous_access_token: str) -> bool:\n"
         "    if api_key == 'hardcoded': return True\n"
         "    if expected_signature != 'other': return False\n"
         "    if token == None or len(api_key) == 32 or token.type == 'bearer': return False\n"
+        "    if token.access_token != previous_access_token: return False\n"
         "    return hmac.compare_digest(api_key, expected_signature)\n"
         "def generate_csrf_token() -> str: return ''.join(random.choices('abcdef', k=16))\n"
         "def pick_color() -> str: return random.choice(['red', 'blue'])\n"
@@ -96,15 +97,16 @@ def test_flags_python_timing_comparison_and_randomness(run_pristine: RunPristine
     )
     exit_code, report = run_pristine({"crypto.py": py_source})
     assert exit_code == 1
-    assert rule_findings(report, "SAFE-38") == [(3, "error"), (4, "error"), (7, "error")]
+    assert rule_findings(report, "SAFE-38") == [(3, "error"), (4, "error"), (8, "error")]
 
 
 def test_flags_script_timing_comparison_and_randomness(run_pristine: RunPristine) -> None:
     ts_source = (
-        "export function verify(webhookSecret: string, provided: string, token: any): boolean {\n"
+        "export function verify(webhookSecret: string, provided: string, token: any, options?: any): boolean {\n"
         "  if (webhookSecret === provided) return true;\n"
         "  if (webhookSecret === null || token === undefined || webhookSecret === '') return false;\n"
         "  if (token.type === 'bearer' || typeof webhookSecret === 'string') return false;\n"
+        "  if (token.accessToken !== options?.staleAccessToken) return false;\n"
         "  return false;\n"
         "}\n"
         "export function createSessionId(): string { return Math.random().toString(36); }\n"
@@ -112,7 +114,7 @@ def test_flags_script_timing_comparison_and_randomness(run_pristine: RunPristine
     )
     exit_code, report = run_pristine({"crypto.ts": ts_source})
     assert exit_code == 1
-    assert rule_findings(report, "SAFE-38") == [(2, "error"), (7, "error")]
+    assert rule_findings(report, "SAFE-38") == [(2, "error"), (8, "error")]
 
 
 def test_skips_timing_comparison_in_browser_client_files_but_keeps_server_routes(run_pristine: RunPristine) -> None:
