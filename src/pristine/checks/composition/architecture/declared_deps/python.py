@@ -78,15 +78,16 @@ def _eligible_py_paths(paths: list[str]) -> Iterator[tuple[str, str]]:
             yield path, directory
 
 
-def _file_findings(path: str, tree: ast.Module, deps: PyDeps) -> Iterator[Finding]:
+def _file_findings(path: str, tree: ast.Module, deps: PyDeps, extra_local: frozenset[str]) -> Iterator[Finding]:
     runtime, dev, local = deps
+    all_local = local | extra_local
     seen: set[str] = set()
     for raw_mod, line in _runtime_py_imports(tree):
         if raw_mod in STDLIB_NAMES or raw_mod in seen:
             continue
         seen.add(raw_mod)
         norm = norm_pkg(raw_mod)
-        if norm in local or matches_declared(norm, runtime):
+        if norm in all_local or matches_declared(norm, runtime):
             continue
         if matches_declared(norm, dev):
             yield Finding(path, line, CHECK_ID, Severity.ERROR, DEV_MSG.format(raw_mod))
@@ -97,7 +98,8 @@ def _file_findings(path: str, tree: ast.Module, deps: PyDeps) -> Iterator[Findin
 def check_python_declared_deps(paths: list[str]) -> list[Finding]:
     findings, cache, cwd = list[Finding](), PyprojectCache(), os.getcwd()
     for path, rel_dir in _eligible_py_paths(paths):
-        deps = cache.find(posixpath.join(cwd, rel_dir))
+        abs_dir = posixpath.join(cwd, rel_dir)
+        deps = cache.find(abs_dir)
         if deps is None:
             continue
         source = repository_session.session_read_source(path)
@@ -105,5 +107,5 @@ def check_python_declared_deps(paths: list[str]) -> list[Finding]:
             continue
         tree = repository_session.parsed_ast(path, source.text)
         if tree is not None:
-            findings.extend(_file_findings(path, tree, deps))
+            findings.extend(_file_findings(path, tree, deps, cache.nearby_locals(abs_dir)))
     return findings

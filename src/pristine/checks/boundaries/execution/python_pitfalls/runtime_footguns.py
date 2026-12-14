@@ -49,23 +49,35 @@ def _owner_fn_id(node: Node) -> int:
     return next((a.id for a in ancestors(node) if a.type == "function_definition"), 0)
 
 
-def _popen_pipe_target(call: Node, args: list[Node]) -> tuple[int, str] | None:
+def _popen_pipe_target(call: Node, args: list[Node]) -> tuple[int, str, tuple[str, ...]] | None:
     kws = keyword_values(args)
-    uses_pipe = any(
-        (v := kws.get(k)) is not None and (node_text(v) or "").rsplit(".", 1)[-1] == "PIPE"
+    streams = tuple(
+        k
         for k in ("stdout", "stderr")
+        if (v := kws.get(k)) is not None and (node_text(v) or "").rsplit(".", 1)[-1] == "PIPE"
     )
     parent = call.parent
-    if not uses_pipe or parent is None or parent.type != "assignment":
+    if not streams or parent is None or parent.type != "assignment":
         return None
     target = node_text(parent.child_by_field_name("left")) or ""
-    return (_owner_fn_id(call), target) if target else None
+    return (_owner_fn_id(call), target, streams) if target else None
+
+
+def _owner_node_for_id(parsed: ParsedFile, owner_id: int) -> Node:
+    if owner_id == 0:
+        return parsed.root
+    return next((fn for fn in parsed.nodes_of("function_definition") if fn.id == owner_id), parsed.root)
+
+
+def _streams_drained(parsed: ParsedFile, owner_id: int, var: str, streams: tuple[str, ...]) -> bool:
+    text = parsed.text_of(_owner_node_for_id(parsed, owner_id)) or ""
+    return all(f"{var}.{stream}" in text for stream in streams)
 
 
 def _subprocess_findings(parsed: ParsedFile, check_id: str, bindings: dict[str, str]) -> Iterator[Finding]:
     if "subprocess" not in parsed.text and "Popen" not in parsed.text:
         return
-    pipe_vars: set[tuple[int, str]] = set()
+    pipe_vars: dict[tuple[int, str], tuple[str, ...]] = {}
     for call in parsed.nodes_of("call"):
         q = qualified_callee(callee_of(call), bindings) or callee_of(call)
         args = _call_args(call)
@@ -77,12 +89,15 @@ def _subprocess_findings(parsed: ParsedFile, check_id: str, bindings: dict[str, 
         ):
             yield Finding(parsed.path, line_of(call), check_id, Severity.WARNING, SUBPROCESS_CHECK_MSG)
         elif q == "subprocess.Popen" and (entry := _popen_pipe_target(call, args)) is not None:
-            pipe_vars.add(entry)
+            pipe_vars[entry[0], entry[1]] = entry[2]
     if not pipe_vars:
         return
     for call in parsed.nodes_of("call"):
         callee = callee_of(call)
-        if callee.endswith(".wait") and (_owner_fn_id(call), callee.removesuffix(".wait")) in pipe_vars:
+        if not callee.endswith(".wait"):
+            continue
+        key = (_owner_fn_id(call), callee.removesuffix(".wait"))
+        if (streams := pipe_vars.get(key)) is not None and not _streams_drained(parsed, key[0], key[1], streams):
             yield Finding(parsed.path, line_of(call), check_id, Severity.ERROR, POPEN_WAIT_MSG)
 
 

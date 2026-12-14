@@ -46,6 +46,10 @@ TRANSITIVES: dict[str, frozenset[str]] = {
     "pytest": frozenset({"pluggy", "_pytest", "iniconfig", "packaging"}),
     "langchain": frozenset({"langchain_core"}),
     "aiohttp": frozenset({"multidict", "yarl", "attrs", "frozenlist", "aiosignal"}),
+    "mistralai": frozenset({"pydantic", "httpx"}),
+    "mistralai_agents": frozenset({"pydantic", "httpx"}),
+    "mistralai_workflows": frozenset({"pydantic", "httpx", "temporalio"}),
+    "pyjwt": frozenset({"cryptography"}),
 }
 
 type PyDeps = tuple[frozenset[str], frozenset[str], frozenset[str]]
@@ -61,7 +65,7 @@ def _parse_req_names(items: object) -> set[str]:
     return {norm_pkg(m.group(1)) for raw in items if isinstance(raw, str) and (m := REQ_NAME_RE.match(raw))}
 
 
-def _dir_module_names(base: str) -> set[str]:
+def dir_module_names(base: str) -> set[str]:
     entries: list[str] = []
     with suppress(OSError):
         entries = os.listdir(base)
@@ -77,7 +81,7 @@ def _dir_module_names(base: str) -> set[str]:
 
 
 def _local_modules(root: str) -> frozenset[str]:
-    return frozenset(_dir_module_names(root) | _dir_module_names(posixpath.join(root, "src")))
+    return frozenset(dir_module_names(root) | dir_module_names(posixpath.join(root, "src")))
 
 
 def _add_poetry_deps(data: dict[str, object], runtime: set[str], dev: set[str]) -> None:
@@ -108,8 +112,9 @@ def _load_pyproject_deps(path: str) -> PyDeps | None:
             target = dev if isinstance(group, str) and group.lower() in DEV_GROUP_NAMES else runtime
             target.update(_parse_req_names(reqs))
     if isinstance(dep_groups := data.get("dependency-groups"), dict):
-        for reqs in dep_groups.values():
-            dev.update(_parse_req_names(reqs))
+        for group, reqs in dep_groups.items():
+            target = dev if isinstance(group, str) and group.lower() in DEV_GROUP_NAMES else runtime
+            target.update(_parse_req_names(reqs))
     _add_poetry_deps(data, runtime, dev)
     if not runtime and not dev:
         return None
@@ -121,6 +126,15 @@ def _load_pyproject_deps(path: str) -> PyDeps | None:
 class PyprojectCache:
     def __init__(self) -> None:
         self._by_dir: dict[str, PyDeps | None] = {}
+        self._nearby: dict[str, frozenset[str]] = {}
+
+    def nearby_locals(self, abs_dir: str) -> frozenset[str]:
+        if (cached := self._nearby.get(abs_dir)) is not None:
+            return cached
+        parent = posixpath.dirname(abs_dir)
+        names = frozenset(dir_module_names(abs_dir) | (dir_module_names(parent) if parent != abs_dir else set[str]()))
+        self._nearby[abs_dir] = names
+        return names
 
     def find(self, directory: str) -> PyDeps | None:
         trail, cur = list[str](), directory

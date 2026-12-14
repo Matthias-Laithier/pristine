@@ -22,29 +22,36 @@ def test_str24_catches_python_production_stubs_and_exempts_abstracts(run_pristin
     assert rule_findings(report, "STR-24") == [(14, "error"), (17, "warning"), (20, "error")]
 
 
-def test_str24_catches_script_production_stubs(run_pristine: RunPristine) -> None:
+def test_str24_catches_script_production_stubs_and_exempts_conditional_errors(run_pristine: RunPristine) -> None:
     ts_source = (
         'export function badThrow(): number { throw new Error("Not implemented yet"); }\n'
         'export function badReturn(): string { return "TBD"; }\n'
+        "export function okPlatform(ok: boolean): number {\n"
+        '  if (!ok) { throw new Error("CLI registration is not implemented on this platform."); }\n'
+        "  return 1;\n"
+        "}\n"
     )
-    _, report = run_pristine({"src/app.ts": ts_source})
+    _, report = run_pristine(
+        {"src/app.ts": ts_source, "src/store-fixture.ts": 'export const f = () => { throw new Error("stub"); };\n'}
+    )
     assert rule_findings(report, "STR-24") == [(1, "error"), (2, "error")]
 
 
 def test_str25_catches_code_golf_semicolons_nested_ternaries_and_iifes(run_pristine: RunPristine) -> None:
     py_source = (
-        "def packed(a: int, b: int) -> int:\n"
+        "def packed(a: int, b: int, c: int) -> int:\n"
         "    x = a + 1; y = b + 2\n"
-        "    return (1 if a > 0 else 2) if x > 0 else 3\n\n"
+        "    return ((1 if c > 0 else 2) if a > 0 else 3) if x > 0 else 4\n\n"
         "def _soup(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int) -> int:\n"
         "    return a + b + c + d + e + f + g + h + i + j\n"
     )
     ts_source = (
-        "export function run(a: boolean, b: boolean, c: boolean): number {\n"
+        "export function run(a: boolean, b: boolean, c: boolean, d: boolean): number {\n"
         "  const x = 1; const y = 2;\n"
-        "  const z = a ? (b ? 1 : 2) : 3;\n"
-        "  const w = (() => { return x + y + z; })();\n"
-        "  return c ? w : 0;\n"
+        "  const ok = a ? (b ? 1 : 2) : 3;\n"
+        "  const z = a ? (b ? (c ? 1 : 2) : 3) : 4;\n"
+        "  const w = (() => { return x + y + z + ok; })();\n"
+        "  return d ? w : 0;\n"
         "}\n"
     )
     _, report = run_pristine({"src/golf.py": py_source, "src/golf.ts": ts_source})
@@ -59,7 +66,7 @@ def test_str25_catches_code_golf_semicolons_nested_ternaries_and_iifes(run_prist
         if f["check_id"] == "STR-25" and f["path"] == "src/golf.ts"
     ]
     assert py_hits == [(2, "error"), (3, "warning"), (5, "warning")]
-    assert ts_hits == [(2, "error"), (3, "warning"), (4, "warning")]
+    assert ts_hits == [(2, "error"), (4, "warning"), (5, "warning")]
 
 
 def test_str9_flags_vague_split_filenames(run_pristine: RunPristine) -> None:
@@ -109,14 +116,15 @@ def test_dep10_catches_duplicate_js_singleton_clients(tmp_path: Path, monkeypatc
 def test_dep15_checks_python_pyproject_dev_and_missing_deps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "demo"\ndependencies = ["httpx>=0.27"]\n[dependency-groups]\ndev = ["pytest>=8"]\n'
+        '[project]\nname = "demo"\ndependencies = ["httpx>=0.27"]\n'
+        '[dependency-groups]\nworker = ["pyyaml>=6"]\ndev = ["pytest>=8"]\n'
     )
     (tmp_path / "demo").mkdir()
-    (tmp_path / "demo" / "app.py").write_text("import httpx\nimport pytest\nimport mystery_pkg\n")
+    (tmp_path / "demo" / "app.py").write_text("import httpx\nimport yaml\nimport pytest\nimport mystery_pkg\n")
     findings = check_declared_deps(["demo/app.py"])
     assert [(f.path, f.line, f.severity) for f in findings] == [
-        ("demo/app.py", 2, Severity.ERROR),
-        ("demo/app.py", 3, Severity.WARNING),
+        ("demo/app.py", 3, Severity.ERROR),
+        ("demo/app.py", 4, Severity.WARNING),
     ]
 
 

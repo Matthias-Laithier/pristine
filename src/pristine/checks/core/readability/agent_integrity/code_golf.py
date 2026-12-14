@@ -10,7 +10,9 @@ from pristine.syntax.parsing import ParsedFile, line_of
 CHECK_ID = "STR-25"
 SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
 MAX_HELPER_PARAMS = 10
-MAX_TERNARY_DEPTH = 3
+MAX_TERNARY_CHAIN_DEPTH = 4
+MAX_NESTED_BRANCH_TERNARY_DEPTH = 3
+PY_TERNARY_ARITY = 3
 SELF_PARAMS = frozenset({"self", "cls"})
 PY_PARAM_KINDS = frozenset({"identifier", "typed_parameter", "default_parameter", "typed_default_parameter"})
 SEMICOLON_MSG = (
@@ -75,12 +77,12 @@ def _py_nested_ternaries(parsed: ParsedFile) -> Iterator[Finding]:
     reported: set[int] = set()
     for node in parsed.nodes_of("conditional_expression"):
         child, parent = _unwrap_parent(node)
-        if parent is None or parent.type != "conditional_expression" or parent.named_child_count < MAX_TERNARY_DEPTH:
+        if parent is None or parent.type != "conditional_expression" or parent.named_child_count < PY_TERNARY_ARITY:
             continue
         in_non_else = child != parent.named_child(2)
-        if (in_non_else or _ternary_depth(node, "conditional_expression") >= MAX_TERNARY_DEPTH) and (
-            ln := line_of(node)
-        ) not in reported:
+        depth = _ternary_depth(node, "conditional_expression")
+        limit = MAX_NESTED_BRANCH_TERNARY_DEPTH if in_non_else else MAX_TERNARY_CHAIN_DEPTH
+        if depth >= limit and (ln := line_of(node)) not in reported:
             reported.add(ln)
             yield Finding(parsed.path, ln, CHECK_ID, Severity.WARNING, TERNARY_MSG)
 
@@ -126,9 +128,9 @@ def _script_nested_ternaries(parsed: ParsedFile) -> Iterator[Finding]:
         if parent is None or parent.type != "ternary_expression":
             continue
         in_consequent = parent.child_by_field_name("consequence") == child
-        if (in_consequent or _ternary_depth(node, "ternary_expression") >= MAX_TERNARY_DEPTH) and (
-            ln := line_of(node)
-        ) not in reported:
+        depth = _ternary_depth(node, "ternary_expression")
+        limit = MAX_NESTED_BRANCH_TERNARY_DEPTH if in_consequent else MAX_TERNARY_CHAIN_DEPTH
+        if depth >= limit and (ln := line_of(node)) not in reported:
             reported.add(ln)
             yield Finding(parsed.path, ln, CHECK_ID, Severity.WARNING, TERNARY_MSG)
 

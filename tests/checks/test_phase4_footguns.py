@@ -1,3 +1,4 @@
+from pristine.project.commands.shell import command_swallows_failure
 from tests.conftest import RunPristine, rule_findings
 
 
@@ -88,6 +89,8 @@ def test_react_keys_length_leak_a11y_silent_catch_and_nextjs_traps(run_pristine:
         '  const q = useQuery({ queryKey: ["x"], queryFn: load, cacheTime: 5000 });\n'
         "  try { redirect('/login'); } catch (e) { console.error(e); }\n"
         "  void save().catch(() => {});\n"
+        "  void readOptional().catch(() => null);\n"
+        "  void import('./lazy').catch(() => {});\n"
         "  return (\n"
         "    <form>\n"
         "      <button>Submit</button>\n"
@@ -99,9 +102,23 @@ def test_react_keys_length_leak_a11y_silent_catch_and_nextjs_traps(run_pristine:
         "}\n"
     )
     _, report = run_pristine({"src/panel.tsx": source})
-    assert rule_findings(report, "SAFE-21") == [(12, "error"), (13, "error")]
-    assert rule_findings(report, "SAFE-34") == [(12, "warning")]
-    assert rule_findings(report, "SAFE-22") == [(10, "warning"), (11, "error")]
+    assert rule_findings(report, "SAFE-21") == [(14, "error"), (15, "error")]
+    assert rule_findings(report, "SAFE-34") == [(14, "warning")]
+    assert rule_findings(report, "SAFE-22") == [(12, "warning"), (13, "error")]
     assert rule_findings(report, "SAFE-39") == [(7, "warning")]
     assert rule_findings(report, "SAFE-41") == [(3, "error"), (6, "error")]
     assert any(f["line"] == 5 for f in report["findings"] if f["check_id"] == "SAFE-35")
+
+
+def test_popen_wait_exempts_drained_pipe_and_shell_exit_propagates_failure(run_pristine: RunPristine) -> None:
+    drained = (
+        "import subprocess\n"
+        "def ok() -> int:\n"
+        '    proc = subprocess.Popen(["cat"], stdout=subprocess.PIPE)\n'
+        "    _ = proc.stdout.read()\n"
+        "    return proc.wait()\n"
+    )
+    _, report = run_pristine({"src/ok.py": drained})
+    assert rule_findings(report, "SAFE-40") == []
+    assert command_swallows_failure('for s in *.sh; do sh -n "$s" || exit; done') is False
+    assert command_swallows_failure("ruff check . || exit 0") is True

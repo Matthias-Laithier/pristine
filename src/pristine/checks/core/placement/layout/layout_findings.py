@@ -12,7 +12,7 @@ CODE_SUFFIXES = SCRIPT_SUFFIXES | {".py", ".pyi"}
 ROUTING_FOLDERS = frozenset({"app", "pages", "routes", "functions", "api"})
 PRESCRIBED_FOLDERS = frozenset({"services", "scripts", "bin", "cmd", "static", "public"})
 VAGUE_NAMES = frozenset({"common", "misc", "helpers", "utils", "util"})
-VAGUE_SPLIT_FILE = re.compile(r"(?:_part\d+|_helpers?\d+|_extra|_misc|_utils?\d*)(?:\.[^.]+)$", re.IGNORECASE)
+VAGUE_SPLIT_FILE = re.compile(r"_(?:part|chunk|slice|helpers?|utils?)\d+(?:\.[^.]+)$", re.IGNORECASE)
 IGNORED_ENTRIES = frozenset({"__pycache__", path_roles.RESULT_CACHE_DIRECTORY})
 WORD_BOUNDARY = re.compile(r"[_.\-\s()\[\]]+|(?<=[a-z0-9])(?=[A-Z])")
 LONE_MSG = "folder '{}/' holds only this file; move the file into the parent directory, or into the folder of the files it belongs with"

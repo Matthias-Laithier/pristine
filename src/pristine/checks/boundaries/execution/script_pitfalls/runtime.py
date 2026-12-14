@@ -131,19 +131,20 @@ def _regex_findings(parsed: ParsedFile) -> Iterator[Finding]:
         yield Finding(parsed.path, line, CHECK_ID, Severity.ERROR, msg)
 
 
-def _is_silent_catch_handler(parsed: ParsedFile, node: Node | None) -> bool:
+def _is_silent_catch_handler(node: Node | None) -> bool:
     if node is None:
         return False
     target = _unwrap_parens(node)
     if target.type not in CALLBACK_KINDS:
         return False
     body = target.child_by_field_name("body")
-    if body is None:
+    if body is None or body.type != "statement_block":
         return False
-    if body.type == "statement_block":
-        stmts = [c for c in body.named_children if c.type != "comment"]
-        return not stmts
-    return body.type in {"null", "undefined"} or parsed.text_of(body) in {"undefined", "null"}
+    return not any(c.type != "comment" for c in body.named_children)
+
+
+def _is_dynamic_import_chain(parsed: ParsedFile, obj: Node | None) -> bool:
+    return obj is not None and "import(" in (parsed.text_of(obj) or "")
 
 
 def _silent_catch_findings(parsed: ParsedFile) -> Iterator[Finding]:
@@ -157,7 +158,9 @@ def _silent_catch_findings(parsed: ParsedFile) -> Iterator[Finding]:
             or parsed.text_of(fn.child_by_field_name("property")) != "catch"
         ):
             continue
-        if _is_silent_catch_handler(parsed, _first_arg(call)):
+        if _is_dynamic_import_chain(parsed, fn.child_by_field_name("object")):
+            continue
+        if _is_silent_catch_handler(_first_arg(call)):
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, SILENT_CATCH_MSG)
 
 

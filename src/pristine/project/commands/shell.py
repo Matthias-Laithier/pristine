@@ -71,7 +71,7 @@ def _is_swallow_fallback(segment: Sequence[str]) -> bool:
     head = program_name(segment[0])
     if head in SWALLOW_FALLBACKS:
         return True
-    return head == "exit" and (len(segment) == 1 or segment[1] == "0")
+    return head == "exit" and len(segment) > 1 and segment[1] == "0"
 
 
 def _segment_after(words: Sequence[str], start: int) -> list[str]:
