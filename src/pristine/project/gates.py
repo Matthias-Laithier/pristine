@@ -9,7 +9,7 @@ from pristine.project.repository.tools import Ecosystem, subcommand
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "PROJ-2"
-PRISTINE_PROGRAMS = frozenset({"pristine", "pristine-cli"})
+PRISTINE_PROGRAMS = frozenset({"pristine"})
 PRISTINE_CHECK = subcommand("check", "project")
 MISSING_PRISTINE_MESSAGE = (
     "make check does not run pristine; invoke 'pristine check' or 'pristine project' in make check"

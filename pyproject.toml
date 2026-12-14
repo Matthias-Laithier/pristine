@@ -49,7 +49,6 @@ dependencies = [
 
 [project.scripts]
 pristine = "pristine.cli.main:main"
-pristine-cli = "pristine.cli.main:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.13"]

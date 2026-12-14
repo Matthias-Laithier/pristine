@@ -93,7 +93,6 @@ def test_make_check_requires_pristine_invocation(run_project: RunProject) -> Non
 def test_make_check_accepts_pristine_via_wrappers_targets_and_scripts(run_project: RunProject) -> None:
     for makefile in (
         "dev:\n\t./run\ncheck:\n\tuv run pristine check src tests\ncheck-all: check\n",
-        "dev:\n\t./run\ncheck:\n\tuvx pristine-cli check .\ncheck-all: check\n",
         "dev:\n\t./run\ncheck:\n\tuvx --from pristine-cli pristine project .\ncheck-all: check\n",
         "dev:\n\t./run\ncheck:\n\tpoetry run pristine check .\ncheck-all: check\n",
         "dev:\n\t./run\ncheck: selfcheck\ncheck-all: check\nselfcheck:\n\tpristine check .\n",
@@ -108,7 +107,9 @@ def test_make_check_accepts_pristine_via_wrappers_targets_and_scripts(run_projec
     assert rule_findings(report, "PROJ-2") == []
 
 
-@pytest.mark.parametrize("recipe", ["pristine guide", "echo pristine check"])
+@pytest.mark.parametrize(
+    "recipe", ["pristine guide", "echo pristine check", "pristine-cli check .", "uvx pristine-cli check ."]
+)
 def test_make_check_rejects_non_check_pristine_subcommands_and_echoes(run_project: RunProject, recipe: str) -> None:
     makefile = f"dev:\n\t./run\ncheck:\n\t{recipe}\ncheck-all: check\n"
     _, report = run_project({"Makefile": makefile})
