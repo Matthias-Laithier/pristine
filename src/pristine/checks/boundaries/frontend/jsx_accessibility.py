@@ -8,14 +8,21 @@ from pristine.reports.findings import Finding, Severity
 from pristine.syntax.parsing import ParsedFile, line_of
 
 CHECK_ID = "SAFE-22"
-INSPECTED_TAGS = frozenset({"div", "span", "img", "a"})
+INSPECTED_TAGS = frozenset({"div", "span", "img", "a", "button"})
 NON_SEMANTIC_CLICK_TAGS = frozenset({"div", "span"})
+INTERACTIVE_TAGS = frozenset({"a", "button"})
 PRESENTATIONAL_ROLES = frozenset({"presentation", "none"})
 KEYBOARD_HANDLERS = frozenset({"onKeyDown", "onKeyUp", "onKeyPress"})
 PLACEHOLDER_HREFS = frozenset({"", "#"})
 CLICK_FIX = "use '<button type=\"button\">' instead of a clickable non-semantic element"
 ALT_FIX = 'provide descriptive alt text or alt="" for decorative images'
 ANCHOR_FIX = "use '<button type=\"button\">' for actions or provide a real 'href'"
+NESTED_INTERACTIVE_MSG = (
+    "nested interactive '<{child}>' inside '<{parent}>' breaks accessibility and causes HTML/hydration errors"
+)
+FORM_BUTTON_TYPE_MSG = (
+    '<button> inside <form> without explicit type= defaults to type="submit"; specify type="button" or type="submit"'
+)
 
 
 def _string_attribute_value(parsed: ParsedFile, value: Node | None) -> str | None:
@@ -89,9 +96,34 @@ def _might_flag_element(parsed: ParsedFile, tag: str, element: Node) -> bool:
     return not jn.has_spread_props(element)
 
 
+def _ancestor_tag(parsed: ParsedFile, element: Node, target_tags: frozenset[str]) -> str | None:
+    holder = element.parent
+    if holder is not None and holder.type == "jsx_element":
+        holder = holder.parent
+    while holder is not None:
+        opening = holder.child_by_field_name("open_tag") if holder.type == "jsx_element" else None
+        if opening is not None and (ptag := jn.tag_name(opening, parsed)) in target_tags:
+            return ptag
+        holder = holder.parent
+    return None
+
+
+def _structural_element_finding(parsed: ParsedFile, tag: str, element: Node) -> Finding | None:
+    if tag in INTERACTIVE_TAGS and (outer := _ancestor_tag(parsed, element, INTERACTIVE_TAGS)) is not None:
+        msg = NESTED_INTERACTIVE_MSG.format(child=tag, parent=outer)
+        return Finding(parsed.path, line_of(element), CHECK_ID, Severity.ERROR, msg)
+    if tag == "button" and not jn.has_spread_props(element):
+        attrs = jn.jsx_attributes(element, parsed)
+        if "type" not in attrs and _ancestor_tag(parsed, element, frozenset({"form"})) is not None:
+            return Finding(parsed.path, line_of(element), CHECK_ID, Severity.WARNING, FORM_BUTTON_TYPE_MSG)
+    return None
+
+
 def _element_finding(parsed: ParsedFile, element: Node) -> Finding | None:
     tag = jn.tag_name(element, parsed)
-    if not _might_flag_element(parsed, tag, element):
+    if (structural := _structural_element_finding(parsed, tag, element)) is not None:
+        return structural
+    if tag == "button" or not _might_flag_element(parsed, tag, element):
         return None
     attrs = {name: val for name, val in jn.jsx_attributes(element, parsed).items() if not _is_nullish_attr(parsed, val)}
     if _is_non_semantic_clickable(parsed, tag, attrs):
@@ -121,7 +153,7 @@ def check_jsx_accessibility(parsed: ParsedFile) -> list[Finding]:
     if (
         not jn.is_eligible(parsed, jn.JSX_LANGUAGES)
         or "<" not in text
-        or not ("onClick" in text or "img" in text or "href" in text)
+        or not ("onClick" in text or "img" in text or "href" in text or "<button" in text or "<a" in text)
     ):
         return []
     return list(_accessibility_findings(parsed))

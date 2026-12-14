@@ -15,6 +15,7 @@ STATEFUL_FLAGS = frozenset({"g", "y"})
 REGEXP_FLAGS_ARG_COUNT = 2
 FOREACH_MSG = "forEach ignores returned promises; use for..of or bounded concurrency"
 PROMISE_MSG = "async Promise executor swallows rejections; use an async function directly"
+SILENT_CATCH_MSG = "silent .catch() swallows async rejections; log, handle, or propagate the error"
 
 
 def _unwrap_parens(node: Node) -> Node:
@@ -130,5 +131,40 @@ def _regex_findings(parsed: ParsedFile) -> Iterator[Finding]:
         yield Finding(parsed.path, line, CHECK_ID, Severity.ERROR, msg)
 
 
+def _is_silent_catch_handler(parsed: ParsedFile, node: Node | None) -> bool:
+    if node is None:
+        return False
+    target = _unwrap_parens(node)
+    if target.type not in CALLBACK_KINDS:
+        return False
+    body = target.child_by_field_name("body")
+    if body is None:
+        return False
+    if body.type == "statement_block":
+        stmts = [c for c in body.named_children if c.type != "comment"]
+        return not stmts
+    return body.type in {"null", "undefined"} or parsed.text_of(body) in {"undefined", "null"}
+
+
+def _silent_catch_findings(parsed: ParsedFile) -> Iterator[Finding]:
+    if ".catch(" not in parsed.text:
+        return
+    for call in parsed.nodes_of("call_expression"):
+        fn = call.child_by_field_name("function")
+        if (
+            fn is None
+            or fn.type != "member_expression"
+            or parsed.text_of(fn.child_by_field_name("property")) != "catch"
+        ):
+            continue
+        if _is_silent_catch_handler(parsed, _first_arg(call)):
+            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, SILENT_CATCH_MSG)
+
+
 def runtime_findings(parsed: ParsedFile) -> list[Finding]:
-    return [*_foreach_findings(parsed), *_promise_findings(parsed), *_regex_findings(parsed)]
+    return [
+        *_foreach_findings(parsed),
+        *_promise_findings(parsed),
+        *_regex_findings(parsed),
+        *_silent_catch_findings(parsed),
+    ]

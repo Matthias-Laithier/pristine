@@ -5,6 +5,7 @@ from operator import itemgetter
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.frontend import jsx_nodes as jn
+from pristine.checks.boundaries.frontend.react.render_jsx import length_leak_findings
 from pristine.checks.boundaries.frontend.react.render_refs import collect_ref_accesses, collect_setters
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
@@ -168,6 +169,8 @@ def check_render_safety(parsed: sp.ParsedFile) -> list[Finding]:
         findings.extend((*map(itemgetter(1), items), *setters_by_fn.get(fid, ())))
     if has_jsx and ("Provider" in text or "createContext" in text):
         findings.extend(_provider_findings(parsed, roles))
+    if has_jsx:
+        findings.extend(length_leak_findings(parsed, CHECK_ID))
     return findings
 
 

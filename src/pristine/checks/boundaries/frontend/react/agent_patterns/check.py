@@ -1,5 +1,6 @@
 from pristine.checks.boundaries.frontend import jsx_nodes as jn
 from pristine.checks.boundaries.frontend.react.agent_patterns.nextjs import nextjs_findings
+from pristine.checks.boundaries.frontend.react.agent_patterns.nextjs_traps import nextjs_trap_findings
 from pristine.checks.boundaries.frontend.react.agent_patterns.react_slop import react_slop_findings
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding
@@ -11,7 +12,11 @@ CHECK_ID = "SAFE-41"
 def check_agent_patterns(parsed: sp.ParsedFile) -> list[Finding]:
     if not jn.is_eligible(parsed, jn.SCRIPT_LANGUAGES_SET, skip_tests=True):
         return []
-    findings = [*react_slop_findings(parsed, CHECK_ID), *nextjs_findings(parsed, CHECK_ID)]
+    findings = [
+        *react_slop_findings(parsed, CHECK_ID),
+        *nextjs_findings(parsed, CHECK_ID),
+        *nextjs_trap_findings(parsed, CHECK_ID),
+    ]
     return sorted(findings, key=lambda finding: finding.line) if len(findings) > 1 else findings
 
 

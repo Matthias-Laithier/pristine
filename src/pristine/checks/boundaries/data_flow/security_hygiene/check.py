@@ -4,9 +4,11 @@ from pristine.checks.boundaries.data_flow.security_hygiene.patterns import CHECK
 from pristine.checks.boundaries.data_flow.security_hygiene.python import scan_python_defaults_and_errors
 from pristine.checks.boundaries.data_flow.security_hygiene.python_crypto import scan_python_crypto
 from pristine.checks.boundaries.data_flow.security_hygiene.python_paths import scan_python_paths
+from pristine.checks.boundaries.data_flow.security_hygiene.python_web import scan_python_web_security
 from pristine.checks.boundaries.data_flow.security_hygiene.script.crypto import scan_script_crypto
 from pristine.checks.boundaries.data_flow.security_hygiene.script.errors import scan_script_defaults_and_errors
 from pristine.checks.boundaries.data_flow.security_hygiene.script.paths import scan_script_paths
+from pristine.checks.boundaries.data_flow.security_hygiene.script.web import scan_script_web_security
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding
@@ -28,6 +30,13 @@ PYTHON_HINTS = (
     "random",
     "Path",
     "join",
+    "jwt",
+    "verify=",
+    "ssl=",
+    "extractall",
+    "md5",
+    "sha1",
+    "set_cookie",
 )
 SCRIPT_HINTS = (
     "process.env",
@@ -37,6 +46,14 @@ SCRIPT_HINTS = (
     "Math.random",
     "join",
     "resolve",
+    "rejectUnauthorized",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "Storage.setItem",
+    "addEventListener",
+    "createHash",
+    "httpOnly",
+    "secure",
+    "algorithms",
 )
 
 
@@ -56,12 +73,14 @@ def _scan_python(parsed: ParsedFile) -> Iterator[Finding]:
     yield from scan_python_defaults_and_errors(parsed, bindings)
     yield from scan_python_crypto(parsed, bindings)
     yield from scan_python_paths(parsed, bindings)
+    yield from scan_python_web_security(parsed, bindings)
 
 
 def _scan_script(parsed: ParsedFile) -> Iterator[Finding]:
     yield from scan_script_defaults_and_errors(parsed)
     yield from scan_script_crypto(parsed)
     yield from scan_script_paths(parsed)
+    yield from scan_script_web_security(parsed)
 
 
 def check_security_hygiene(parsed: ParsedFile) -> list[Finding]:

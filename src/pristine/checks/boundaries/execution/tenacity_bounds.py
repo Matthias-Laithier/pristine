@@ -34,6 +34,10 @@ STOP_FIX = "pass an explicit stop= policy (such as stop_after_attempt(...) or st
 WAIT_FIX = "pass an explicit wait= backoff policy (such as wait_exponential_jitter(...))"
 ASYNC_RETRYING_MSG = "use AsyncRetrying inside async def instead of blocking Retrying"
 BROAD_RETRY_MSG = "do not retry bare Exception/BaseException; narrow to transient network/timeout errors"
+MISSING_RETRY_MSG = (
+    "pass an explicit retry= predicate (e.g. retry_if_exception_type(TimeoutError)) "
+    "so non-transient bugs like ValueError/TypeError are not retried"
+)
 JITTER_MSG = "add jitter (wait_exponential_jitter or + wait_random) to avoid retry storms"
 RERAISE_MSG = "pass reraise=True so callers receive the real exception instead of RetryError"
 
@@ -145,6 +149,8 @@ def _call_findings(parsed: ParsedFile, call: Node, bindings: dict[str, str]) -> 
     if "wait" not in keywords:
         message = f"'{qualified}()' has no 'wait=' backoff and can cause retry storms; {WAIT_FIX}"
         yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, message)
+    if "retry" not in keywords:
+        yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, MISSING_RETRY_MSG)
     if _missing_reraise(keywords):
         yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.WARNING, RERAISE_MSG)
 

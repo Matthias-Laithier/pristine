@@ -11,6 +11,13 @@ from pristine.syntax.parsing import ParsedFile, line_of
 CHECK_ID = "SAFE-21"
 MIN_MAP_PARAMS = 2
 KEY_FIX = "use a stable unique identifier from the item instead of the array index"
+RANDOM_KEY_CALLEES = frozenset(
+    {"Math.random", "crypto.randomUUID", "randomUUID", "uuid", "uuidv4", "uuidv1", "nanoid", "Date.now"}
+)
+RANDOM_KEY_MSG = (
+    "uses unstable random/timestamp React key '{}()'; this destroys and remounts the component on every render — "
+    "use a stable unique item id"
+)
 
 
 def _parameter_name(parsed: ParsedFile, parameter: Node) -> str | None:
@@ -41,11 +48,47 @@ def _map_callback(parsed: ParsedFile, call: Node) -> Node | None:
     return first if first is not None and first.type in {"arrow_function", "function_expression"} else None
 
 
+def _expr_uses_index_only(parsed: ParsedFile, inner: Node, index_name: str) -> bool:
+    if inner.type == "identifier":
+        return parsed.text_of(inner) == index_name
+    if inner.type == "template_string":
+        subs = [c for c in inner.named_children if c.type == "template_substitution"]
+        return bool(subs) and all(
+            s.named_child_count == 1
+            and s.named_child(0).type == "identifier"
+            and parsed.text_of(s.named_child(0)) == index_name
+            for s in subs
+        )
+    if inner.type == "call_expression" and parsed.text_of(inner.child_by_field_name("function")) == "String":
+        args = inner.child_by_field_name("arguments")
+        return (
+            args is not None
+            and args.named_child_count == 1
+            and args.named_child(0).type == "identifier"
+            and parsed.text_of(args.named_child(0)) == index_name
+        )
+    return False
+
+
 def _index_key_value(parsed: ParsedFile, value: Node | None, index_name: str) -> bool:
     if value is None or value.type != "jsx_expression" or value.named_child_count != 1:
         return False
-    inner = value.named_child(0)
-    return inner.type == "identifier" and parsed.text_of(inner) == index_name
+    return _expr_uses_index_only(parsed, value.named_child(0), index_name)
+
+
+def _random_key_findings(parsed: ParsedFile) -> Iterator[Finding]:
+    if not any(tok in parsed.text for tok in ("random", "uuid", "nanoid", "Date.now")):
+        return
+    for element in jn.jsx_openings(parsed):
+        val = jn.jsx_attr(element, "key", parsed)
+        if val is None or val.type != "jsx_expression" or val.named_child_count != 1:
+            continue
+        inner = val.named_child(0)
+        if inner.type != "call_expression":
+            continue
+        callee = jn.callee_text(parsed, inner)
+        if callee in RANDOM_KEY_CALLEES:
+            yield Finding(parsed.path, line_of(element), CHECK_ID, Severity.ERROR, RANDOM_KEY_MSG.format(callee))
 
 
 def _callback_jsx_elements(callback: Node) -> Iterator[Node]:
@@ -80,15 +123,13 @@ def _index_key_findings(parsed: ParsedFile) -> Iterator[Finding]:
 
 def check_index_keys(parsed: ParsedFile) -> list[Finding]:
     text = parsed.text
-    if (
-        not jn.is_eligible(parsed, jn.JSX_LANGUAGES)
-        or ".map" not in text
-        or "key" not in text
-        or "<" not in text
-        or not jn.has_jsx(parsed)
-    ):
+    if not jn.is_eligible(parsed, jn.JSX_LANGUAGES) or "key" not in text or "<" not in text or not jn.has_jsx(parsed):
         return []
-    return list(_index_key_findings(parsed))
+    findings = [
+        *(_index_key_findings(parsed) if ".map" in text else ()),
+        *_random_key_findings(parsed),
+    ]
+    return sorted(findings, key=lambda f: f.line) if len(findings) > 1 else findings
 
 
 CHECK = FileCheck(

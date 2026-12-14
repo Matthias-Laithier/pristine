@@ -24,6 +24,7 @@ UNBOUNDED_CACHE_MESSAGE = (
     "unbounded cache on parameterized function can OOM; pass an explicit maxsize= or use a bounded TTL cache"
 )
 UNBOUNDED_QUEUE_MESSAGE = "unbounded queue has no backpressure and can OOM; pass a positive maxsize="
+REDIS_KEYS_MESSAGE = "Redis .keys() blocks the single-threaded server in production; use .scan_iter() instead"
 
 
 def _call_args(call: Node) -> list[Node]:
@@ -135,13 +136,27 @@ def _queue_findings(
             yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, UNBOUNDED_QUEUE_MESSAGE)
 
 
+def _redis_keys_findings(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
+    if parsed.is_test or ".keys(" not in parsed.text:
+        return
+    has_redis_import = any(v == "redis" or v.startswith("redis.") for v in bindings.values())
+    for call in parsed.nodes_of("call"):
+        callee = _call_base_callee(parsed, call)
+        if not callee.endswith(".keys") or not _call_args(call):
+            continue
+        recv = callee.removesuffix(".keys").lower()
+        if has_redis_import or "redis" in recv:
+            yield Finding(parsed.path, line_of(call), CHECK_ID, Severity.ERROR, REDIS_KEYS_MESSAGE)
+
+
 def check_cache_and_queues(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python":
         return []
     text = parsed.text
     decorated = parsed.nodes_of("decorated_definition") if "cache" in text else []
     calls = parsed.nodes_of("call") if not parsed.is_test and "Queue" in text else []
-    if not decorated and not calls:
+    has_keys = not parsed.is_test and ".keys(" in text
+    if not decorated and not calls and not has_keys:
         return []
     bindings = import_bindings(parsed)
     findings: list[Finding] = []
@@ -154,6 +169,8 @@ def check_cache_and_queues(parsed: ParsedFile) -> list[Finding]:
         )
     if calls and (queue_heads := {k for k, v in bindings.items() if v in QUEUE_BINDING_TARGETS}):
         findings.extend(_queue_findings(parsed, calls, bindings, queue_heads))
+    if has_keys:
+        findings.extend(_redis_keys_findings(parsed, bindings))
     return sorted(findings, key=lambda finding: finding.line) if len(findings) > 1 else findings
 
 

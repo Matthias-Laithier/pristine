@@ -3,23 +3,19 @@ from collections.abc import Iterator
 lazy from tree_sitter import Node
 
 from pristine.checks.boundaries.frontend import jsx_nodes as jn
-from pristine.checks.boundaries.frontend.react.query_safety.scope import object_props
+from pristine.checks.boundaries.frontend.react.query_safety.scope import DOM_EVENT_PROPS, object_props
 from pristine.reports.findings import Finding, Severity
 from pristine.syntax import parsing as sp
 from pristine.syntax.calls import has_unknown_argument
 from pristine.syntax.nodes import FUNCTION_KINDS
 
-DEPRECATED_QUERY_CALLBACKS = ("onSuccess", "onError", "onSettled")
+DEPRECATED_QUERY_OPTIONS = {
+    **dict.fromkeys(("onSuccess", "onError", "onSettled"), None),
+    "cacheTime": "'cacheTime' was renamed to 'gcTime' in TanStack Query v5; replace cacheTime with gcTime",
+}
 FN_VALUE_KINDS = frozenset({"arrow_function", "function_expression", "method_definition"})
 AWAIT_UNHANDLED_PARENTS = frozenset({"variable_declarator", "assignment_expression"})
 REQUEST_CTORS = frozenset({"Request", "window.Request", "globalThis.Request"})
-DOM_EVENT_PROPS = frozenset(
-    {"onClick", "onDoubleClick", "onSubmit", "onChange", "onInput", "onFocus", "onBlur", "onKeyDown", "onKeyUp"}
-    | {"onKeyPress", "onMouseDown", "onMouseUp", "onMouseEnter", "onMouseLeave", "onPointerDown", "onPointerUp"}
-    | {"onTouchStart", "onTouchEnd", "onScroll", "onReset", "onContextMenu", "onDrag", "onDragStart", "onDragEnd"}
-    | {"onDrop", "onPaste", "onCopy", "onCut", "onLoad", "onError", "onAnimationEnd", "onTransitionEnd", "onToggle"}
-    | {"onClose", "onCancel", "onSelect", "onInvalid", "onWheel"}
-)
 FETCH_INIT_ARGS = 2
 MIN_THEN_HANDLERS = 2
 CALLBACK_FIX = (
@@ -72,11 +68,12 @@ def query_fetch_findings(parsed: sp.ParsedFile, fn_node: Node, check_id: str) ->
 
 
 def deprecated_callback_findings(parsed: sp.ParsedFile, props: dict[str, Node], check_id: str) -> Iterator[Finding]:
-    for name in DEPRECATED_QUERY_CALLBACKS:
+    for name, custom_msg in DEPRECATED_QUERY_OPTIONS.items():
         if (val := props.get(name)) is None:
             continue
         target = val.parent if val.parent is not None and val.parent.type == "pair" else val
-        yield Finding(parsed.path, sp.line_of(target), check_id, Severity.ERROR, f"'{name}' is removed; {CALLBACK_FIX}")
+        msg = custom_msg if custom_msg is not None else f"'{name}' is removed; {CALLBACK_FIX}"
+        yield Finding(parsed.path, sp.line_of(target), check_id, Severity.ERROR, msg)
 
 
 def void_query_fn_finding(parsed: sp.ParsedFile, props: dict[str, Node], check_id: str) -> Finding | None:

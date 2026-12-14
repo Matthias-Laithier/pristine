@@ -13,6 +13,13 @@ PATTERN_FIELDS = {"required_parameter": "pattern", "optional_parameter": "patter
     "assignment_pattern": "left",
     "object_assignment_pattern": "left",
 }
+DOM_EVENT_PROPS = frozenset(
+    {"onClick", "onDoubleClick", "onSubmit", "onChange", "onInput", "onFocus", "onBlur", "onKeyDown", "onKeyUp"}
+    | {"onKeyPress", "onMouseDown", "onMouseUp", "onMouseEnter", "onMouseLeave", "onPointerDown", "onPointerUp"}
+    | {"onTouchStart", "onTouchEnd", "onScroll", "onReset", "onContextMenu", "onDrag", "onDragStart", "onDragEnd"}
+    | {"onDrop", "onPaste", "onCopy", "onCut", "onLoad", "onError", "onAnimationEnd", "onTransitionEnd", "onToggle"}
+    | {"onClose", "onCancel", "onSelect", "onInvalid", "onWheel"}
+)
 
 
 def _prop_key(parsed: ParsedFile, key_node: Node) -> str | None:

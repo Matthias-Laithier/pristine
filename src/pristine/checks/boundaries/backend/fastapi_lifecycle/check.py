@@ -11,6 +11,7 @@ from pristine.checks.boundaries.backend.fastapi_lifecycle.routes import (
     http_exception_findings,
     is_unbounded_upload_read,
     legacy_param_findings,
+    no_content_return_findings,
     param_info,
     type_names,
 )
@@ -140,6 +141,7 @@ def _function_findings(
         yield from http_exception_findings(parsed, body, CHECK_ID)
         yield from legacy_param_findings(parsed, params, bindings, CHECK_ID)
         yield from orm_return_findings(parsed, fn, body, route_decs, params, CHECK_ID)
+        yield from no_content_return_findings(parsed, body, route_decs, CHECK_ID)
     if is_ctx and (function_name(fn) == "lifespan" or any("FastAPI" in t for _, t, _ in params)):
         yield from lifespan_findings(parsed, body, bindings, CHECK_ID)
 
@@ -153,8 +155,10 @@ def check_fastapi_lifecycle(parsed: ParsedFile) -> list[Finding]:
     has_cors = "add_middleware" in text and "CORSMiddleware" in text and "allow_credentials" in text and "*" in text
     has_life = "asynccontextmanager" in text and "yield" in text and ("lifespan" in text or "FastAPI" in text)
     has_leg = "fastapi" in text and any(tok in text for tok in LEGACY_PARAM_FUNCS)
-    has_route_extra = ("HTTPException" in text and "except" in text) or (
-        "sqlalchemy" in text and "return" in text and any(tok in text for tok in ORM_RETURN_TOKENS)
+    has_route_extra = (
+        ("HTTPException" in text and "except" in text)
+        or ("204" in text and "return" in text)
+        or ("sqlalchemy" in text and "return" in text and any(tok in text for tok in ORM_RETURN_TOKENS))
     )
     if not (has_bg or has_up or has_ev or has_cors or has_life or has_leg or has_route_extra):
         return []

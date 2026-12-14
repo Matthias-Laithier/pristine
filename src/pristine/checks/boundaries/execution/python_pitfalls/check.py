@@ -2,6 +2,7 @@ from pristine.checks.boundaries.execution.python_pitfalls.async_hygiene import a
 from pristine.checks.boundaries.execution.python_pitfalls.closures import closure_trap_findings
 from pristine.checks.boundaries.execution.python_pitfalls.core_traps import core_trap_findings
 from pristine.checks.boundaries.execution.python_pitfalls.imports_and_errors import imports_and_errors_findings
+from pristine.checks.boundaries.execution.python_pitfalls.runtime_footguns import runtime_footgun_findings
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding
 from pristine.syntax.parsing import ParsedFile
@@ -19,6 +20,7 @@ def check_python_pitfalls(parsed: ParsedFile) -> list[Finding]:
         *core_trap_findings(parsed, CHECK_ID, bindings),
         *closure_trap_findings(parsed, CHECK_ID),
         *imports_and_errors_findings(parsed, CHECK_ID),
+        *runtime_footgun_findings(parsed, CHECK_ID, bindings),
     ]
     findings.sort(key=lambda finding: (finding.line, finding.message))
     return findings

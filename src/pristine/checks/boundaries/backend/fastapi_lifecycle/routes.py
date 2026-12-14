@@ -15,6 +15,7 @@ HTTP_EXC_MSG = (
     "re-raise HTTPException first or catch specific exceptions"
 )
 LEGACY_MSG = "legacy FastAPI default-argument syntax '= {name}(...)'; use Annotated[T, {name}(...)]"
+NO_CONTENT_MSG = "FastAPI 204 No Content route returns a body, which raises a runtime error; return None or Response(status_code=204)"
 UPLOAD_GUARDS = ("max_size", "content-length", "content_length")
 
 
@@ -155,6 +156,42 @@ def _is_upload_guard_node(parsed: ParsedFile, node: Node) -> bool:
         text = (parsed.text_of(node) or "").lower()
         return any(k in text for k in UPLOAD_GUARDS)
     return False
+
+
+def _dec_has_204_status(parsed: ParsedFile, dec: Node) -> bool:
+    args = dec.child_by_field_name("arguments")
+    if args is None:
+        return False
+    for child in args.named_children:
+        if child.type != "keyword_argument" or parsed.text_of(child.child_by_field_name("name")) != "status_code":
+            continue
+        val = (parsed.text_of(child.child_by_field_name("value")) or "").strip()
+        if val == "204" or val.endswith(("HTTP_204_NO_CONTENT", ".NO_CONTENT")):
+            return True
+    return False
+
+
+def _is_204_route(parsed: ParsedFile, route_decs: list[Node]) -> bool:
+    return any(_dec_has_204_status(parsed, dec) for dec in route_decs)
+
+
+def _returns_non_none_body(ret: Node) -> bool:
+    if not ret.named_child_count:
+        return False
+    val = ret.named_child(0)
+    if val.type == "none":
+        return False
+    return not (val.type == "call" and callee_of(val).rsplit(".", 1)[-1].endswith("Response"))
+
+
+def no_content_return_findings(
+    parsed: ParsedFile, body: Node, route_decs: list[Node], check_id: str
+) -> Iterator[Finding]:
+    if not _is_204_route(parsed, route_decs):
+        return
+    for node in owned_nodes(body, SCOPE_BREAK):
+        if node.type == "return_statement" and _returns_non_none_body(node):
+            yield Finding(parsed.path, line_of(node), check_id, Severity.ERROR, NO_CONTENT_MSG)
 
 
 def has_upload_guard(parsed: ParsedFile, body: Node) -> bool:

@@ -22,6 +22,12 @@ TYPE_ADAPTER_MSG = (
 )
 DUMP_JSON_MSG = "use '.model_dump_json()' instead of dumping to a dict and re-encoding JSON"
 VALIDATE_JSON_MSG = "use '.model_validate_json()' directly instead of 'json.loads()' + 'model_validate()'"
+DYNAMIC_FIELD_CALLS = frozenset(
+    {"now", "utcnow", "today", "uuid4", "uuid1", "uuid7", "time", "monotonic", "token_hex", "token_urlsafe"}
+)
+DYNAMIC_DEFAULT_MSG = (
+    "Field(default={}()) evaluates once at class definition/import time instead of per instance; use default_factory="
+)
 
 
 def _enclosing_function_info(node: Node) -> tuple[Node | None, set[str]]:
@@ -106,6 +112,33 @@ def _call_findings(parsed: ParsedFile, bindings: dict[str, str], flags: tuple[bo
             yield f
 
 
+def _field_default_node(call: Node) -> Node | None:
+    args = call.child_by_field_name("arguments")
+    if args is None:
+        return None
+    if (default_node := keyword_values(args.named_children).get("default")) is not None:
+        return default_node
+    pos = positional_arguments(args.named_children)
+    return pos[0] if pos else None
+
+
+def _dynamic_field_defaults(parsed: ParsedFile, bindings: dict[str, str]) -> Iterator[Finding]:
+    if "Field(" not in parsed.text:
+        return
+    for call in parsed.nodes_of("call"):
+        callee = callee_of(call)
+        if (qualified_callee(callee, bindings) or callee) not in {"pydantic.Field", "Field"}:
+            continue
+        default_node = _field_default_node(call)
+        if default_node is None or default_node.type != "call":
+            continue
+        inner_callee = callee_of(default_node)
+        if inner_callee.rsplit(".", 1)[-1] in DYNAMIC_FIELD_CALLS:
+            yield Finding(
+                parsed.path, line_of(call), CHECK_ID, Severity.ERROR, DYNAMIC_DEFAULT_MSG.format(inner_callee)
+            )
+
+
 def check_pydantic_perf(parsed: ParsedFile) -> list[Finding]:
     if parsed.language != "python" or parsed.is_test:
         return []
@@ -114,7 +147,8 @@ def check_pydantic_perf(parsed: ParsedFile) -> list[Finding]:
     has_dump = "model_dump" in text and "dumps" in text and "json" in text
     has_validate = "model_validate" in text and "loads" in text and "json" in text
     has_settings = "BaseSettings" in text and "str" in text and "pydantic" in text
-    if not (has_adapter or has_dump or has_validate or has_settings):
+    has_field = "Field(" in text and "pydantic" in text
+    if not (has_adapter or has_dump or has_validate or has_settings or has_field):
         return []
     bindings = import_bindings(parsed)
     findings = [
@@ -128,6 +162,7 @@ def check_pydantic_perf(parsed: ParsedFile) -> list[Finding]:
             if has_settings and parsed.nodes_of("class_definition")
             else ()
         ),
+        *(_dynamic_field_defaults(parsed, bindings) if has_field else ()),
     ]
     return sorted(findings, key=lambda finding: finding.line) if len(findings) > 1 else findings
 

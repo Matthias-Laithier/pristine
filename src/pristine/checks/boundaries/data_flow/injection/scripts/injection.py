@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterator
 
 lazy from tree_sitter import Node
@@ -11,6 +12,11 @@ MARKUP_PROPERTIES = frozenset({"innerHTML", "outerHTML"})
 ASSIGNMENT_KINDS = ("assignment_expression", "augmented_assignment_expression")
 DANGEROUS_ATTRIBUTE = "dangerouslySetInnerHTML"
 RAW_UNSAFE_METHODS = frozenset({"$queryRawUnsafe", "$executeRawUnsafe"})
+SQL_QUERY_METHODS = frozenset({"query", "execute", "raw"})
+SQL_TEMPLATE_RE = re.compile(
+    r"\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE)\b", re.IGNORECASE
+)
+SQL_FIX = "use parameterized placeholders ($1 / ?) instead of interpolating values into a SQL template literal"
 CHILD_PROCESS_MODULES = frozenset({"child_process", "node:child_process"})
 SHELL_EXECUTORS = frozenset({"exec", "execSync"})
 PROMISIFIERS = frozenset({"promisify", "util.promisify"})
@@ -139,6 +145,28 @@ def _scan_call_evals(parsed: ParsedFile, *, has_raw: bool, has_eval: bool) -> It
             yield node, message
 
 
+def _has_template_substitution(node: Node) -> bool:
+    return any(c.type == "template_substitution" for c in node.named_children)
+
+
+def _scan_sql_templates(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
+    text_of = parsed.text_of
+    for node in parsed.nodes_by_type.get("call_expression", ()):
+        if not node.named_child_count:
+            continue
+        fn = node.named_child(0)
+        if fn.type != "member_expression":
+            continue
+        method = text_of(fn.child_by_field_name("property"))
+        if method not in SQL_QUERY_METHODS:
+            continue
+        first = _first_arg(node)
+        if first is None or first.type != "template_string" or not _has_template_substitution(first):
+            continue
+        if SQL_TEMPLATE_RE.search(text_of(first) or "") is not None:
+            yield node, f"'{method}()' runs SQL built with template literal interpolation; {SQL_FIX}"
+
+
 def _scan_new_function(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
     text_of = parsed.text_of
     for node in parsed.nodes_by_type.get("new_expression", ()):
@@ -163,6 +191,8 @@ def scan_script(parsed: ParsedFile) -> Iterator[tuple[Node, str]]:
         hits.extend(_scan_assignment_markup(parsed))
     if has_calls and ((has_raw := "RawUnsafe" in text) or "eval" in text):
         hits.extend(_scan_call_evals(parsed, has_raw=has_raw, has_eval="eval" in text))
+    if has_calls and "${" in text and (".query(" in text or ".execute(" in text or ".raw(" in text):
+        hits.extend(_scan_sql_templates(parsed))
     if "new_expression" in by_type and "Function" in text:
         hits.extend(_scan_new_function(parsed))
     if len(hits) > 1:
