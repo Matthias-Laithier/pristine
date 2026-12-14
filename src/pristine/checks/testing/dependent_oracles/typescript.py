@@ -103,7 +103,9 @@ def _matcher_name(text: str, *, is_ascii: bool, prop_node: Node) -> str | None:
     if is_ascii:
         prop = text[start:end]
         return prop if prop in MATCHERS else None
-    return ("toBe" if length == TO_BE_LENGTH else "toEqual") if prop_node.text in MATCHER_BYTES else None
+    if prop_node.text not in MATCHER_BYTES:
+        return None
+    return "toBe" if length == TO_BE_LENGTH else "toEqual"
 
 
 def _collect_matcher_candidates(parsed: ParsedFile) -> list[tuple[Node, Node, Node, bool]]:

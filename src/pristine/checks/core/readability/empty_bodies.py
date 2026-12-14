@@ -9,7 +9,7 @@ CHECK_ID = "STR-21"
 PYTHON_LANGUAGE = "python"
 DEFINITION_KINDS = ("class_definition", "function_definition")
 KIND_NAMES = {"class_definition": "class", "function_definition": "function"}
-MESSAGE = "{kind} '{name}' has an empty body; add pass, ..., or real code"
+MESSAGE = "{kind} '{name}' has an empty body; implement the body or remove the unused definition"
 
 
 def _is_python(parsed: ParsedFile) -> bool:

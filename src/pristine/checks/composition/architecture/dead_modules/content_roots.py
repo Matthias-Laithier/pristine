@@ -133,11 +133,10 @@ def match_py_modules(sources: dict[str, SourceFile], py_mods: set[str]) -> set[s
             continue
         slash = p.rfind("/")
         name = p[slash + 1 :] if slash >= 0 else p
-        targets = (
-            (it_get(p[p.rfind("/", 0, slash) + 1 : slash]) if slash > 0 else None)
-            if name == PYTHON_INIT
-            else ft_get(name)
-        )
+        if name == PYTHON_INIT:
+            targets = it_get(p[p.rfind("/", 0, slash) + 1 : slash]) if slash > 0 else None
+        else:
+            targets = ft_get(name)
         if _matches_any(p, targets):
             matched.add(p)
     return matched

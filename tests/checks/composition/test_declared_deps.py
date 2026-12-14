@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pristine.checks.composition.architecture.declared_deps import CHECK_ID, check_declared_deps
+from pristine.checks.composition.architecture.declared_deps.check import CHECK_ID, check_declared_deps
 from pristine.reports.findings import Finding, Severity
 from tests.conftest import run_git
 

@@ -4,7 +4,6 @@ import posixpath
 from collections.abc import Iterator
 
 from pristine.checks.composition.architecture.ts_aliases import is_ts_alias
-from pristine.checks.definitions import PathCheck
 from pristine.files.classification import is_generated
 from pristine.files.path_roles import TEST_FILE_NAME, holds_test_material
 from pristine.files.paths import discovered_file_stats, discovery_resolver
@@ -27,12 +26,6 @@ NODE_BUILTINS = frozenset(
     | {"string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi"}
     | {"worker_threads", "zlib"}
 )
-SUMMARY = (
-    "Production JS/TS files importing packages listed only in devDependencies (error) or missing from "
-    "package.json altogether (warning). Skips node:/virtual:/bun: specifiers, Node builtins, URLs, "
-    "?raw/?url asset queries, tsconfig path aliases, configs, scripts, stories, tests, and .d.ts files."
-)
-
 
 type _PackageDeps = tuple[str, frozenset[str], frozenset[str]]
 type _Issue = tuple[str, Severity, str]
@@ -161,7 +154,7 @@ def _contexts(paths: list[str]) -> Iterator[tuple[str, _Context]]:
             yield path, context
 
 
-def check_declared_deps(paths: list[str]) -> list[Finding]:
+def check_script_declared_deps(paths: list[str]) -> list[Finding]:
     findings, cache = list[Finding](), import_cache.ImportCache.open(CACHE_NAME)
     stats = repository_session.session_file_stats() if cache is not None else {}
     for path, context in _contexts(paths):
@@ -175,6 +168,3 @@ def check_declared_deps(paths: list[str]) -> list[Finding]:
     if cache is not None:
         cache.save()
     return findings
-
-
-CHECK = PathCheck(CHECK_ID, "Declared Package Dependencies", SUMMARY, check_declared_deps)

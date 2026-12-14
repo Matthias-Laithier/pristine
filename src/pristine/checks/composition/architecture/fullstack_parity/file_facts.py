@@ -20,13 +20,14 @@ from pristine.imports.import_cache import (
 )
 from pristine.imports.repository.session import parsed_ast, session_file_stats
 
-CACHE_NAME = "fullstack-parity-v1"
+CACHE_NAME = "fullstack-parity-v2"
 type FileStats = dict[str, os.stat_result | None]
 PYTHON_FACT_FIELDS = 7
 SCRIPT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
 JS_NOISE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`|(//[^\n]*|/\*[\s\S]*?\*/)')
 FETCH_API_RE = re.compile(
-    r"""\bfetch\s*\(\s*(?:(['"])(?P<lit>/api/[^'"?\s]+)(?:\?[^'"]*)?\1|"""
+    r"""\b(?:fetch|(?:axios|ky)\.(?:get|post|put|patch|delete|head|options|request))\s*(?:<[^>\n]+>\s*)?\(\s*"""
+    r"""(?:(['"])(?P<lit>/api/[^'"?\s]+)(?:\?[^'"]*)?\1|"""
     r"""`(?P<tpl>/api/[A-Za-z0-9_-]+(?:/(?:[A-Za-z0-9_-]+|\$\{[^}]+\}))*)(?:\?[^`]*)?`)"""
 )
 
@@ -65,7 +66,7 @@ def _file_facts[T](
 
 
 def _extract_fetches(text: str) -> list[tuple[str, int]]:
-    if "fetch" not in text or "/api/" not in text:
+    if "/api/" not in text or ("fetch" not in text and "axios" not in text and "ky." not in text):
         return []
     cleaned = (
         JS_NOISE.sub(lambda m: "\n" * m.group(1).count("\n") if isinstance(m.group(1), str) else m.group(0), text)

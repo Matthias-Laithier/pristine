@@ -54,10 +54,10 @@ lazy from pristine.checks.composition.architecture import (
     bundle_hygiene,
     contract_strings,
     coupling_budgets,
-    declared_deps,
     facade_boundaries,
 )
 lazy from pristine.checks.composition.architecture.dead_modules import check as dead_modules
+lazy from pristine.checks.composition.architecture.declared_deps import check as declared_deps
 lazy from pristine.checks.composition.architecture.fullstack_parity import check as fullstack_parity
 lazy from pristine.checks.composition.architecture.singleton_resources import check as singleton_resources
 lazy from pristine.checks.composition.contract_boundaries import check as contract_boundaries
@@ -82,6 +82,7 @@ lazy from pristine.checks.core.readability import (
     nested_components,
     nesting,
 )
+lazy from pristine.checks.core.readability.agent_integrity import code_golf, stubs
 lazy from pristine.checks.core.readability.comments import check as comments
 lazy from pristine.checks.core.readability.duplicate_types import check as duplicate_types
 lazy from pristine.checks.core.readability.function_clones import check as function_clones
@@ -106,8 +107,8 @@ lazy from pristine.checks.testing.weak_tests import check as weak_tests
 def _shared_file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
-        *(m.CHECK for m in (dispatch_chains, greppable_names, path_ownership, concrete_inheritance, stateless_classes)),
-        *(m.CHECK for m in (export_contract, import_time_work, scattered_settings, unbounded_calls)),
+        *(m.CHECK for m in (dispatch_chains, greppable_names, path_ownership, stubs, code_golf, concrete_inheritance)),
+        *(m.CHECK for m in (stateless_classes, export_contract, import_time_work, scattered_settings, unbounded_calls)),
         *(m.CHECK for m in (swallowed_failures, task_ownership, injection, async_blocking, unbounded_fan_out)),
         *(m.CHECK for m in (interpolated_logs, global_mutation, parameter_mutation, model_settings_literals)),
         *(m.CHECK for m in (type_escapes, boundary_parsing, http_responses, manual_retries, transport_safety)),
@@ -151,10 +152,13 @@ def file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
         *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
-        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies, concrete_inheritance)),
-        *(m.CHECK for m in (stateless_classes, export_contract, import_time_work, bundle_hygiene, scattered_settings)),
-        *(m.CHECK for m in (unbounded_calls, swallowed_failures, task_ownership, injection, async_blocking)),
-        *(m.CHECK for m in (unbounded_fan_out, interpolated_logs, global_mutation, parameter_mutation)),
+        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies, stubs, code_golf)),
+        *(
+            m.CHECK
+            for m in (concrete_inheritance, stateless_classes, export_contract, import_time_work, bundle_hygiene)
+        ),
+        *(m.CHECK for m in (scattered_settings, unbounded_calls, swallowed_failures, task_ownership, injection)),
+        *(m.CHECK for m in (async_blocking, unbounded_fan_out, interpolated_logs, global_mutation, parameter_mutation)),
         *(m.CHECK for m in (model_settings_literals, type_escapes, naive_datetimes, boundary_parsing, http_responses)),
         *(m.CHECK for m in (manual_retries, transport_safety, banned_use_effect, index_keys, jsx_accessibility)),
         *(m.CHECK for m in (tenacity_bounds, pydantic_v1, hooks_rules, vite_tailwind, secret_logging)),

@@ -103,7 +103,7 @@ def _hoc_call_node(holder: Node, arg: Node, parsed: ParsedFile | None = None) ->
         return None
     args = non_comment_children(holder)
     fn = holder.parent.child_by_field_name("function") if args and args[0] == arg else None
-    callee = (compact_of(parsed, fn) if parsed is not None else "".join(text_of(fn).split())) if fn is not None else ""
+    callee = "" if fn is None else (compact_of(parsed, fn) if parsed is not None else "".join(text_of(fn).split()))
     return holder.parent if callee in HOC_WRAPPERS else None
 
 

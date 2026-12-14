@@ -44,7 +44,7 @@ def _is_test(path: str, dcache: dict[str, bool]) -> bool:
 
 
 def _dir_of(p: str) -> str:
-    return posixpath.dirname(p) or "." if "//" in p else ("/" if (s := p.rfind("/")) == 0 else p[:s] if s > 0 else ".")
+    return posixpath.dirname(p) or "."
 
 
 def _py_exports(path: str, text: str, pkg: str) -> frozenset[str]:

@@ -12,10 +12,15 @@ CODE_SUFFIXES = SCRIPT_SUFFIXES | {".py", ".pyi"}
 ROUTING_FOLDERS = frozenset({"app", "pages", "routes", "functions", "api"})
 PRESCRIBED_FOLDERS = frozenset({"services", "scripts", "bin", "cmd", "static", "public"})
 VAGUE_NAMES = frozenset({"common", "misc", "helpers", "utils", "util"})
+VAGUE_SPLIT_FILE = re.compile(r"(?:_part\d+|_helpers?\d+|_extra|_misc|_utils?\d*)(?:\.[^.]+)$", re.IGNORECASE)
 IGNORED_ENTRIES = frozenset({"__pycache__", path_roles.RESULT_CACHE_DIRECTORY})
 WORD_BOUNDARY = re.compile(r"[_.\-\s()\[\]]+|(?<=[a-z0-9])(?=[A-Z])")
 LONE_MSG = "folder '{}/' holds only this file; move the file into the parent directory, or into the folder of the files it belongs with"
 VAGUE_MSG = "vague bucket directory '{}/'; name the directory after the responsibility its files share, or move each file beside the code that uses it"
+VAGUE_SPLIT_MSG = (
+    "vague split filename '{}'; name modules after a real domain responsibility instead of slicing mechanically "
+    "into '_part2'/'_helpers'/'_extra' files"
+)
 
 type Directories = dict[str, list[str]]
 
@@ -77,6 +82,15 @@ def single_file_folders(directories: Directories, checked_by_dir: Directories) -
         for d, par, fld, nm, fp in singles
         if slots[par, nm] <= 1 and _is_lone(d, par, fld, nm, mcache)
     ]
+
+
+def vague_split_files(checked_paths: list[str]) -> list[Finding]:
+    findings: list[Finding] = []
+    for path in sorted(set(checked_paths)):
+        name = path[path.rfind("/") + 1 :]
+        if is_code_name(name) and VAGUE_SPLIT_FILE.search(name) is not None:
+            findings.append(Finding(path, 1, CHECK_ID, Severity.WARNING, VAGUE_SPLIT_MSG.format(name)))
+    return findings
 
 
 def vague_buckets(directories: Directories) -> list[Finding]:

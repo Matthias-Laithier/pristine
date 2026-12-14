@@ -6,6 +6,7 @@ from pristine.checks.composition.architecture.dead_modules.content_roots import 
     is_test_str,
 )
 from pristine.checks.composition.architecture.dead_modules.entrypoint_roots import discover_fast_roots
+from pristine.checks.composition.architecture.dead_modules.islands import dead_island_members
 from pristine.checks.definitions import PathCheck
 from pristine.imports.barrels import SCRIPT_INDEX_NAMES, is_pure_barrel_source
 from pristine.imports.edges import ImportEdge
@@ -16,6 +17,7 @@ CHECK_ID = "DEP-12"
 DECLARATION_SUFFIXES = (".d.ts", ".d.mts", ".d.cts")
 ZERO_MSG = "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
 TEST_MSG = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
+ISLAND_MSG = "module belongs to an unreachable dead import island ({}); remove dead code or wire it from an entrypoint"
 
 
 def _dir_parent_inits(directory: str, inits: set[str], cache: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
@@ -71,20 +73,18 @@ def _build_outgoing(edges: list[ImportEdge]) -> dict[str, list[str]]:
 
 def _importer_status(
     edges: list[ImportEdge], targets: set[str], dir_tests: dict[str, bool], test_cache: dict[str, bool]
-) -> tuple[set[str], set[str]]:
-    has_any, has_prod = set[str](), set[str]()
+) -> tuple[set[str], dict[str, set[str]]]:
+    has_any, prod_importers = set[str](), defaultdict[str, set[str]](set)
     for edge in edges:
         dst = edge.target
         if dst not in targets or edge.source == dst:
             continue
         has_any.add(dst)
-        if dst in has_prod:
-            continue
         src = edge.source
         is_t = test_cache[src] if src in test_cache else test_cache.setdefault(src, is_test_str(src, dir_tests))
         if not is_t:
-            has_prod.add(dst)
-    return has_any, has_prod
+            prod_importers[dst].add(src)
+    return has_any, prod_importers
 
 
 def _candidate_paths(paths: set[str], dir_tests: dict[str, bool], test_cache: dict[str, bool]) -> set[str]:
@@ -117,13 +117,17 @@ def check_dead_modules(paths: list[str]) -> list[Finding]:
     _expand_reachable(content_roots, outgoing, inits, reachable, dir_inits)
     if not (unreached := _candidate_paths(sources.keys() & (set(paths) - reachable), dir_tests, test_cache)):
         return []
-    has_any, has_prod = _importer_status(edges, unreached, dir_tests, test_cache)
-    return [
-        Finding(p, 1, CHECK_ID, Severity.WARNING, TEST_MSG if p in has_any else ZERO_MSG)
-        for p in sorted(unreached)
-        if p not in has_prod
-        and not ((p == PYTHON_INIT or p.endswith("/" + PYTHON_INIT)) and is_pure_barrel_source(sources[p]))
-    ]
+    has_any, prod_importers = _importer_status(edges, unreached, dir_tests, test_cache)
+    islands = dead_island_members(unreached, edges, prod_importers)
+    findings: list[Finding] = []
+    for p in sorted(unreached):
+        if (p == PYTHON_INIT or p.endswith("/" + PYTHON_INIT)) and is_pure_barrel_source(sources[p]):
+            continue
+        if p in islands:
+            findings.append(Finding(p, 1, CHECK_ID, Severity.WARNING, ISLAND_MSG.format(islands[p])))
+        elif p not in prod_importers:
+            findings.append(Finding(p, 1, CHECK_ID, Severity.WARNING, TEST_MSG if p in has_any else ZERO_MSG))
+    return findings
 
 
 CHECK = PathCheck(

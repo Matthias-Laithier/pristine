@@ -127,11 +127,9 @@ class ModuleIndex:
             return None
         if len(candidates) == 1 and (candidates[0].root == importer.root or "." in name):
             return candidates[0].path
-        alt_root = (
-            (posixpath.join(importer.root, "src") if importer.root else "src")
-            if importer.name.startswith("src.")
-            else None
-        )
+        alt_root: str | None = None
+        if importer.name.startswith("src."):
+            alt_root = posixpath.join(importer.root, "src") if importer.root else "src"
         for candidate in candidates:
             if candidate.root in (importer.root, alt_root):
                 return candidate.path

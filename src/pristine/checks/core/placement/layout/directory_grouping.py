@@ -12,6 +12,7 @@ from pristine.checks.core.placement.layout.layout_findings import (
     is_code_name,
     single_file_folders,
     vague_buckets,
+    vague_split_files,
 )
 from pristine.checks.core.readability.function_clones import check as clones_check
 from pristine.checks.core.readability.function_clones import extraction_cache as clones_cache
@@ -118,7 +119,12 @@ def check_directory_grouping(paths: list[str]) -> list[Finding]:
     counts = (_count_finding(d, directories[d]) for d in checked_by_dir if len(directories.get(d, ())) > TARGET_FILES)
     sources, cbox = set(repository_graph.repository_import_graph(paths)[0]), list[clones_cache.ExtractionCache | None]()
     generated, kept = dict[str, bool](), list[Finding]()
-    for finding in chain(counts, single_file_folders(grouped, checked_by_dir), vague_buckets(grouped)):
+    eligible_splits = [
+        p for p in paths if not is_fast_test_name(p[p.rfind("/") + 1 :]) and directory_status(_dir_of(_norm(p)))[1]
+    ]
+    for finding in chain(
+        counts, single_file_folders(grouped, checked_by_dir), vague_buckets(grouped), vague_split_files(eligible_splits)
+    ):
         if finding is None or (parent := _dir_of(_norm(finding.path))) not in checked_by_dir:
             continue
         if (is_gen := generated.get(parent)) is None:

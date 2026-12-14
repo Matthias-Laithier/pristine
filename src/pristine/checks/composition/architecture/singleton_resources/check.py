@@ -8,6 +8,10 @@ from pristine.checks.composition.architecture.singleton_resources.file_facts imp
     is_eligible,
     may_call,
 )
+from pristine.checks.composition.architecture.singleton_resources.script_facts import (
+    SCRIPT_SUFFIXES,
+    script_singleton_sites,
+)
 from pristine.checks.definitions import PathCheck
 from pristine.imports.edges import SourceFile
 from pristine.imports.repository.graph import repository_import_graph
@@ -18,7 +22,11 @@ from pristine.reports.outcomes import Checked, Outcome, pending_worker_outcomes
 lazy from pristine.imports import import_cache
 
 CHECK_ID, CACHE_NAME = "DEP-10", "singleton-resources-v1"
-SUMMARY = "Detects heavyweight singleton resources (database engines/pools, Redis clients, HTTP client pools, AI/vector/cloud SDK clients, and pydantic-settings BaseSettings subclasses) constructed in more than one non-test Python module. Tests, migrations, alembic, scripts, and __main__.py are exempt."
+SUMMARY = (
+    "Detects heavyweight singleton resources (database engines/pools, Prisma/Redis/Supabase/QueryClient/HTTP client "
+    "pools, AI/vector/cloud SDK clients, and Python pydantic-settings BaseSettings subclasses) constructed in more "
+    "than one non-test Python or JS/TS module. Tests, migrations, alembic, scripts, and __main__.py are exempt."
+)
 
 type _Sites = dict[tuple[str, tuple[str, bool]], dict[str, int]]
 
@@ -107,9 +115,16 @@ def _dup(path: str, line: int, key: tuple[str, bool], others: str) -> Finding:
 
 
 def check_singleton_resources(paths: list[str]) -> list[Finding]:
-    if not any(p.endswith(".py") for p in paths):
+    has_py = any(p.endswith(".py") for p in paths)
+    has_js = any(p.lower().endswith(SCRIPT_SUFFIXES) for p in paths)
+    if not has_py and not has_js:
         return []
-    checked, sites = set(paths), _sites(_collect(repository_import_graph(paths)[0]))
+    sources = repository_import_graph(paths)[0]
+    checked = set(paths)
+    sites: _Sites = _sites(_collect(sources)) if has_py else defaultdict(dict)
+    if has_js:
+        for key, modules in script_singleton_sites(sources).items():
+            sites[key].update(modules)
     duplicates = (
         _dup(p, m[p], k, ", ".join(sorted(m.keys() - {p})))
         for (_, k), m in sites.items()
