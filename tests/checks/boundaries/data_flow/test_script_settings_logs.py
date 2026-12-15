@@ -4,12 +4,13 @@ from tests.conftest import RunPristine, rule_findings
 
 
 @pytest.mark.parametrize("extension", ["js", "ts", "tsx"])
-def test_function_settings_reads_exempt_public_and_process_values(run_pristine: RunPristine, extension: str) -> None:
+def test_settings_reads_exempt_public_and_process_values(run_pristine: RunPristine, extension: str) -> None:
     source = """const atStartup = process.env.API_URL;
 function load() {
   return [process.env.API_URL, process.env['TOKEN'],
     process.env.NEXT_PUBLIC_URL, process.env.VITE_URL, process.env.PUBLIC_URL,
-    process.env.PATH, process.env.NODE_ENV, process.env[dynamicKey]];
+    process.env.PATH, process.env.SystemRoot, process.env.NODE_ENV, process.env.NEXT_RUNTIME,
+    process.env[dynamicKey]];
 }
 function main() { return process.env.API_URL; }
 function shadowed(process) { return process.env.TOKEN; }
@@ -17,13 +18,14 @@ function update() { process.env.TOKEN = 'new'; delete process.env.TOKEN; }
 function enabled() { return !process.env.FEATURE_FLAG; }
 """
     _, report = run_pristine({f"application.{extension}": source})
-    assert rule_findings(report, "SAFE-1") == [(3, "warning"), (10, "warning")]
+    assert rule_findings(report, "SAFE-1") == [(1, "warning"), (3, "warning"), (8, "warning"), (11, "warning")]
 
 
 @pytest.mark.parametrize(
-    "path", ["main.ts", "config.ts", "next.config.js", "tests/application.ts", "application.test.ts"]
+    "path",
+    ["config.ts", "settings.ts", "next.config.js", "tests/application.ts", "application.test.ts"],
 )
-def test_script_settings_startup_and_tests_are_exempt(run_pristine: RunPristine, path: str) -> None:
+def test_script_config_settings_and_tests_are_exempt(run_pristine: RunPristine, path: str) -> None:
     _, report = run_pristine({path: "function load() { return process.env.API_URL; }"})
     assert rule_findings(report, "SAFE-1") == []
 

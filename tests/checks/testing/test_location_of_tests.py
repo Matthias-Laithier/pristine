@@ -12,6 +12,8 @@ TEST_BODY = "def test_total():\n    assert True\n"
         ("backend/src/invoice_test.py", [(1, "error")]),
         ("frontend/src/InvoiceList.test.jsx", [(1, "error")]),
         ("frontend/src/invoice.spec.ts", [(1, "error")]),
+        ("frontend/src/invoice.cy.ts", [(1, "error")]),
+        ("frontend/cypress/unit/invoice.cy.ts", []),
         ("backend/src/invoice_test.ts", [(1, "error")]),
         ("backend/test_generation/test_invoice.py", [(1, "error")]),
         ("backend/tests/payments/test_invoice.py", []),

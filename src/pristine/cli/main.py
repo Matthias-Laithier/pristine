@@ -1,5 +1,4 @@
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 lazy from contextlib import ExitStack
@@ -29,6 +28,7 @@ lazy from pristine.services.grammars import use_known_grammar_dir
 lazy from pristine.services.isolated_inspection import WORKER_COMMAND, default_jobs
 lazy from pristine.services.outcome_cache import opening as cache_opening
 lazy from pristine.services.outcome_cache import path_cache
+lazy from pristine.settings import Settings
 
 EXIT_CLEAN, EXIT_ERRORS_FOUND, EXIT_USAGE, EXIT_INCOMPLETE_VERIFICATION = 0, 1, 2, 3
 
@@ -55,9 +55,8 @@ def _scope_error(diff: str | None) -> report_models.Report:
 
 
 def _open_check_session(arguments: argparse.Namespace) -> cache_opening.CacheSession | None:
-    cache_dir = os.environ.get("PRISTINE_CACHE_DIR")
-    grammar_cache_dir = os.environ.get("TREE_SITTER_LANGUAGE_PACK_CACHE_DIR") or os.environ.get("TSLP_CACHE_DIR")
-    return cache_session(arguments, cache_dir, grammar_cache_dir)
+    settings = Settings.from_env()
+    return cache_session(arguments, settings.cache_dir, settings.grammar_cache_dir)
 
 
 def _enter_check_context(

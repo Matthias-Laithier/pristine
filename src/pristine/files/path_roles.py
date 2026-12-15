@@ -7,8 +7,8 @@ VENDORED_DIRECTORIES = frozenset(
 )
 CACHE_DIRECTORIES = frozenset({"__pycache__"})
 RESULT_CACHE_DIRECTORY = ".pristine_cache"
-TEST_FILE_NAME = re.compile(r"test_.+\.py|.+_test\.(py|[cm]?[jt]sx?)|.+\.(test|spec)\.[cm]?[jt]sx?")
-TEST_FOLDER = re.compile(r"(.+[-_.])?(tests?|e2e)|testing|specs?|__tests__")
+TEST_FILE_NAME = re.compile(r"test_.+\.py|.+_test\.(py|[cm]?[jt]sx?)|.+\.(test|spec|cy)\.[cm]?[jt]sx?")
+TEST_FOLDER = re.compile(r"(.+[-_.])?(tests?|e2e)|testing|specs?|__tests__|cypress")
 JEST_TEST_FOLDER = "__tests__"
 TEST_SUPPORT_FOLDERS = frozenset({"__mocks__", "testdata", "fixtures", "__fixtures__", "__snapshots__"})
 PYTEST_CONFTEST = "conftest.py"
