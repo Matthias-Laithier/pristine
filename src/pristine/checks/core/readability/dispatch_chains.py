@@ -22,16 +22,10 @@ CONSTANT_PATTERN = re.compile(
     r"-?\s*\d[\w.]*|\"(?:[^\"\\$]|\\.)*\"|'(?:[^'\\$]|\\.)*'|`[^`$]*`|(?:\w+\.)*(?:[A-Z]\w*\.\w+|[A-Z][A-Z0-9_]+)"
 )
 SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
-SWITCH_LANGUAGES = frozenset({"python", *SCRIPT_LANGUAGES})
-CASE_KINDS = frozenset({"switch_case", "case_clause"})
-LABEL_WRAPPER_KINDS = frozenset({"case_pattern", "union_pattern", "expression_list"})
 CHAIN_FIX = (
     "replace it with a dict literal mapping each value to its handler, owned by this module, raising on unknown values"
 )
-SWITCH_FIX = (
-    "prefer a dict literal mapping each value to its handler, owned by this module, raising on unknown values, "
-    "unless an exhaustive match is clearer"
-)
+SWITCH_FIX = "prefer a dict literal mapping each value to its handler, owned by this module, raising on unknown values"
 
 
 def operands(node: Node) -> list[Node]:
@@ -97,31 +91,18 @@ def chain_finding(parsed: ParsedFile, head: Node, branches: list[Node]) -> Findi
     return Finding(parsed.path, line_of(head), CHECK_ID, Severity.ERROR, message)
 
 
-def label_leaves(label: Node) -> list[Node]:
-    if label.type not in LABEL_WRAPPER_KINDS:
-        return [label]
-    return [leaf for child in operands(label) for leaf in label_leaves(child)]
-
-
 def is_constant_case(parsed: ParsedFile, case: Node) -> bool:
     value = case.child_by_field_name("value")
-    labels = ([] if value is None else [value]) + [
-        child for child in case.named_children if child.type == "case_pattern"
-    ]
-    leaves = [leaf for label in labels for leaf in label_leaves(label)]
-    is_guarded = any(child.type == "if_clause" for child in case.named_children)
-    return (
-        bool(leaves)
-        and len(operands(case)) > len(labels)
-        and not is_guarded
-        and all(is_constant(parsed, leaf) for leaf in leaves)
-    )
+    return value is not None and len(operands(case)) > 1 and is_constant(parsed, value)
 
 
 def switch_finding(parsed: ParsedFile, switch: Node) -> Finding | None:
     body = switch.child_by_field_name("body")
-    candidates = switch.named_children + ([] if body is None else body.named_children)
-    count = sum(1 for case in candidates if case.type in CASE_KINDS and is_constant_case(parsed, case))
+    count = (
+        0
+        if body is None
+        else sum(1 for case in body.named_children if case.type == "switch_case" and is_constant_case(parsed, case))
+    )
     if count < DISPATCH_CASE_MINIMUM:
         return None
     return Finding(
@@ -184,17 +165,17 @@ def _if_chain_findings(parsed: ParsedFile) -> list[Finding]:
 
 
 def check_dispatch_chains(parsed: ParsedFile) -> list[Finding]:
-    by_type, lang = parsed.nodes_by_type, parsed.language
     findings = _if_chain_findings(parsed)
-    switch_kind = "match_statement" if lang == "python" else "switch_statement" if lang in SCRIPT_LANGUAGE_SET else None
-    if switch_kind is not None:
-        findings.extend(f for n in by_type.get(switch_kind, ()) if (f := switch_finding(parsed, n)) is not None)
+    if parsed.language not in SCRIPT_LANGUAGE_SET:
+        return findings
+    switches = parsed.nodes_by_type.get("switch_statement", ())
+    findings.extend(f for switch in switches if (f := switch_finding(parsed, switch)) is not None)
     return findings
 
 
 CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Value Dispatch",
-    summary=f"Dispatch on {DISPATCH_CASE_MINIMUM}+ constants: if/else-if chain (error), switch or match (warning).",
+    summary=f"Dispatch on {DISPATCH_CASE_MINIMUM}+ constants: if/else-if chain (error), JS/TS switch (warning).",
     run=check_dispatch_chains,
 )

@@ -74,6 +74,7 @@ lazy from pristine.checks.core.placement import (
 lazy from pristine.checks.core.placement.global_placement import check as global_placement
 lazy from pristine.checks.core.placement.layout import directory_grouping
 lazy from pristine.checks.core.readability import (
+    banned_match,
     dispatch_chains,
     empty_bodies,
     file_size,
@@ -121,10 +122,8 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
 @cache
 def _python_only_file_checks() -> tuple[FileCheck, ...]:
     return (
-        *(
-            m.CHECK
-            for m in (init_files, empty_bodies, naive_datetimes, tenacity_bounds, pydantic_v1, resource_lifecycle)
-        ),
+        *(m.CHECK for m in (init_files, empty_bodies, banned_match, naive_datetimes)),
+        *(m.CHECK for m in (tenacity_bounds, pydantic_v1, resource_lifecycle)),
         *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, pydantic_perf, python_pitfalls)),
     )
 
@@ -152,7 +151,10 @@ def file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
         *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
-        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies, stubs, code_golf)),
+        *(
+            m.CHECK
+            for m in (tailwind_tokens, component_complexity, init_files, empty_bodies, stubs, code_golf, banned_match)
+        ),
         *(
             m.CHECK
             for m in (concrete_inheritance, stateless_classes, export_contract, import_time_work, bundle_hygiene)

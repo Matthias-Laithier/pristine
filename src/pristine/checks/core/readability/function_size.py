@@ -3,42 +3,9 @@ lazy from tree_sitter import Node
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Limit, Severity
 from pristine.syntax.nodes import FUNCTION_KINDS, ParsedFile
-from pristine.syntax.parsing import node_text
 
 CHECK_ID = "STR-2"
 FUNCTION_LINE_LIMIT = Limit(target=30, hard=50)
-SINGLE_CLAUSE_KINDS = frozenset({"return_statement", "raise_statement", "expression_statement", "pass_statement"})
-
-
-def is_single_clause(case: Node) -> bool:
-    consequence = case.child_by_field_name("consequence")
-    return (
-        consequence is not None
-        and consequence.named_child_count == 1
-        and consequence.named_children[0].type in SINGLE_CLAUSE_KINDS
-        and consequence.named_children[0].start_point.row == consequence.named_children[0].end_point.row
-    )
-
-
-def is_exhaustive_match_function(node: Node) -> bool:
-    body = node.child_by_field_name("body")
-    if body is None or body.named_child_count != 1 or body.named_children[0].type != "match_statement":
-        return False
-    match_body = body.named_children[0].child_by_field_name("body")
-    cases = [] if match_body is None else match_body.named_children
-    if not cases or any(case.type != "case_clause" or not is_single_clause(case) for case in cases):
-        return False
-    final_case = cases[-1]
-    patterns = [child for child in final_case.named_children if child.type == "case_pattern"]
-    if final_case.child_by_field_name("guard") is not None or len(patterns) != 1:
-        return False
-    pattern = patterns[0]
-    return node_text(pattern) == "_" or (
-        pattern.named_child_count == 1
-        and pattern.named_children[0].type == "dotted_name"
-        and pattern.named_children[0].named_child_count == 1
-        and pattern.named_children[0].named_children[0].type == "identifier"
-    )
 
 
 def _non_blank(lines: tuple[str, ...], start_row: int, end_row: int) -> int:
@@ -81,7 +48,6 @@ def check_function_size(parsed: ParsedFile) -> list[Finding]:
         return []
     if len(oversized) > 1:
         oversized.sort(key=lambda item: (item[0].start_byte, -item[0].end_byte))
-    check_match = parsed.language == "python" and "match " in parsed.text
     return [
         Finding(
             parsed.path,
@@ -92,16 +58,12 @@ def check_function_size(parsed: ParsedFile) -> list[Finding]:
             "extract cohesive named helpers — do NOT compress lines, chain statements with ';', or pass 6+ params to mechanical wrappers",
         )
         for node, count, sev in oversized
-        if not (check_match and node.type == "function_definition" and is_exhaustive_match_function(node))
     ]
 
 
 CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Function Size",
-    summary=(
-        f"Function and method length, blank lines excluded ({FUNCTION_LINE_LIMIT.describe()}); "
-        "exhaustive Python matches with one single-line clause per branch are exempt."
-    ),
+    summary=f"Function and method length, blank lines excluded ({FUNCTION_LINE_LIMIT.describe()}).",
     run=check_function_size,
 )

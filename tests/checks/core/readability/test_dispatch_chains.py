@@ -16,11 +16,6 @@ PYTHON_MATCH = (
     "def route(event):\n    match event.type:\n        case 'paid':\n            settle(event)\n"
     "        case Kind.FAILED | Kind.LOST:\n            retry(event)\n        case 3:\n            reopen(event)\n"
 )
-PYTHON_TWO_CASE_MATCH = (
-    "def route(event):\n    match event.type:\n        case 'paid':\n            settle(event)\n"
-    "        case 'failed':\n            retry(event)\n        case other if other.startswith('x'):\n            drop(event)\n"
-    "        case _:\n            reject(event)\n"
-)
 ERROR = [(1, "error")]
 WARNING = [(1, "warning")]
 
@@ -48,8 +43,7 @@ def test_if_else_if_chains(run_pristine: RunPristine, name: str, source: str, ex
 @pytest.mark.parametrize(
     ("name", "source", "expected"),
     [
-        ("route.py", PYTHON_MATCH, [(2, "warning")]),
-        ("route.py", PYTHON_TWO_CASE_MATCH, []),
+        ("route.py", PYTHON_MATCH, []),
         ("route.js", "switch (k) { case 'a': a(); break; case Kind.B: case 3: b(); break; case 4: c(); }", WARNING),
         ("route.js", "switch (k) { case 'a': case 'b': case 'c': return true; default: return false; }", []),
     ],
