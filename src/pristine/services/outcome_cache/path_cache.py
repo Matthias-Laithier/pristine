@@ -99,11 +99,11 @@ def _save(location: Path, secret: bytes, key: str, entry: object) -> None:
     entries, _ = _load(location, secret)
     entries.pop(key, None)
     entries[key] = entry
-    payload = cache_files.encode_document(dict(list(entries.items())[-ENTRY_LIMIT:]))
-    limit = cache_files.STORE_LIMIT_IN_BYTES - cache_files.SEAL_LENGTH - len(cache_files.SEAL_SEPARATOR)
+    payload = seal.encode_document(dict(list(entries.items())[-ENTRY_LIMIT:]))
+    limit = seal.STORE_LIMIT_IN_BYTES - seal.SEAL_LENGTH - len(seal.SEAL_SEPARATOR)
     if len(payload) <= limit:
         with suppress(OSError):
-            sealed = seal.seal_payload(secret, payload) + cache_files.SEAL_SEPARATOR + payload
+            sealed = seal.seal_payload(secret, payload) + seal.SEAL_SEPARATOR + payload
             cache_files.write_atomically(location, sealed)
 
 

@@ -4,8 +4,7 @@ from threading import Event
 
 from pristine.files.path_probes import probe_stamp
 from pristine.reports.findings import Finding, FindingKind, Severity
-from pristine.reports.outcome_lines import signature_from_record
-from pristine.reports.outcomes import Checked, Outcome, Signature, Skipped, Unsupported
+from pristine.reports.outcomes import Checked, Outcome, Signature, Skipped, Unsupported, signature_from_record
 
 SIGNATURE_FIELDS = 5
 COMPACT_CODE_FIELDS = 4

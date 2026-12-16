@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from pristine.services import osv_scanner
-from pristine.services.native_tools.resolver import NativeToolUnavailable
+from pristine.services.native_tools.downloader import NativeToolUnavailable
 
 type ScannerProgram = Callable[[str], Path]
 

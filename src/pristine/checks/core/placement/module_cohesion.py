@@ -18,7 +18,7 @@ from pristine.imports.import_cache import ImportCache
 from pristine.imports.repository import graph as repository_graph
 from pristine.imports.repository import imported_symbols
 from pristine.imports.repository import session as repository_session
-from pristine.imports.script_imports import edges, specifiers
+from pristine.imports.script_imports import specifiers, targets
 from pristine.reports.findings import Finding, Severity
 from pristine.reports.outcomes import CohesionFacts, cohesion_import_names, worker_cohesion
 
@@ -60,7 +60,7 @@ def worker_facts(path: str, text: str, tree: ast.Module | None, specs: list[tupl
         return None
     if path.endswith(".py") and not path.endswith("__init__.py"):
         return _python_clusters(tree), ""
-    if path.endswith(edges.SCRIPT_SUFFIXES) and not path.endswith(".d.ts"):
+    if path.endswith(targets.SCRIPT_SUFFIXES) and not path.endswith(".d.ts"):
         return script_clusters(text, MIN_PUBLIC), specifiers.encode_script_named_imports(text, specs)
     return None
 

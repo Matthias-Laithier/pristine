@@ -157,16 +157,7 @@ LIVE_CLIENT = "import os\nimport cohere as c\n\nc.Client(api_key=os.environ['K']
         ),
         pytest.param("src/a.ts", "node.innerHTML = html;\n", "SAFE-6", [(1, "error")], id="SAFE-6-script-markup"),
         pytest.param("src/a.ts", "eval(code);\n", "SAFE-6", [(1, "error")], id="SAFE-6-script-eval"),
-        pytest.param(
-            "src/mod.py", "__all__ = ['missing']\n", "DEP-4", [(1, "error")], id="DEP-4-export-list-outside-init"
-        ),
-        pytest.param(
-            "src/pkg/__init__.py",
-            "from .delivery import send_invoice\n",
-            "DEP-4",
-            [(1, "warning")],
-            id="DEP-4-package-init-without-export-list",
-        ),
+        pytest.param("src/mod.py", "__all__ = ['a']\n", "STR-27", [(1, "error")], id="STR-27-banned-dunder-all"),
         pytest.param(
             "src/index.ts", "export * from './delivery';\n", "DEP-4", [(1, "warning")], id="DEP-4-script-index"
         ),

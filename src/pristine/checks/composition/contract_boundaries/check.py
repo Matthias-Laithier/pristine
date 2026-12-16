@@ -1,6 +1,6 @@
 from pathlib import Path, PurePosixPath
 
-from pristine.checks.composition.contract_boundaries.layers import layer_findings, layer_index
+from pristine.checks.composition.contract_boundaries.layers import layer_findings
 from pristine.checks.composition.contract_boundaries.ownership import (
     external_imports,
     module_matches,
@@ -14,8 +14,6 @@ from pristine.imports.repository.graph import repository_import_graph
 from pristine.reports.findings import Finding, FindingKind, Severity
 
 CHECK_ID = "DEP-7"
-
-__all__ = ["CHECK", "CHECK_ID", "check_contract_boundaries", "isolated_group", "layer_index", "matches_glob"]
 
 
 def isolated_group(path: str, pattern: str) -> str | None:

@@ -3,15 +3,10 @@ import posixpath
 from dataclasses import dataclass
 
 from pristine.imports.edges import ImportEdge, SourceFile
-from pristine.imports.script_imports.specifiers import (
-    RELATIVE_SPECIFIER,
-    is_relative_specifier,
-    raw_script_specifiers,
-    relative_specifiers,
-    script_external_imports,
-)
-from pristine.imports.script_imports.targets import SCRIPT_SUFFIXES, build_target_index, candidate_paths, fast_norm
-from pristine.imports.script_imports.tsconfig import TsPathConfig, active_tsconfig_lookup, alias_targets
+from pristine.imports.script_imports.specifiers import is_relative_specifier, raw_script_specifiers
+from pristine.imports.script_imports.targets import build_target_index, candidate_paths, fast_norm
+from pristine.imports.script_imports.tsconfig import active_tsconfig_lookup, alias_targets
+from pristine.imports.script_imports.tsconfig_loader import TsPathConfig
 
 type AliasResolver = tuple[TsPathConfig, dict[str, str | None]]
 
@@ -133,15 +128,3 @@ def read_script_edges(
             state = _DirState(directory, prefix, resolver.relative_for(directory))
         _append_file_edges(path, specs, state, resolver, edges)
     return edges
-
-
-__all__ = [
-    "RELATIVE_SPECIFIER",
-    "SCRIPT_SUFFIXES",
-    "candidate_paths",
-    "raw_script_specifiers",
-    "read_script_edges",
-    "relative_specifiers",
-    "resolve_specifier",
-    "script_external_imports",
-]

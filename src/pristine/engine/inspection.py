@@ -14,7 +14,7 @@ lazy from pristine.checks.core.readability.function_clones.check import is_compa
 lazy from pristine.checks.definitions import FileCheck
 lazy from pristine.engine import file_reads
 lazy from pristine.imports.python_statements import may_have_imports, parse_python_ast, python_imports
-lazy from pristine.imports.script_imports.edges import raw_script_specifiers
+lazy from pristine.imports.script_imports.specifiers import raw_script_specifiers
 lazy from pristine.syntax.parsing import ParsedFile, parse_file
 
 _PYTHON = "python"
@@ -73,11 +73,7 @@ def run_checks(shown_path: str, text: str, language: str, source_bytes: bytes | 
     with file_reads.RECORDER.recording() as reads:
         findings = [finding for check in checks for finding in check.run(parsed)]
     untraceable = file_reads.RECORDER.untraceable
-    observed = (
-        None
-        if untraceable
-        else {p: file_reads.observed_read(p, listed=a.listed, signature=a.signature) for p, a in sorted(reads.items())}
-    )
+    observed = None if untraceable else file_reads.observed_reads(reads)
     outcome = Checked(findings, observed)
     if language == _PYTHON:
         return _python_facts(outcome, shown_path, text)

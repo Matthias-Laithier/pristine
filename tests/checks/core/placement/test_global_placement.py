@@ -5,7 +5,7 @@ from tests.conftest import RunPristine, rule_findings
 PYTHON_PLACEMENT = "import os\n\nRETRY_COUNT = 3\n\n\ndef send(invoice):\n    return invoice\n\n\nSMTP_PORT = 587\n"
 PYTHON_EXCEPTIONS = (
     "from typing import TypeAlias\n\n\nclass Handler:\n    pass\n\n\n"
-    "HANDLERS = build_registry(Handler)\nDEFAULT_HANDLER = HANDLERS['default']\n__all__ = ['Handler']\n"
+    "HANDLERS = build_registry(Handler)\nDEFAULT_HANDLER = HANDLERS['default']\n__version__ = '1.0'\n"
     "InvoiceId: TypeAlias = str\nPayload = dict[str, str]\n\n"
     "if __name__ == '__main__':\n    exit_code = 0\n"
 )

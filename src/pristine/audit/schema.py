@@ -3,18 +3,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NoReturn, TypeIs
 
-__all__ = [
-    "MalformedNativeRecord",
-    "PackageIdentity",
-    "array",
-    "decode_output",
-    "fields",
-    "fixed_versions",
-    "object_record",
-    "text",
-    "texts",
-]
-
 MAX_JSON_CHARACTERS = 8 * 1024 * 1024
 RANGE_TYPES = frozenset({"SEMVER", "ECOSYSTEM", "GIT"})
 EVENT_FIELDS = frozenset({"introduced", "fixed", "last_affected", "limit"})

@@ -189,7 +189,7 @@ CHECK = FileCheck(
     title="Global Placement",
     summary=(
         "Module-level variables and constants defined below the first function or class. Values immediately beside "
-        "their dependencies, __all__, and type aliases (TypeAlias annotations, typing generics, unions, "
+        "their dependencies, dunder metadata, and type aliases (TypeAlias annotations, typing generics, unions, "
         "TypeVar, NewType, TypedDict and pydantic create_model calls) are allowed."
     ),
     run=check_global_placement,

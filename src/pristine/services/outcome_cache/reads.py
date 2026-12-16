@@ -1,7 +1,7 @@
 from pristine.files.read_digests import ABSENT
 from pristine.reports.findings import Finding, FindingKind, finding_record
-from pristine.reports.outcome_lines import MalformedOutcomeLine, checked_metadata, decoded_read
-from pristine.reports.outcomes import Checked, FileRead, Signature
+from pristine.reports.outcome_lines import checked_metadata
+from pristine.reports.outcomes import Checked, FileRead, MalformedOutcomeLine, Signature, decoded_read
 from pristine.services.outcome_cache.inputs import FileInputs
 from pristine.services.outcome_cache.preload.compact import signature_tuple
 

@@ -6,8 +6,6 @@ from pristine.audit.models import AuditReport, DependencyFinding
 from pristine.cli.rendering import counted
 from pristine.services.osv_scanner import ScannerResult
 
-__all__ = ["audit_evidence_problems", "render_json", "render_text"]
-
 SCOPE = (
     "Native-extracted PyPI package/version known-advisory matches only; no installed-dependency, package-origin, "
     "full-project, or exploitability assurance. Fixed versions are contextual advisory releases, not upgrade recommendations."

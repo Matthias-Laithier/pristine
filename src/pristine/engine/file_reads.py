@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import FrameType
 
 from pristine.files.read_digests import link_signature, observed_read
-from pristine.reports.outcomes import Signature
+from pristine.reports.outcomes import FileRead, Signature
 
 READ_EVENTS = frozenset({"open"})
 LIST_EVENTS = frozenset({"os.listdir", "os.scandir"})
@@ -16,7 +16,6 @@ CURRENT_DIRECTORY = "."
 
 type StatFunction = Callable[..., os.stat_result]
 
-__all__ = ["RECORDER", "Access", "observed_read", "replace_stat_functions"]
 type Accesses = dict[str, Access]
 
 
@@ -36,6 +35,10 @@ def is_importing(frame: FrameType | None) -> bool:
 
 def replace_stat_functions(stat: StatFunction, lstat: StatFunction) -> None:
     vars(os).update(stat=stat, lstat=lstat)
+
+
+def observed_reads(reads: Accesses) -> dict[str, FileRead]:
+    return {path: observed_read(path, listed=a.listed, signature=a.signature) for path, a in sorted(reads.items())}
 
 
 class ReadRecorder:

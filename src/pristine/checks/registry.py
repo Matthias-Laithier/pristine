@@ -74,7 +74,6 @@ lazy from pristine.checks.core.placement import (
 lazy from pristine.checks.core.placement.global_placement import check as global_placement
 lazy from pristine.checks.core.placement.layout import directory_grouping
 lazy from pristine.checks.core.readability import (
-    banned_match,
     dispatch_chains,
     empty_bodies,
     file_size,
@@ -84,6 +83,7 @@ lazy from pristine.checks.core.readability import (
     nesting,
 )
 lazy from pristine.checks.core.readability.agent_integrity import code_golf, stubs
+lazy from pristine.checks.core.readability.banned_python import banned_dunder_all, banned_match
 lazy from pristine.checks.core.readability.comments import check as comments
 lazy from pristine.checks.core.readability.duplicate_types import check as duplicate_types
 lazy from pristine.checks.core.readability.function_clones import check as function_clones
@@ -109,7 +109,7 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
         *(m.CHECK for m in (dispatch_chains, greppable_names, path_ownership, stubs, code_golf, concrete_inheritance)),
-        *(m.CHECK for m in (stateless_classes, export_contract, import_time_work, scattered_settings, unbounded_calls)),
+        *(m.CHECK for m in (stateless_classes, import_time_work, scattered_settings, unbounded_calls)),
         *(m.CHECK for m in (swallowed_failures, task_ownership, injection, async_blocking, unbounded_fan_out)),
         *(m.CHECK for m in (interpolated_logs, global_mutation, parameter_mutation, model_settings_literals)),
         *(m.CHECK for m in (type_escapes, boundary_parsing, http_responses, manual_retries, transport_safety)),
@@ -122,7 +122,7 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
 @cache
 def _python_only_file_checks() -> tuple[FileCheck, ...]:
     return (
-        *(m.CHECK for m in (init_files, empty_bodies, banned_match, naive_datetimes)),
+        *(m.CHECK for m in (init_files, empty_bodies, banned_match, banned_dunder_all, naive_datetimes)),
         *(m.CHECK for m in (tenacity_bounds, pydantic_v1, resource_lifecycle)),
         *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, pydantic_perf, python_pitfalls)),
     )
@@ -131,9 +131,10 @@ def _python_only_file_checks() -> tuple[FileCheck, ...]:
 @cache
 def _script_only_file_checks() -> tuple[FileCheck, ...]:
     return (
-        *(m.CHECK for m in (nested_components, zod_type_drift, tailwind_tokens, component_complexity, bundle_hygiene)),
-        *(m.CHECK for m in (banned_use_effect, index_keys, jsx_accessibility, hooks_rules, vite_tailwind)),
-        *(m.CHECK for m in (render_safety, query_safety, router_and_ui, script_pitfalls, agent_patterns, rtl_craft)),
+        *(m.CHECK for m in (nested_components, zod_type_drift, tailwind_tokens, component_complexity)),
+        *(m.CHECK for m in (export_contract, bundle_hygiene, banned_use_effect, index_keys, jsx_accessibility)),
+        *(m.CHECK for m in (hooks_rules, vite_tailwind, render_safety, query_safety, router_and_ui)),
+        *(m.CHECK for m in (script_pitfalls, agent_patterns, rtl_craft)),
     )
 
 
@@ -151,10 +152,8 @@ def file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (file_size, function_size, nesting, comments, global_placement, service_location)),
         *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
-        *(
-            m.CHECK
-            for m in (tailwind_tokens, component_complexity, init_files, empty_bodies, stubs, code_golf, banned_match)
-        ),
+        *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies)),
+        *(m.CHECK for m in (stubs, code_golf, banned_match, banned_dunder_all)),
         *(
             m.CHECK
             for m in (concrete_inheritance, stateless_classes, export_contract, import_time_work, bundle_hygiene)

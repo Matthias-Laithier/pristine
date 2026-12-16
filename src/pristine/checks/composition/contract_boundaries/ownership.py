@@ -7,7 +7,7 @@ from pristine.contract.schema import OwnershipRule
 from pristine.imports.edges import SourceFile
 from pristine.imports.python_imports import python_external_imports
 from pristine.imports.repository.session import parsed_ast
-from pristine.imports.script_imports.edges import script_external_imports
+from pristine.imports.script_imports.specifiers import script_external_imports
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID = "DEP-7"

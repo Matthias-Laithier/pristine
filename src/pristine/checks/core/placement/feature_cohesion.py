@@ -11,8 +11,6 @@ from pristine.imports.repository import graph as repository_graph
 from pristine.imports.repository import session as repository_session
 from pristine.reports.findings import Finding, Severity
 
-__all__ = ["CHECK", "CHECK_ID", "SCRIPT_INDEX_NAMES", "check_feature_cohesion", "is_pure_barrel"]
-
 CHECK_ID, CACHE_NAME, PYTHON_INIT = "STR-12", "feature-barrels-v1", "__init__.py"
 MIN_CLUSTER_SIZE, MIN_CLUSTERS, ERROR_CLUSTERS = 2, 2, 3
 SUMMARY = "Non-exempt directories holding two or more disconnected multi-file import clusters (excluding pure barrel re-export files), proving separate features live flat in the same folder. Warning for 2 groups, error for 3 or more."

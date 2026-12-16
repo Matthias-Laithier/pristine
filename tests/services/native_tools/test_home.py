@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 
 from pristine.services.native_tools import resolver
-from pristine.services.native_tools.resolver import NativeToolUnavailable, resolve_tool
+from pristine.services.native_tools.downloader import NativeToolUnavailable
+from pristine.services.native_tools.resolver import resolve_tool
 
 
 class ResolvedTool:

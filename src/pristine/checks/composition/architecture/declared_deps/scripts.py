@@ -9,7 +9,7 @@ from pristine.files.path_roles import TEST_FILE_NAME, holds_test_material
 from pristine.files.paths import discovered_file_stats, discovery_resolver
 from pristine.imports import import_cache
 from pristine.imports.repository import session as repository_session
-from pristine.imports.script_imports import edges, tsconfig
+from pristine.imports.script_imports import specifiers, targets, tsconfig, tsconfig_loader
 from pristine.reports.findings import Finding, Severity
 
 CHECK_ID, CACHE_NAME = "DEP-15", "declared-deps-v1"
@@ -29,13 +29,13 @@ NODE_BUILTINS = frozenset(
 
 type _PackageDeps = tuple[str, frozenset[str], frozenset[str]]
 type _Issue = tuple[str, Severity, str]
-type _Context = tuple[_PackageDeps, tsconfig.TsPathConfig | None, dict[str, _Issue | None]]
+type _Context = tuple[_PackageDeps, tsconfig_loader.TsPathConfig | None, dict[str, _Issue | None]]
 
 
 def _eligible_paths(paths: list[str]) -> Iterator[tuple[str, str]]:
     for path in sorted(set(paths)):
         directory, slash, name = path.rpartition("/")
-        if not (lower := name.lower()).endswith(edges.SCRIPT_SUFFIXES) or lower.endswith(DECLARATION_SUFFIXES):
+        if not (lower := name.lower()).endswith(targets.SCRIPT_SUFFIXES) or lower.endswith(DECLARATION_SUFFIXES):
             continue
         if "." not in name.lstrip(".") or ".config." in lower or ".stories." in lower or TEST_FILE_NAME.fullmatch(name):
             continue
@@ -96,7 +96,7 @@ def _package_name(specifier: str) -> str | None:
     return "/".join(parts[:2]) if len(parts := bare.split("/", 2)) > 1 and parts[1] else None
 
 
-def _issue(specifier: str, deps: _PackageDeps, config: tsconfig.TsPathConfig | None) -> _Issue | None:
+def _issue(specifier: str, deps: _PackageDeps, config: tsconfig_loader.TsPathConfig | None) -> _Issue | None:
     if specifier.startswith(("./", "../")) or specifier in {".", ".."} or (pkg := _package_name(specifier)) is None:
         return None
     name, runtime, dev = deps
@@ -111,12 +111,12 @@ def _runtime_imports(
 ) -> list[tuple[str, int]]:
     if cache is None:
         source = repository_session.session_read_source(path)
-        return [] if source is None else edges.script_external_imports(source.text, runtime_only=True)
+        return [] if source is None else specifiers.script_external_imports(source.text, runtime_only=True)
     decode = import_cache.decode_script_specifiers
     hit, sig = cache.lookup(path, decode, stat_result=stats[path]) if path in stats else cache.lookup(path, decode)
     if hit is not None or (loaded := import_cache.read_with_stat(path)) is None:
         return [] if hit is None else hit[1]
-    specs = [] if is_generated(loaded[0]) else edges.script_external_imports(loaded[0], runtime_only=True)
+    specs = [] if is_generated(loaded[0]) else specifiers.script_external_imports(loaded[0], runtime_only=True)
     cache.record(path, sig, loaded[1], generated=not specs, encoded=import_cache.encode_script_specifiers(specs))
     return specs
 
@@ -134,7 +134,7 @@ def _issues(specs: list[tuple[str, int]], context: _Context) -> Iterator[tuple[_
 
 def _contexts(paths: list[str]) -> Iterator[tuple[str, _Context]]:
     chain_cache, dirs = dict[str, tuple[_PackageDeps | None, frozenset[str]]](), dict[str, _Context | None]()
-    issues = dict[tuple[_PackageDeps, tsconfig.TsPathConfig | None], dict[str, _Issue | None]]()
+    issues = dict[tuple[_PackageDeps, tsconfig_loader.TsPathConfig | None], dict[str, _Issue | None]]()
     resolver, stats = discovery_resolver(cwd := os.getcwd()), discovered_file_stats() or {}
 
     def context_for(path: str, rel_dir: str) -> _Context | None:

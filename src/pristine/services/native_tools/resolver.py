@@ -6,14 +6,12 @@ from pathlib import Path
 from typing import Protocol
 
 from pristine.services.native_tools.artifacts import (
-    NativeToolUnavailable,
     ReleaseArtifact,
     cached_executable,
     download_artifact,
 )
+from pristine.services.native_tools.downloader import NativeToolUnavailable
 from pristine.services.native_tools.processes import ProcessResult, run_process
-
-__all__ = ["NativeToolResolver", "NativeToolUnavailable", "ToolRelease", "resolve_tool"]
 
 VERSION_TIMEOUT_IN_SECONDS = 5
 VERSION_OUTPUT_LIMIT_IN_BYTES = 4096

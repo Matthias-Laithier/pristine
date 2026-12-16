@@ -6,8 +6,9 @@ from threading import Barrier
 import pytest
 
 from pristine.services.native_tools.artifacts import ReleaseArtifact
+from pristine.services.native_tools.downloader import NativeToolUnavailable
 from pristine.services.native_tools.processes import ProcessResult
-from pristine.services.native_tools.resolver import NativeToolResolver, NativeToolUnavailable
+from pristine.services.native_tools.resolver import NativeToolResolver
 from tests.services.native_tools.conftest import FIXTURE_DIGEST, FIXTURE_URL, NativeBoundary
 
 

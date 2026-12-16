@@ -6,7 +6,8 @@ from time import monotonic
 import pytest
 
 from pristine.services.native_tools import artifacts
-from pristine.services.native_tools.artifacts import NativeToolUnavailable, download_artifact
+from pristine.services.native_tools.artifacts import download_artifact
+from pristine.services.native_tools.downloader import NativeToolUnavailable
 from pristine.services.native_tools.processes import run_process
 from tests.services.native_tools.conftest import FIXTURE_URL
 from tests.services.native_tools.http_fakes import OfflineDownload

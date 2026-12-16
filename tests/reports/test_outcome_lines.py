@@ -1,6 +1,7 @@
 import pytest
 
-from pristine.reports.outcome_lines import MalformedOutcomeLine, decoded_outcome
+from pristine.reports.outcome_lines import decoded_outcome
+from pristine.reports.outcomes import MalformedOutcomeLine
 
 
 def test_decoded_outcome_rejects_a_non_string_severity() -> None:

@@ -148,15 +148,3 @@ def alias_targets(specifier: str, config: TsPathConfig, current: str | None = No
     for base_dir in config.base_dirs:
         resolved = norm_path(base_dir, specifier)
         yield "." if resolved == cwd else resolved.removeprefix(prefix)
-
-
-__all__ = [
-    "TsConfigLookup",
-    "TsPathConfig",
-    "TsPathRule",
-    "active_tsconfig_lookup",
-    "alias_targets",
-    "enter_tsconfig_cache",
-    "exit_tsconfig_cache",
-    "find_ts_config",
-]

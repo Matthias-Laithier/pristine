@@ -43,6 +43,3 @@ def script_clusters(text: str, min_public: int) -> str:
     for (match, name), end in zip(names, [*(m.start() for m, _ in names[1:]), len(cleaned)], strict=True):
         link_all(neighbors, name, set(IDENTIFIERS.findall(cleaned, match.start(), end)) & declared - {name})
     return compact_clusters(public, neighbors)
-
-
-__all__ = ["script_clusters"]

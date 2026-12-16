@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from pristine.services.native_tools.resolver import NativeToolUnavailable
+from pristine.services.native_tools.downloader import NativeToolUnavailable
 from tests.services.native_tools.conftest import NativeBoundary
 
 

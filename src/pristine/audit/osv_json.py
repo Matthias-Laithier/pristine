@@ -4,8 +4,6 @@ from pristine.audit import schema
 from pristine.audit.models import AuditReport, DependencyFinding, SourceEvidence
 from pristine.audit.schema import MalformedNativeRecord, PackageIdentity
 
-__all__ = ["parse_osv_json"]
-
 ALLOWED_FIELDS: dict[str, frozenset[str]] = {
     "root": frozenset({"results", "experimental_config"}),
     "config": frozenset({"licenses"}),

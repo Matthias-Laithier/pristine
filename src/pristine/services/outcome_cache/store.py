@@ -5,11 +5,18 @@ from pathlib import Path
 from pristine.reports.findings import Finding
 from pristine.reports.outcome_lines import outcome_record
 from pristine.reports.outcomes import Checked, FileRead, Outcome
-from pristine.services.outcome_cache.files import SEAL_SEPARATOR, encode_document, write_atomically
+from pristine.services.outcome_cache.files import write_atomically
 from pristine.services.outcome_cache.inputs import FileInputs
 from pristine.services.outcome_cache.preload import outcome_decode as decode
 from pristine.services.outcome_cache.preload.compact import signature_tuple
-from pristine.services.outcome_cache.preload.seal import STORE_FORMAT, is_dict, load_outcome_store, seal_payload
+from pristine.services.outcome_cache.preload.seal import (
+    SEAL_SEPARATOR,
+    STORE_FORMAT,
+    encode_document,
+    is_dict,
+    load_outcome_store,
+    seal_payload,
+)
 from pristine.services.outcome_cache.preload.worker import consume_preloaded_outcome
 from pristine.services.outcome_cache.reads import ReadIndex, StoredReads, compact_record, verbose_record
 

@@ -5,10 +5,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from pristine.services.native_tools.downloader import NativeToolUnavailable
 from pristine.services.native_tools.processes import ProcessResult, run_process
-from pristine.services.native_tools.resolver import NativeToolUnavailable, resolve_tool
-
-__all__ = ["ScannerResult", "scan_lockfile"]
+from pristine.services.native_tools.resolver import resolve_tool
 
 SCAN_TIMEOUT_IN_SECONDS = 300
 OUTPUT_LIMIT_IN_BYTES = 8 * 1024 * 1024
