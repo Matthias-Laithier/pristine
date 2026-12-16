@@ -83,7 +83,12 @@ lazy from pristine.checks.core.readability import (
     nesting,
 )
 lazy from pristine.checks.core.readability.agent_integrity import code_golf, stubs
-lazy from pristine.checks.core.readability.banned_python import banned_dunder_all, banned_match
+lazy from pristine.checks.core.readability.banned_python import (
+    banned_dunder_all,
+    banned_match,
+    redundant_import_aliases,
+    reexport_barrels,
+)
 lazy from pristine.checks.core.readability.comments import check as comments
 lazy from pristine.checks.core.readability.duplicate_types import check as duplicate_types
 lazy from pristine.checks.core.readability.function_clones import check as function_clones
@@ -122,7 +127,8 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
 @cache
 def _python_only_file_checks() -> tuple[FileCheck, ...]:
     return (
-        *(m.CHECK for m in (init_files, empty_bodies, banned_match, banned_dunder_all, naive_datetimes)),
+        *(m.CHECK for m in (init_files, empty_bodies, banned_match, banned_dunder_all)),
+        *(m.CHECK for m in (redundant_import_aliases, reexport_barrels, naive_datetimes)),
         *(m.CHECK for m in (tenacity_bounds, pydantic_v1, resource_lifecycle)),
         *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, pydantic_perf, python_pitfalls)),
     )
@@ -154,6 +160,7 @@ def file_checks() -> tuple[FileCheck, ...]:
         *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
         *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies)),
         *(m.CHECK for m in (stubs, code_golf, banned_match, banned_dunder_all)),
+        *(m.CHECK for m in (redundant_import_aliases, reexport_barrels)),
         *(
             m.CHECK
             for m in (concrete_inheritance, stateless_classes, export_contract, import_time_work, bundle_hygiene)

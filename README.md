@@ -32,7 +32,7 @@ pristine check src tests            # scan source and tests
 pristine check --changed --context  # check git-modified files with source lines
 pristine project .                  # check Makefile, lint/type config, and lockfiles
 pristine guide                      # print the 7-line guide for coding agents
-pristine checks                     # list all 96 checks
+pristine checks                     # list all 98 checks
 ```
 
 To use Pristine with an AI coding agent, add this to `AGENTS.md` or `CLAUDE.md`:
@@ -43,7 +43,7 @@ Before coding, run `pristine guide`. Run `pristine check` on touched directories
 
 ## What it checks
 
-96 checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts`. Run Pristine alongside your formatter, linter, type checker, and test suite.
+98 checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts`. Run Pristine alongside your formatter, linter, type checker, and test suite.
 
 - **Structure (`STR`)** - file and function size, nesting depth, comments, exact and structural (renamed-variable) function clones, directory layout, and module cohesion.
 - **Dependencies (`DEP`)** - import cycles, unidirectional directory flow, public facades, fan-out and unstable hubs, dead modules, scattered contract strings, full-stack API parity, and declared package dependencies.

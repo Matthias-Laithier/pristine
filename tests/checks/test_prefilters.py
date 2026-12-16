@@ -158,6 +158,8 @@ LIVE_CLIENT = "import os\nimport cohere as c\n\nc.Client(api_key=os.environ['K']
         pytest.param("src/a.ts", "node.innerHTML = html;\n", "SAFE-6", [(1, "error")], id="SAFE-6-script-markup"),
         pytest.param("src/a.ts", "eval(code);\n", "SAFE-6", [(1, "error")], id="SAFE-6-script-eval"),
         pytest.param("src/mod.py", "__all__ = ['a']\n", "STR-27", [(1, "error")], id="STR-27-banned-dunder-all"),
+        pytest.param("src/mod.py", "import os as os\n", "STR-28", [(1, "error")], id="STR-28-redundant-alias"),
+        pytest.param("src/mod.py", "from pkg import Foo\n", "STR-29", [(1, "error")], id="STR-29-reexport-barrel"),
         pytest.param(
             "src/index.ts", "export * from './delivery';\n", "DEP-4", [(1, "warning")], id="DEP-4-script-index"
         ),
