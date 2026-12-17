@@ -90,7 +90,7 @@ fn is_python_exempt(
     } else {
         receiver
     };
-    let receiver_text = parsed.node_text(receiver_node);
+    let receiver_text = parsed.node_text(receiver_node).trim_start_matches('*');
     if OWN_RECEIVERS.contains(&receiver_text) || starts_with_mock_or_fake(receiver_text) {
         return true;
     }
@@ -231,7 +231,7 @@ pub fn check_private_access_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
                 format!(
                     "test reaches into private attribute '{}'; assert on the public outcome instead: \
                      return values, persisted state, emitted events, or calls to fakes",
-                    parsed.node_text(node)
+                    parsed.node_text(node).trim_start_matches('*')
                 ),
             )
         })

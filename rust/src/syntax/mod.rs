@@ -224,6 +224,13 @@ impl ParsedFile {
             && !retry.root_node().has_error()
         {
             tree = retry;
+        } else if tree.root_node().has_error()
+            && language == Language::Python
+            && let Some(compat) = normalized_python_splat_bytes(content.as_ref())
+            && let Some(retry) = parse_tree(language, &compat)
+            && !retry.root_node().has_error()
+        {
+            tree = retry;
         }
         let line_starts = compute_line_starts(text.as_bytes());
         let kind_count = tree.language().node_kind_count();
@@ -442,6 +449,77 @@ impl ParsedFile {
 #[inline]
 pub fn node_text<'a>(text: &'a str, node: Node<'_>) -> &'a str {
     text.get(node.byte_range()).unwrap_or("")
+}
+
+fn normalized_python_splat_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    // Work around a tree-sitter-python 0.25 grammar quirk where `*(expr)` inside an
+    // unparenthesized tuple (e.g. `a, b = x, *(sorted(...))`) triggers syntax recovery.
+    // Blanking the redundant outer `(` and `)` preserves every byte offset and line number.
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'(' && (i == 0 || bytes[i - 1] != b'*') {
+            let mut j = i;
+            while j > 0 && matches!(bytes[j - 1], b' ' | b'\t') {
+                j -= 1;
+            }
+            if j > 0 && matches!(bytes[j - 1], b',' | b'=' | b'(' | b'[' | b'{') {
+                let mut depth = 0usize;
+                let mut k = i + 1;
+                let mut quote: Option<u8> = None;
+                let mut close_pos = None;
+                while k < bytes.len() {
+                    let b = bytes[k];
+                    if let Some(q) = quote {
+                        if b == b'\\' {
+                            k += 2;
+                            continue;
+                        }
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'\'' || b == b'"' {
+                        quote = Some(b);
+                    } else if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_pos = Some(k);
+                            break;
+                        }
+                    } else if b == b'\n' {
+                        break;
+                    }
+                    k += 1;
+                }
+                if let Some(close) = close_pos {
+                    let inner = &bytes[i + 2..close];
+                    // Only unwrap single-expression parens (not tuple literals with top-level commas)
+                    let mut inner_depth = 0usize;
+                    let mut has_top_comma = false;
+                    for &b in inner {
+                        match b {
+                            b'(' | b'[' | b'{' => inner_depth += 1,
+                            b')' | b']' | b'}' => inner_depth = inner_depth.saturating_sub(1),
+                            b',' if inner_depth == 0 => {
+                                has_top_comma = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !has_top_comma && !inner.is_empty() {
+                        let buf = out.get_or_insert_with(|| bytes.to_vec());
+                        buf[i + 1] = b' ';
+                        buf[close] = b' ';
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn compute_line_starts(bytes: &[u8]) -> Vec<usize> {
