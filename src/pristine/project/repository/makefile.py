@@ -17,8 +17,11 @@ INCLUDE_PATTERN_MARKERS = ("$", "*", "?", "[")
 class Reader(Protocol):
     checked: set[str]
 
-    def text(self, relative: str) -> str | None: ...
-    def is_local_file(self, relative: str) -> bool: ...
+    def text(self, relative: str) -> str | None:
+        pass
+
+    def is_local_file(self, relative: str) -> bool:
+        pass
 
 
 @dataclass(frozen=True)

@@ -17,6 +17,7 @@ from pristine.services.outcome_cache.preload import worker as preload_worker
 from pristine.services.outcome_cache.store import RACY_WINDOW_NS
 
 LIVE_PATH_CHECK_IDS = frozenset({"SAFE-12"})
+INVALID_HIT = (OSError, KeyError, ValueError, TypeError)
 PURE_PATH_CHECK_IDS = frozenset(
     {"STR-7", "STR-9", "STR-10", "STR-12", "STR-15", "STR-19", "STR-22", "TEST-2", "TEST-9"}
     | {"DEP-3", "DEP-6", "DEP-7", "DEP-8", "DEP-9", "DEP-10", "DEP-12", "DEP-13", "DEP-14", "DEP-15"}
@@ -69,10 +70,6 @@ def preload_cache(
         yield preloader.finish_speculative
 
 
-def _load(location: Path, secret: bytes) -> tuple[dict[str, object], int]:
-    return seal.load_path_store(location, secret, RACY_WINDOW_NS, ENTRY_LIMIT)
-
-
 def _repository_key(entry: object) -> str | None:
     is_row = isinstance(entry, (list, tuple)) and len(entry) == ENTRY_FIELDS
     return entry[0] if is_row and isinstance(entry[0], str) else None
@@ -91,12 +88,12 @@ def _hit(entry: object, cutoff: int, check_ids: tuple[str, ...], snapshot: RepoS
         if compact.matches_probes(probes, cutoff) is not True:
             return None
         return compact.decode_path_findings(findings, frozenset(check_ids))
-    except (OSError, KeyError, ValueError, TypeError):  # fmt: skip
+    except INVALID_HIT:
         return None
 
 
 def _save(location: Path, secret: bytes, key: str, entry: object) -> None:
-    entries, _ = _load(location, secret)
+    entries, _ = seal.load_path_store(location, secret, RACY_WINDOW_NS, ENTRY_LIMIT)
     entries.pop(key, None)
     entries[key] = entry
     payload = seal.encode_document(dict(list(entries.items())[-ENTRY_LIMIT:]))
@@ -143,7 +140,7 @@ def _recorded_check(probes: PathProbes, check: PathCheck) -> Callable[[list[str]
 
 def _reuse(location: Path, secret: bytes, snapshot: RepoSnapshot, ids: tuple[str, ...]) -> list[Finding] | None:
     preloaded = preload_worker.consume_preloaded_path(location, secret)
-    entries, cutoff = _load(location, secret) if preloaded is None else preloaded
+    entries, cutoff = preloaded or seal.load_path_store(location, secret, RACY_WINDOW_NS, ENTRY_LIMIT)
     if _repository_key(next(reversed(entries.values()), None)) != snapshot.repository_key:
         preload_worker.cancel_preloaded_probes()
         return None

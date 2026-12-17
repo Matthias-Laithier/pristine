@@ -47,7 +47,6 @@ lazy from pristine.checks.composition import (
     edited_migrations,
     export_contract,
     import_cycles,
-    import_time_work,
     stateless_classes,
 )
 lazy from pristine.checks.composition.architecture import (
@@ -61,6 +60,7 @@ lazy from pristine.checks.composition.architecture.declared_deps import check as
 lazy from pristine.checks.composition.architecture.fullstack_parity import check as fullstack_parity
 lazy from pristine.checks.composition.architecture.singleton_resources import check as singleton_resources
 lazy from pristine.checks.composition.contract_boundaries import check as contract_boundaries
+lazy from pristine.checks.composition.import_time_work import check as import_time_work
 lazy from pristine.checks.composition.parameter_mutation import check as parameter_mutation
 lazy from pristine.checks.core.placement import (
     asset_location,
@@ -82,7 +82,8 @@ lazy from pristine.checks.core.readability import (
     nested_components,
     nesting,
 )
-lazy from pristine.checks.core.readability.agent_integrity import code_golf, stubs
+lazy from pristine.checks.core.readability.agent_integrity import bypasses, code_golf, stubs
+lazy from pristine.checks.core.readability.agent_integrity.encoded_data import check as encoded_data
 lazy from pristine.checks.core.readability.banned_python import (
     banned_dunder_all,
     banned_match,
@@ -128,7 +129,7 @@ def _shared_file_checks() -> tuple[FileCheck, ...]:
 def _python_only_file_checks() -> tuple[FileCheck, ...]:
     return (
         *(m.CHECK for m in (init_files, empty_bodies, banned_match, banned_dunder_all)),
-        *(m.CHECK for m in (redundant_import_aliases, reexport_barrels, naive_datetimes)),
+        *(m.CHECK for m in (redundant_import_aliases, reexport_barrels, bypasses, encoded_data, naive_datetimes)),
         *(m.CHECK for m in (tenacity_bounds, pydantic_v1, resource_lifecycle)),
         *(m.CHECK for m in (cache_and_queues, fastapi_lifecycle, sqlalchemy_async, pydantic_perf, python_pitfalls)),
     )
@@ -160,7 +161,7 @@ def file_checks() -> tuple[FileCheck, ...]:
         *(m.CHECK for m in (dispatch_chains, greppable_names, nested_components, path_ownership, zod_type_drift)),
         *(m.CHECK for m in (tailwind_tokens, component_complexity, init_files, empty_bodies)),
         *(m.CHECK for m in (stubs, code_golf, banned_match, banned_dunder_all)),
-        *(m.CHECK for m in (redundant_import_aliases, reexport_barrels)),
+        *(m.CHECK for m in (redundant_import_aliases, reexport_barrels, bypasses, encoded_data)),
         *(
             m.CHECK
             for m in (concrete_inheritance, stateless_classes, export_contract, import_time_work, bundle_hygiene)

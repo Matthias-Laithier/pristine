@@ -13,9 +13,12 @@ _EMPTY: Counts = MappingProxyType(dict[str, int]())
 
 class DependencyEdge(Protocol):
     @property
-    def source(self) -> str: ...
+    def source(self) -> str:
+        pass
+
     @property
-    def target(self) -> str: ...
+    def target(self) -> str:
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,16 +73,15 @@ def _make_entry(path: str, items: tuple[Finding, ...], fix: Counts, ver: Counts,
 def _scan_contiguous(findings: list[Finding]) -> tuple[list[TriageSlice], int, int, dict[str, int]] | None:
     slices, counts = list[TriageSlice](), dict[str, int]()
     code, error = FindingKind.CODE, Severity.ERROR
-    cur_path, start, prev_path = findings[0][0], 0, None
+    cur_path, start = findings[0][0], 0
     cur_fix, cur_ver, cur_errors, total_errors, total_ver = dict[str, int](), None, 0, 0, 0
     cur_fix_get = cur_fix.get
     for i, finding in enumerate(findings):
         path = finding[0]
-        changed = path != cur_path
-        if changed and prev_path is not None and cur_path <= prev_path:
+        if path < cur_path:
             return None
-        if changed:
-            prev_path, total_errors = cur_path, total_errors + cur_errors
+        if path != cur_path:
+            total_errors += cur_errors
             slices.append((cur_path, start, i, cur_fix, _EMPTY if cur_ver is None else cur_ver, cur_errors))
             cur_path, start, cur_fix, cur_ver, cur_errors = path, i, {}, None, 0
             cur_fix_get = cur_fix.get
@@ -91,8 +93,6 @@ def _scan_contiguous(findings: list[Finding]) -> tuple[list[TriageSlice], int, i
         else:
             total_ver, cur_ver = total_ver + 1, cur_ver or {}
             cur_ver[cid] = cur_ver.get(cid, 0) + 1
-    if prev_path is not None and cur_path <= prev_path:
-        return None
     slices.append((cur_path, start, len(findings), cur_fix, _EMPTY if cur_ver is None else cur_ver, cur_errors))
     return slices, total_errors + cur_errors, total_ver, counts
 

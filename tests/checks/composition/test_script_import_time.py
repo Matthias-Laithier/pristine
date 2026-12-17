@@ -1,6 +1,6 @@
 import pytest
 
-from pristine.checks.composition.import_time_work import check_import_time_work
+from pristine.checks.composition.import_time_work.check import check_import_time_work
 from pristine.reports.findings import Severity
 from pristine.syntax.parsing import parse_file
 from tests.conftest import RunPristine, rule_findings

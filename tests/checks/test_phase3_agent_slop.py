@@ -69,6 +69,56 @@ def test_str25_catches_code_golf_semicolons_nested_ternaries_and_iifes(run_prist
     assert ts_hits == [(2, "error"), (4, "warning"), (5, "warning")]
 
 
+def test_str25_requires_indented_python_bodies(run_pristine: RunPristine) -> None:
+    source = """class Foo: pass
+def foo() -> str: ...
+if ready: run(); stop()
+else: wait()
+for item in items: process(item)
+while active: tick()
+try: execute()
+except ValueError: recover()
+def identity(
+    value: str,
+) -> str: return value
+class Empty:
+    pass
+def stub() -> str:
+    pass
+if ready:  # comment
+    a, b = pair if condition else fallback
+match value:
+    case 1: run()
+    case _:
+        stop()
+"""
+    _, report = run_pristine({"src/example.py": source})
+    hits = [(f["line"], f["severity"]) for f in report["findings"] if f["check_id"] == "STR-25"]
+    assert hits == [(line, "error") for line in (1, 2, 3, 4, 5, 6, 7, 8, 11, 19)]
+
+
+def test_str25_rejects_only_function_body_ellipses_outside_stubs(run_pristine: RunPristine) -> None:
+    source = '''class Reader(Protocol):
+    def read(self) -> str: ...
+    async def fetch(self) -> str:
+        """Fetch a document."""
+        ...  # placeholder
+def stub():
+    (...)
+def select(array: tuple[str, ...]):
+    return array[..., 0]
+def value():
+    return ...
+def work():
+    ...
+    run()
+'''
+    _, report = run_pristine({"src/example.py": source, "src/api.pyi": "def read() -> str: ...\n"})
+    hits = [f for f in report["findings"] if f["check_id"] == "STR-25"]
+    assert [(f["path"], f["line"], f["severity"]) for f in hits] == [("src/example.py", n, "error") for n in (2, 5, 7)]
+    assert all("indented 'pass'" in f["message"] for f in hits)
+
+
 def test_str9_flags_vague_split_filenames(run_pristine: RunPristine) -> None:
     _, report = run_pristine({"pkg/service.py": "X = 1\n", "pkg/service_part2.py": "Y = 2\n"})
     hits = [(f["path"], f["severity"]) for f in report["findings"] if f["check_id"] == "STR-9"]

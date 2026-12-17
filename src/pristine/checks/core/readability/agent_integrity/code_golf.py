@@ -2,6 +2,8 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
+from pristine.checks.core.readability.agent_integrity.python_bodies import body_error
+from pristine.checks.core.readability.agent_integrity.python_density import dense_lines
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
@@ -45,12 +47,19 @@ def _same_line_lines(block: Node, skip_kinds: frozenset[str], reported: set[int]
         prev_line = cur_line
 
 
-def _py_packed_semicolons(parsed: ParsedFile) -> Iterator[Finding]:
-    if ";" not in parsed.text:
-        return
+def _py_packed_statements(parsed: ParsedFile) -> Iterator[Finding]:
+    has_semicolon = ";" in parsed.text
+    has_ellipsis = "..." in parsed.text
+    stub_file = parsed.path.endswith(".pyi")
     reported: set[int] = set()
     skip = frozenset({"comment"})
     for block in parsed.nodes_of("module", "block"):
+        if error := body_error(block, has_ellipsis=has_ellipsis, stub_file=stub_file):
+            line, message = error
+            reported.add(line)
+            yield Finding(parsed.path, line, CHECK_ID, Severity.ERROR, message)
+        if not has_semicolon:
+            continue
         for ln in _same_line_lines(block, skip, reported):
             yield Finding(parsed.path, ln, CHECK_ID, Severity.ERROR, SEMICOLON_MSG)
 
@@ -161,7 +170,12 @@ def _script_sync_iifes(parsed: ParsedFile) -> Iterator[Finding]:
 
 def check_code_golf(parsed: ParsedFile) -> list[Finding]:
     if parsed.language == "python":
-        return [*_py_packed_semicolons(parsed), *_py_nested_ternaries(parsed), *_py_param_soup_helpers(parsed)]
+        return [
+            *dense_lines(parsed, CHECK_ID),
+            *_py_packed_statements(parsed),
+            *_py_nested_ternaries(parsed),
+            *_py_param_soup_helpers(parsed),
+        ]
     if parsed.language in SCRIPT_LANGUAGE_SET:
         return [*_script_packed_statements(parsed), *_script_nested_ternaries(parsed), *_script_sync_iifes(parsed)]
     return []
@@ -171,8 +185,10 @@ CHECK = FileCheck(
     check_id=CHECK_ID,
     title="Code Golf and Artificial Compression",
     summary=(
-        "Patterns used to artificially compress code or game size/nesting limits: multiple statements packed onto "
-        "one line with ';', deeply nested ternaries (depth >= 3 or nested in true/consequent branch), "
+        "Python lines over 300 characters or over 20 elements of one collection literal per line. "
+        "Multiple statements packed onto "
+        "one line with ';', inline Python bodies, and sole ellipsis function bodies (allowed in .pyi), "
+        "deeply nested ternaries (depth >= 3 or nested in true/consequent branch), "
         "Python private helpers taking 10+ parameters, and synchronous inline IIFEs inside JS/TS function bodies."
     ),
     run=check_code_golf,

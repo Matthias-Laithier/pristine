@@ -1,4 +1,3 @@
-import hashlib
 import hmac
 import json
 import marshal
@@ -20,12 +19,13 @@ READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 ENTRY_MODE, TEMP_TOKEN_BYTES, ENTRY_FIELDS, SIG_FIELDS, PY_FIELDS = 0o644, 4, 3, 5, 4
 _UNSET_STAT = object()
+INVALID_CACHE = (OSError, ValueError, EOFError, RecursionError)
 type ScriptSpec = tuple[str, int]
 type Entries = dict[str, object]
 
 
 def _seal(secret: bytes, payload: bytes) -> bytes:
-    return hmac.digest(secret, payload, hashlib.sha256).hex().encode()
+    return hmac.digest(secret, payload, "sha256").hex().encode()
 
 
 def _read_store(path: Path) -> tuple[bytes, int]:
@@ -114,7 +114,7 @@ def _load_entries(location: Path, secret: bytes) -> tuple[Entries, int]:
             doc: object = marshal.loads(authenticated_payload, allow_code=False)  # noqa: S302
         else:
             doc = json.loads(payload)
-    except (OSError, ValueError, EOFError, RecursionError):  # fmt: skip
+    except INVALID_CACHE:
         return {}, 0
     return (doc, cutoff_ns) if _valid_entries(doc) else ({}, 0)
 

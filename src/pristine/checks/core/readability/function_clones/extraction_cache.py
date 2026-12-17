@@ -17,6 +17,7 @@ READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 SEAL_SEPARATOR = b"\n"
 ENTRY_LIMIT, STORE_LIMIT_IN_BYTES, RACY_WINDOW_NS = 200_000, 256 * 1024 * 1024, 2_000_000_000
 GRAPH_FIELDS = 2
+INVALID_CACHE = (OSError, ValueError, RecursionError)
 
 type SymbolGraph = tuple[set[str], dict[str, set[str]]]
 
@@ -114,7 +115,7 @@ class ExtractionCache:
                 return {}, 0
             entries: object = json.loads(payload)
             return dict[str, object](entries) if isinstance(entries, dict) else {}, cutoff
-        except (OSError, ValueError, RecursionError):  # fmt: skip
+        except INVALID_CACHE:
             return {}, 0
 
     def lookup[T](self, path: str, decode: Callable[[list[object]], T | None]) -> tuple[T | None, Signature | None]:

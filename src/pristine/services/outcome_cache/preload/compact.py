@@ -7,6 +7,7 @@ from pristine.reports.findings import Finding, FindingKind, Severity
 from pristine.reports.outcomes import Checked, Outcome, Signature, Skipped, Unsupported, signature_from_record
 
 SIGNATURE_FIELDS = 5
+INVALID_ENTRY = (KeyError, ValueError, TypeError)
 COMPACT_CODE_FIELDS = 4
 COMPACT_EXTENDED_FIELDS = 5
 PATH_FINDING_FIELDS = 6
@@ -95,7 +96,7 @@ def _predecode_checked(
         if not co:
             location = path if path.startswith("/") else prefix + path
             return (location, location.rpartition("/")[0], sig, stored_res, Checked(findings, {})), None
-    except (KeyError, ValueError, TypeError):  # fmt: skip
+    except INVALID_ENTRY:
         return None, None
     return None, findings
 

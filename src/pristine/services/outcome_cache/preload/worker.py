@@ -108,7 +108,7 @@ class CachePreloader:
     def _decode_findings(self, findings: list[object]) -> list[Finding] | None:
         try:
             return compact.decode_path_findings(findings, frozenset(self._config.path_check_ids))
-        except (KeyError, ValueError, TypeError):  # fmt: skip
+        except compact.INVALID_ENTRY:
             return None
 
     def _predecode_outcomes(self) -> None:

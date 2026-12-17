@@ -67,7 +67,8 @@ class _ProcessRunner(Protocol):
         *,
         timeout_in_seconds: float,
         output_limit_in_bytes: int,
-    ) -> ProcessResult: ...
+    ) -> ProcessResult:
+        pass
 
 
 class NativeToolResolver:

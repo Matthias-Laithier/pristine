@@ -1,9 +1,8 @@
 import re
-from bisect import bisect_left
-from operator import attrgetter
 
 lazy from tree_sitter import Node
 
+from pristine.checks.composition.import_time_work.deferred_ranges import deferred_ranges, outside
 from pristine.checks.definitions import FileCheck
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
@@ -14,7 +13,7 @@ from pristine.syntax.python_calls import import_bindings, qualified_callee
 type WorkSpec = tuple[str, Severity]
 type CompiledSpec = tuple[re.Pattern[str], dict[str, tuple[int, WorkSpec]]]
 
-CHECK_ID, PREVIEW_LENGTH, _START = "DEP-5", 60, attrgetter("start_byte")
+CHECK_ID, PREVIEW_LENGTH = "DEP-5", 60
 ENTRYPOINT_PATH = re.compile(
     r"(.*/)?((__main__|manage|setup|noxfile|tasks|(alembic|migrations)/env)\.py|[^/]+\.config\.\w+|(scripts|bin|examples)/.+)"
 )
@@ -32,7 +31,14 @@ NETWORK, PROCESS = ("network call or client construction", _E), ("thread or proc
 SIGNAL, OUTPUT = ("signal handler registration", _E), ("output or logging", _W)
 DOTENV, ASYNC_PRIM = ("dotenv loading", _E), ("asyncio primitive construction", _E)
 SUMMARY = "Known env, file, network, process, signal, dotenv, asyncio primitive, and output work in eager module expressions. Python eager class expressions and JS/TS static fields, blocks and computed names are included. Main guards, tests and recognized entrypoints are exempt."
-_PN = r"(requests|httpx)\.(get|post|put|patch|delete|head|request|Session|(Async)?Client)|boto3\.(client|resource|Session)|(redis\.)?(Strict)?Redis(\.from_url)?|redis\.from_url|(sqlalchemy\.)?create_(async_)?engine|(pymongo\.)?MongoClient|AsyncIOMotorClient|(psycopg2?|sqlite3|pymysql|asyncpg)\.connect|(urllib\.request\.)?urlopen|(openai\.)?(Async)?OpenAI|(anthropic\.)?(Async)?Anthropic|(mistralai\.)?Mistral|QdrantClient|socket\.(socket|create_connection)"
+_PN = (
+    r"(requests|httpx)\.(get|post|put|patch|delete|head|request|Session|(Async)?Client)|"
+    r"boto3\.(client|resource|Session)|(redis\.)?(Strict)?Redis(\.from_url)?|redis\.from_url|"
+    r"(sqlalchemy\.)?create_(async_)?engine|(pymongo\.)?MongoClient|AsyncIOMotorClient|"
+    r"(psycopg2?|sqlite3|pymysql|asyncpg)\.connect|(urllib\.request\.)?urlopen|"
+    r"(openai\.)?(Async)?OpenAI|(anthropic\.)?(Async)?Anthropic|(mistralai\.)?Mistral|"
+    r"QdrantClient|socket\.(socket|create_connection)"
+)
 _PF = r"(io\.|codecs\.)?open|os\.(makedirs|mkdir|listdir|scandir|remove|unlink)|.+?\.(read_text|read_bytes|write_text|write_bytes|mkdir|touch)"
 _PP = r"subprocess\.(run|call|check_call|check_output|Popen)|os\.(system|popen|fork)|.*(Thread|Process|Timer)\(.*\)\.start"
 _PO = r"print|pprint|sys\.(stdout|stderr)\.write|logging\.(basicConfig|config\.\w+)|(logging|logger|log|LOGGER)\.(debug|info|warning|error|exception|critical)"
@@ -113,32 +119,6 @@ def _is_eager(p: ParsedFile, node: Node, *, py: bool, guard: bool) -> bool:
     return True
 
 
-def _skips(bt: dict[str, list[Node]], *, py: bool) -> list[tuple[int, int]]:
-    js_skip = ("arrow_function", "function_declaration", "function_expression", "generator_function_declaration")
-    nodes = bt.get("function_definition" if py else "method_definition", ())
-    raw = [(b.start_byte, b.end_byte) for n in nodes if (b := n.child_by_field_name("body")) is not None]
-    raw = raw if py else sorted(raw + [(n.start_byte, n.end_byte) for k in js_skip for n in bt.get(k, ())])
-    merged = raw[:1]
-    for s, e in raw[1:]:
-        merged[-1:] = [(merged[-1][0], max(merged[-1][1], e))] if s <= merged[-1][1] else [merged[-1], (s, e)]
-    return merged
-
-
-def _outside(nodes: list[Node], skips: list[tuple[int, int]]) -> list[Node]:
-    if not skips:
-        return nodes
-    out, si, i = list[Node](), 0, 0
-    while i < len(nodes):
-        while si < len(skips) and skips[si][1] <= nodes[i].start_byte:
-            si += 1
-        if si < len(skips) and skips[si][0] <= nodes[i].start_byte:
-            i = bisect_left(nodes, skips[si][1], i + 1, key=_START)
-            continue
-        out.append(nodes[i])
-        i += 1
-    return out
-
-
 def _is_exempt_destructure(p: ParsedFile, node: Node) -> bool:
     pat = node.child_by_field_name("name")
     if pat is None or pat.type != "object_pattern" or not (kids := pat.named_children):
@@ -179,13 +159,13 @@ def check_import_time_work(parsed: ParsedFile) -> list[Finding]:
     skip |= {"expression_statement", "import_statement"} if not py and "dotenv" not in text else set()
     if not (active := {k: v for k, v in pats.items() if k in bt and k not in skip}):
         return []
-    skips, guard = _skips(bt, py=py), ("__main__" if py else "module") in text
+    skips, guard = deferred_ranges(bt, py=py), ("__main__" if py else "module") in text
     flt = py and "aliased_import" not in bt and not ("logging" in text and "config" in text)
     bnd: list[dict[str, str] | None] = [None]
     hits = [
         (n.start_byte, line_of(n), w)
         for k, sp in active.items()
-        for n in _outside(bt[k], skips)
+        for n in outside(bt[k], skips)
         if (w := _match(parsed, n, sp, bnd, flt=flt)) is not None and _is_eager(parsed, n, py=py, guard=guard)
     ]
     findings: dict[int, Finding] = {}

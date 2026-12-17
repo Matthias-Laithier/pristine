@@ -3,12 +3,13 @@ from collections.abc import Iterator
 
 lazy from tree_sitter import Node
 
+from pristine.checks.core.readability.agent_integrity.python_bodies import is_ellipsis, sole_statement
 from pristine.checks.definitions import FileCheck
 from pristine.checks.prefilters import requiring
 from pristine.reports.findings import Finding, Severity
 from pristine.services.grammars import SCRIPT_LANGUAGES
 from pristine.syntax.calls import callee_of
-from pristine.syntax.parsing import ParsedFile, is_docstring, line_of, node_text
+from pristine.syntax.parsing import ParsedFile, line_of, node_text
 
 CHECK_ID = "STR-24"
 SCRIPT_LANGUAGE_SET = frozenset(SCRIPT_LANGUAGES)
@@ -84,15 +85,12 @@ def _stub_kind_of_py_body(fn: Node) -> tuple[str, Node] | None:
     body = fn.child_by_field_name("body")
     if body is None:
         return None
-    stmts = [c for c in body.named_children if c.type != "comment" and not is_docstring(c)]
-    if len(stmts) != 1:
+    only = sole_statement(body)
+    if only is None:
         return None
-    only = stmts[0]
     if only.type == "pass_statement":
         return "pass", only
-    if only.type == "ellipsis" or (
-        only.type == "expression_statement" and only.named_child_count == 1 and only.named_child(0).type == "ellipsis"
-    ):
+    if is_ellipsis(only):
         return "...", only
     if only.type == "raise_statement" and only.named_child_count >= 1:
         exc = only.named_child(0)

@@ -14,6 +14,7 @@ SEAL_LENGTH = 64
 SEAL_SEPARATOR = b"\n"
 STORE_FORMAT = "indexed-reads-1"
 STORE_FIELDS = 3
+INVALID_DOCUMENT = (ValueError, EOFError, TypeError, RecursionError)
 
 
 def is_dict(value: object) -> TypeGuard[dict[str, object]]:
@@ -39,7 +40,7 @@ def decode_verified_document(payload: memoryview) -> object:
         if payload[: len(MARSHAL_HEADER)] == MARSHAL_HEADER:
             return marshal.loads(payload[len(MARSHAL_HEADER) :], allow_code=False)  # noqa: S302
         return json.loads(payload.tobytes())
-    except (ValueError, EOFError, TypeError, RecursionError):  # fmt: skip
+    except INVALID_DOCUMENT:
         return None
 
 

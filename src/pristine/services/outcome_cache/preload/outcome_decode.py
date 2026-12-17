@@ -7,14 +7,22 @@ from pristine.files.paths import PathResolver
 from pristine.reports.findings import Finding
 from pristine.reports.outcome_lines import decoded_body, decoded_checked
 from pristine.reports.outcomes import Checked, FileRead, Outcome, Skipped, Unsupported
-from pristine.services.outcome_cache.preload.compact import IFMT_MASK, PredecodedOutcome, compact_findings
+from pristine.services.outcome_cache.preload.compact import (
+    IFMT_MASK,
+    INVALID_ENTRY,
+    PredecodedOutcome,
+    compact_findings,
+)
 
 CACHEABLE = (Checked, Skipped, Unsupported)
 
 
 class ReadsDecoder(Protocol):
-    def compact(self, ids: object) -> dict[str, FileRead] | None: ...
-    def verbose(self, rows: object, *, observed: bool) -> dict[str, FileRead] | None: ...
+    def compact(self, ids: object) -> dict[str, FileRead] | None:
+        pass
+
+    def verbose(self, rows: object, *, observed: bool) -> dict[str, FileRead] | None:
+        pass
 
 
 def _is_json_array(value: object) -> TypeGuard[list[object]]:
@@ -40,7 +48,7 @@ def valid_outcome(entry: dict[str, object], path: str, key: str, stored_reads: R
         findings = entry.get("findings")
         checked = decoded_checked(findings, reads) if _is_json_array(findings) else None
         return checked if checked is not None and all(finding.path == path for finding in checked.findings) else None
-    except (KeyError, ValueError, TypeError):  # fmt: skip
+    except INVALID_ENTRY:
         return None
 
 
@@ -81,7 +89,7 @@ def _decode_fast_checked(
         if findings is None:
             findings = compact_findings(path, entry["cf"])
         return Checked(findings, reads)
-    except (KeyError, ValueError, TypeError):  # fmt: skip
+    except INVALID_ENTRY:
         return None
 
 

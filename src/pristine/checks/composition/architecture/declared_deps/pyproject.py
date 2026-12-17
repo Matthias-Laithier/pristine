@@ -99,7 +99,7 @@ def _load_pyproject_deps(path: str) -> PyDeps | None:
     try:
         with open(path, "rb") as handle:
             data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):  # fmt: skip
+    except OSError, tomllib.TOMLDecodeError:
         return None
     raw_project = data.get("project")
     project = dict[object, object](raw_project) if isinstance(raw_project, dict) else {}
