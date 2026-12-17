@@ -3,3 +3,12 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 dist/
+target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
+.pristine_cache/
+.DS_Store

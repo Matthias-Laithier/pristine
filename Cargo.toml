@@ -1,0 +1,45 @@
+[package]
+name = "pristine"
+version = "0.25.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Predictable code structure and defect checks for AI coding agents."
+license = "MIT"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "pristine"
+path = "rust/src/lib.rs"
+
+[[bin]]
+name = "pristine"
+path = "rust/src/main.rs"
+
+[dependencies]
+aho-corasick = "1"
+bincode = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+memchr = "2"
+rayon = "1"
+regex = "1"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+tree-sitter = "0.27"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-typescript = "0.23"
+walkdir = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
