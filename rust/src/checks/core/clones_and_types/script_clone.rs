@@ -182,7 +182,7 @@ pub fn script_groups(paths: &[String], outcomes: &FxHashMap<String, Outcome>) ->
 pub fn other_members(group: &[ScriptBody], reported: &ScriptBody) -> String {
     group
         .iter()
-        .filter(|body| *body != reported)
+        .filter(|body| !std::ptr::eq(*body, reported))
         .map(|body| format!("{} at {}:{}", body.name, body.path, body.line))
         .collect::<Vec<_>>()
         .join(", ")

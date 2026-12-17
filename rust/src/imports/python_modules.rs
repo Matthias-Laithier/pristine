@@ -102,6 +102,7 @@ pub fn package_chain(path: &str, package_directories: &FxHashSet<String>) -> (St
 
 /// Detect an implicit namespace package imported as a dotted prefix.
 pub fn enclosing_namespace(root: &str, top_level: &str, imported_prefixes: &FxHashSet<String>) -> (String, String) {
+    let mut best_root = root.to_string();
     let mut directory = root.to_string();
     let mut prefix = String::new();
     let mut namespace = String::new();
@@ -110,13 +111,15 @@ pub fn enclosing_namespace(root: &str, top_level: &str, imported_prefixes: &FxHa
         if name.is_empty() {
             break;
         }
+        let next_dir = parent.to_string();
         prefix = format!("{name}.{prefix}");
+        directory = next_dir;
         if imported_prefixes.contains(&format!("{prefix}{top_level}")) {
-            directory = parent.to_string();
+            best_root = directory.clone();
             namespace = prefix.clone();
         }
     }
-    (directory, namespace)
+    (best_root, namespace)
 }
 
 pub fn python_module(

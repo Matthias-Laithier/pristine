@@ -573,7 +573,7 @@ pub fn clone_groups(paths: &[String], outcomes: &FxHashMap<String, Outcome>) -> 
 pub fn other_members(group: &[FunctionBody], reported: &FunctionBody) -> String {
     group
         .iter()
-        .filter(|body| *body != reported)
+        .filter(|body| !std::ptr::eq(*body, reported))
         .map(|body| format!("{} at {}:{}", body.name, body.path, body.line))
         .collect::<Vec<_>>()
         .join(", ")

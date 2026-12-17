@@ -92,10 +92,17 @@ fn is_stub_statement(parsed: &ParsedFile, statement: Node<'_>) -> bool {
     tail(head.as_ref()) == "NotImplementedError"
 }
 
+fn is_docstring_statement(statement: Node<'_>) -> bool {
+    is_docstring(statement)
+        || (statement.kind() == "expression_statement"
+            && statement.named_child_count() == 1
+            && statement.named_child(0).is_some_and(is_docstring))
+}
+
 fn is_stub_body(parsed: &ParsedFile, body: Node<'_>) -> bool {
     let statements: Vec<_> = children(body)
         .into_iter()
-        .filter(|child| child.kind() != "comment" && !is_docstring(*child))
+        .filter(|child| child.kind() != "comment" && !is_docstring_statement(*child))
         .collect();
     statements.is_empty()
         || statements

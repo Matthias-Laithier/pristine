@@ -5,7 +5,7 @@ use tree_sitter::Node;
 
 use crate::clients::literals::string_content;
 use crate::clients::script_imports::{binding_targets, import_bindings, is_type_only_import};
-use crate::clients::syntax::{ancestors, enclosing_functions, named_children, node_text, typed_nodes};
+use crate::clients::syntax::{ancestors, named_children, node_text, typed_nodes};
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
 
 pub const LEXICAL_SCOPES: &[&str] = &[
@@ -79,7 +79,14 @@ pub fn script_bindings(parsed: &ParsedFile) -> FxHashMap<String, String> {
 }
 
 pub fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
-    enclosing_functions(node).into_iter().next()
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        if crate::syntax::FUNCTION_KINDS.contains(&ancestor.kind()) {
+            return Some(ancestor);
+        }
+        current = ancestor.parent();
+    }
+    None
 }
 
 pub fn bound_names(parsed: &ParsedFile, pattern: Option<Node<'_>>) -> FxHashSet<String> {
