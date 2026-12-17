@@ -186,6 +186,15 @@ pub const NAME_BINDING_KINDS: &[&str] = &[
     "field_definition",
 ];
 
+/// Compact index entry for O(log N) safe node lookup without re-walking the CST.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeRef {
+    pub start: u32,
+    pub end: u32,
+    pub id: usize,
+    pub preorder: u32,
+}
+
 /// Parsed representation of a single source file.
 /// Zero-copy over `text` and `tree`.
 pub struct ParsedFile {
@@ -198,6 +207,10 @@ pub struct ParsedFile {
     pub line_starts: Vec<usize>,
     /// Pre-indexed named node counts by tree-sitter `kind_id` (O(1) lookup, zero hashing).
     pub kind_counts: Vec<usize>,
+    /// Pre-indexed named node spans by tree-sitter `kind_id` in pre-order.
+    pub kind_refs: Vec<Vec<NodeRef>>,
+    /// Total named nodes in the tree.
+    pub total_named: usize,
 }
 
 impl ParsedFile {
@@ -215,9 +228,11 @@ impl ParsedFile {
         let line_starts = compute_line_starts(text.as_bytes());
         let kind_count = tree.language().node_kind_count();
         let mut kind_counts = vec![0usize; kind_count];
+        let mut kind_refs = vec![Vec::new(); kind_count];
+        let mut total_named = 0usize;
         if !tree.root_node().has_error() {
             let mut cursor = tree.walk();
-            walk_named_counts(&mut cursor, &mut kind_counts);
+            total_named = walk_named_index(&mut cursor, &mut kind_counts, &mut kind_refs);
         }
         Ok(Self {
             path,
@@ -227,6 +242,8 @@ impl ParsedFile {
             tree,
             line_starts,
             kind_counts,
+            kind_refs,
+            total_named,
         })
     }
 
@@ -297,9 +314,42 @@ impl ParsedFile {
         id > 0 && self.kind_counts.get(id).copied().unwrap_or(0) > 0
     }
 
-    /// Fast pre-order traversal of all named nodes matching any kind in `kinds`.
+    /// Fast pre-order lookup of all named nodes matching any kind in `kinds`.
     pub fn nodes_of<'a>(&'a self, kinds: &[&str]) -> Vec<Node<'a>> {
         let lang = self.tree.language();
+        if kinds.len() == 1 {
+            let id = lang.id_for_node_kind(kinds[0], true);
+            if id == 0 {
+                return Vec::new();
+            }
+            let Some(refs) = self.kind_refs.get(id as usize) else {
+                return Vec::new();
+            };
+            if refs.is_empty() {
+                return Vec::new();
+            }
+            if refs.len() * 4 <= self.total_named {
+                let root = self.root();
+                let mut out = Vec::with_capacity(refs.len());
+                let mut ok = true;
+                for &r in refs {
+                    if let Some(node) = resolve_node_ref(root, r) {
+                        out.push(node);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return out;
+                }
+            }
+            let mut out = Vec::with_capacity(refs.len());
+            let mut cursor = self.tree.walk();
+            collect_matching_ids(&mut cursor, &[id], &mut out);
+            return out;
+        }
+
         let mut ids: Vec<u16> = Vec::with_capacity(kinds.len());
         let mut cap = 0usize;
         for &k in kinds {
@@ -314,6 +364,44 @@ impl ParsedFile {
         }
         if cap == 0 {
             return Vec::new();
+        }
+        if ids.len() == 1 {
+            let id = ids[0];
+            let refs = &self.kind_refs[id as usize];
+            if refs.len() * 4 <= self.total_named {
+                let root = self.root();
+                let mut out = Vec::with_capacity(refs.len());
+                let mut ok = true;
+                for &r in refs {
+                    if let Some(node) = resolve_node_ref(root, r) {
+                        out.push(node);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return out;
+                }
+            }
+        } else if cap * 4 <= self.total_named {
+            let root = self.root();
+            let mut indexed: Vec<(u32, Node<'a>)> = Vec::with_capacity(cap);
+            let mut ok = true;
+            'outer: for &id in &ids {
+                for &r in &self.kind_refs[id as usize] {
+                    if let Some(node) = resolve_node_ref(root, r) {
+                        indexed.push((r.preorder, node));
+                    } else {
+                        ok = false;
+                        break 'outer;
+                    }
+                }
+            }
+            if ok {
+                indexed.sort_unstable_by_key(|(pos, _)| *pos);
+                return indexed.into_iter().map(|(_, n)| n).collect();
+            }
         }
         let mut out = Vec::with_capacity(cap);
         let mut cursor = self.tree.walk();
@@ -370,21 +458,44 @@ fn compute_line_starts(bytes: &[u8]) -> Vec<usize> {
     starts
 }
 
-fn walk_named_counts(cursor: &mut tree_sitter::TreeCursor<'_>, counts: &mut [usize]) {
+#[inline]
+fn resolve_node_ref<'a>(root: Node<'a>, r: NodeRef) -> Option<Node<'a>> {
+    let mut cur = root.named_descendant_for_byte_range(r.start as usize, r.end as usize)?;
+    loop {
+        if cur.id() == r.id {
+            return Some(cur);
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn walk_named_index(
+    cursor: &mut tree_sitter::TreeCursor<'_>,
+    counts: &mut [usize],
+    refs: &mut [Vec<NodeRef>],
+) -> usize {
+    let mut preorder = 0u32;
     loop {
         let node = cursor.node();
         if node.is_named() {
             let id = node.kind_id() as usize;
             if let Some(slot) = counts.get_mut(id) {
                 *slot += 1;
+                refs[id].push(NodeRef {
+                    start: node.start_byte() as u32,
+                    end: node.end_byte() as u32,
+                    id: node.id(),
+                    preorder,
+                });
             }
+            preorder += 1;
         }
         if cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return;
+                return preorder as usize;
             }
         }
     }

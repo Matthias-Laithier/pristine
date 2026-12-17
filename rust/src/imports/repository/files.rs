@@ -4,7 +4,7 @@
 //! the Python implementation, with a filesystem probe for regular files.
 
 use std::path::Path;
-use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -81,27 +81,36 @@ fn probe_file(probe: &str) -> (bool, Option<std::fs::Metadata>) {
     (false, None)
 }
 
-/// `git ls-files` output, decoded lossily, or `None` when git is unavailable.
+type SharedLsCacheKey = (usize, String, Vec<String>);
+
+fn shared_ls_cache() -> &'static Mutex<FxHashMap<SharedLsCacheKey, Option<Arc<Vec<String>>>>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<SharedLsCacheKey, Option<Arc<Vec<String>>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+/// Fast pure-Rust `git ls-files` (with git fallback), deduplicated across threads inside an active `SharedGraphSession`.
 pub fn ls_files(directory: &Path, options: &[&str]) -> Option<Vec<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .arg("ls-files")
-        .args(options)
-        .arg("-z")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    if let Some(session_id) = crate::imports::repository::graph::active_session_id() {
+        let dir_key = realpath(&directory.to_string_lossy());
+        let opt_key: Vec<String> = options.iter().map(|s| (*s).to_string()).collect();
+        let key = (session_id, dir_key, opt_key);
+        if let Some(hit) = shared_ls_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return hit.map(|arc| (*arc).clone());
+        }
+        let fresh = crate::files::git::ls_files_with_paths(directory, options, &[]).map(Arc::new);
+        let mut guard = shared_ls_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, fresh.clone());
+        return fresh.map(|arc| (*arc).clone());
     }
-    Some(
-        output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|chunk| !chunk.is_empty())
-            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-            .collect(),
-    )
+    crate::files::git::ls_files_with_paths(directory, options, &[])
 }
 
 pub fn list_repository_files(root: &Path, current: &str, suffixes: Option<&[&str]>) -> ListedFiles {
@@ -309,6 +318,7 @@ pub fn with_repository_files(paths: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::process::Command;
 
     struct TempRepo(PathBuf);
 

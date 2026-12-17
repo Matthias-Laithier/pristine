@@ -96,9 +96,9 @@ fn build_graph(paths: &[String], edges: &[DependencyEdge]) -> (Vec<FxHashSet<usi
     }
 
     let intern = |name: &str,
-                      node_id: &mut FxHashMap<String, usize>,
-                      adj: &mut Vec<FxHashSet<usize>>,
-                      in_degree: &mut Vec<usize>|
+                  node_id: &mut FxHashMap<String, usize>,
+                  adj: &mut Vec<FxHashSet<usize>>,
+                  in_degree: &mut Vec<usize>|
      -> usize {
         if let Some(&id) = node_id.get(name) {
             return id;

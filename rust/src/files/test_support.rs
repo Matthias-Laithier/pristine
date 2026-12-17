@@ -5,8 +5,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -57,20 +57,11 @@ impl Drop for TempDir {
     }
 }
 
-fn cwd_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-/// Serializes working-directory changes across parallel tests.
-pub fn lock_cwd() -> MutexGuard<'static, ()> {
-    cwd_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Runs `operation` with the process working directory set to `directory`.
 pub fn with_current_dir<R>(directory: &Path, operation: impl FnOnce() -> R) -> R {
     struct Restore {
         previous: PathBuf,
+        _guard: MutexGuard<'static, ()>,
     }
 
     impl Drop for Restore {
@@ -79,10 +70,13 @@ pub fn with_current_dir<R>(directory: &Path, operation: impl FnOnce() -> R) -> R
         }
     }
 
-    let _guard = lock_cwd();
+    let guard = crate::TEST_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous = env::current_dir().expect("read current directory");
     env::set_current_dir(directory).expect("change current directory");
-    let restore = Restore { previous };
+    let restore = Restore {
+        previous,
+        _guard: guard,
+    };
     let outcome = operation();
     drop(restore);
     outcome

@@ -13,7 +13,7 @@ use crate::imports::cycles::{cyclic_components, dependency_graph};
 use crate::imports::edges::{ImportEdge, SourceFile};
 use crate::imports::paths::dirname;
 use crate::imports::python_modules::{ModuleIndex, PACKAGE_INIT, PythonModule, dotted_prefixes, python_module};
-use crate::imports::python_statements::{PythonImport, WILDCARD, may_have_imports, python_imports};
+use crate::imports::python_statements::{PythonImport, WILDCARD, fold_identifiers, may_have_imports, python_imports};
 
 pub const CONTINUED_LINE: &str = r"[^\n;]*(?:\\\n[^\n;]*)*";
 
@@ -53,11 +53,12 @@ pub fn listed_names(listing: &str) -> Vec<String> {
 
 /// Tolerant candidate import extraction used before a full parse.
 pub fn candidate_imports(text: &str) -> Vec<PythonImport> {
-    if !text.contains("import") {
+    if !may_have_imports(text) {
         return Vec::new();
     }
+    let folded = fold_identifiers(text);
     let mut found = Vec::new();
-    for captures in IMPORT_CANDIDATES.captures_iter(text) {
+    for captures in IMPORT_CANDIDATES.captures_iter(folded.as_ref()) {
         if let Some(module) = captures.name("module") {
             let raw = module.as_str();
             let dotted = raw.trim_start_matches('.');
@@ -249,6 +250,18 @@ mod tests {
     fn candidate_imports_require_import_keyword() {
         assert!(candidate_imports("x = 1\n").is_empty());
         assert!(!candidate_imports("import os\n").is_empty());
+    }
+
+    #[test]
+    fn candidate_imports_fold_compatibility_identifiers() {
+        assert_eq!(
+            candidate_imports("\u{ff49}mportlib.\u{ff49}mport_module('taxes')\n"),
+            vec![PythonImport::bare(0, 0, "taxes")]
+        );
+        assert_eq!(
+            candidate_imports("\u{ff49}mport \u{ff4f}\u{ff53}\n"),
+            vec![PythonImport::bare(0, 0, "os")]
+        );
     }
 
     #[test]

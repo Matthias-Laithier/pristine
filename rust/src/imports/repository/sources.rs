@@ -1,5 +1,6 @@
 //! Source and import extraction for the repository import graph.
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::imports::edges::{SourceFile, stat_signature};
@@ -8,6 +9,7 @@ use crate::imports::import_cache::{
     encode_script_specifiers, read_with_stat,
 };
 use crate::imports::python_statements::{PythonImport, may_have_imports, python_imports};
+use crate::imports::repository::graph::{SeededImports, current_session, shared_worker_imports};
 use crate::imports::repository::session::{StatMap, is_generated, read_source_file};
 use crate::imports::script_imports::specifiers::raw_script_specifiers;
 
@@ -41,14 +43,9 @@ fn read_path(path: &str, base: Option<&str>) -> String {
 fn load_python_file(
     path: &str,
     read_path: &str,
-    cache: Option<&mut ImportCache>,
+    cache: &mut ImportCache,
     stats: &StatMap,
 ) -> Option<(SourceFile, Vec<PythonImport>)> {
-    let Some(cache) = cache else {
-        let text = read_source_file(read_path)?.text().to_string();
-        let imports = extract_python_imports(&text);
-        return Some((SourceFile::new(path, text), imports));
-    };
     let meta_owned;
     let meta = if stats.contains_key(path) {
         stats.get(path).and_then(Option::as_ref)
@@ -76,14 +73,9 @@ fn load_python_file(
 fn load_script_file(
     path: &str,
     read_path: &str,
-    cache: Option<&mut ImportCache>,
+    cache: &mut ImportCache,
     stats: &StatMap,
 ) -> Option<(SourceFile, Vec<ScriptSpec>)> {
-    let Some(cache) = cache else {
-        let text = read_source_file(read_path)?.text().to_string();
-        let specs = raw_script_specifiers(&text);
-        return Some((SourceFile::new(path, text), specs));
-    };
     let meta_owned;
     let meta = if stats.contains_key(path) {
         stats.get(path).and_then(Option::as_ref)
@@ -119,22 +111,94 @@ fn load_script_file(
 }
 
 /// Load sources and pre-extracted imports for expanded repository files.
-pub fn graph_sources(expanded: &[String], mut cache: Option<&mut ImportCache>, stats: &StatMap) -> GraphSources {
-    graph_sources_at(expanded, cache.as_deref_mut(), stats, None)
+pub fn graph_sources(expanded: &[String], cache: Option<&mut ImportCache>, stats: &StatMap) -> GraphSources {
+    graph_sources_at(expanded, cache, stats, None)
+}
+
+enum LoadedSource {
+    Python(SourceFile, Vec<PythonImport>),
+    Script(SourceFile, Vec<ScriptSpec>),
+    Missing,
+}
+
+fn load_python_source(path: &str, read_path: &str, seeds: Option<&SeededImports>) -> LoadedSource {
+    if let Some(imports) = seeds.and_then(|seeds| seeds.python.get(path)) {
+        return LoadedSource::Python(SourceFile::lazy(path), imports.clone());
+    }
+    match read_source_file(read_path) {
+        Some(source) => {
+            let imports = extract_python_imports(source.text());
+            LoadedSource::Python(SourceFile::new(path, source.text().to_string()), imports)
+        }
+        None => LoadedSource::Missing,
+    }
+}
+
+fn load_script_source(path: &str, read_path: &str, seeds: Option<&SeededImports>) -> LoadedSource {
+    if let Some(specs) = seeds.and_then(|seeds| seeds.scripts.get(path)) {
+        return LoadedSource::Script(SourceFile::lazy(path), specs.clone());
+    }
+    match read_source_file(read_path) {
+        Some(source) => {
+            let specs = raw_script_specifiers(source.text());
+            LoadedSource::Script(SourceFile::new(path, source.text().to_string()), specs)
+        }
+        None => LoadedSource::Missing,
+    }
+}
+
+/// Parallel, cache-free loading shared by every stateless graph build.
+fn parallel_sources(expanded: &[String], base: Option<&str>) -> GraphSources {
+    let seeds = current_session().and_then(|session| {
+        let root = base.map_or_else(crate::imports::edges::cwd_realpath, str::to_string);
+        shared_worker_imports(session, &root)
+    });
+    let loaded: Vec<(String, LoadedSource)> = expanded
+        .par_iter()
+        .map(|path| {
+            let read = read_path(path, base);
+            let source = if path.ends_with(".py") {
+                load_python_source(path, &read, seeds.as_deref())
+            } else {
+                load_script_source(path, &read, seeds.as_deref())
+            };
+            (path.clone(), source)
+        })
+        .collect();
+    let mut out = GraphSources::default();
+    for (path, loaded) in loaded {
+        match loaded {
+            LoadedSource::Python(source, imports) => {
+                out.sources.insert(path.clone(), Some(source));
+                out.python.insert(path, imports);
+            }
+            LoadedSource::Script(source, specs) => {
+                out.sources.insert(path.clone(), Some(source));
+                out.scripts.insert(path, specs);
+            }
+            LoadedSource::Missing => {
+                out.sources.insert(path, None);
+            }
+        }
+    }
+    out
 }
 
 /// Same as [`graph_sources`], resolving relative paths against `base`.
 pub fn graph_sources_at(
     expanded: &[String],
-    mut cache: Option<&mut ImportCache>,
+    cache: Option<&mut ImportCache>,
     stats: &StatMap,
     base: Option<&str>,
 ) -> GraphSources {
+    let Some(cache) = cache else {
+        return parallel_sources(expanded, base);
+    };
     let mut out = GraphSources::default();
     for path in expanded {
         let read = read_path(path, base);
         if path.ends_with(".py") {
-            match load_python_file(path, &read, cache.as_deref_mut(), stats) {
+            match load_python_file(path, &read, cache, stats) {
                 Some((source, imports)) => {
                     out.sources.insert(path.clone(), Some(source));
                     out.python.insert(path.clone(), imports);
@@ -145,7 +209,7 @@ pub fn graph_sources_at(
             }
             continue;
         }
-        match load_script_file(path, &read, cache.as_deref_mut(), stats) {
+        match load_script_file(path, &read, cache, stats) {
             Some((source, specs)) => {
                 out.sources.insert(path.clone(), Some(source));
                 out.scripts.insert(path.clone(), specs);

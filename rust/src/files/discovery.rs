@@ -278,19 +278,19 @@ fn listed_file_strings(
     let root = format!("{}/", directory_string.trim_end_matches('/'));
     let relative_probe = directory_string == current;
     let mut prefixes: FxHashMap<String, String> = FxHashMap::default();
-    let mut files: Vec<String> = Vec::new();
+    let mut probe = String::new();
+    let mut files: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
         let (parent, basename) = match name.rfind('/') {
             Some(index) => (&name[..index], &name[index + 1..]),
             None => ("", name.as_str()),
         };
-        let prefix = match prefixes.get(parent) {
-            Some(prefix) => prefix.clone(),
-            None => {
-                let prefix = listed_prefix(&root, parent, resolver);
-                prefixes.insert(parent.to_string(), prefix.clone());
-                prefix
-            }
+        if !prefixes.contains_key(parent) {
+            let prefix = listed_prefix(&root, parent, resolver);
+            prefixes.insert(parent.to_string(), prefix);
+        }
+        let Some(prefix) = prefixes.get(parent).map(String::as_str) else {
+            continue;
         };
         if prefix.is_empty() {
             continue;
@@ -299,11 +299,13 @@ fn listed_file_strings(
             Some(_) => format!("{prefix}{basename}"),
             None => format!("{root}{name}"),
         };
-        let probe = if relative_probe {
-            name.clone()
+        probe.clear();
+        if relative_probe {
+            probe.push_str(&name);
         } else {
-            format!("{root}{name}")
-        };
+            probe.push_str(&root);
+            probe.push_str(&name);
+        }
         if let Some(file) = listed_file(&probe, &shown, resolver.is_some()) {
             files.push(file);
         }
@@ -495,7 +497,7 @@ pub fn discover_files(paths: &[PathBuf], excludes: &[String]) -> Vec<String> {
     let current = current_dir();
     let prefix = format!("{}/", current.trim_end_matches('/'));
     let matcher = exclude_matcher(excludes);
-    let mut shown: BTreeSet<String> = BTreeSet::new();
+    let mut shown: Vec<String> = Vec::new();
     for file in expand_all(paths, &current) {
         let shown_path = if file == current {
             ".".to_string()
@@ -503,10 +505,12 @@ pub fn discover_files(paths: &[PathBuf], excludes: &[String]) -> Vec<String> {
             file.strip_prefix(&prefix).unwrap_or(&file).to_string()
         };
         if !matcher.is_match(&shown_path) {
-            shown.insert(shown_path);
+            shown.push(shown_path);
         }
     }
-    shown.into_iter().collect()
+    shown.sort_unstable();
+    shown.dedup();
+    shown
 }
 
 fn changed_anchor(paths: &[PathBuf]) -> PathBuf {

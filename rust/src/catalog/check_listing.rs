@@ -80,9 +80,7 @@ pub fn matches_selector(check_id: &str, selector: &str) -> bool {
     if check_id == upper {
         return true;
     }
-    check_id
-        .strip_prefix(&upper)
-        .is_some_and(|rest| rest.starts_with('-'))
+    check_id.strip_prefix(&upper).is_some_and(|rest| rest.starts_with('-'))
 }
 
 pub fn select_entries(filters: &[String]) -> (Vec<CheckEntry>, Vec<String>) {

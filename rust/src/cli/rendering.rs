@@ -15,10 +15,7 @@ const MAX_OMITTED_OVERVIEWS: usize = 20;
 const TOP_UNSUPPORTED_EXTS: usize = 8;
 
 fn is_file_level_check(cid: &str) -> bool {
-    matches!(
-        cid,
-        "STR-1" | "STR-7" | "STR-9" | "STR-12" | "SAFE-12" | "PROJ-1"
-    )
+    matches!(cid, "STR-1" | "STR-7" | "STR-9" | "STR-12" | "SAFE-12" | "PROJ-1")
 }
 
 fn is_file_level_first_line_check(cid: &str) -> bool {
@@ -52,12 +49,7 @@ impl SnippetCache {
         }
         let lines = self.lines.entry(finding.path.clone()).or_insert_with(|| {
             std::fs::read(&finding.path)
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .lines()
-                        .map(|l| l.to_string())
-                        .collect()
-                })
+                .map(|bytes| String::from_utf8_lossy(&bytes).lines().map(|l| l.to_string()).collect())
                 .unwrap_or_default()
         });
         lines
@@ -230,12 +222,7 @@ fn unsupported_lines(unsupported: &BTreeMap<String, String>) -> Vec<String> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                .unwrap_or_else(|| {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(p)
-                        .to_string()
-                });
+                .unwrap_or_else(|| path.file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string());
             *exts.entry(key).or_insert(0) += 1;
         }
         let mut ranked: Vec<(String, usize)> = exts.into_iter().collect();
@@ -302,8 +289,7 @@ pub fn render_text(
                 let is_file = f.line == 0
                     || is_file_level_check(&f.check_id)
                     || (f.line == 1
-                        && (f.kind == FindingKind::Verification
-                            || is_file_level_first_line_check(&f.check_id)));
+                        && (f.kind == FindingKind::Verification || is_file_level_first_line_check(&f.check_id)));
                 let loc = if is_file {
                     "file".to_string()
                 } else {
@@ -350,10 +336,7 @@ pub fn render_text(
                 } else {
                     String::new()
                 };
-                let checks: Vec<String> = omitted_by_check
-                    .into_iter()
-                    .map(|(c, n)| format!("{c} {n}"))
-                    .collect();
+                let checks: Vec<String> = omitted_by_check.into_iter().map(|(c, n)| format!("{c} {n}")).collect();
                 lines.push(format!(
                     "... {more}{extra_files} omitted ({}); raise --max or remove --max to see them all",
                     checks.join(", ")
@@ -398,11 +381,7 @@ pub fn render_text(
         counted(report.missing.len(), "missing path"),
     ));
     if !report.findings.is_empty() {
-        let by_check: Vec<String> = totals
-            .by_check
-            .iter()
-            .map(|(c, n)| format!("{c} {n}"))
-            .collect();
+        let by_check: Vec<String> = totals.by_check.iter().map(|(c, n)| format!("{c} {n}")).collect();
         lines.push(format!("by check: {}", by_check.join(", ")));
     }
     let status = if totals.verification_failures > 0 {

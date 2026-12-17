@@ -8,7 +8,11 @@
 //! - [`discovery`]: git-listed discovery with a filesystem fallback, excludes,
 //!   changed files and changed lines, missing paths.
 //! - [`git`]: `git ls-files`, changed files, changed line ranges, repository
-//!   and branch detection.
+//!   and branch detection. Listings are answered in process and fall back to
+//!   the binary only for inputs that cannot be reproduced exactly.
+//! - [`git_index`]: repository layout detection, configuration, and direct
+//!   `.git/index` decoding for those listings.
+//! - [`ignore_rules`]: `.gitignore` matching used by the untracked scan.
 //! - [`path_probes`]: filesystem stamps for cached path findings.
 //! - [`path_roles`]: vendored, cached, and test path classification.
 //! - [`paths`]: pure POSIX path helpers, metadata snapshots, and the
@@ -20,6 +24,8 @@
 pub mod classification;
 pub mod discovery;
 pub mod git;
+pub mod git_index;
+pub mod ignore_rules;
 pub mod path_probes;
 pub mod path_roles;
 pub mod paths;

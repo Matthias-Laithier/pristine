@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+pub static TEST_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub mod audit;
 pub mod catalog;
 pub mod checks;

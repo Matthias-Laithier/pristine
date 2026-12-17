@@ -81,6 +81,13 @@ struct CacheStore {
     entries: BTreeMap<String, CacheEntry>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PathFindingsStore {
+    version: u32,
+    toolchain_fingerprint: String,
+    entries: BTreeMap<[u8; 32], Vec<crate::reports::findings::Finding>>,
+}
+
 #[derive(Serialize)]
 struct CacheStoreRef<'a> {
     version: u32,
@@ -118,16 +125,14 @@ pub fn binary_toolchain_fingerprint() -> String {
     hasher.update(std::env::consts::ARCH.as_bytes());
     if let Ok(path) = std::env::current_exe() {
         hasher.update(b"\0binary\0");
-        if let Ok(mut binary) = fs::File::open(path) {
-            let mut buffer = [0u8; 65_536];
-            loop {
-                match binary.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        hasher.update(&buffer[..count]);
-                    }
-                }
-            }
+        hasher.update(path.to_string_lossy().as_bytes());
+        if let Ok(meta) = fs::metadata(&path) {
+            let sig = StatSignature::from_metadata(&meta);
+            hasher.update(&sig.dev.to_le_bytes());
+            hasher.update(&sig.ino.to_le_bytes());
+            hasher.update(&sig.size.to_le_bytes());
+            hasher.update(&sig.mtime_ns.to_le_bytes());
+            hasher.update(&sig.ctime_ns.to_le_bytes());
         }
     }
     hasher.finalize().to_hex().to_string()
@@ -239,6 +244,191 @@ impl OutcomeCache {
             .get(relative_path)
             .filter(|entry| entry.key == key)
             .map(|entry| entry.outcome.clone())
+    }
+
+    /// Stat-only fast-path lookup: validates (dev, ino, size, mtime_ns, ctime_ns) without re-reading file bytes.
+    pub fn lookup_fast(&self, relative_path: &str) -> Option<Outcome> {
+        let entry = self.entries.get(relative_path)?;
+        let relative = Path::new(relative_path);
+        if relative_path.is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        let meta = fs::metadata(self.repository_root.join(relative)).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let sig = StatSignature::from_metadata(&meta);
+        if entry.key.signature == sig && entry.key.toolchain_fingerprint == self.toolchain_fingerprint {
+            Some(entry.outcome.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Fast insert when we already have file bytes and stat metadata in memory (avoids re-opening the file).
+    pub fn insert_with_bytes(&mut self, relative_path: &str, bytes: &[u8], outcome: Outcome) -> bool {
+        if matches!(&outcome, Outcome::Unchecked(_)) {
+            return false;
+        }
+        let relative = Path::new(relative_path);
+        if relative_path.is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(self.repository_root.join(relative)) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let key = CacheKey {
+            path: relative_path.to_string(),
+            signature: StatSignature::from_metadata(&meta),
+            content_hash: blake3::hash(bytes).into(),
+            toolchain_fingerprint: self.toolchain_fingerprint.clone(),
+        };
+        if !self.entries.contains_key(relative_path) && self.entries.len() >= ENTRY_LIMIT {
+            if let Some(evicted) = self.entries.keys().next().cloned() {
+                self.entries.remove(&evicted);
+            }
+        }
+        self.entries
+            .insert(relative_path.to_string(), CacheEntry { key, outcome });
+        self.dirty = true;
+        true
+    }
+
+    pub fn path_findings_lookup(&self, snapshot_key: &[u8; 32]) -> Option<Vec<crate::reports::findings::Finding>> {
+        let path = self.cache_directory.join("path-findings-v1.bin");
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > STORE_LIMIT_IN_BYTES {
+            return None;
+        }
+        let payload = fs::read(&path).ok()?;
+        let store: PathFindingsStore = codec().deserialize(&payload).ok()?;
+        if store.version != STORE_VERSION || store.toolchain_fingerprint != self.toolchain_fingerprint {
+            return None;
+        }
+        store.entries.get(snapshot_key).cloned()
+    }
+
+    pub fn path_findings_save(&self, snapshot_key: [u8; 32], findings: Vec<crate::reports::findings::Finding>) -> bool {
+        let path = self.cache_directory.join("path-findings-v1.bin");
+        let mut entries = fs::read(&path)
+            .ok()
+            .and_then(|p| codec().deserialize::<PathFindingsStore>(&p).ok())
+            .filter(|s| s.version == STORE_VERSION && s.toolchain_fingerprint == self.toolchain_fingerprint)
+            .map(|s| s.entries)
+            .unwrap_or_default();
+        if entries.len() >= 64 {
+            if let Some(first) = entries.keys().next().copied() {
+                entries.remove(&first);
+            }
+        }
+        entries.insert(snapshot_key, findings);
+        let store = PathFindingsStore {
+            version: STORE_VERSION,
+            toolchain_fingerprint: self.toolchain_fingerprint.clone(),
+            entries,
+        };
+        let result = (|| {
+            fs::create_dir_all(&self.cache_directory)?;
+            ensure_gitignore(&self.cache_directory)?;
+            let payload = codec()
+                .serialize(&store)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            atomic_write(&path, &payload)
+        })();
+        result.is_ok()
+    }
+
+    pub fn path_snapshot_key(&self, files: &[String], only: &[String]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"path-snapshot-v1\0");
+        hasher.update(self.toolchain_fingerprint.as_bytes());
+        hasher.update(b"\0only\0");
+        for sel in only {
+            hasher.update(sel.as_bytes());
+            hasher.update(b"\0");
+        }
+        hasher.update(b"\0cfg\0");
+        for cfg in [
+            "pristine.toml",
+            "pyproject.toml",
+            "package.json",
+            "tsconfig.json",
+            "Makefile",
+            ".git/HEAD",
+            ".git/index",
+        ] {
+            hasher.update(cfg.as_bytes());
+            if let Ok(meta) = fs::metadata(self.repository_root.join(cfg)) {
+                let sig = StatSignature::from_metadata(&meta);
+                hasher.update(&sig.dev.to_le_bytes());
+                hasher.update(&sig.ino.to_le_bytes());
+                hasher.update(&sig.size.to_le_bytes());
+                hasher.update(&sig.mtime_ns.to_le_bytes());
+                hasher.update(&sig.ctime_ns.to_le_bytes());
+            } else {
+                hasher.update(b"!");
+            }
+        }
+        let mut dirs: std::collections::BTreeSet<&Path> = std::collections::BTreeSet::new();
+        dirs.insert(&self.repository_root);
+        let tests_dir = self.repository_root.join("tests");
+        if tests_dir.is_dir() {
+            dirs.insert(&tests_dir);
+        }
+        hasher.update(b"\0cwd\0");
+        if let Ok(cwd) = std::env::current_dir() {
+            hasher.update(cwd.to_string_lossy().as_bytes());
+        }
+        hasher.update(b"\0files\0");
+        for file in files {
+            hasher.update(file.as_bytes());
+            hasher.update(b"\0");
+            let p = Path::new(file);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    dirs.insert(parent);
+                }
+            }
+            if let Ok(meta) = fs::metadata(file) {
+                let sig = StatSignature::from_metadata(&meta);
+                hasher.update(&sig.dev.to_le_bytes());
+                hasher.update(&sig.ino.to_le_bytes());
+                hasher.update(&sig.size.to_le_bytes());
+                hasher.update(&sig.mtime_ns.to_le_bytes());
+                hasher.update(&sig.ctime_ns.to_le_bytes());
+            } else {
+                hasher.update(b"!");
+            }
+        }
+        hasher.update(b"\0dirs\0");
+        for dir in dirs {
+            hasher.update(dir.to_string_lossy().as_bytes());
+            if let Ok(meta) = fs::metadata(dir) {
+                let sig = StatSignature::from_metadata(&meta);
+                hasher.update(&sig.mtime_ns.to_le_bytes());
+                hasher.update(&sig.ctime_ns.to_le_bytes());
+            }
+        }
+        hasher.finalize().into()
     }
 
     pub fn insert(&mut self, relative_path: &str, outcome: Outcome) -> bool {
