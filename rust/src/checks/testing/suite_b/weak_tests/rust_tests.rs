@@ -67,3 +67,13 @@ fn allows_named_assertion_helpers() {
 fn follows_same_file_helpers_transitively() {
     assert_eq!(checked(TRANSITIVE_HELPERS), [(10, "error")]);
 }
+
+#[test]
+fn allows_custom_result_aliases_quickcheck_and_snapshot() {
+    let source = concat!(
+        "#[test] fn alias_result() -> LemmyResult<()> { load()?; Ok(()) }\n",
+        "#[test] fn prop() { quickcheck::quickcheck(prop_fn as fn(u8) -> bool); }\n",
+        "#[test] fn snap() { snapshot!(format!(\"ok\")); }\n",
+    );
+    assert!(checked(source).is_empty());
+}

@@ -22,6 +22,7 @@ const ASSERTION_CALLS: &[&str] = &[
     "test_case",
     "test_path",
     "trybuild",
+    "quickcheck",
 ];
 
 #[derive(Default)]
@@ -32,12 +33,11 @@ struct Evidence<'a> {
 }
 
 fn returns_result(parsed: &ParsedFile, function: Node<'_>) -> bool {
-    function.child_by_field_name("return_type").is_some_and(|return_type| {
-        return_type.kind() == "generic_type"
-            && return_type
-                .child_by_field_name("type")
-                .is_some_and(|base| parsed.node_text(base).rsplit("::").next() == Some("Result"))
-    })
+    let base = function
+        .child_by_field_name("return_type")
+        .filter(|ty| ty.kind() == "generic_type")
+        .and_then(|ty| ty.child_by_field_name("type"));
+    parsed.text_of(base).is_some_and(|text| text.ends_with("Result"))
 }
 
 fn assertion_macro(name: &str) -> bool {
@@ -46,7 +46,7 @@ fn assertion_macro(name: &str) -> bool {
         || name.starts_with("debug_assert_")
         || matches!(
             name,
-            "assert" | "debug_assert" | "matches" | "panic" | "unreachable" | "proptest" | "quickcheck"
+            "assert" | "debug_assert" | "matches" | "panic" | "unreachable" | "proptest" | "quickcheck" | "snapshot"
         )
 }
 

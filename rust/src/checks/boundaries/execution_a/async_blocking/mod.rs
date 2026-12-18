@@ -140,6 +140,9 @@ fn in_rust_async_scope(parsed: &ParsedFile, call: Node<'_>) -> bool {
 
 fn rust_blocking_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     let function = call.child_by_field_name("function")?;
+    if function.kind() == "field_expression" {
+        return None;
+    }
     let raw = parsed.node_text(function);
     if !RUST_BLOCKING_HINTS.iter().any(|hint| raw.contains(*hint)) {
         return None;

@@ -100,3 +100,14 @@ fn rust_self_scan_is_clean() {
         assert!(lines("rust/src/checks/core/values/naive_datetimes.rs", source).is_empty());
     }
 }
+
+#[test]
+fn rust_timezone_attachment_chains_are_exempt() {
+    let source = concat!(
+        "fn parse(d: Date, t: Time) {\n",
+        "    let _ = PrimitiveDateTime::new(d, t).assume_utc();\n",
+        "    let _ = chrono::Local::now().fixed_offset();\n",
+        "}\n",
+    );
+    assert!(lines("src/time.rs", source).is_empty());
+}

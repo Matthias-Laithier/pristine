@@ -22,6 +22,7 @@ const SKIPPED_DIRS: &[&str] = &[
     "testing",
 ];
 const SKIPPED_FILES: &[&str] = &[
+    "test.rs",
     "testutil.rs",
     "test_util.rs",
     "test_utils.rs",

@@ -87,6 +87,19 @@ fn rust_if_message(parsed: &ParsedFile, node: Node<'_>) -> Option<String> {
     })
 }
 
+fn receiver_handles_error(parsed: &ParsedFile, receiver: Option<Node<'_>>) -> bool {
+    let Some(call) = receiver.filter(|node| node.kind() == "call_expression") else {
+        return false;
+    };
+    let Some(function) = call
+        .child_by_field_name("function")
+        .filter(|node| node.kind() == "field_expression")
+    else {
+        return false;
+    };
+    super::common::text(parsed, function.child_by_field_name("field")) == "inspect_err"
+}
+
 fn rust_ok_drop(parsed: &ParsedFile, statement: Node<'_>) -> Option<String> {
     let call = statement
         .named_child(0)
@@ -94,6 +107,7 @@ fn rust_ok_drop(parsed: &ParsedFile, statement: Node<'_>) -> Option<String> {
     let function = call.child_by_field_name("function")?;
     if function.kind() != "field_expression"
         || super::common::text(parsed, function.child_by_field_name("field")) != "ok"
+        || receiver_handles_error(parsed, function.child_by_field_name("value"))
     {
         return None;
     }

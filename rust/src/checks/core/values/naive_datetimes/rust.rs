@@ -23,6 +23,7 @@ const NAIVE_CONSTRUCTORS: &[&str] = &[
     "time::PrimitiveDateTime::new",
 ];
 const NAIVE_METHODS: &[&str] = &["naive_utc", "naive_local"];
+const TIMEZONE_ATTACH_METHODS: &[&str] = &["assume_utc", "assume_offset", "fixed_offset", "and_utc"];
 const UTC_FIX: &str = "use Utc::now()";
 const TIME_FIX: &str = "use OffsetDateTime::now_utc()";
 
@@ -72,7 +73,17 @@ fn naive_call(parsed: &ParsedFile, call: Node<'_>) -> Option<(String, &'static s
     fix.map(|fix| (callee, fix))
 }
 
+fn immediately_attaches_timezone(parsed: &ParsedFile, call: Node<'_>) -> bool {
+    call.parent()
+        .filter(|parent| parent.kind() == "field_expression")
+        .and_then(|parent| parent.child_by_field_name("field"))
+        .is_some_and(|field| TIMEZONE_ATTACH_METHODS.contains(&parsed.node_text(field)))
+}
+
 fn call_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
+    if immediately_attaches_timezone(parsed, call) {
+        return None;
+    }
     let (callee, fix) = naive_call(parsed, call)?;
     let message = format!("'{callee}()' creates a naive datetime for an instant; {fix}");
     Some(finding(parsed, line_of(call), CHECK_ID, Severity::Error, message))

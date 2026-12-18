@@ -44,3 +44,11 @@ fn production_paths_keep_reporting() {
     assert_eq!(rust("SAFE-5", "src/lib.rs", SPAWN).len(), 1);
     assert_eq!(rust("SAFE-8", "src/lib.rs", FAN_OUT).len(), 1);
 }
+
+#[test]
+fn inspect_err_before_ok_and_chained_fs_open_are_precise() {
+    let logged = "fn run() { work().inspect_err(|e| log(e)).ok(); }\n";
+    let chained = "async fn run(p: &str) { let _ = std::fs::File::open(p).with_context(|| \"open\"); }\n";
+    assert!(rust("SAFE-4", "src/lib.rs", logged).is_empty());
+    assert_eq!(rust("SAFE-7", "src/lib.rs", chained).len(), 1);
+}
