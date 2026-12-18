@@ -1,9 +1,12 @@
 pub const CHECK_ID: &str = "DEP-13";
 pub(super) const MIN_DUPLICATE_FILES: usize = 2;
 pub(super) const MIN_LITERAL_LENGTH: usize = 4;
-pub(super) const ELIGIBLE_SUFFIXES: &[&str] = &[".py", ".ts", ".tsx", ".js", ".jsx"];
+pub(super) const ELIGIBLE_SUFFIXES: &[&str] = &[".py", ".ts", ".tsx", ".js", ".jsx", ".rs"];
 pub(super) const EXEMPT_STEMS: &[&str] = &["constants", "contracts", "endpoints", "keys"];
+pub(super) const ROUTE_VALUE_PATTERN: &str = r"/(?:api|v\d+)/[A-Za-z0-9_/{}-]+";
+pub(super) const EVENT_VALUE_PATTERN: &str = r"[a-z][a-z0-9_.:-]{3,}";
 
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -11,7 +14,9 @@ use rustc_hash::FxHashMap;
 
 use super::super::common::{is_test_str, strip_js_comments};
 use crate::files::is_test_path;
+use crate::imports::rust_imports::is_rust_test_support;
 use crate::reports::outcomes::ContractHit;
+use crate::syntax::Language;
 
 static PY_COMMENT_OR_STR: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r##"(?s:\"\"\".*?\"\"\")|(?s:'''.*?''')|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(#[^\n]*)"##).ok()
@@ -23,18 +28,20 @@ static STORAGE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 static API_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?:@[\w.]+\.(?:get|post|put|patch|delete)|\bfetch)\s*\(\s*(?:'(?P<sq>/(?:api|v\d+)/[A-Za-z0-9_/{}-]+)'|"(?P<dq>/(?:api|v\d+)/[A-Za-z0-9_/{}-]+)"|`(?P<bq>/(?:api|v\d+)/[A-Za-z0-9_/{}-]+)`)"#,
-    )
+    Regex::new(&format!(
+        r##"(?:@[\w.]+\.(?:get|post|put|patch|delete)|\bfetch)\s*\(\s*(?:'(?P<sq>{0})'|"(?P<dq>{0})"|`(?P<bq>{0})`)"##,
+        ROUTE_VALUE_PATTERN
+    ))
     .ok()
 });
 static API_VERSION_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"/v\d+/").ok());
 static QUERY_KEY_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"\bqueryKey\s*:\s*\[\s*(?:'(?P<sq>[^'"\n]{4,})'|"(?P<dq>[^'"\n]{4,})")"#).ok());
 static EVENT_TOPIC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r#"\b(?:emit|publish|subscribe)\s*\(\s*(?:'(?P<sq>[a-z][a-z0-9_.:-]{3,})'|"(?P<dq>[a-z][a-z0-9_.:-]{3,})")"#,
-    )
+    Regex::new(&format!(
+        r##"\b(?:emit|publish|subscribe)\s*\(\s*(?:'(?P<sq>{0})'|"(?P<dq>{0})")"##,
+        EVENT_VALUE_PATTERN
+    ))
     .ok()
 });
 
@@ -45,6 +52,9 @@ pub(super) fn is_eligible(path: &str) -> bool {
     };
     let suffix = path[dot..].to_lowercase();
     if !ELIGIBLE_SUFFIXES.contains(&suffix.as_str()) || path.to_lowercase().ends_with(".d.ts") {
+        return false;
+    }
+    if suffix == ".rs" && is_rust_test_support(path) {
         return false;
     }
     if EXEMPT_STEMS.contains(&path[stem_start..dot].to_lowercase().as_str()) {
@@ -80,12 +90,32 @@ fn capture_value<'h>(captures: &Captures<'h>) -> Option<&'h str> {
         .find_map(|name| captures.name(name).map(|value| value.as_str()))
 }
 
+pub(super) type HitIndices<'a> = FxHashMap<(&'a str, &'static str), usize>;
+
+pub(super) fn record_hit<'a>(
+    found: &mut Vec<ContractHit>,
+    indices: &mut HitIndices<'a>,
+    kind: &'static str,
+    value: &'a str,
+    line: usize,
+) {
+    if value.chars().count() < MIN_LITERAL_LENGTH {
+        return;
+    }
+    if let Some(&index) = indices.get(&(value, kind)) {
+        found[index].2 = found[index].2.min(line);
+    } else {
+        indices.insert((value, kind), found.len());
+        found.push((kind.to_string(), value.to_string(), line));
+    }
+}
+
 fn pattern_hits<'a>(
     cleaned: &'a str,
     pattern: &Regex,
     kind: &'static str,
     found: &mut Vec<ContractHit>,
-    indices: &mut FxHashMap<(&'a str, &'static str), usize>,
+    indices: &mut HitIndices<'a>,
 ) {
     let mut line = 1usize;
     let mut last_pos = 0usize;
@@ -99,15 +129,7 @@ fn pattern_hits<'a>(
         let Some(value) = capture_value(&captures) else {
             continue;
         };
-        if value.chars().count() < MIN_LITERAL_LENGTH {
-            continue;
-        }
-        if let Some(&index) = indices.get(&(value, kind)) {
-            found[index].2 = found[index].2.min(line);
-        } else {
-            indices.insert((value, kind), found.len());
-            found.push((kind.to_string(), value.to_string(), line));
-        }
+        record_hit(found, indices, kind, value, line);
     }
 }
 
@@ -149,9 +171,11 @@ pub(super) fn extract_literals(text: &str, is_python: bool) -> Vec<ContractHit> 
 }
 
 pub fn extract_contract_hits(path: &str, text: &str) -> Vec<ContractHit> {
-    if is_eligible(path) {
-        extract_literals(text, path.ends_with(".py"))
-    } else {
-        Vec::new()
+    if !is_eligible(path) {
+        return Vec::new();
     }
+    if Language::from_path(Path::new(path)) == Some(Language::Rust) {
+        return super::rust::extract(text);
+    }
+    extract_literals(text, path.ends_with(".py"))
 }

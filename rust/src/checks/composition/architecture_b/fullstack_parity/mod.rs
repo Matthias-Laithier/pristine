@@ -1,24 +1,26 @@
+mod fetch;
 mod mounts;
 mod python_facts;
 mod routes;
+mod rust_facts;
 
-use std::sync::LazyLock;
+use std::collections::BTreeMap;
 
-use super::common::{absolute_path, strip_js_comments};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+
+use super::common::absolute_path;
 use crate::checks::definitions::{PathCheck, PathCheckContext};
-use crate::files::is_test_path;
-use crate::imports::edges::cwd_realpath;
-use crate::imports::paths::basename;
+use crate::imports::edges::{SourceFile, cwd_realpath};
 use crate::imports::repository::graph::build_import_graph_arc_at;
 use crate::imports::repository::roots::nearest_manifest_root;
-use crate::imports::repository::session::ImportGraph;
 use crate::reports::findings::{Finding, Severity};
-use mounts::{CHECK_ID, Checked, Facts, Modules, Outcomes, Roots, is_skipped};
+use fetch::{is_script, script_findings};
+use mounts::{CHECK_ID, Checked, Facts, Modules, Outcomes, Roots, RustFacts, RustFactsMap, is_skipped};
 use mounts::{mount_prefixes, registered_modules};
-use python_facts::{collect_python_facts, norm_route};
-use rayon::prelude::*;
-use regex::{Captures, Regex};
+use python_facts::collect_python_facts;
 use routes::{duplicate_settings, route_findings, unregistered_routers};
+use rust_facts::analyze_rust;
 
 pub const CHECK: PathCheck = PathCheck {
     check_id: CHECK_ID,
@@ -27,90 +29,10 @@ pub const CHECK: PathCheck = PathCheck {
     run,
 };
 
-static FETCH_API_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r#"\b(?:fetch|(?:axios|ky)\.(?:get|post|put|patch|delete|head|options|request))\s*(?:<[^>\n]+>\s*)?\(\s*(?:'(?P<lit_sq>/api/[^'"?\s]+)(?:\?[^'"]*)?'|"(?P<lit_dq>/api/[^'"?\s]+)(?:\?[^'"]*)?"|`(?P<tpl>/api/[A-Za-z0-9_-]+(?:/(?:[A-Za-z0-9_-]+|\$\{[^}]+\}))*)(?:\?[^`]*)?`)"#,
-    )
-    .ok()
-});
-
-fn is_script(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    [".ts", ".tsx", ".js", ".jsx"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-        && !path.ends_with(".d.ts")
-        && basename(path).trim_start_matches('.').contains('.')
-}
-
-fn capture_call(cleaned: &str, captures: &Captures<'_>) -> Option<(String, usize)> {
-    let whole = captures.get(0)?;
-    let raw = ["lit_sq", "lit_dq", "tpl"]
-        .into_iter()
-        .find_map(|name| captures.name(name).map(|value| value.as_str()))?;
-    let line = cleaned[..whole.start()].matches('\n').count() + 1;
-    Some((norm_route(&[raw]), line))
-}
-
-fn extract_fetches(text: &str) -> Vec<(String, usize)> {
-    if !text.contains("/api/") || (!text.contains("fetch") && !text.contains("axios") && !text.contains("ky.")) {
-        return Vec::new();
-    }
-    let Some(fetch_api) = FETCH_API_RE.as_ref() else {
-        return Vec::new();
-    };
-    let cleaned = strip_js_comments(text);
-    fetch_api
-        .captures_iter(&cleaned)
-        .filter_map(|captures| capture_call(&cleaned, &captures))
-        .collect()
-}
-
-fn fetch_mismatches(path: &str, text: &str, backend_paths: &Modules) -> Vec<Finding> {
-    if is_test_path(path) {
-        return Vec::new();
-    }
-    extract_fetches(text)
-        .into_iter()
-        .filter(|(normalized, _)| {
-            !backend_paths.contains(normalized)
-                && (!normalized.starts_with("/api/") || {
-                    let stripped = normalized.strip_prefix("/api").unwrap_or(normalized);
-                    !backend_paths.contains(stripped) && !backend_paths.contains(&format!("/v1{stripped}"))
-                })
-        })
-        .map(|(normalized, line)| {
-            Finding::code(
-                path,
-                line,
-                CHECK_ID,
-                Severity::Warning,
-                format!("frontend fetch('{normalized}') does not match any backend FastAPI route"),
-            )
-        })
-        .collect()
-}
-
-fn script_findings(graph: &ImportGraph, checked: &Checked, backend_paths: &Modules) -> Vec<Finding> {
-    if backend_paths.is_empty() {
-        return Vec::new();
-    }
-    let mut scripts: Vec<&String> = graph
-        .sources
-        .keys()
-        .filter(|path| checked.contains(*path) && is_script(path))
-        .collect();
-    scripts.sort_unstable();
-    scripts
-        .par_iter()
-        .flat_map_iter(|path| fetch_mismatches(path, graph.sources[*path].text(), backend_paths).into_iter())
-        .collect()
-}
-
 fn checked_set(paths: &[String], checked_paths: &[String], outcomes: &Outcomes) -> Option<Checked> {
     paths
         .iter()
-        .any(|path| !is_skipped(outcomes, path) && (path.ends_with(".py") || is_script(path)))
+        .any(|path| !is_skipped(outcomes, path) && (path.ends_with(".py") || path.ends_with(".rs") || is_script(path)))
         .then(|| {
             checked_paths
                 .iter()
@@ -133,6 +55,91 @@ fn manifest_roots(facts: &Facts, current: &str) -> Roots {
         .collect()
 }
 
+fn collect_rust_facts(sources: &FxHashMap<String, SourceFile>, outcomes: &Outcomes) -> RustFactsMap {
+    let mut paths: Vec<String> = sources
+        .keys()
+        .filter(|path| path.ends_with(".rs") && !is_skipped(outcomes, path))
+        .cloned()
+        .collect();
+    paths.sort_unstable();
+    let scanned: Vec<(String, Option<RustFacts>)> = paths
+        .par_iter()
+        .map(|path| (path.clone(), analyze_rust(path, sources[path].text())))
+        .collect();
+    scanned
+        .into_iter()
+        .filter_map(|(path, facts)| facts.map(|facts| (path, facts)))
+        .collect()
+}
+
+fn rust_backend_paths(facts: &RustFactsMap) -> Modules {
+    facts
+        .values()
+        .flat_map(|info| info.routes.iter().map(|route| route.path.clone()))
+        .collect()
+}
+
+fn rust_roots(facts: &RustFactsMap, current: &str) -> Roots {
+    facts
+        .keys()
+        .map(|path| {
+            (
+                path.clone(),
+                nearest_manifest_root(&absolute_path(current, path), &["Cargo.toml"]),
+            )
+        })
+        .collect()
+}
+
+fn rust_setting_finding(path: &str, line: usize, raw: &str, files: &BTreeMap<String, (usize, String)>) -> Finding {
+    let others = files
+        .keys()
+        .filter(|other| other.as_str() != path)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Finding::code(
+        path,
+        line,
+        CHECK_ID,
+        Severity::Warning,
+        format!("environment variable '{raw}' is also read in {others}; consolidate env settings"),
+    )
+}
+
+fn rust_settings_findings(facts: &RustFactsMap, roots: &Roots, checked: &Checked) -> Vec<Finding> {
+    let mut by_key: BTreeMap<(String, String), BTreeMap<String, (usize, String)>> = BTreeMap::new();
+    for (path, info) in facts {
+        for (key, entry) in &info.settings.env_keys {
+            by_key
+                .entry((roots[path].clone(), key.clone()))
+                .or_default()
+                .insert(path.clone(), entry.clone());
+        }
+    }
+    by_key
+        .values()
+        .filter(|files| files.len() > 1)
+        .flat_map(|files| {
+            files
+                .iter()
+                .filter(|(path, _)| checked.contains(*path))
+                .map(|(path, (line, raw))| rust_setting_finding(path, *line, raw, files))
+        })
+        .collect()
+}
+
+fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|left, right| {
+        (&left.path, left.line, &left.check_id, &left.message).cmp(&(
+            &right.path,
+            right.line,
+            &right.check_id,
+            &right.message,
+        ))
+    });
+}
+
 pub(super) fn run_at_with_outcomes(
     paths: &[String],
     checked_paths: &[String],
@@ -144,22 +151,18 @@ pub(super) fn run_at_with_outcomes(
     };
     let graph = build_import_graph_arc_at(paths, current);
     let (facts, all_barrels) = collect_python_facts(&graph.sources, outcomes);
+    let rust = collect_rust_facts(&graph.sources, outcomes);
     let roots = manifest_roots(&facts, current);
     let (registered, barrels) = registered_modules(&facts, &all_barrels, &graph.edges);
     let mounted = mount_prefixes(&facts, &graph.edges, &barrels);
-    let (duplicate_routes, backend_paths) = route_findings(&facts, &mounted, &roots, &checked);
+    let (duplicate_routes, mut backend_paths) = route_findings(&facts, &mounted, &roots, &checked);
+    backend_paths.extend(rust_backend_paths(&rust));
     let mut findings = unregistered_routers(&facts, &registered, &roots, &checked);
     findings.extend(duplicate_settings(&facts, &roots, &checked));
+    findings.extend(rust_settings_findings(&rust, &rust_roots(&rust, current), &checked));
     findings.extend(duplicate_routes);
     findings.extend(script_findings(&graph, &checked, &backend_paths));
-    findings.sort_by(|left, right| {
-        (&left.path, left.line, &left.check_id, &left.message).cmp(&(
-            &right.path,
-            right.line,
-            &right.check_id,
-            &right.message,
-        ))
-    });
+    sort_findings(&mut findings);
     findings
 }
 

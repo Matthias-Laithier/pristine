@@ -9,7 +9,12 @@ use rustc_hash::FxHashMap;
 use std::{ffi::OsStr, sync::LazyLock};
 use tree_sitter::Node;
 mod python;
+mod rust;
+#[cfg(test)]
+mod rust_tests;
 mod script;
+#[cfg(test)]
+mod tests;
 const CHECK_ID: &str = "TEST-5";
 static MODEL_SURFACE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"\.(chat|fim|embeddings|ocr|agents|conversations|classifiers|messages|responses|completions)\.\w+|\.generate_content\b")
@@ -19,7 +24,8 @@ pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
     title: "Live Model Clients in Tests",
     summary: "Test files constructing a real LLM SDK client (Python openai, anthropic, mistralai Mistral, google.generativeai, cohere; JS/TS openai, \
-@anthropic-ai/sdk, @mistralai/mistralai) whose API key argument reads the environment, with a model API in use. Evals and type-only imports are exempt.",
+@anthropic-ai/sdk, @mistralai/mistralai) whose API key argument reads the environment, with a model API in use. Evals and type-only imports are exempt. \
+Rust test contexts also flag direct async_openai, mistralai and anthropic client construction and reqwest calls to live model APIs, except local mock servers.",
     languages: CheckLanguages::All,
     run: check_model_clients_in_tests,
 };
@@ -84,6 +90,9 @@ fn mentions_clients(parsed: &ParsedFile) -> bool {
         .any(|name| parsed.text.contains(name.split(separator).next().unwrap_or("")))
 }
 pub fn check_model_clients_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return rust::findings(parsed);
+    }
     let Some(table) = client_table(parsed.language.as_str()).filter(|_| in_scope(parsed)) else {
         return Vec::new();
     };
@@ -107,91 +116,4 @@ pub fn check_model_clients_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     };
     vec![live_client_finding(parsed, line, key, &clients)]
-}
-#[cfg(test)]
-mod tests {
-    use super::super::parse;
-    use super::*;
-    const PYTHON_SOURCE: &str = "import os\nfrom mistralai import Mistral\nimport openai\n\nlive_client = Mistral(api_key=os.environ[\"MISTRAL_API_KEY\"])\nlive_client.chat.complete(model=\"mistral-small-latest\", messages=messages)\n";
-    const SCRIPT_SOURCE: &str = "import type { Mistral } from \"@mistralai/mistralai\";\nimport Anthropic from \"@anthropic-ai/sdk\";\nconst liveClient = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });\nawait liveClient.messages.create(request);\n";
-    const EXEMPT_CASES: &[(&str, Language, &str)] = &[
-        ("evals/tests/test_summary.py", Language::Python, PYTHON_SOURCE),
-        ("services/summary.py", Language::Python, PYTHON_SOURCE),
-        (
-            "tests/test_recorded.py",
-            Language::Python,
-            "from mistralai import Mistral\nclient = Mistral(api_key=\"recorded\")\nclient.chat.complete()\n",
-        ),
-        (
-            "tests/test_files.py",
-            Language::Python,
-            "import os\nfrom mistralai import Mistral\nMistral(api_key=os.environ[\"MISTRAL_API_KEY\"]).files.list()\n",
-        ),
-        (
-            "tests/test_offline.py",
-            Language::Python,
-            "import os\nimport openai\nos.environ[\"OPENAI_API_KEY\"] = \"offline\"\nopenai.chat.completions.create()\n",
-        ),
-        (
-            "tests/test_errors.py",
-            Language::Python,
-            "import os\nfrom anthropic.types import Message\nos.getenv(\"ANTHROPIC_API_KEY\")\nclient.messages.create()\n",
-        ),
-        (
-            "src/types.test.ts",
-            Language::TypeScript,
-            "import type { Mistral } from \"@mistralai/mistralai\";\nprocess.env.MISTRAL_API_KEY;\nclient.chat.complete();\n",
-        ),
-    ];
-    fn python(address: &str, source: &str) -> Vec<Finding> {
-        check_model_clients_in_tests(&parse(address, Language::Python, source))
-    }
-    fn script(address: &str, source: &str) -> Vec<Finding> {
-        check_model_clients_in_tests(&parse(address, Language::TypeScript, source))
-    }
-    #[test]
-    fn tests_calling_real_model_clients_are_warnings() {
-        let py = python("tests/test_summary.py", PYTHON_SOURCE);
-        assert_eq!(py.len(), 1);
-        assert_eq!(py[0].line, 5);
-        assert_eq!(py[0].severity, Severity::Warning);
-        assert_eq!(
-            py[0].message,
-            "test calls a real model through mistralai.Mistral with the MISTRAL_API_KEY key from the environment; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"
-        );
-        let ts = script("src/summary.test.ts", SCRIPT_SOURCE);
-        assert_eq!(ts.len(), 1);
-        assert_eq!(ts[0].line, 3);
-        assert_eq!(
-            ts[0].message,
-            "test calls a real model through @anthropic-ai/sdk with the ANTHROPIC_API_KEY key from the environment; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"
-        );
-    }
-    #[test]
-    fn the_key_is_traced_from_the_environment_into_the_client() {
-        let traced = "from os import environ\nimport openai\n\ntoken = environ.get('LLM_TOKEN')\nopenai.OpenAI(api_key=token).chat.completions.create()\n";
-        let implicit = "import openai\n\nopenai.OpenAI().chat.completions.create()\n";
-        let local_fake = "import openai\n\nopenai.OpenAI(base_url='http://localhost:8000').chat.completions.create()\n";
-        let traced = python("tests/test_traced.py", traced);
-        assert_eq!(traced[0].line, 5);
-        assert!(traced[0].message.contains("the LLM_TOKEN key"));
-        let implicit = python("tests/test_implicit.py", implicit);
-        assert_eq!(implicit[0].line, 3);
-        assert!(implicit[0].message.contains("an API key"));
-        assert!(python("tests/test_local.py", local_fake).is_empty());
-    }
-    #[test]
-    fn evals_production_code_fakes_and_non_client_imports_are_exempt() {
-        for (path, language, source) in EXEMPT_CASES {
-            assert!(
-                check_model_clients_in_tests(&parse(path, *language, source)).is_empty(),
-                "{path}"
-            );
-        }
-    }
-    #[test]
-    fn conftest_counts_and_test_support_files_are_exempt() {
-        assert!(python("tests/recorded/record.py", PYTHON_SOURCE).is_empty());
-        assert_eq!(python("tests/conftest.py", PYTHON_SOURCE).len(), 1);
-    }
 }

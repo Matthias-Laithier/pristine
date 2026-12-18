@@ -1,3 +1,10 @@
+mod rust;
+
+#[cfg(test)]
+mod rust_tests;
+#[cfg(test)]
+mod tests;
+
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -27,8 +34,8 @@ pub const INTERPOLATED_LOGS: FileCheck = FileCheck {
     title: "Constant Log Messages",
     summary: "Python logging calls whose message is built by an f-string, %-formatting, str.format, or string \
               concatenation, on logger, log, and logging. JS/TS console, logger and log messages built with template \
-              interpolation or literal-string concatenation; constant messages, format placeholders and structured \
-              fields are exempt.",
+              interpolation or literal-string concatenation; Rust log/tracing messages built with format! or dynamic \
+              string concatenation. Constant messages, format placeholders and structured fields are exempt.",
     languages: CheckLanguages::All,
     run: check_interpolated_logs,
 };
@@ -36,13 +43,18 @@ pub const INTERPOLATED_LOGS: FileCheck = FileCheck {
 fn may_interpolate_log(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
     let bytes = text.as_bytes();
-    if parsed.language == Language::Python {
-        return (text.contains("log") || text.contains("LOG"))
-            && (bytes.contains(&b'{') || bytes.contains(&b'%') || text.contains("format") || bytes.contains(&b'+'));
+    match parsed.language {
+        Language::Python => {
+            (text.contains("log") || text.contains("LOG"))
+                && (bytes.contains(&b'{') || bytes.contains(&b'%') || text.contains("format") || bytes.contains(&b'+'))
+        }
+        Language::Rust => rust::may_interpolate(parsed),
+        language if language.is_script() => {
+            (text.contains("log") || text.contains("LOG") || text.contains("console"))
+                && (text.contains("${") || bytes.contains(&b'+'))
+        }
+        _ => false,
     }
-    parsed.language.is_script()
-        && (text.contains("log") || text.contains("LOG") || text.contains("console"))
-        && (text.contains("${") || bytes.contains(&b'+'))
 }
 
 fn logger_call(parsed: &ParsedFile, function: Node<'_>, field: &str, logger: &Option<Regex>) -> bool {
@@ -107,6 +119,7 @@ fn check_interpolated_logs(parsed: &ParsedFile) -> Vec<Finding> {
     }
     let (call_kind, builder): LogScan = match parsed.language {
         Language::Python => ("call", python_message_builder),
+        Language::Rust => ("macro_invocation", rust::message_builder),
         language if language.is_script() => ("call_expression", script_message_builder),
         _ => return Vec::new(),
     };
@@ -127,60 +140,4 @@ fn check_interpolated_logs(parsed: &ParsedFile) -> Vec<Finding> {
         ));
     }
     findings
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::checks::boundaries::data_flow::common::test_support::{finding_lines, parse_language as parse};
-
-    fn lines(parsed: &ParsedFile) -> Vec<usize> {
-        finding_lines(parsed, check_interpolated_logs)
-    }
-
-    #[test]
-    fn flags_python_interpolated_messages() {
-        let source = "import logging\n\n\
-                      logger.info(f\"order {order_id} shipped\")\n\
-                      log.warning(\"order %s shipped\" % order_id)\n\
-                      logging.error(\"order {} shipped\".format(order_id))\n\
-                      self.logger.debug(\"order \" + order_id)\n\
-                      logger.log(logging.INFO, f\"order {order_id} shipped\")\n\
-                      logger.info(\"order \" f\"{order_id}\")\n\
-                      logger.info(\"order \" + order_id + suffix)\n\
-                      logger.info(\"order %s shipped\", order_id)\n\
-                      logger.info(\"order shipped\", extra={\"order_id\": order_id})\n\
-                      logger.info(\"order \" + \"shipped\" + \"!\")\n\
-                      print(f\"order {order_id} shipped\")\n\
-                      metrics.info(f\"order {order_id} shipped\")\n";
-        let parsed = parse("orders.py", source, Language::Python);
-        assert_eq!(lines(&parsed), vec![3, 4, 5, 6, 7, 8, 9]);
-    }
-
-    #[test]
-    fn flags_script_template_and_concatenation_messages() {
-        let source = "function report(value) {\n\
-                      \x20 console.log(`loaded ${value}`);\n\
-                      \x20 logger.info('loaded ' + value);\n\
-                      \x20 log.error(`failed ${value}`);\n\
-                      \x20 console.log('loaded %s', value);\n\
-                      \x20 logger.info({ value }, 'loaded');\n\
-                      \x20 logger.info('loaded', { value });\n\
-                      \x20 console.info(`constant`);\n\
-                      \x20 metrics.log(`metric ${value}`);\n\
-                      \x20 console.log(value + count);\n\
-                      }\n";
-        let parsed = parse("application.ts", source, Language::TypeScript);
-        assert_eq!(lines(&parsed), vec![2, 3, 4]);
-    }
-
-    #[test]
-    fn ignores_constant_messages() {
-        let parsed = parse(
-            "orders.py",
-            "logger.info('order shipped')\nlogger.info('order %s', order)\n",
-            Language::Python,
-        );
-        assert!(lines(&parsed).is_empty());
-    }
 }

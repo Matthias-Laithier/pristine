@@ -8,6 +8,10 @@ use regex::Regex;
 use rustc_hash::FxHashSet;
 use std::sync::LazyLock;
 use tree_sitter::Node;
+mod rust;
+mod rust_macros;
+#[cfg(test)]
+mod rust_tests;
 mod script;
 #[cfg(test)]
 mod tests;
@@ -16,13 +20,14 @@ const OWN_RECEIVERS: &[&str] = &["self", "cls", "super()"];
 const EFFECTIVELY_PUBLIC: &[&str] = &["_meta", "_asdict", "_replace", "_fields", "_make", "_field_defaults"];
 const PUBLIC_MODULE_PRIVATES: &[&str] = &["sys._getframe", "os._exit"];
 const MESSAGE: &str = "test reaches into private attribute '{}'; assert on the public outcome instead: return values, persisted state, emitted events, or calls to fakes";
+type RustAccess = (usize, usize, String);
 static PATCH_CALLEES: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\A(?:\w+\.)*(?:patch(?:\.object|\.multiple|\.dict)?|setattr|delattr|spy)\z").ok());
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
     title: "Private State in Tests",
     summary: "Python test modules (test paths that define test functions or classes, and conftest.py) reading or writing a single-underscore private attribute of an object other than self or cls. Mock and monkeypatch targets, mock* and fake* variables, and framework \
-privates such as _meta, _asdict, _replace, _fields, sys._getframe, and os._exit are exempt. JS/TS/TSX .test/.spec callbacks also check single-underscore members, exempting this, mock/fake receivers, framework privates and Jest/Vitest spyOn targets.",
+privates such as _meta, _asdict, _replace, _fields, sys._getframe, and os._exit are exempt. JS/TS/TSX .test/.spec callbacks also check single-underscore members, exempting this, mock/fake receivers, framework privates and Jest/Vitest spyOn targets. Rust test contexts check underscore-prefixed fields and methods on values and std::mem::transmute, while allowing ordinary module-private helper calls.",
     languages: CheckLanguages::All,
     run: check_private_access_in_tests,
 };
@@ -34,6 +39,19 @@ fn is_private_name(name: &str) -> bool {
     chars.next().is_some_and(|character| character.is_ascii_alphanumeric())
         && chars.all(|character| character == '_' || character.is_alphanumeric())
         && !rest.ends_with('_')
+}
+fn rust_private_name(name: &str) -> bool {
+    let rest = name.trim_start_matches('_');
+    rest.len() < name.len()
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+        && rest
+            .chars()
+            .all(|character| character == '_' || character.is_alphanumeric())
+        && !rest.ends_with('_')
+        && !EFFECTIVELY_PUBLIC.contains(&name)
 }
 fn is_private(parsed: &ParsedFile, node: Node<'_>, kind: &str, field: &str) -> bool {
     node.kind() == kind
@@ -113,6 +131,9 @@ fn python_accesses(parsed: &ParsedFile) -> Vec<Node<'_>> {
         .collect()
 }
 pub fn check_private_access_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return rust::findings(parsed);
+    }
     if !parsed.is_test || !parsed.text.contains('_') || !parsed.text.contains('.') {
         return Vec::new();
     }
@@ -123,6 +144,10 @@ pub fn check_private_access_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
     } else {
         Vec::new()
     };
+    findings(parsed, accesses)
+}
+
+fn findings(parsed: &ParsedFile, accesses: Vec<Node<'_>>) -> Vec<Finding> {
     accesses
         .into_iter()
         .map(|node| {

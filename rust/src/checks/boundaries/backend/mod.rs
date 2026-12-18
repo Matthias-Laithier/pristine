@@ -4,6 +4,7 @@ mod fastapi;
 mod loops;
 mod pydantic;
 mod resources;
+mod rust_support;
 mod sqlalchemy;
 
 #[cfg(test)]

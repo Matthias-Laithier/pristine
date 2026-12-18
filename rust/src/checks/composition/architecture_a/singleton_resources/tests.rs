@@ -49,7 +49,7 @@ pub(super) fn run_path_check_with_outcomes(
         check_singleton_resources(&context)
     })
 }
-fn parsed(path: &str, language: Language, text: &str) -> ParsedFile {
+pub(super) fn parsed(path: &str, language: Language, text: &str) -> ParsedFile {
     ParsedFile::parse(path.to_string(), language, text.to_string(), false).unwrap_or_else(|error| panic!("{error}"))
 }
 #[test]

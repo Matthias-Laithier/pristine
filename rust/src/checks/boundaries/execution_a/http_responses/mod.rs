@@ -1,6 +1,11 @@
 mod python;
 mod python_bindings;
+mod rust;
+mod rust_clients;
 mod scripts;
+
+#[cfg(test)]
+mod tests;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -12,6 +17,8 @@ const CHECK_ID: &str = "SAFE-17";
 const PYTHON_LIBS: &[&str] = &["requests", "httpx", "aiohttp"];
 const PYTHON_BODY_TOKENS: &[&str] = &["json", "text", "content"];
 const SCRIPT_BODY_TOKENS: &[&str] = &["json", "text", "arrayBuffer", "blob"];
+const RUST_LIBS: &[&str] = &["reqwest", "ureq", "surf"];
+const RUST_BODY_TOKENS: &[&str] = &[".json(", ".text(", ".bytes("];
 type Clients = FxHashMap<usize, FxHashSet<String>>;
 type ScopeReads = FxHashMap<usize, Vec<(String, (usize, String))>>;
 
@@ -21,7 +28,8 @@ pub const CHECK: FileCheck = FileCheck {
     summary: concat!(
         "Consuming HTTP response bodies without checking status: JS/TS/JSX/TSX fetch responses read via ",
         ".json()/.text()/.arrayBuffer()/.blob() without checking .ok or .status; Python requests/httpx responses ",
-        "read via .json()/.text/.content without raise_for_status() or status checks. Tests are exempt."
+        "read via .json()/.text/.content without raise_for_status() or status checks; Rust reqwest responses read via ",
+        ".json()/.text()/.bytes() without error_for_status() or status checks. Tests are exempt."
     ),
     languages: CheckLanguages::All,
     run: check_http_responses,
@@ -38,6 +46,10 @@ fn may_read_http_response(parsed: &ParsedFile) -> bool {
         }
         language if language.is_script() => {
             parsed.text.contains("fetch") && SCRIPT_BODY_TOKENS.iter().any(|token| parsed.text.contains(token))
+        }
+        Language::Rust => {
+            RUST_LIBS.iter().any(|library| parsed.text.contains(library))
+                && RUST_BODY_TOKENS.iter().any(|token| parsed.text.contains(token))
         }
         _ => false,
     }
@@ -67,6 +79,7 @@ pub fn check_http_responses(parsed: &ParsedFile) -> Vec<Finding> {
     match parsed.language {
         Language::Python => python::python_http_responses(parsed),
         language if language.is_script() => scripts::script_http_responses(parsed),
+        Language::Rust => rust::rust_http_responses(parsed),
         _ => Vec::new(),
     }
 }

@@ -1,4 +1,5 @@
 mod python;
+mod rust;
 
 use tree_sitter::Node;
 
@@ -42,7 +43,9 @@ pub const CHECK: FileCheck = FileCheck {
         "Python asyncio tasks created and dropped as a bare statement, and except clauses that catch CancelledError, ",
         "or BaseException in an async def, without re-raising it. JS/TS bare calls to imported axios, node-fetch/undici ",
         "fetch, and Node fs/timers promise APIs; assigned, returned, awaited and explicitly handled promises are exempt. ",
-        "Generic floating promises and cancellation equivalence are not inferred."
+        "Rust bare or `_`-assigned tokio::spawn, tokio::task spawns, async_std::task::spawn, smol::spawn, and ",
+        "std::thread::spawn/thread::spawn calls drop their handles; named, returned, awaited, collected, and explicitly ",
+        "handled handles and test scopes are exempt. Generic floating promises and cancellation equivalence are not inferred."
     ),
     languages: CheckLanguages::All,
     run: check_task_ownership,
@@ -55,6 +58,7 @@ fn may_drop_task(parsed: &ParsedFile) -> bool {
                 || parsed.text.contains("ensure_future")
                 || (parsed.text.contains("async") && parsed.text.contains("except"))
         }
+        Language::Rust => parsed.text.contains("spawn"),
         language if language.is_script() => {
             (parsed.text.contains("axios")
                 || parsed.text.contains("node-fetch")
@@ -129,6 +133,9 @@ fn dropped_operations(parsed: &ParsedFile) -> Vec<Finding> {
 pub fn check_task_ownership(parsed: &ParsedFile) -> Vec<Finding> {
     if !may_drop_task(parsed) {
         return Vec::new();
+    }
+    if parsed.language == Language::Rust {
+        return rust::dropped_tasks(parsed);
     }
     if parsed.language.is_script() {
         return dropped_operations(parsed);

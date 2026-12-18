@@ -42,6 +42,42 @@ with patch("app.service.send", autospec=True):
                     assert a and b and c
 "#;
 
+const RUST_INLINE: &str = r#"#[cfg(test)]
+mod tests {
+    use mockall::{automock, mock};
+    #[automock]
+    trait InternalService { fn run(&self); fn stop(&self); fn start(&self); fn close(&self); }
+    mock! { pub InternalRepository { fn load(&self); } }
+    mock! { pub HttpClient { fn send(&self); } }
+    #[tokio::test]
+    async fn heavy() {
+        let mut service = MockInternalService::new();
+        service.expect_run().times(1).returning(|| ());
+        service.expect_run().times(1).returning(|| ());
+        service.expect_run().times(1).returning(|| ());
+        service.expect_run().times(1).returning(|| ());
+    }
+}
+"#;
+
+fn rust_source(header: &str, body: &str) -> String {
+    format!("use mockall::mock;\n{header} {{\n    let mut repo = MockRepo::new();\n{body}}}\n")
+}
+
+fn rust_expectations(names: &[&str], timed: bool) -> String {
+    names
+        .iter()
+        .map(|name| {
+            let call = format!("repo.expect_{name}()");
+            if timed {
+                format!("    {call}.times(1).returning(|| ());\n")
+            } else {
+                format!("    {call}.returning(|| ());\n")
+            }
+        })
+        .collect()
+}
+
 #[test]
 fn flags_unspecced_python_mocks_and_patches() {
     let parsed = parse("tests/test_mocks.py", PYTHON_UNSPECCED, Language::Python);
@@ -112,4 +148,52 @@ fn allows_static_assets_and_shadowed_mock_globals() {
     assert!(run(&parse("tests/app.test.tsx", assets, Language::Tsx)).is_empty());
     let shadowed = "const vi = { mock: () => {} };\nvi.mock(\"./auth\");\n";
     assert!(run(&parse("tests/shadow.test.ts", shadowed, Language::TypeScript)).is_empty());
+}
+
+#[test]
+fn flags_four_distinct_rust_expectations_but_not_production_code() {
+    let body = rust_expectations(&["load", "save", "delete", "find"], false);
+    let source = rust_source("#[test]\nfn heavy()", &body);
+    let findings = run(&parse("tests/heavy.rs", &source, Language::Rust));
+    assert_eq!(lines(&findings), [(3, "warning")]);
+    assert!(findings[0].message.contains("heavy mock setup"));
+    let production = source.replace("#[test]\n", "");
+    assert!(run(&parse("src/heavy.rs", &production, Language::Rust)).is_empty());
+}
+
+#[test]
+fn allows_small_rust_boundary_mocks_and_result_expectations() {
+    let body = rust_expectations(&["send", "close"], false);
+    let source = rust_source("#[test]\nfn boundary()", &body);
+    assert!(run(&parse("tests/boundary.rs", &source, Language::Rust)).is_empty());
+    let results = rust_expectations(&["err", "err", "err", "err"], false);
+    let source = rust_source("#[test]\nfn results()", &results);
+    assert!(run(&parse("tests/results.rs", &source, Language::Rust)).is_empty());
+}
+
+#[test]
+fn flags_four_rust_mock_constructors() {
+    let body = concat!(
+        "    MockOne::new();\n",
+        "    MockTwo::new();\n",
+        "    MockThree::default();\n",
+        "    MockFour::default();\n",
+    );
+    let source = rust_source("#[test]\nfn constructors()", body);
+    assert_eq!(
+        lines(&run(&parse("tests/constructors.rs", &source, Language::Rust))),
+        [(3, "warning")]
+    );
+}
+
+#[test]
+fn flags_inline_rust_internal_mocks_and_scripted_call_counts() {
+    let findings = run(&parse("src/service.rs", RUST_INLINE, Language::Rust));
+    assert_eq!(lines(&findings), [(4, "warning"), (6, "warning"), (9, "warning")]);
+    assert!(findings[0].message.contains("#[automock]"));
+    assert!(findings[1].message.contains("mockall::mock!"));
+    assert!(findings[2].message.contains(".times(...)"));
+    let attached = "#[cfg(test)]\n#[automock]\ntrait InternalService {}\nuse mockall::automock;\n";
+    let attached_findings = run(&parse("src/a.rs", attached, Language::Rust));
+    assert_eq!(lines(&attached_findings), [(2, "warning")]);
 }

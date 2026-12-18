@@ -136,3 +136,58 @@ pub(super) fn module_globals<'a>(parsed: &'a ParsedFile) -> Globals<'a> {
         _ => script_globals(parsed),
     }
 }
+
+#[cfg(test)]
+mod rust_tests {
+    use super::super::rust::findings;
+    use crate::syntax::{Language, ParsedFile};
+
+    fn lines_at(path: &str, source: &str, is_test: bool) -> Vec<usize> {
+        let parsed =
+            ParsedFile::parse(path.to_string(), Language::Rust, source.to_string(), is_test).expect("valid Rust");
+        findings(&parsed).iter().map(|finding| finding.line).collect()
+    }
+
+    fn lines(source: &str) -> Vec<usize> {
+        lines_at("src/lib.rs", source, false)
+    }
+
+    #[test]
+    fn reports_mutable_statics_and_production_writes() {
+        assert_eq!(lines("static mut STATE: u32 = 0;\n"), [1]);
+        let current = "static CURRENT_USER: LazyLock<Mutex<Option<User>>> = LazyLock::new(|| Mutex::new(None));\nfn set_user(user: User) {\n    CURRENT_USER.lock().unwrap().replace(user);\n}\n";
+        assert_eq!(lines(current), [3]);
+        let active = "static ACTIVE_CONFIG: Mutex<Config> = Mutex::new(Config);\nfn reload() {\n    ACTIVE_CONFIG.lock().unwrap();\n}\n";
+        assert_eq!(lines(active), [3]);
+    }
+
+    #[test]
+    fn exempts_infrastructure_and_read_only_singletons() {
+        let source = concat!(
+            "static REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(\"x\").unwrap());\n",
+            "static ONCE: OnceLock<Mutex<State>> = OnceLock::new();\n",
+            "static PARSED_CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache));\n",
+            "fn production() {\n",
+            "    REGEX.is_match(\"x\");\n",
+            "    ONCE.set(Mutex::new(State));\n",
+            "    PARSED_CACHE.lock().unwrap().insert(1);\n",
+            "}\n"
+        );
+        assert!(lines(source).is_empty());
+    }
+
+    #[test]
+    fn skips_test_files_and_test_scopes() {
+        let source = concat!(
+            "static CURRENT_USER: LazyLock<Mutex<Option<User>>> = LazyLock::new(|| Mutex::new(None));\n",
+            "#[cfg(test)]\nstatic mut CONFIG_STATE: u32 = 0;\n",
+            "#[cfg(test)]\nmod gated { static mut GATED_STATE: u32 = 0; }\n",
+            "mod tests { static mut PLAIN_STATE: u32 = 0; }\n",
+            "#[test]\nfn reset() {\n",
+            "    CURRENT_USER.lock().unwrap();\n",
+            "}\n"
+        );
+        assert!(lines(source).is_empty());
+        assert!(lines_at("tests/lib.rs", "static mut STATE: u32 = 0;\n", true).is_empty());
+    }
+}

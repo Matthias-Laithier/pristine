@@ -17,7 +17,9 @@ pub const BOUNDARY_PARSING: FileCheck = FileCheck {
               .parse()/.parseAsync() results (use an explicit Zod schema and assign its parsed output); Python route \
               handlers accepting raw dict bodies (including Optional/Union/Annotated/list wrappers) or raw *.json() \
               without Pydantic validation, and functions hand-parsing decoded JSON via chained .get().get() or 3+ \
-              manual key lookups (use Pydantic BaseModel). Tests and .d.ts are exempt.",
+              manual key lookups (use Pydantic BaseModel); Rust web handlers accepting untyped Json<Value> or \
+              Query<Map> parameters or parsing HTTP input into serde_json::Value (use typed Deserialize structs). \
+              Tests and .d.ts are exempt.",
     languages: CheckLanguages::All,
     run: check_boundary_parsing,
 };
@@ -48,6 +50,7 @@ pub(super) const SCOPE_BREAK_KINDS: &[&str] = &["function_definition", "lambda"]
 mod python_json;
 mod python_route_types;
 mod python_routes;
+mod rust;
 mod script_scan;
 #[cfg(test)]
 #[path = "../tests/boundary_parsing.rs"]
@@ -127,10 +130,14 @@ fn script_boundary_parsing(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
 fn check_boundary_parsing(parsed: &ParsedFile) -> Vec<Finding> {
     let may_parse = match parsed.language {
         Language::Python => python_may_parse(parsed),
+        Language::Rust => rust::may_parse(parsed),
         language => language.is_script() && !parsed.is_test,
     };
     if !may_parse {
         return Vec::new();
+    }
+    if parsed.language == Language::Rust {
+        return rust::findings(parsed);
     }
     let mut findings = Vec::new();
     if parsed.language == Language::Python {

@@ -11,16 +11,22 @@ pub const INTERNAL_FOLDERS: &[&str] = &["internal", "_internal"];
 pub const PRIVATE_MESSAGE: &str =
     "imports private internal module '{}' across directory boundaries; expose a public contract instead";
 pub const SUMMARY: &str = concat!(
-    "Cross-directory imports that bypass a directory's public facade (index.{ts,tsx,js,jsx} with exports or a Python subpackage __init__.py re-exporting submodules in __all__) ",
+    "Cross-directory imports that bypass a directory's public facade (index.{ts,tsx,js,jsx} with exports, Python subpackage __init__.py re-exports in __all__, or Rust mod.rs/lib.rs pub use re-exports of private modules) ",
     "or import private modules (leading underscore files or internal/_internal directories). Tests are exempt."
 );
 pub static SCRIPT_EXPORT: LazyLock<Option<regex::Regex>> = LazyLock::new(|| regex::Regex::new(r"\bexport\b").ok());
 pub static SCRIPT_LINE_EXPORT: LazyLock<Option<regex::Regex>> =
     LazyLock::new(|| RegexBuilder::new(r"^[ \t]*export\b").multi_line(true).build().ok());
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FacadeKind {
+    Python,
+    Script,
+    Rust,
+}
 pub type Facade = (String, FxHashSet<String>);
 pub type FacadeDir = (String, String, String);
 pub type CheckedDirs = FxHashMap<String, String>;
-pub type FacadeKey = (String, bool);
+pub type FacadeKey = (String, FacadeKind);
 pub type Potential = FxHashMap<FacadeKey, Vec<String>>;
 pub type FacadeCache = FxHashMap<FacadeKey, Vec<FacadeDir>>;
 pub type Resolved = FxHashMap<FacadeKey, Option<Facade>>;

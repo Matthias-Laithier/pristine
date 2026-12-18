@@ -3,6 +3,7 @@ mod globals;
 mod lazy;
 mod model;
 mod ownership;
+mod rust;
 mod writes;
 
 use tree_sitter::Node;
@@ -22,9 +23,10 @@ pub const FIX_HINT: &str =
     "give the state an owner passed to its consumers and keep module-level values as read-only config";
 pub const REGISTRY_HINT: &str = "write the registry as a dict literal in its owning module, listing every entry";
 pub const SUMMARY: &str = "Module-level state written from functions: Python 'global' and in-place writes to module-level \
-    collections; JS/TS reassignment of top-level let/var and writes to top-level array, object, Map, or Set literals. A \
-    collection that a function reads before writing it (a memo) or that test setup resets is allowed. A registry filled \
-    by a function that stores a parameter and hands it back is reported.";
+    collections; JS/TS reassignment of top-level let/var and writes to top-level array, object, Map, or Set literals; Rust \
+    mutable statics and production writes through static interior mutability. Python/JS memos and test setup are allowed. \
+    Rust exempts test scopes, infrastructure caches/sessions/pools/registries/locks/guards/metrics/counters, OnceLock \
+    singletons, and read-only LazyLock values. A registry filled by a function that stores a parameter and hands it back is reported.";
 const PYTHON_GLOBAL_HINTS: &[&str] = &[
     "global",
     "[",
@@ -150,6 +152,9 @@ fn may_have_global_mutation(parsed: &ParsedFile) -> bool {
 }
 
 pub fn check_global_mutation(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return rust::findings(parsed);
+    }
     if !may_have_global_mutation(parsed) {
         return Vec::new();
     }

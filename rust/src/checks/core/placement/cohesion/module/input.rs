@@ -11,6 +11,7 @@ use crate::reports::outcomes::{CohesionFacts, Outcome};
 
 use super::findings::Facts;
 use super::python::{python_clusters, python_clusters_with_tree};
+use super::rust::{exempt_path as exempt_rust_path, pure_barrel as pure_rust_barrel, rust_facts, rust_facts_with_tree};
 use super::symbols::encoded_script_imports;
 
 pub(crate) type Incoming<'a> = FxHashMap<&'a str, Vec<&'a ImportEdge>>;
@@ -24,7 +25,10 @@ fn source_allowed<'a>(
     eligible: &mut FxHashMap<&'a str, bool>,
 ) -> bool {
     *eligible.entry(source).or_insert_with(|| {
-        !excluded(source) && sources.get(source).is_some_and(|source| !is_pure_barrel_source(source))
+        !excluded(source)
+            && sources.get(source).is_some_and(|source| {
+                !is_pure_barrel_source(source) && (!source.path.ends_with(".rs") || !pure_rust_barrel(source.text()))
+            })
     })
 }
 
@@ -76,7 +80,10 @@ pub(crate) fn facts_for_path<'a>(ctx: &'a PathCheckContext, path: &str, source: 
 
 pub(crate) fn excluded(path: &str) -> bool {
     let name = base_name(path);
-    SCRIPT_INDEX_NAMES.contains(&name) || is_test_directory(dir_of(path)) || is_test_name(name)
+    SCRIPT_INDEX_NAMES.contains(&name)
+        || is_test_directory(dir_of(path))
+        || is_test_name(name)
+        || exempt_rust_path(path)
 }
 
 fn worker_facts_with_optional_tree(
@@ -87,6 +94,9 @@ fn worker_facts_with_optional_tree(
 ) -> Option<CohesionFacts> {
     if excluded(path) {
         return None;
+    }
+    if path.ends_with(".rs") {
+        return tree.map_or_else(|| rust_facts(path, text), |tree| rust_facts_with_tree(path, text, tree));
     }
     if path.ends_with(".py") && !path.ends_with("__init__.py") {
         let clusters = tree.map_or_else(|| python_clusters(text), |tree| python_clusters_with_tree(text, tree));

@@ -17,6 +17,7 @@ mod facade_privacy_tests;
 mod facade_tests;
 mod facades;
 mod facades_dir;
+mod rust_facades;
 pub const CHECK: PathCheck = PathCheck {
     check_id: CHECK_ID,
     title: "Public Facade and Private Internal Boundaries",
@@ -78,7 +79,8 @@ pub fn check_facade_boundaries(ctx: &PathCheckContext) -> Vec<Finding> {
     let potential = potential_facades(&graph.sources, &checked, &mut cache.tests);
     let mut context = FacadeContext::new(potential, &graph.sources);
     let mut tagged: BTreeMap<(String, usize, String), Finding> = BTreeMap::new();
-    for edge in &graph.edges {
+    let edges: Vec<ImportEdge> = graph.edges.iter().chain(&graph.rust_mod_edges).cloned().collect();
+    for edge in &edges {
         if let Some(finding) = edge_finding(edge, &checked, &mut cache, &mut context) {
             tagged.insert((edge.source.clone(), edge.line, edge.target.clone()), finding);
         }
@@ -124,11 +126,14 @@ fn facade_violation(
         if covers_source(edge, source_dir, covers, facade_dir) {
             continue;
         }
-        let key = (facade_dir.0.clone(), info.is_python);
+        let key = (facade_dir.0.clone(), info.kind);
         let Some(facade) = context.resolve(&key) else {
             continue;
         };
-        if edge.target == facade.0 || context.uses_python(edge, &facade_dir.0, &facade.1) {
+        if edge.target == facade.0
+            || context.uses_python(edge, &facade_dir.0, &facade.1)
+            || context.uses_rust(edge, &facade_dir.0, &facade.1)
+        {
             return None;
         }
         return Some(bypass_finding(edge, &facade.0));

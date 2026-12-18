@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use tree_sitter::Node;
 
 use crate::checks::testing::suite_b::script_scopes::ScriptResolution;
@@ -11,6 +9,7 @@ use crate::syntax::python_calls::{import_bindings, keyword_values, positional_ar
 use crate::syntax::python_tests::is_python_test_module;
 use crate::syntax::{Language, line_of};
 
+mod rust;
 #[cfg(test)]
 mod tests;
 
@@ -165,7 +164,7 @@ fn script_module_mocks(parsed: &ParsedFile) -> Vec<Finding> {
         .nodes_of(&["call_expression"])
         .into_iter()
         .filter_map(|call| {
-            let callee: Cow<'_, str> = parsed.callee_of(call);
+            let callee = parsed.callee_of(call);
             let mocked = is_module_mock_candidate(&callee)
                 && MODULE_MOCK_CALLS.contains(&resolution.qualified(parsed, call).as_str());
             let specifier = mocked.then(|| internal_specifier(parsed, call)).flatten()?;
@@ -184,6 +183,9 @@ fn mentions_mock(parsed: &ParsedFile) -> bool {
 }
 
 pub(super) fn run(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return rust::run(parsed);
+    }
     if !parsed.is_test || !mentions_mock(parsed) {
         return Vec::new();
     }

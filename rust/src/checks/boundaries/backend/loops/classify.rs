@@ -15,6 +15,9 @@ pub fn check_loop_queries(parsed: &ParsedFile) -> Vec<Finding> {
     if parsed.language.is_script() {
         return script_loop_findings(parsed);
     }
+    if parsed.language == Language::Rust {
+        return super::rust::check_rust_loops(parsed);
+    }
     if parsed.language != Language::Python || parsed.is_test || !parsed.has_kind("for_statement") {
         return Vec::new();
     }

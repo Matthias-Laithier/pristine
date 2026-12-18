@@ -7,6 +7,8 @@ use crate::reports::outcomes::Outcome;
 use crate::imports::edges::ImportEdge;
 
 pub const CHECK_ID: &str = "DEP-14";
+pub(super) const RUST_SIGNALS: &str =
+    "axum|actix_web|rocket|warp|.route(|#[get(|#[post(|#[put(|#[patch(|#[delete(|std::env::var|env::var";
 
 pub(super) type Route = (String, String, String, usize);
 pub(super) type Facts = BTreeMap<String, PyFacts>;
@@ -24,6 +26,25 @@ pub(super) struct PyFacts {
     pub(super) mounts: Vec<(String, String)>,
     pub(super) imports: FxHashMap<String, (usize, Option<String>)>,
     pub(super) settings: FxHashMap<String, (usize, String)>,
+}
+
+pub(super) type RustFactsMap = BTreeMap<String, RustFacts>;
+pub(super) type EnvKeys = BTreeMap<String, (usize, String)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BackendRoute {
+    pub(super) path: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct BackendSettings {
+    pub(super) env_keys: EnvKeys,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RustFacts {
+    pub(super) routes: Vec<BackendRoute>,
+    pub(super) settings: BackendSettings,
 }
 
 pub(super) fn is_skipped(outcomes: &Outcomes, path: &str) -> bool {

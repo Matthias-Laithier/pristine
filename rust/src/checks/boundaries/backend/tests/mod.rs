@@ -4,6 +4,7 @@ mod handlers_tests;
 mod loops_tests;
 mod pydantic_tests;
 mod resources_tests;
+mod rust_tests;
 mod sqlalchemy_tests;
 
 use crate::reports::findings::Finding;

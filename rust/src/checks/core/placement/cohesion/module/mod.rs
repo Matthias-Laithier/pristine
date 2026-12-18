@@ -3,6 +3,7 @@ mod extraction_tests;
 mod findings;
 mod input;
 mod python;
+mod rust;
 mod symbols;
 #[cfg(test)]
 mod tests;

@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use crate::checks::core::placement::cohesion::shared::{
     Graph, MIN_CLUSTER_SIZE, Set, connected_clusters, disjoint_group_count, link_all,
 };
-use crate::checks::core::placement::common::{base_name, finding};
+use crate::checks::core::placement::common::{base_name, dir_of, finding};
 use crate::imports::edges::{ImportEdge, SourceFile};
 use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::CohesionFacts;
@@ -17,6 +17,22 @@ const ERROR_CLUSTERS: usize = 3;
 
 pub(crate) type Facts<'a> = Cow<'a, CohesionFacts>;
 type Roots<'a> = FxHashMap<&'a str, String>;
+
+fn within_directory(path: &str, directory: &str) -> bool {
+    path == directory
+        || directory.is_empty()
+        || directory == "/"
+        || path.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn local_rust_edge(edge: &ImportEdge) -> bool {
+    if !edge.source.ends_with(".rs") || !edge.target.ends_with(".rs") {
+        return false;
+    }
+    let source = dir_of(&edge.source);
+    let target = dir_of(&edge.target);
+    within_directory(source, target) || within_directory(target, source)
+}
 
 fn decoded_graph(encoded: &str) -> (Set, Graph) {
     let clusters: Vec<Vec<String>> = encoded
@@ -79,6 +95,7 @@ fn link_import<'a>(
     roots: &mut Roots<'a>,
     connected: &mut Graph,
     consumers: &mut Graph,
+    count_consumer: bool,
 ) {
     if names.is_empty() {
         return;
@@ -93,9 +110,22 @@ fn link_import<'a>(
         .cloned()
         .collect();
     link_all(connected, &first, &targets);
-    if let Some(directory) = dirs.get(edge.source.as_str()) {
+    if count_consumer && let Some(directory) = dirs.get(edge.source.as_str()) {
         consumers.entry(first).or_default().insert((*directory).to_string());
     }
+}
+
+fn link_edge<'a>(
+    edge: &'a ImportEdge,
+    path: &str,
+    names: &[String],
+    dirs: &FxHashMap<&str, &str>,
+    roots: &mut Roots<'a>,
+    connected: &mut Graph,
+    consumers: &mut Graph,
+) {
+    let count_consumer = !path.ends_with(".rs") || !local_rust_edge(edge);
+    link_import(edge, names, dirs, roots, connected, consumers, count_consumer);
 }
 
 fn cohesion_finding(path: &str, groups: usize) -> Option<Finding> {
@@ -133,7 +163,7 @@ pub(crate) fn module_finding(
     let stem = base_name(path).strip_suffix(".py").unwrap_or(base_name(path));
     for edge in incoming {
         let names = edge_import_names(edge, path, sources, facts, symbols, &by_name, stem)?;
-        link_import(edge, &names, dirs, &mut roots, &mut connected, &mut consumers);
+        link_edge(edge, path, &names, dirs, &mut roots, &mut connected, &mut consumers);
     }
     let groups = disjoint_group_count(
         connected_clusters(&by_name, &connected)

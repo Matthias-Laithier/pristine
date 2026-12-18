@@ -47,6 +47,14 @@ fn in_test_context(parsed: &ParsedFile, node: Node<'_>) -> bool {
     parsed.is_test
         || std::iter::successors(node.parent(), |holder| holder.parent()).any(|holder| is_test_holder(parsed, holder))
 }
+fn in_rust_test_context(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    in_test_context(parsed, node)
+        || std::iter::successors(node.parent(), |holder| holder.parent()).any(|holder| {
+            let tests_module =
+                holder.kind() == "mod_item" && parsed.text_of(holder.child_by_field_name("name")) == Some("tests");
+            tests_module || attributes(holder).any(|attribute| is_cfg_test(parsed, attribute))
+        })
+}
 #[cfg(test)]
 pub(super) fn parse(path: &str, language: crate::syntax::Language, source: &str) -> ParsedFile {
     ParsedFile::parse(

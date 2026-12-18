@@ -1,5 +1,8 @@
 pub mod python;
+mod rust;
 
+#[cfg(test)]
+mod rust_tests;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +20,21 @@ const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 const BACKDOOR_FIX: &str = "inject test dependencies explicitly instead of branching on test-runtime indicators";
 
 const TEST_ENV_KEYS: &[&str] = &["VITEST", "JEST_WORKER_ID", "TESTING", "TEST_MODE"];
+const RUST_TEST_ENV_KEYS: &[&str] = &[
+    "PYTEST_CURRENT_TEST",
+    "TESTING",
+    "TEST_MODE",
+    "IS_TEST",
+    "UNIT_TEST",
+    "IN_TEST",
+    "VITEST",
+    "JEST_WORKER_ID",
+    "DISABLE_AUTH",
+    "SKIP_AUTH",
+    "BYPASS_AUTH",
+    "FAKE_AUTH",
+    "MOCK_MODE",
+];
 const ENV_EQ_OPS: &[&str] = &["===", "!==", "==", "!="];
 const TEST_VALUES: &[&str] = &["test", "testing"];
 
@@ -27,7 +45,8 @@ pub const TEST_BACKDOORS: FileCheck = FileCheck {
               pytest/unittest/_pytest, reads of PYTEST_CURRENT_TEST/TESTING/TEST_MODE/IS_TEST/UNIT_TEST/IN_TEST, or \
               ENV/APP_ENV/ENVIRONMENT/NODE_ENV comparisons to test/testing; JS/TS/JSX/TSX process.env.NODE_ENV or \
               import.meta.env.MODE comparisons to test, and reads of \
-              process.env.VITEST/JEST_WORKER_ID/TESTING/TEST_MODE, import.meta.env.VITEST, or globalThis.__TEST__. \
+              process.env.VITEST/JEST_WORKER_ID/TESTING/TEST_MODE, import.meta.env.VITEST, or globalThis.__TEST__; \
+              Rust test/auth-bypass env::var/var_os/option_env! reads and cfg!(test) branches in production functions. \
               Tests, conftest.py, and .d.ts files are exempt.",
     languages: CheckLanguages::All,
     run: check_test_backdoors,
@@ -51,6 +70,9 @@ fn may_have_test_backdoor(parsed: &ParsedFile) -> bool {
     if parsed.language == Language::Python {
         return mentions_any(text, &["modules", "environ", "getenv"]) && mentions_any(text, &["test", "TEST"]);
     }
+    if parsed.language == Language::Rust {
+        return mentions_any(text, RUST_TEST_ENV_KEYS) || (text.contains("cfg") && text.contains("test"));
+    }
     parsed.language.is_script()
         && mentions_any(text, &["process.env", "import.meta.env", "__TEST__"])
         && mentions_any(text, &["test", "TEST", "JEST_WORKER_ID"])
@@ -67,6 +89,8 @@ fn check_test_backdoors(parsed: &ParsedFile) -> Vec<Finding> {
     let mut findings = Vec::new();
     if parsed.language == Language::Python {
         python::scan(parsed, &mut findings);
+    } else if parsed.language == Language::Rust {
+        rust::scan(parsed, &mut findings);
     } else if parsed.language.is_script() {
         scan_script(parsed, &mut findings);
     }

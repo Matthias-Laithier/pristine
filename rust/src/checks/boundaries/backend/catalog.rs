@@ -8,8 +8,12 @@ pub const FILE_CHECKS: &[FileCheck] = &[
     FileCheck {
         check_id: RESOURCES_CHECK_ID,
         title: "Per-Request and Uncached Backend Resources",
-        summary: "Flags heavyweight database/cache/HTTP/SDK client or BaseSettings construction inside loops or FastAPI route handlers, and uncached BaseSettings provider functions missing @lru_cache/@cache. Tests, scripts/, and __main__.py are exempt.",
-        languages: CheckLanguages::PythonOnly,
+        summary: concat!(
+            "Flags heavyweight database/cache/HTTP/SDK client or BaseSettings construction inside loops or route handlers, ",
+            "and uncached BaseSettings provider functions missing @lru_cache/@cache. Rust reqwest/redis/sqlx pools and clients ",
+            "in loops or HTTP handlers are included. Python tests, scripts/, and __main__.py plus Rust test scopes are exempt."
+        ),
+        languages: CheckLanguages::All,
         run: super::resources::lifecycle::check_resource_lifecycle,
     },
     FileCheck {
@@ -47,7 +51,8 @@ pub const FILE_CHECKS: &[FileCheck] = &[
         summary: concat!(
             "Database and Redis read queries inside Python for loops referencing loop targets (SQLAlchemy, asyncpg/psycopg, Redis ",
             "outside pipeline()), plus JS/TS awaited Prisma, Drizzle/SQL, Redis (error), and fetch (warning) N+1 calls inside ",
-            "for/for..of/while loops, and unbounded prisma.findMany() without take in route handlers (warning). Tests are exempt."
+            "for/for..of/while loops, Rust DB/Redis (error) in for/while loops and reqwest (warning) in for loops, ",
+            "and unbounded prisma.findMany() without take in route handlers (warning). Tests are exempt."
         ),
         languages: CheckLanguages::All,
         run: super::loops::classify::check_loop_queries,

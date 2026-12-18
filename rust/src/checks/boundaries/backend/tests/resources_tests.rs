@@ -108,12 +108,13 @@ const PROVIDER_STANDALONE: &str =
 fn exports_all_backend_checks_in_id_order() {
     let ids: Vec<_> = FILE_CHECKS.iter().map(|check| check.check_id).collect();
     assert_eq!(ids, ["SAFE-28", "SAFE-29", "SAFE-30", "SAFE-31", "SAFE-32", "SAFE-33"]);
+    assert_eq!(FILE_CHECKS[0].languages, CheckLanguages::All);
     assert_eq!(FILE_CHECKS[4].languages, CheckLanguages::All);
     assert!(
         FILE_CHECKS
             .iter()
             .enumerate()
-            .all(|(index, check)| index == 4 || check.languages == CheckLanguages::PythonOnly)
+            .all(|(index, check)| matches!(index, 0 | 4) || check.languages == CheckLanguages::PythonOnly)
     );
 }
 

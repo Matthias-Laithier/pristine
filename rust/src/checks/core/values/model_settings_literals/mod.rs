@@ -1,5 +1,6 @@
 pub mod bindings;
 mod python;
+mod rust;
 
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
@@ -26,7 +27,9 @@ pub const SUMMARY: &str = concat!(
     "or through a same-module literal constant. Any literal model counts on a call to a model SDK client ",
     "(openai, anthropic, mistralai, google.generativeai, cohere) resolved through imports, assignments, annotations, ",
     "and with-statements; elsewhere, a literal naming a known model family or a vendor-prefixed model marks the call. ",
-    "Temperature 0, top_p 1, tests, and shebang scripts are exempt."
+    "Rust struct fields, builder calls, and serde_json::json! objects also flag literal model and sampling settings. ",
+    "Neutral sampling values, tests, and shebang scripts are exempt; Rust also exempts config/settings files and ",
+    "const tables."
 );
 
 pub const CHECK: FileCheck = FileCheck {
@@ -121,6 +124,9 @@ fn script_findings(parsed: &ParsedFile) -> Vec<Finding> {
 }
 
 pub fn run(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return rust::rust_findings(parsed);
+    }
     let (marker, tokens): (&str, &[&str]) = if parsed.language == Language::Python {
         ("keyword_argument", PYTHON_SETTING_KEYS)
     } else {

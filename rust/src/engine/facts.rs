@@ -153,6 +153,12 @@ fn extract_rust(ctx: FactContext<'_>, normalized: Normalized<'_>, checked: &mut 
         checked.rust_imports = extract_rust_imports(&ctx.parsed.text, &ctx.parsed.tree);
     }
     extract_rust_blocks(ctx, checked);
+    if !ctx.parsed.is_test
+        && ctx.needs.cohesion
+        && let Some(text) = normalized.as_ref()
+    {
+        checked.cohesion_facts = extract_cohesion_facts_with_tree(ctx.shown_path, text.as_ref(), &ctx.parsed.tree);
+    }
     extract_contracts(ctx, normalized.as_ref(), checked);
 }
 

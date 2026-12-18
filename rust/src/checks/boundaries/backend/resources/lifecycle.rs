@@ -6,7 +6,7 @@ use super::super::common::{
     qualified_callee, sorted, tail, token_set,
 };
 use super::providers::provider_findings;
-use super::settings::local_settings_classes;
+use super::settings::settings_classes;
 
 static ROUTE_METHODS: LazyLock<Targets> =
     LazyLock::new(|| token_set("get post put patch delete options head api_route"));
@@ -44,6 +44,9 @@ fn triggers(parsed: &ParsedFile) -> Option<(bool, bool)> {
 }
 
 pub fn check_resource_lifecycle(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return super::rust::check_rust_resources(parsed);
+    }
     let Some((has_settings, has_context)) = triggers(parsed) else {
         return Vec::new();
     };
@@ -64,14 +67,6 @@ pub fn check_resource_lifecycle(parsed: &ParsedFile) -> Vec<Finding> {
         ));
     }
     sorted(findings)
-}
-
-fn settings_classes<'a>(parsed: &'a ParsedFile, bindings: &Bindings, has_settings: bool) -> Names<'a> {
-    let declares = has_settings && parsed.text.contains("BaseSettings") && parsed.has_kind("class_definition");
-    if declares {
-        return local_settings_classes(parsed, bindings);
-    }
-    Names::default()
 }
 
 fn call_site_findings(parsed: &ParsedFile, bindings: &Bindings, classes: &Names<'_>) -> Vec<Finding> {

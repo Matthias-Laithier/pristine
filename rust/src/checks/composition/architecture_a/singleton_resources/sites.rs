@@ -1,9 +1,11 @@
 use super::file_facts::{Facts, Outcomes, PACKED_LINE, Sources, is_exempt_directory, is_skipped, outcome_facts};
 use super::python_collect::{KnownSettings, collect, settings, settings_rows};
+use super::rust_facts::{extract_rust_singletons, is_rust_eligible, may_contain_rust_singleton};
 use super::script_facts::extract_script_singletons;
 use crate::files::path_roles::TEST_FILE_NAME;
 use crate::imports::paths::split;
 use crate::imports::repository::roots::nearest_manifest_root;
+use crate::syntax::{Language, ParsedFile};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 pub const SCRIPT_SUFFIXES: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
@@ -34,32 +36,67 @@ fn script_facts_for(path: &str, sources: &Sources, outcomes: &Outcomes) -> (Stri
     let calls = outcome_facts(outcomes, path).unwrap_or_else(|| extract_script_singletons(sources[path].text()));
     (path.to_string(), calls)
 }
-pub fn script_singleton_sites(sources: &Sources, outcomes: &Outcomes) -> Sites {
-    let mut paths: Vec<String> = sources
-        .keys()
-        .filter(|path| is_script_eligible(path) && !is_skipped(outcomes, path))
-        .cloned()
-        .collect();
-    paths.sort_unstable();
-    let scanned: Vec<(String, Facts)> = paths
-        .par_iter()
-        .map(|path| script_facts_for(path, sources, outcomes))
-        .collect();
+type FactsFor = fn(&str, &Sources, &Outcomes) -> (String, Facts);
+
+fn grouped_sites(scanned: Vec<(String, Facts)>, manifests: &[&str]) -> Sites {
     let mut sites = Sites::default();
-    let mut roots: FxHashMap<String, String> = FxHashMap::default();
     for (path, calls) in scanned {
         if calls.is_empty() {
             continue;
         }
-        let root = roots
-            .entry(path.clone())
-            .or_insert_with(|| nearest_manifest_root(&path, &["pyproject.toml"]))
-            .clone();
+        let root = nearest_manifest_root(&path, manifests);
         for (key, line) in calls {
             upsert_site(&mut sites, &root, &path, (key, false), line);
         }
     }
     sites
+}
+
+fn singleton_sites(
+    sources: &Sources,
+    outcomes: &Outcomes,
+    eligible: fn(&str) -> bool,
+    facts_for: FactsFor,
+    manifests: &[&str],
+) -> Sites {
+    let mut paths: Vec<String> = sources
+        .keys()
+        .filter(|path| eligible(path) && !is_skipped(outcomes, path))
+        .cloned()
+        .collect();
+    paths.sort_unstable();
+    let scanned: Vec<(String, Facts)> = paths
+        .par_iter()
+        .map(|path| facts_for(path, sources, outcomes))
+        .collect();
+    grouped_sites(scanned, manifests)
+}
+
+pub fn script_singleton_sites(sources: &Sources, outcomes: &Outcomes) -> Sites {
+    singleton_sites(
+        sources,
+        outcomes,
+        is_script_eligible,
+        script_facts_for,
+        &["pyproject.toml"],
+    )
+}
+
+fn rust_facts_for(path: &str, sources: &Sources, outcomes: &Outcomes) -> (String, Facts) {
+    let calls = outcome_facts(outcomes, path).unwrap_or_else(|| {
+        let text = sources[path].text();
+        if !may_contain_rust_singleton(text) {
+            return Vec::new();
+        }
+        ParsedFile::parse(path.to_string(), Language::Rust, text.to_string(), false)
+            .map(|parsed| extract_rust_singletons(&parsed))
+            .unwrap_or_default()
+    });
+    (path.to_string(), calls)
+}
+
+fn rust_singleton_sites(sources: &Sources, outcomes: &Outcomes) -> Sites {
+    singleton_sites(sources, outcomes, is_rust_eligible, rust_facts_for, &["Cargo.toml"])
 }
 fn is_packed(row: &(String, usize)) -> bool {
     row.1 == PACKED_LINE || (row.1 == 0 && row.0.contains('\n'))
@@ -127,7 +164,13 @@ fn python_sites(facts: &FxHashMap<String, Facts>) -> Sites {
     }
     sites
 }
-pub fn collect_sites(sources: &Sources, outcomes: &Outcomes, has_python: bool, has_script: bool) -> Sites {
+pub fn collect_sites(
+    sources: &Sources,
+    outcomes: &Outcomes,
+    has_python: bool,
+    has_script: bool,
+    has_rust: bool,
+) -> Sites {
     let mut sites = if has_python {
         python_sites(&collect(sources, outcomes))
     } else {
@@ -135,6 +178,11 @@ pub fn collect_sites(sources: &Sources, outcomes: &Outcomes, has_python: bool, h
     };
     if has_script {
         for (key, modules) in script_singleton_sites(sources, outcomes) {
+            sites.entry(key).or_default().extend(modules);
+        }
+    }
+    if has_rust {
+        for (key, modules) in rust_singleton_sites(sources, outcomes) {
             sites.entry(key).or_default().extend(modules);
         }
     }

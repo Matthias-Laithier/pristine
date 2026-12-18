@@ -1,3 +1,8 @@
+mod rust;
+
+#[cfg(test)]
+mod tests;
+
 use tree_sitter::Node;
 
 use crate::checks::core::values::{finding, scope_of};
@@ -43,14 +48,14 @@ pub const NAIVE_CALLS: &[(&str, BoundedCall, bool)] = &[
 ];
 pub const SUMMARY: &str = concat!(
     "Python naive datetimes for instants: datetime.utcnow, utcfromtimestamp, today, and now or fromtimestamp ",
-    "without a timezone. date.today is allowed. JS/TS Date already represents an instant, so this Python-specific ",
-    "check is inapplicable there."
+    "without a timezone. Rust chrono/time naive or host-local datetimes are also flagged; use timezone-aware UTC ",
+    "values instead. date.today, NaiveDate, JS/TS Date, Utc::now, and OffsetDateTime::now_utc are allowed."
 );
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
     title: "Naive Datetimes",
     summary: SUMMARY,
-    languages: CheckLanguages::PythonOnly,
+    languages: CheckLanguages::All,
     run,
 };
 
@@ -112,6 +117,9 @@ fn is_local_time_use(parsed: &ParsedFile, call: Node<'_>, local_results: bool) -
 }
 
 pub fn run(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return rust::rust_findings(parsed);
+    }
     if parsed.language != Language::Python || !parsed.text.contains("datetime") {
         return Vec::new();
     }

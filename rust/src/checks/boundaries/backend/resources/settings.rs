@@ -41,6 +41,14 @@ pub fn local_settings_classes<'a>(parsed: &'a ParsedFile, bindings: &Bindings) -
     }
 }
 
+pub fn settings_classes<'a>(parsed: &'a ParsedFile, bindings: &Bindings, has_settings: bool) -> Names<'a> {
+    let declares = has_settings && parsed.text.contains("BaseSettings") && parsed.has_kind("class_definition");
+    if declares {
+        return local_settings_classes(parsed, bindings);
+    }
+    Names::default()
+}
+
 fn extends_found<'a>(entry: &&(&'a str, Vec<&'a str>), found: &Names<'a>) -> bool {
     let (name, bases) = entry;
     !found.contains(name) && bases.iter().any(|base| found.contains(base))

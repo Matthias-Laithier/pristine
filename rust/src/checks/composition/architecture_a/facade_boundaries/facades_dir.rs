@@ -1,7 +1,7 @@
 use super::super::common::TestCache;
 use super::super::common::path_name;
 use super::definition::{
-    CheckedDirs, FacadeCache, FacadeDir, PYTHON_INIT, Potential, ROOT_DIRS, Sources, dir_of, private_owner,
+    CheckedDirs, FacadeCache, FacadeDir, FacadeKind, PYTHON_INIT, Potential, ROOT_DIRS, Sources, dir_of, private_owner,
     pure_parents,
 };
 use crate::imports::barrels::SCRIPT_INDEX_NAMES;
@@ -11,7 +11,7 @@ pub struct DstInfo {
     pub ddir: String,
     pub owner: Option<String>,
     pub cdirs: Vec<FacadeDir>,
-    pub is_python: bool,
+    pub kind: FacadeKind,
     pub double_slash: bool,
 }
 fn facade_entry(directory: &str, paths: Option<&Vec<String>>) -> Option<FacadeDir> {
@@ -22,17 +22,17 @@ fn facade_entry(directory: &str, paths: Option<&Vec<String>>) -> Option<FacadeDi
     };
     Some((directory.to_string(), format!("{directory}/"), only))
 }
-fn pure_dir_facades(target: &str, potential: &Potential, python: bool) -> Vec<FacadeDir> {
+fn pure_dir_facades(target: &str, potential: &Potential, kind: FacadeKind) -> Vec<FacadeDir> {
     pure_parents(target)
         .iter()
         .rev()
-        .filter_map(|directory| facade_entry(directory, potential.get(&(directory.clone(), python))))
+        .filter_map(|directory| facade_entry(directory, potential.get(&(directory.clone(), kind))))
         .collect()
 }
-fn unvisited_chain(start: &str, cache: &FacadeCache, python: bool) -> (String, Vec<String>) {
+fn unvisited_chain(start: &str, cache: &FacadeCache, kind: FacadeKind) -> (String, Vec<String>) {
     let mut missing: Vec<String> = Vec::new();
     let mut directory = start.to_string();
-    while directory != "." && !cache.contains_key(&(directory.clone(), python)) {
+    while directory != "." && !cache.contains_key(&(directory.clone(), kind)) {
         missing.push(directory.clone());
         directory = dir_of(&directory);
         if missing.len() > 10_000 {
@@ -46,45 +46,69 @@ pub fn dir_facades(
     target: &str,
     potential: &Potential,
     cache: &mut FacadeCache,
-    python: bool,
+    kind: FacadeKind,
 ) -> Vec<FacadeDir> {
     if target.contains("//") || target.starts_with('/') || target.starts_with("./") {
-        return pure_dir_facades(target, potential, python);
+        return pure_dir_facades(target, potential, kind);
     }
-    let (base, missing) = unvisited_chain(start, cache, python);
-    let mut dirs = cache.get(&(base, python)).cloned().unwrap_or_default();
+    let (base, missing) = unvisited_chain(start, cache, kind);
+    let mut dirs = cache.get(&(base, kind)).cloned().unwrap_or_default();
     for directory in missing.iter().rev() {
-        if let Some(entry) = facade_entry(directory, potential.get(&(directory.clone(), python))) {
+        if let Some(entry) = facade_entry(directory, potential.get(&(directory.clone(), kind))) {
             dirs.push(entry);
         }
-        cache.insert((directory.clone(), python), dirs.clone());
+        cache.insert((directory.clone(), kind), dirs.clone());
     }
     dirs
 }
+fn facade_kind(name: &str) -> Option<FacadeKind> {
+    match name {
+        PYTHON_INIT => Some(FacadeKind::Python),
+        "mod.rs" | "lib.rs" => Some(FacadeKind::Rust),
+        name if SCRIPT_INDEX_NAMES.contains(&name) => Some(FacadeKind::Script),
+        _ => None,
+    }
+}
+
+fn missing_python_sibling(sources: &Sources, directory: &str, kind: FacadeKind) -> bool {
+    if kind != FacadeKind::Python {
+        return false;
+    }
+    let parent = dirname(directory);
+    let sibling = if parent.is_empty() {
+        String::from(PYTHON_INIT)
+    } else {
+        format!("{parent}/{PYTHON_INIT}")
+    };
+    !sources.contains_key(&sibling)
+}
+
 pub fn potential_facades(sources: &Sources, checked: &CheckedDirs, tests: &mut TestCache) -> Potential {
     let mut potential: Potential = FxHashMap::default();
     for path in sources.keys() {
-        let name = path_name(path);
-        let python = name == PYTHON_INIT;
-        if !SCRIPT_INDEX_NAMES.contains(&name) && !python {
+        let Some(kind) = facade_kind(path_name(path)) else {
             continue;
-        }
-        let directory = dir_of(path);
-        if ROOT_DIRS.contains(&directory.as_str()) || (!checked.contains_key(path) && tests.is_test(path)) {
-            continue;
-        }
-        let parent = if python { dirname(&directory) } else { "" };
-        let sibling_init = if parent.is_empty() {
-            String::from(PYTHON_INIT)
-        } else {
-            format!("{parent}/{PYTHON_INIT}")
         };
-        if !python || sources.contains_key(&sibling_init) {
-            potential.entry((directory, python)).or_default().push(path.clone());
+        let directory = dir_of(path);
+        let root = kind != FacadeKind::Rust && ROOT_DIRS.contains(&directory.as_str());
+        if root
+            || (!checked.contains_key(path) && tests.is_test(path))
+            || missing_python_sibling(sources, &directory, kind)
+        {
+            continue;
         }
+        potential.entry((directory, kind)).or_default().push(path.clone());
     }
     potential
 }
+fn dst_kind(path: &str) -> FacadeKind {
+    match path.rsplit_once('.').map(|(_, suffix)| suffix) {
+        Some("py") => FacadeKind::Python,
+        Some("rs") => FacadeKind::Rust,
+        _ => FacadeKind::Script,
+    }
+}
+
 pub fn dst_info(
     dst: &str,
     checked: &CheckedDirs,
@@ -96,11 +120,11 @@ pub fn dst_info(
         return None;
     }
     let ddir = checked.get(dst).cloned().unwrap_or_else(|| dir_of(dst));
-    let is_python = dst.ends_with(".py");
+    let kind = dst_kind(dst);
     let cdirs = if potential.is_empty() {
         Vec::new()
     } else {
-        dir_facades(&ddir, dst, potential, facades, is_python)
+        dir_facades(&ddir, dst, potential, facades, kind)
     };
     let owner = private_owner(dst);
     let double_slash = dst.contains("//") || dst.starts_with("./");
@@ -108,7 +132,7 @@ pub fn dst_info(
         ddir,
         owner,
         cdirs,
-        is_python,
+        kind,
         double_slash,
     })
 }

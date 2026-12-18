@@ -1,8 +1,12 @@
 mod collections;
 mod limiters;
 mod python;
+mod rust;
 mod scripts;
 mod work;
+
+#[cfg(test)]
+mod rust_tests;
 
 use std::sync::LazyLock;
 
@@ -19,6 +23,36 @@ const FIX: &str =
     "run it through an asyncio.Semaphore or a bounded pool, or iterate a collection with a named fixed bound";
 const PYTHON_REQUIRED_TEXT: &[&str] = &["gather", "TaskGroup", "create_task_group"];
 const SCRIPT_REQUIRED_TEXT: &[&str] = &["Promise", "all", "map", "async", "await"];
+const RUST_REQUIRED_TEXT: &[&str] = &["join_all", "try_join_all", "JoinSet", "spawn"];
+const RUST_BOUNDS: &[&str] = &[
+    "Semaphore",
+    "acquire_owned",
+    "acquire",
+    "buffer_unordered",
+    "buffered",
+    "chunks",
+    "LIMIT",
+    "MAX_CONCUR",
+];
+const RUST_DYNAMIC_MARKERS: &[&str] = &[
+    "vec!",
+    ".iter",
+    ".into_iter",
+    ".map",
+    ".filter",
+    ".flat_map",
+    ".collect",
+    ".clone",
+    ".to_vec",
+    ".values",
+    ".keys",
+    ".next",
+    ".pop",
+    ".is_empty",
+    ".len",
+    "::iter",
+    "::stream",
+];
 const LOOP_CLAUSE_KINDS: &[&str] = &["for_statement", "for_in_clause"];
 const TIMEOUT_ARGUMENTS: &[&str] = &[
     "timeout",
@@ -60,7 +94,9 @@ pub const CHECK: FileCheck = FileCheck {
         "record, slices, literals, loads that pass a size, tests, and durable workflow modules are exempt. JS/TS ",
         "Promise.all(items.map(async ...)) over a variable assigned only awaited imported loads, with awaited callback ",
         "work. Parameters, local loads, sized loads, tests and durable workflows are exempt. Callbacks using an imported ",
-        "p-limit factory's limiter are exempt."
+        "p-limit factory's limiter are exempt. Rust join_all/try_join_all over dynamic collections and tokio::spawn or ",
+        "JoinSet spawns in loops without a concurrency bound are reported; small fixed literals, rayon, tests and bounded ",
+        "work are exempt."
     ),
     languages: CheckLanguages::All,
     run: check_unbounded_fan_out,
@@ -101,6 +137,7 @@ fn may_fan_out(parsed: &ParsedFile) -> bool {
     match parsed.language {
         Language::Python => PYTHON_REQUIRED_TEXT.iter().any(|token| parsed.text.contains(token)),
         language if language.is_script() => SCRIPT_REQUIRED_TEXT.iter().all(|token| parsed.text.contains(token)),
+        Language::Rust => RUST_REQUIRED_TEXT.iter().any(|token| parsed.text.contains(token)),
         _ => false,
     }
 }
@@ -111,6 +148,9 @@ pub fn check_unbounded_fan_out(parsed: &ParsedFile) -> Vec<Finding> {
     }
     if parsed.language.is_script() {
         return scripts::script_fan_out(parsed);
+    }
+    if parsed.language == Language::Rust {
+        return rust::rust_fan_out(parsed);
     }
     if parsed.language != Language::Python || parsed.is_test {
         return Vec::new();

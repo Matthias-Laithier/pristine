@@ -4,7 +4,7 @@ use super::patterns::{CHECK_ID, ENTRYPOINT_PATH, JS_KINDS, PREVIEW_LENGTH, PY_KI
 use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, line_of};
 
-type Hit = (usize, usize, WorkSpec);
+pub(super) type Hit = (usize, usize, WorkSpec);
 
 struct ScanFacts<'a> {
     active: &'a [&'a str],
@@ -57,7 +57,7 @@ fn collect_hits(parsed: &ParsedFile, facts: &ScanFacts<'_>) -> Vec<Hit> {
     hits
 }
 
-fn render(parsed: &ParsedFile, mut hits: Vec<Hit>) -> Vec<Finding> {
+pub(super) fn render(parsed: &ParsedFile, mut hits: Vec<Hit>) -> Vec<Finding> {
     hits.sort_by_key(|(start, _, _)| *start);
     hits.dedup_by_key(|(_, line, _)| *line);
     hits.into_iter()
@@ -93,6 +93,9 @@ fn filter_python(parsed: &ParsedFile) -> bool {
 }
 
 pub fn check_import_time_work(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return super::rust::check(parsed);
+    }
     if excluded(parsed) {
         return Vec::new();
     }

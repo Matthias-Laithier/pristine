@@ -45,12 +45,17 @@ fn load_for_paths(paths: &[String]) -> (Option<RepoContract>, Option<Finding>) {
         ),
     }
 }
-fn relative_paths(graph: &ImportGraph, checked: &FxHashSet<String>, root_dir: Option<&str>) -> RelPaths {
+fn relative_paths(
+    graph: &ImportGraph,
+    edges: &[ImportEdge],
+    checked: &FxHashSet<String>,
+    root_dir: Option<&str>,
+) -> RelPaths {
     graph
         .sources
         .keys()
         .chain(checked.iter())
-        .chain(graph.edges.iter().flat_map(|edge| [&edge.source, &edge.target]))
+        .chain(edges.iter().flat_map(|edge| [&edge.source, &edge.target]))
         .map(|path| (path.clone(), contract_relative(path, root_dir)))
         .collect()
 }
@@ -91,9 +96,10 @@ pub fn check_contract_boundaries(ctx: &PathCheckContext) -> Vec<Finding> {
     };
     let checked: FxHashSet<String> = paths.iter().cloned().collect();
     let graph = repository_import_graph_arc(paths);
+    let edges: Vec<ImportEdge> = graph.edges.iter().chain(&graph.rust_mod_edges).cloned().collect();
     let root_dir = contract.root_dir.as_deref();
-    let rel_paths = relative_paths(&graph, &checked, root_dir);
-    let mut findings = edge_findings(&graph.edges, &contract, &rel_paths, &checked);
+    let rel_paths = relative_paths(&graph, &edges, &checked, root_dir);
+    let mut findings = edge_findings(&edges, &contract, &rel_paths, &checked);
     findings.extend(source_findings(&graph, &contract, &checked, &rel_paths));
     findings
 }

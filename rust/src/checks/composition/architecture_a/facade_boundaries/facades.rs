@@ -1,8 +1,9 @@
 use super::super::common::{field_children, import_name, path_name, python_string_value};
 use super::definition::{
-    Facade, FacadeKey, PYTHON_INIT, Potential, Resolved, SCRIPT_EXPORT, SCRIPT_LINE_EXPORT, SCRIPT_NOISE, Sources,
-    dir_of, stem_of,
+    Facade, FacadeKey, FacadeKind, PYTHON_INIT, Potential, Resolved, SCRIPT_EXPORT, SCRIPT_LINE_EXPORT, SCRIPT_NOISE,
+    Sources, dir_of, stem_of,
 };
+use super::rust_facades::{rust_facade_exports, uses_rust_facade};
 use crate::imports::edges::ImportEdge;
 use crate::imports::python_statements::{PythonImport, parse_python_ast, python_imports};
 use crate::syntax::{named_children, node_text};
@@ -121,20 +122,23 @@ impl<'a> FacadeContext<'a> {
             imports: FxHashMap::default(),
         }
     }
-    fn facade_of(&self, path: &str, directory: &str, is_python: bool) -> Option<Facade> {
+    fn facade_of(&self, path: &str, directory: &str, kind: FacadeKind) -> Option<Facade> {
         let source = self.sources.get(path)?;
         let text = source.text();
-        if is_python {
-            let exports = python_exports(text, path_name(directory));
-            return (!exports.is_empty()).then(|| (path.to_string(), exports));
+        match kind {
+            FacadeKind::Python => {
+                let exports = python_exports(text, path_name(directory));
+                (!exports.is_empty()).then(|| (path.to_string(), exports))
+            }
+            FacadeKind::Script => script_facade(text).then(|| (path.to_string(), FxHashSet::default())),
+            FacadeKind::Rust => rust_facade_exports(text).map(|exports| (path.to_string(), exports)),
         }
-        script_facade(text).then(|| (path.to_string(), FxHashSet::default()))
     }
     pub fn resolve(&mut self, key: &FacadeKey) -> Option<Facade> {
         if let Some(cached) = self.resolved.get(key) {
             return cached.clone();
         }
-        let (directory, is_python) = key;
+        let (directory, kind) = key;
         let mut candidates = self.potential.get(key).cloned().unwrap_or_default();
         if candidates.len() > 1 {
             candidates.sort();
@@ -142,10 +146,19 @@ impl<'a> FacadeContext<'a> {
         let found = candidates
             .iter()
             .rev()
-            .find_map(|path| self.facade_of(path, directory, *is_python));
+            .find_map(|path| self.facade_of(path, directory, *kind));
         self.resolved.insert(key.clone(), found.clone());
         found
     }
+    pub fn uses_rust(&self, edge: &ImportEdge, facade_dir: &str, exports: &FxHashSet<String>) -> bool {
+        if !edge.source.ends_with(".rs") || exports.is_empty() {
+            return false;
+        }
+        self.sources
+            .get(&edge.source)
+            .is_some_and(|source| uses_rust_facade(source, edge, facade_dir, exports))
+    }
+
     pub fn uses_python(&mut self, edge: &ImportEdge, facade_dir: &str, exports: &FxHashSet<String>) -> bool {
         if !edge.source.ends_with(".py") || exports.is_empty() {
             return false;

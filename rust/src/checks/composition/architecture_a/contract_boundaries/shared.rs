@@ -3,11 +3,14 @@ use crate::contract::{OwnershipRule, matches_glob};
 use crate::files::paths::{pure_path_string, pure_posix_parts};
 use crate::imports::edges::{ImportEdge, SourceFile};
 use crate::imports::python_statements::python_imports;
+use crate::imports::rust_imports::{external_crates_in_imports, extract_rust_imports};
 use crate::imports::script_imports::specifiers::script_external_imports;
+use crate::syntax::{Language, parse_tree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 pub const CHECK_ID: &str = "DEP-7";
 pub const PYTHON_SUFFIX: &str = ".py";
+pub const RUST_SUFFIX: &str = ".rs";
 pub const FUNCTION_PREFIX_WINDOW: usize = 32;
 pub const SUMMARY: &str = "Enforces optional pristine.toml or [tool.pristine] layers (direct and transitive one-way top-down flow), cross-boundary import restrictions, isolated sibling feature directories, forbidden module imports, and declarative ownership rules.";
 pub type Violation = Option<(Vec<String>, usize)>;
@@ -60,7 +63,24 @@ pub fn module_matches(imported: &str, forbidden: &str) -> bool {
         || imported.starts_with(&format!("{forbidden}."))
         || imported.starts_with(&format!("{forbidden}/"))
 }
+fn rust_external_imports(source: &SourceFile) -> Vec<(String, usize)> {
+    let Some(tree) = parse_tree(Language::Rust, source.text().as_bytes()) else {
+        return Vec::new();
+    };
+    let imports: Vec<_> = extract_rust_imports(source.text(), &tree)
+        .into_iter()
+        .filter(|import| !import.in_test)
+        .collect();
+    external_crates_in_imports(&imports)
+        .into_iter()
+        .map(|(line, name)| (name, line))
+        .collect()
+}
+
 pub fn external_imports(source: &SourceFile) -> Vec<(String, usize)> {
+    if source.path.ends_with(RUST_SUFFIX) {
+        return rust_external_imports(source);
+    }
     if source.path.ends_with(PYTHON_SUFFIX) {
         python_imports(source.text())
             .into_iter()

@@ -17,6 +17,13 @@ const SUBDIR_TREE: &[(&str, &str)] = fixtures![
     "src/domain/order.ts" => "import { dto } from '../api/dto';\nexport const order = dto;\n",
     "tests/domain/order.test.ts" => "import { dto } from '../../src/api/dto';\nexpect(dto).toBe(1);\n",
 ];
+const RUST_TREE: &[(&str, &str)] = fixtures![
+    "pristine.toml" => "layers = [\"api\", \"domain\"]\n[[forbidden_imports]]\nmodule = \"reqwest\"\nreason = \"use shared HTTP\"\n",
+    "src/lib.rs" => "pub mod api;\npub mod domain;\n",
+    "src/api/mod.rs" => "pub struct Dto;\n",
+    "src/domain/mod.rs" => "mod order;\n",
+    "src/domain/order.rs" => "use crate::api::Dto;\nuse reqwest::Client;\npub struct Order;\n",
+];
 #[test]
 fn enforces_top_down_layers() {
     let findings = check_contract_tree(
@@ -40,6 +47,22 @@ fn enforces_top_down_layers() {
         "layer 'domain' imports broader layer 'api'"
     ));
 }
+#[test]
+fn enforces_layers_and_forbidden_imports_in_rust() {
+    let findings = check_contract_tree("dep7-rust", RUST_TREE, &["src/domain/order.rs"]);
+    expect_errors(
+        &findings,
+        CHECK_ID,
+        &[("src/domain/order.rs", 1), ("src/domain/order.rs", 2)],
+    );
+    assert!(message_contains(
+        &findings,
+        0,
+        "layer 'domain' imports broader layer 'api'"
+    ));
+    assert!(message_contains(&findings, 1, "use shared HTTP"));
+}
+
 #[test]
 fn reports_transitive_layer_bypass_chain() {
     let findings = check_contract_tree(

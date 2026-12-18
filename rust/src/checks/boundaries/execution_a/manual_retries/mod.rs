@@ -1,11 +1,13 @@
+mod finding;
+mod rust;
+
 use tree_sitter::Node;
 
 use super::common::{self, Bindings};
 use crate::checks::definitions::{CheckLanguages, FileCheck};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::owned_nodes;
-use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, line_of, named_children};
-const CHECK_ID: &str = "SAFE-18";
+use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, named_children};
 const EXIT_KINDS: &[&str] = &["return_statement", "break_statement"];
 const PYTHON_LOOPS: &[&str] = &["for_statement", "while_statement"];
 const PYTHON_SCOPE_STOPS: &[&str] = &["function_definition", "lambda", "class_definition"];
@@ -23,12 +25,12 @@ const SCRIPT_SLEEPS: &[&str] = &["setTimeout", "globalThis.setTimeout", "window.
 const SCRIPT_FIX: &str =
     "use a dedicated retry utility with bounded attempts, backoff, and jitter instead of manual catch/setTimeout loops";
 pub const CHECK: FileCheck = FileCheck {
-    check_id: CHECK_ID,
+    check_id: finding::CHECK_ID,
     title: "Hand-Rolled Retry Loops",
     summary: concat!(
-        "Manual retry loops combining for/while, try/except (or try/catch), and sleep/setTimeout backoff ",
-        "(either sleeping in the catch/except clause or returning/breaking on try success). Python code should ",
-        "use tenacity (@retry / AsyncRetrying); JS/TS should use a bounded retry helper. Tests are exempt."
+        "Manual retry loops combining for/while with error handling and sleep/backoff or explicit retry counters. ",
+        "Python should use tenacity (@retry / AsyncRetrying); JS/TS and Rust should use bounded retry helpers. ",
+        "Tests are exempt."
     ),
     languages: CheckLanguages::All,
     run: check_manual_retries,
@@ -81,15 +83,6 @@ fn is_python_retry_loop(loop_node: Node<'_>, parsed: &ParsedFile, bindings: &Bin
         .any(|try_node| try_is_python_retry(try_node, loop_has_sleep, parsed, bindings))
 }
 
-fn retry_finding(parsed: &ParsedFile, loop_node: Node<'_>, fix: &str) -> Finding {
-    common::check_finding!(
-        parsed,
-        line_of(loop_node),
-        Severity::Error,
-        format!("hand-rolled retry loop; {fix}"),
-    )
-}
-
 fn python_retries(parsed: &ParsedFile) -> Vec<Finding> {
     let bindings = common::python_bindings(parsed);
     if !bindings
@@ -102,7 +95,7 @@ fn python_retries(parsed: &ParsedFile) -> Vec<Finding> {
         .nodes_of(PYTHON_LOOPS)
         .into_iter()
         .filter(|loop_node| is_python_retry_loop(*loop_node, parsed, &bindings))
-        .map(|loop_node| retry_finding(parsed, loop_node, PYTHON_FIX))
+        .map(|loop_node| finding::retry(parsed, loop_node, PYTHON_FIX))
         .collect()
 }
 
@@ -169,7 +162,7 @@ fn script_retries(parsed: &ParsedFile) -> Vec<Finding> {
         .nodes_of(SCRIPT_LOOPS)
         .into_iter()
         .filter(|loop_node| is_script_retry_loop(*loop_node, parsed, &stops))
-        .map(|loop_node| retry_finding(parsed, loop_node, SCRIPT_FIX))
+        .map(|loop_node| finding::retry(parsed, loop_node, SCRIPT_FIX))
         .collect()
 }
 
@@ -184,6 +177,7 @@ fn may_retry_manually(parsed: &ParsedFile) -> bool {
         language if language.is_script() => {
             parsed.text.contains("setTimeout") && parsed.text.contains("catch") && parsed.has_kind("try_statement")
         }
+        Language::Rust => rust::may_retry(parsed),
         _ => false,
     }
 }
@@ -195,6 +189,7 @@ pub fn check_manual_retries(parsed: &ParsedFile) -> Vec<Finding> {
     match parsed.language {
         Language::Python => python_retries(parsed),
         language if language.is_script() => script_retries(parsed),
+        Language::Rust => rust::rust_retries(parsed),
         _ => Vec::new(),
     }
 }

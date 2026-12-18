@@ -1,4 +1,7 @@
 mod literals;
+mod rust;
+#[cfg(test)]
+mod tests;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -11,7 +14,7 @@ use crate::imports::edges::{SourceFile, cwd_realpath};
 use crate::imports::repository::graph::build_import_graph_arc_at;
 use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::{ContractHit, Outcome};
-use literals::{MIN_DUPLICATE_FILES, extract_literals, is_eligible};
+use literals::{MIN_DUPLICATE_FILES, is_eligible};
 
 pub use literals::{CHECK_ID, extract_contract_hits};
 
@@ -34,10 +37,7 @@ fn source_hits<'a>(
         Some(Outcome::Checked(outcome)) => outcome.contract_hits.as_deref(),
         _ => None,
     };
-    cached.map_or_else(
-        || Cow::Owned(extract_literals(source.text(), path.ends_with(".py"))),
-        Cow::Borrowed,
-    )
+    cached.map_or_else(|| Cow::Owned(extract_contract_hits(path, source.text())), Cow::Borrowed)
 }
 
 fn extract_hits<'a>(

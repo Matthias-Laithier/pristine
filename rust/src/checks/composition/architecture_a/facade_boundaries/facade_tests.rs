@@ -42,6 +42,25 @@ const MULTIPLE_TREE: &[(&str, &str)] = fixtures![
     "src/billing/tax.ts" => "export const tax = 1;\n",
     "src/orders/bad.ts" => "import { tax } from '../billing/tax';\nexport const bad = tax;\n",
 ];
+const RUST_MOD_TREE: &[(&str, &str)] = fixtures![
+    "src/lib.rs" => "pub mod billing;\npub mod orders;\n",
+    "src/billing/mod.rs" => "mod tax;\npub use self::tax::Tax;\n",
+    "src/billing/tax.rs" => "pub struct Tax;\n",
+    "src/orders/good.rs" => "use crate::billing::Tax;\npub fn good() {}\n",
+    "src/orders/bad.rs" => "use crate::billing::tax::Tax;\npub fn bad() {}\n",
+];
+const RUST_LIB_TREE: &[(&str, &str)] = fixtures![
+    "src/package/lib.rs" => "mod billing;\npub use self::billing::Tax;\n",
+    "src/package/billing.rs" => "pub struct Tax;\n",
+    "src/orders/good.rs" => "use crate::package::Tax;\npub fn good() {}\n",
+    "src/orders/bad.rs" => "use crate::package::billing::Tax;\npub fn bad() {}\n",
+];
+const RUST_REEXPORT_TREE: &[(&str, &str)] = fixtures![
+    "src/package/mod.rs" => "mod parameters;\npub use self::parameters::{helper, parameters};\n",
+    "src/package/parameters.rs" => "pub fn helper() {}\npub fn parameters() {}\n",
+    "src/orders/good.rs" => "use crate::package::parameters;\npub fn good() { parameters(); }\n",
+    "src/orders/bad.rs" => "use crate::package::parameters::helper;\npub fn bad() { helper(); }\n",
+];
 #[test]
 fn flags_ts_facade_bypasses_and_prefers_the_sorted_last_candidate() {
     let findings = check_tree("dep8-ts", TS_TREE, check_facade_boundaries);
@@ -72,6 +91,22 @@ fn flags_python_facade_bypasses_and_honors_aliases() {
         ));
     }
 }
+#[test]
+fn flags_rust_facade_bypasses_for_mod_and_lib_files() {
+    for (label, tree, facade) in [
+        ("dep8-rust-mod", RUST_MOD_TREE, "src/billing/mod.rs"),
+        ("dep8-rust-lib", RUST_LIB_TREE, "src/package/lib.rs"),
+        ("dep8-rust-reexport", RUST_REEXPORT_TREE, "src/package/mod.rs"),
+    ] {
+        let findings = check_tree(label, tree, check_facade_boundaries);
+        assert_eq!(findings.len(), 1, "{label}: {findings:?}");
+        assert_eq!(findings[0].path, "src/orders/bad.rs");
+        assert_eq!(findings[0].line, 1);
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(message_contains(&findings, 0, &format!("bypasses facade '{facade}'")));
+    }
+}
+
 #[test]
 fn ignores_root_indexes_and_router_root_routes() {
     assert!(check_tree("dep8-roots", ROOTS_TREE, check_facade_boundaries).is_empty());
