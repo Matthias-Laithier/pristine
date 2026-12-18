@@ -1,4 +1,15 @@
-use super::super::super::tests::support::{Severity, TempRepo, assert_locations};
+use std::path::Path;
+
+use rustc_hash::FxHashMap;
+
+use super::super::super::tests::support::{Finding, Severity, TempRepo, assert_locations};
+use super::{imports, sections};
+
+fn findings_with_cargo_home(repo: &TempRepo, directory: &str, path: &str, cargo_home: &Path) -> Vec<Finding> {
+    let deps = sections::find_cargo_deps_with_cargo_home(directory, &repo.current, Some(cargo_home))
+        .expect("fixture Cargo manifest");
+    imports::findings(path, &deps, &repo.current, &FxHashMap::default())
+}
 
 #[test]
 fn workspace_path_dependencies_use_target_lib_names() {
@@ -73,4 +84,56 @@ fn test_helper_paths_are_exempt() {
         "src/lib.rs" => "use rand::Rng;\n"
     ]);
     assert_locations(&repo.findings(), &[("src/lib.rs", 1, Severity::Error)]);
+}
+
+#[test]
+fn registry_lib_names_resolve_only_direct_locked_dependencies() {
+    let mut repo = TempRepo::new("registry-lib-names");
+    repo.writes(fixtures![
+        "Cargo.toml" => "[workspace]\nmembers = [\"crates/app\"]\n\n[workspace.dependencies]\nexternal-pkg = \"1.2\"\n",
+        "crates/app/Cargo.toml" =>
+            "[package]\nname = \"demo\"\n\n[dependencies]\nexternal-pkg = { workspace = true }\n",
+        "Cargo.lock" => concat!(
+            "version = 3\n\n[[package]]\nname = \"external-pkg\"\nversion = \"1.2.3\"\n\n",
+            "[[package]]\nname = \"transitive\"\nversion = \"1.0.0\"\n"
+        ),
+        "crates/app/src/lib.rs" => "use external_actual::Parser;\nuse transitive_native::Hidden;\n",
+        "cargo-home/registry/src/index.test/external-pkg-1.2.3/Cargo.toml" =>
+            "[package]\nname = \"external-pkg\"\nversion = \"1.2.3\"\n\n[lib]\nname = \"external_actual\"\n",
+        "cargo-home/registry/src/index.test/transitive-1.0.0/Cargo.toml" =>
+            "[package]\nname = \"transitive\"\nversion = \"1.0.0\"\n\n[lib]\nname = \"transitive_native\"\n"
+    ]);
+    let cargo_home = Path::new(&repo.current).join("cargo-home");
+    let findings = findings_with_cargo_home(&repo, "crates/app/src", "crates/app/src/lib.rs", &cargo_home);
+    assert_locations(&findings, &[("crates/app/src/lib.rs", 2, Severity::Warning)]);
+}
+
+#[test]
+fn known_lib_names_work_without_lockfile_or_registry_cache() {
+    let mut repo = TempRepo::new("known-lib-names");
+    repo.writes(fixtures![
+        "Cargo.toml" => concat!(
+            "[package]\nname = \"demo\"\n\n[dependencies]\nlibcst = \"0.4\"\n",
+            "rust-crypto = \"0.2\"\nrust-argon2 = \"1\"\n"
+        ),
+        "src/lib.rs" => "use libcst_native::Parser;\nuse crypto::Digest;\nuse argon2::Argon2;\n"
+    ]);
+    let cargo_home = Path::new(&repo.current).join("missing-cargo-home");
+    assert!(findings_with_cargo_home(&repo, "src", "src/lib.rs", &cargo_home).is_empty());
+}
+
+#[test]
+fn macro_declared_modules_are_local_but_unknown_crates_are_not() {
+    let mut repo = TempRepo::new("macro-module-names");
+    repo.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    repo.write(
+        "src/lib.rs",
+        concat!(
+            "cfg_has_atomic_u64! {\n    mod imp { pub struct Foo; }\n}\n",
+            "define! {\n    pub mod static_macro { pub struct Bar; }\n}\n",
+            "declare! { mod declared; }\nuse imp::Foo;\nuse static_macro::Bar;\n",
+            "use declared::Foo;\nuse bogus_crate::Foo;\n"
+        ),
+    );
+    assert_locations(&repo.findings(), &[("src/lib.rs", 11, Severity::Warning)]);
 }

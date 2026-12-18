@@ -27,6 +27,9 @@ const REDIS_KEYS_MESSAGE: &str =
     "Redis .keys() blocks the single-threaded server in production; use .scan_iter() instead";
 
 pub fn check_cache_and_queues(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust {
+        return super::rust_caches::check_rust_caches(parsed);
+    }
     if parsed.language != Language::Python {
         return Vec::new();
     }

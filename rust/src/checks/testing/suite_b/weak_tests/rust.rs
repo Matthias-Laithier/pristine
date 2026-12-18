@@ -86,18 +86,22 @@ fn asserting_macros(parsed: &ParsedFile) -> FxHashSet<&str> {
         .collect()
 }
 
+fn compile_time_assertion(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    let pattern = if node.kind() == "const_item" { "name" } else { "pattern" };
+    let complete = node.child_by_field_name("type").is_some() && node.child_by_field_name("value").is_some();
+    parsed.text_of(node.child_by_field_name(pattern)) == Some("_") && complete
+}
+
 fn node_is_assertion(parsed: &ParsedFile, node: Node<'_>, local_macros: &FxHashSet<&str>) -> bool {
     match node.kind() {
         "macro_invocation" => {
-            let name = parsed
-                .text_of(node.child_by_field_name("macro"))
-                .unwrap_or("")
-                .rsplit("::")
-                .next()
-                .unwrap_or("");
+            let macro_name = node.child_by_field_name("macro");
+            let name = parsed.text_of(macro_name).unwrap_or("");
+            let name = name.rsplit("::").next().unwrap_or("");
             assertion_macro(name) || local_macros.contains(name) || text_contains_assertion(parsed.node_text(node))
         }
         "call_expression" => assertion_call(parsed, node),
+        "const_item" | "let_declaration" => compile_time_assertion(parsed, node),
         _ => false,
     }
 }
@@ -123,7 +127,7 @@ fn index_evidence(parsed: &ParsedFile) -> Evidence<'_> {
         names: function_names(parsed),
         ..Evidence::default()
     };
-    for node in parsed.nodes_of(&["macro_invocation", "call_expression"]) {
+    for node in parsed.nodes_of(&["macro_invocation", "call_expression", "const_item", "let_declaration"]) {
         let Some(owner) = enclosing_function(node) else {
             continue;
         };

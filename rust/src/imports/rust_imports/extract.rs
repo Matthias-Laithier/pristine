@@ -1,7 +1,7 @@
 use tree_sitter::{Node, Tree};
 
 use super::declarations::{attribute_mentions_test, preceded_by_path_attribute, previous_attributes, record_include};
-use super::macros::record_cfg_mods;
+use super::macros::record_macro_mods;
 use crate::imports::paths::basename;
 use crate::reports::outcomes::RustImport;
 use crate::syntax::node_text;
@@ -58,7 +58,7 @@ fn collect_items(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustIm
             "use_declaration" => record_use(child, text, item_test, out),
             "macro_invocation" => {
                 record_include(child, text, item_test, out);
-                record_cfg_mods(child, text, item_test, out);
+                record_macro_mods(child, text, item_test, out);
             }
             kind if ITEM_CONTAINERS.contains(&kind) => collect_items(child, text, item_test, out),
             _ => {}

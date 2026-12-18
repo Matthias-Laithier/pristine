@@ -75,6 +75,40 @@ fn extracts_cfg_wrapped_mod_declarations() {
 }
 
 #[test]
+fn extracts_custom_macro_mod_declarations() {
+    let source = concat!(
+        "declare_mods! {\n",
+        "    pub mod alpha;\n",
+        "    #[path = \"sub/beta.rs\"]\n",
+        "    mod beta;\n",
+        "}\n",
+    );
+    assert_eq!(
+        extracted(source),
+        vec![
+            rust_import(2, "alpha", true, false),
+            rust_import(4, "sub/beta.rs", true, false),
+        ]
+    );
+}
+
+#[test]
+fn ignores_generated_and_non_module_macro_tokens() {
+    let source = concat!(
+        "quote! { mod generated; }\n",
+        "quote_spanned! { mod spanned; }\n",
+        "declare_mods! {\n",
+        "    quote! { mod nested; }\n",
+        "    format!(\"mod formatted;\");\n",
+        "    mod actual;\n",
+        "}\n",
+        "macro_rules! define { () => { mod defined; }; }\n",
+        "fn scope() { declare_mods! { mod local; } }\n",
+    );
+    assert_eq!(extracted(source), vec![rust_import(6, "actual", true, false)]);
+}
+
+#[test]
 fn resolves_cfg_wrapped_mod_edge() {
     let files = vec![
         SourceFile::new("tokio/src/lib.rs", "cfg_rt! { pub mod runtime; }\n"),

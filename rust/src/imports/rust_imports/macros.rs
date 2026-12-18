@@ -4,6 +4,17 @@ use super::declarations::{attribute_mentions_test, macro_arguments, path_attribu
 use crate::reports::outcomes::RustImport;
 use crate::syntax::node_text;
 
+const SKIPPED_MACROS: &[&str] = &[
+    "include",
+    "include_str",
+    "include_bytes",
+    "format",
+    "println",
+    "vec",
+    "quote",
+    "quote_spanned",
+];
+
 #[derive(Default)]
 struct ScanState {
     path: Option<String>,
@@ -16,21 +27,44 @@ impl ScanState {
     }
 }
 
-pub(super) fn record_cfg_mods(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {
+pub(super) fn record_macro_mods(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {
+    if !module_scope(node) {
+        return;
+    }
     let Some(mac) = node.child_by_field_name("macro") else {
         return;
     };
-    if !node_text(text, mac)
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.contains("cfg"))
-    {
+    if skipped_macro(node_text(text, mac)) {
         return;
     }
     let Some(arguments) = macro_arguments(node) else {
         return;
     };
+    if !has_token(arguments, "mod") || !has_token(arguments, ";") {
+        return;
+    }
     scan_tree(arguments, text, in_test, out);
+}
+
+fn module_scope(node: Node<'_>) -> bool {
+    std::iter::successors(node.parent(), |parent| parent.parent())
+        .all(|ancestor| matches!(ancestor.kind(), "source_file" | "declaration_list" | "mod_item"))
+}
+
+fn skipped_macro(name: &str) -> bool {
+    let name = name.rsplit("::").next().unwrap_or(name);
+    name.starts_with("assert") || SKIPPED_MACROS.contains(&name)
+}
+
+fn has_token(node: Node<'_>, kind: &str) -> bool {
+    if node.kind() == kind {
+        return true;
+    }
+    if node.kind() != "token_tree" {
+        return false;
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| has_token(child, kind))
 }
 
 fn is_attribute(node: Node<'_>, text: &str) -> bool {
@@ -72,10 +106,22 @@ fn scan_child(
     if node.kind() == "mod" {
         return scan_mod(children, index, text, in_test, out, state);
     }
-    if node.kind() == "token_tree" {
+    if node.kind() == "token_tree" && !skipped_nested_macro(children, index, text) {
         scan_tree(node, text, in_test, out);
     }
     index + 1
+}
+
+fn skipped_nested_macro(children: &[Node<'_>], index: usize, text: &str) -> bool {
+    let Some(bang) = index.checked_sub(1).and_then(|previous| children.get(previous)) else {
+        return false;
+    };
+    let Some(name) = index.checked_sub(2).and_then(|previous| children.get(previous)) else {
+        return false;
+    };
+    bang.kind() == "!"
+        && matches!(name.kind(), "identifier" | "scoped_identifier")
+        && skipped_macro(node_text(text, *name))
 }
 
 fn inline_body(node: Node<'_>, text: &str) -> bool {

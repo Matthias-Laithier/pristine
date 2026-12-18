@@ -1,5 +1,7 @@
 mod imports;
+mod macro_modules;
 mod manifest;
+mod registry;
 mod sections;
 #[cfg(test)]
 mod tests;

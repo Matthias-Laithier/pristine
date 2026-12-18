@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::super::super::common::{absolute_path, ends_with_ignore_ascii_case, production_text_at};
 use super::super::CHECK_ID;
 use super::CargoDeps;
+use super::macro_modules;
 use crate::files::path_roles::{TEST_FILE_NAME, holds_test_material};
 use crate::imports::paths::{basename, dirname};
 use crate::imports::rust_imports::{RustImport, external_crates_in_imports, extract_rust_imports};
@@ -92,6 +93,7 @@ fn scoped_names<'a>(
             names.insert(node_text(text, name).trim_start_matches("r#"));
         }
     }
+    names.extend(macro_modules::names(tree, text));
     names.extend(imported_names(imports));
     (names, glob_roots)
 }

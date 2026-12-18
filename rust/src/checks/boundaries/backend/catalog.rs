@@ -19,8 +19,14 @@ pub const FILE_CHECKS: &[FileCheck] = &[
     FileCheck {
         check_id: CACHES_CHECK_ID,
         title: "Cache Bounds and Queue Backpressure",
-        summary: "Flags Python @functools.cache/@lru_cache on async def or instance methods, unbounded @cache or @lru_cache(maxsize=None) on parameterized functions (zero-argument caches are allowed), and unbounded asyncio.Queue / queue.*Queue instances missing a positive maxsize= outside tests.",
-        languages: CheckLanguages::PythonOnly,
+        summary: concat!(
+            "Flags Python @functools.cache/@lru_cache on async def or instance methods, unbounded @cache or @lru_cache(maxsize=None) ",
+            "on parameterized functions (zero-argument caches are allowed), and unbounded asyncio.Queue / queue.*Queue instances missing a positive maxsize=. ",
+            "Rust unbounded_channel/unbounded factories for tokio, crossbeam, flume, futures, and async_channel, ",
+            "#[cached] attributes missing size/time, and Redis KEYS/.keys(\"*\") scans are included. ",
+            "Python tests, Rust test scopes, and Cargo test targets are exempt."
+        ),
+        languages: CheckLanguages::All,
         run: super::resources::caches::check_cache_and_queues,
     },
     FileCheck {

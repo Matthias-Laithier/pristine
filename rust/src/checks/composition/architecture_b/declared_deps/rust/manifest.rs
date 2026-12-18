@@ -24,9 +24,13 @@ impl Workspace {
         let value = section(workspace, "dependencies")?.get(key)?;
         Some((&self.root, value))
     }
+
+    pub(super) fn root(&self) -> &str {
+        &self.root
+    }
 }
 
-fn manifest_at(directory: &str) -> Result<Option<toml::Table>, ()> {
+pub(super) fn manifest_at(directory: &str) -> Result<Option<toml::Table>, ()> {
     let path = join(directory, MANIFEST);
     if !Path::new(&path).is_file() {
         return Ok(None);
@@ -38,12 +42,13 @@ fn manifest_at(directory: &str) -> Result<Option<toml::Table>, ()> {
     }
 }
 
+pub(super) fn lib_extern_name(table: &toml::Table) -> Option<String> {
+    section(table, "lib")?.get("name")?.as_str().map(crate_name)
+}
+
 fn extern_name(table: &toml::Table) -> Option<String> {
-    let name = |key| section(table, key).and_then(|section| section.get("name"));
-    name("lib")
-        .or_else(|| name("package"))
-        .and_then(toml::Value::as_str)
-        .map(crate_name)
+    let package = section(table, "package").and_then(|section| section.get("name"));
+    lib_extern_name(table).or_else(|| package.and_then(toml::Value::as_str).map(crate_name))
 }
 
 pub(super) fn package_extern_name(directory: &str, packages: &mut PackageNames) -> Option<String> {

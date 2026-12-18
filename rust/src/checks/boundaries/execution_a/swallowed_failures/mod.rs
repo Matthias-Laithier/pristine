@@ -1,7 +1,11 @@
 mod python;
 mod python_scope;
+mod rust_fmt;
 mod scripts;
 mod verdicts;
+
+#[cfg(test)]
+mod rust_tests;
 
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
@@ -108,6 +112,7 @@ fn rust_ok_drop(parsed: &ParsedFile, statement: Node<'_>) -> Option<String> {
     if function.kind() != "field_expression"
         || super::common::text(parsed, function.child_by_field_name("field")) != "ok"
         || receiver_handles_error(parsed, function.child_by_field_name("value"))
+        || rust_fmt::is_infallible(parsed, function.child_by_field_name("value"))
     {
         return None;
     }

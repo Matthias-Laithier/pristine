@@ -77,3 +77,29 @@ fn allows_custom_result_aliases_quickcheck_and_snapshot() {
     );
     assert!(checked(source).is_empty());
 }
+
+#[test]
+fn allows_const_compile_time_assertions() {
+    for body in ["const _: Foo = Foo::new();", "const _: () = { Foo::new() };"] {
+        assert!(allows_body(body), "{body}");
+    }
+}
+
+#[test]
+fn allows_typed_wildcard_lets() {
+    for body in ["let _: Router = build_router();", "let _: fn(i32) -> i32 = foo;"] {
+        assert!(allows_body(body), "{body}");
+    }
+}
+
+#[test]
+fn flags_assertion_free_wildcard_statements() {
+    for body in [
+        "let _ = compute(1);",
+        "let router: Router = build_router();",
+        "let _: Router;",
+        "println!(\"running\");",
+    ] {
+        assert!(!allows_body(body), "{body}");
+    }
+}
