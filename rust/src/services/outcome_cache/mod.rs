@@ -2,7 +2,6 @@ mod compact;
 mod entries;
 mod insertion;
 mod lookup;
-mod path_findings;
 mod stats;
 mod store;
 
@@ -120,13 +119,6 @@ impl OutcomeCache {
         let loaded = OnceLock::new();
         let _ = loaded.set(facts);
         self.facts = loaded;
-    }
-
-    fn stat_base(&self) -> &Path {
-        match &self.working_directory {
-            Some(directory) => &directory.base,
-            None => &self.repository_root,
-        }
     }
 
     fn locate<'a>(&'a self, path: &'a str) -> Option<Located<'a>> {

@@ -1,4 +1,6 @@
-.PHONY: dev install check check-all format format-check lint typecheck test selfcheck
+.PHONY: dev install check check-all format format-check lint typecheck test selfcheck binaries
+export UV_NO_ENV_FILE := 1
+export PYTHONPATH := $(CURDIR)/src
 
 dev:
 	uv run pristine check src tests
@@ -27,9 +29,14 @@ lint:
 typecheck:
 	uv run ty check src tests
 
-test:
+binaries:
+	cargo build --locked
+	cargo build --locked --release
+
+test: binaries
 	uv run pytest -q
 	cargo test --locked --lib -q
 
-selfcheck:
-	uv run pristine check src tests
+selfcheck: binaries
+	target/release/pristine check src tests rust/src --fail-on-warning
+	target/release/pristine project .

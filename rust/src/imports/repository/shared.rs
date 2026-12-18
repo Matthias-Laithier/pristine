@@ -152,16 +152,9 @@ fn graph_cell(key: GraphKey) -> SharedGraphCell {
     Arc::clone(graphs.entry(key).or_default())
 }
 
-fn build_in_thread(build: impl FnOnce() -> ImportGraph + Send) -> ImportGraph {
-    std::thread::scope(|scope| match scope.spawn(build).join() {
-        Ok(graph) => graph,
-        Err(payload) => std::panic::resume_unwind(payload),
-    })
-}
-
-pub(crate) fn shared_graph(key: GraphKey, build: impl FnOnce() -> ImportGraph + Send) -> Arc<ImportGraph> {
+pub(crate) fn shared_graph(key: GraphKey, build: impl FnOnce() -> ImportGraph) -> Arc<ImportGraph> {
     let cell = graph_cell(key);
-    Arc::clone(cell.get_or_init(|| Arc::new(build_in_thread(build))))
+    Arc::clone(cell.get_or_init(|| Arc::new(build())))
 }
 
 pub(crate) fn into_graph(graph: Arc<ImportGraph>) -> ImportGraph {

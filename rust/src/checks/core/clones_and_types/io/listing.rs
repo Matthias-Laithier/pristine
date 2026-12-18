@@ -134,15 +134,13 @@ pub(super) fn roots_for(paths: &[String], current: &str) -> FxHashSet<String> {
         .collect()
 }
 
-pub(super) fn path_spellings<'p>(paths: &'p [String], current: &str) -> (FxHashSet<&'p str>, FxHashSet<&'p str>) {
+pub(super) fn path_spellings<'p>(paths: &'p [String], current: &str) -> FxHashSet<&'p str> {
     let prefix = format!("{}/", current.trim_end_matches('/'));
-    let mut written = FxHashSet::with_capacity_and_hasher(paths.len(), Default::default());
     let mut relative = FxHashSet::with_capacity_and_hasher(paths.len(), Default::default());
     for path in paths {
-        written.insert(path.as_str());
         relative.insert(path.strip_prefix(&prefix).unwrap_or(path));
     }
-    (written, relative)
+    relative
 }
 
 fn parent_of(path: &str) -> String {

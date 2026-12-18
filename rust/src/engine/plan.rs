@@ -61,7 +61,7 @@ impl FactNeeds {
 }
 
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
 
 pub(super) fn is_selected(check_id: &str, only: &[String]) -> bool {
@@ -78,13 +78,6 @@ pub(super) fn selected_path_checks(only: &[String]) -> Vec<&'static PathCheck> {
         .copied()
         .filter(|check| is_selected(check.check_id, only))
         .collect()
-}
-
-pub(super) fn run_in_pool<R: Send>(pool: &Option<rayon::ThreadPool>, op: impl FnOnce() -> R + Send) -> R {
-    match pool {
-        Some(pool) => pool.install(op),
-        None => op(),
-    }
 }
 
 fn file_size(path: &str, cached: Option<&FxHashMap<String, FileStat>>) -> u64 {
@@ -107,30 +100,24 @@ fn sequential_sizes(owned: Vec<String>, cached: Option<&FxHashMap<String, FileSt
         .collect()
 }
 
-fn parallel_sizes(
-    owned: Vec<String>,
-    cached: Option<&FxHashMap<String, FileStat>>,
-    pool: &Option<rayon::ThreadPool>,
-) -> Vec<(u64, String)> {
-    run_in_pool(pool, || {
-        owned
-            .into_par_iter()
-            .map(|path| {
-                let size = file_size(&path, cached);
-                (size, path)
-            })
-            .collect()
-    })
+fn parallel_sizes(owned: Vec<String>, cached: Option<&FxHashMap<String, FileStat>>) -> Vec<(u64, String)> {
+    owned
+        .into_par_iter()
+        .map(|path| {
+            let size = file_size(&path, cached);
+            (size, path)
+        })
+        .collect()
 }
 
-pub(super) fn sort_lpt(paths: &mut Vec<String>, pool: &Option<rayon::ThreadPool>) {
+pub(super) fn sort_lpt(paths: &mut Vec<String>) {
     if paths.len() < LPT_MINIMUM {
         return;
     }
     let cached = discovered_file_stats();
     let owned = std::mem::take(paths);
     let mut sized = if owned.len() >= PARALLEL_LPT_MINIMUM {
-        parallel_sizes(owned, cached.as_ref(), pool)
+        parallel_sizes(owned, cached.as_ref())
     } else {
         sequential_sizes(owned, cached.as_ref())
     };

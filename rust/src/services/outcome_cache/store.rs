@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
@@ -11,15 +10,12 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::reports::findings::Finding;
-
 pub const CACHE_DIRECTORY: &str = ".pristine_cache";
 pub const STORE_NAME: &str = "outcomes-v1.bin";
-pub const STORE_VERSION: u32 = 4;
+pub const STORE_VERSION: u32 = 5;
 pub const STORE_LIMIT_IN_BYTES: u64 = 256 * 1024 * 1024;
 pub const ENTRY_LIMIT: usize = 200_000;
 pub(super) const FACTS_STORE_NAME: &str = "outcomes-facts-v2.bin";
-pub(super) const PATH_FINDINGS_STORE_NAME: &str = "path-findings-v1.bin";
 const TEMPORARY_SUFFIX: &str = ".tmp";
 static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -32,13 +28,6 @@ pub fn cache_directory_with_override(root: &Path, configured: Option<OsString>) 
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(CACHE_DIRECTORY))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct PathFindingsStore {
-    pub(super) version: u32,
-    pub(super) toolchain_fingerprint: String,
-    pub(super) entries: BTreeMap<[u8; 32], Vec<Finding>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

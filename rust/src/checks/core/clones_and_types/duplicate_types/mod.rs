@@ -178,7 +178,7 @@ fn duplicate_type_findings(paths: &[String], outcomes: &FxHashMap<String, Outcom
     if !checked.iter().any(|path| suffix_ecosystem(path).is_some()) {
         return Vec::new();
     }
-    let compared = super::io::expand_compared_files(paths, outcomes);
+    let compared = super::io::expand_compared_files(paths);
     let rust_paths = rust::rust_candidates(paths, outcomes);
     let kept = kept_directories(&compared, &rust_paths);
     let records: Vec<TypeRecord> = compared

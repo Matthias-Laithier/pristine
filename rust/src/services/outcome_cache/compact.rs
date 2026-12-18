@@ -22,6 +22,7 @@ struct CompactStore {
 #[derive(Serialize, Deserialize)]
 struct CompactEntry {
     path: String,
+    contract_hash: [u8; 32],
     signature: StatSignature,
     content_hash: [u8; 32],
     light: CompactLight,
@@ -88,6 +89,7 @@ fn compact_entry(entry: &CacheEntry, strings: &mut StringInterner) -> Option<Com
     let path = entry.key.path.as_str();
     Some(CompactEntry {
         path: entry.key.path.clone(),
+        contract_hash: entry.key.contract_hash,
         signature: entry.key.signature,
         content_hash: entry.key.content_hash,
         light: compact_light(&entry.light, path, strings)?,
@@ -138,6 +140,7 @@ fn expand_entry(entry: CompactEntry, fingerprint: &str, strings: &StringArena) -
     let light = expand_light(entry.light, &entry.path, strings)?;
     let key = CacheKey {
         path: entry.path,
+        contract_hash: entry.contract_hash,
         signature: entry.signature,
         content_hash: entry.content_hash,
         toolchain_fingerprint: fingerprint.to_string(),

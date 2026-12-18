@@ -35,30 +35,30 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
     "Programming Language :: Python :: 3.15",
     "Programming Language :: JavaScript",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
     "Topic :: Security",
 ]
-dependencies = [
-    "tree-sitter>=0.27,<0.28",
-    "tree-sitter-language-pack>=2.1,<3",
-]
+dependencies = []
 
-[project.scripts]
-pristine = "pristine.cli.main:main"
+[project.optional-dependencies]
+reference = ["tree-sitter>=0.27,<0.28", "tree-sitter-language-pack>=2.1,<3"]
 
 [build-system]
-requires = ["uv_build>=0.9,<0.13"]
-build-backend = "uv_build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
-[tool.uv.build-backend]
-module-name = "pristine"
+[tool.maturin]
+bindings = "bin"
+locked = true
+strip = true
 
 [dependency-groups]
 dev = [
+    "pristine-cli[reference]",
     "pytest>=8",
     "ruff>=0.6",
     "ty>=0.0.85",

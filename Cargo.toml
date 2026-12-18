@@ -2,7 +2,7 @@
 name = "pristine"
 version = "0.25.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 description = "Predictable code structure and defect checks for AI coding agents."
 license = "MIT"
 
@@ -43,4 +43,3 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"

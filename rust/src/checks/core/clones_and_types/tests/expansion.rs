@@ -1,12 +1,9 @@
 use std::path::PathBuf;
 
-use rustc_hash::FxHashMap;
-
 use super::super::contract_features::{isolated_feature, isolated_features};
 use super::super::io::{self, Suffixes, compared, is_compared_python, is_compared_script};
 use super::support::{TempRepo, module, with_cwd};
 use crate::contract::Contract;
-use crate::reports::outcomes::{CheckedOutcome, Outcome};
 
 struct TempFile(PathBuf);
 
@@ -28,10 +25,6 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
-}
-
-fn checked() -> Outcome {
-    Outcome::checked(CheckedOutcome::new(Vec::new()))
 }
 
 #[test]
@@ -60,10 +53,7 @@ fn clone_expansion_keeps_rust_only_for_rust_paths() {
     let repo = TempRepo::new("scope");
     repo.write("orders.py", &module("settle", super::support::SETTLE_BODY));
     repo.write("orders.rs", "fn settle() {}\n");
-    let outcomes: FxHashMap<String, Outcome> = [("orders.py".to_string(), checked())].into_iter().collect();
-    let expanded = with_cwd(repo.path(), || {
-        io::expand_clone_files(&["orders.py".to_string()], &outcomes)
-    });
+    let expanded = with_cwd(repo.path(), || io::expand_clone_files(&["orders.py".to_string()]));
     assert_eq!(expanded.as_slice(), ["orders.py".to_string()]);
 }
 
@@ -75,11 +65,10 @@ fn worktree_walks_compared_files_and_skips_vendored_directories() {
     repo.write("node_modules/pkg/index.js", "export {};\n");
     repo.write("notes.md", "# notes\n");
     let paths = vec!["orders.py".to_string(), "src/nested/orders.rs".to_string()];
-    let outcomes: FxHashMap<String, Outcome> = paths.iter().map(|path| (path.clone(), checked())).collect();
-    let expanded = with_cwd(repo.path(), || io::expand_clone_files(&paths, &outcomes));
+    let expanded = with_cwd(repo.path(), || io::expand_clone_files(&paths));
     assert_eq!(expanded.as_slice(), paths.as_slice());
     let partial = vec!["orders.py".to_string()];
-    let strict = with_cwd(repo.path(), || io::expand_compared_files(&partial, &outcomes));
+    let strict = with_cwd(repo.path(), || io::expand_compared_files(&partial));
     assert_eq!(strict.as_slice(), ["orders.py".to_string()]);
 }
 

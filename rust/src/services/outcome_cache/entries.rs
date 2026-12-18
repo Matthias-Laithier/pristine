@@ -41,6 +41,7 @@ impl StatSignature {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheKey {
     pub path: String,
+    pub contract_hash: [u8; 32],
     pub signature: StatSignature,
     pub content_hash: [u8; 32],
     pub toolchain_fingerprint: String,

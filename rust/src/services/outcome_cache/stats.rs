@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path};
 
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::files::paths::{FileStat, realpath};
@@ -78,21 +77,6 @@ fn existing_stat<'a>(
     })
 }
 
-pub(super) fn stat_signature(
-    path: &Path,
-    base: &Path,
-    cached_stats: Option<&FxHashMap<String, FileStat>>,
-) -> Option<StatSignature> {
-    let location = stat_location(path, base);
-    cached_stat(cached_stats, path, location.as_ref())
-        .map(StatSignature::from_file_stat)
-        .or_else(|| {
-            fs::metadata(location.as_ref())
-                .ok()
-                .map(|metadata| StatSignature::from_metadata(&metadata))
-        })
-}
-
 pub(super) fn file_stat_signature(
     path: &Path,
     base: &Path,
@@ -108,34 +92,10 @@ pub(super) fn file_stat_signature(
     }
 }
 
-pub(super) fn stat_signatures<T: AsRef<Path> + Sync>(
-    paths: &[T],
-    parallel: bool,
-    base: &Path,
-    cached_stats: Option<&FxHashMap<String, FileStat>>,
-) -> Vec<Option<StatSignature>> {
-    if parallel {
-        paths
-            .par_iter()
-            .map(|path| stat_signature(path.as_ref(), base, cached_stats))
-            .collect()
-    } else {
-        paths
-            .iter()
-            .map(|path| stat_signature(path.as_ref(), base, cached_stats))
-            .collect()
-    }
-}
-
 pub(super) fn hash_stat(hasher: &mut blake3::Hasher, signature: StatSignature) {
     hasher.update(&signature.dev.to_le_bytes());
     hasher.update(&signature.ino.to_le_bytes());
     hasher.update(&signature.size.to_le_bytes());
-    hasher.update(&signature.mtime_ns.to_le_bytes());
-    hasher.update(&signature.ctime_ns.to_le_bytes());
-}
-
-pub(super) fn hash_timestamps(hasher: &mut blake3::Hasher, signature: StatSignature) {
     hasher.update(&signature.mtime_ns.to_le_bytes());
     hasher.update(&signature.ctime_ns.to_le_bytes());
 }

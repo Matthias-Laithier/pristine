@@ -30,10 +30,10 @@ pub fn config_path(project: &Project) -> String {
         .map_or_else(|| PYPROJECT.to_string(), |name| (*name).to_string())
 }
 fn read_ruff_table(project: &Project, path: &str) -> CheckResult<Settings> {
-    if path == PYPROJECT {
-        if let Some(manifest) = project.root_manifest(Ecosystem::Python) {
-            return Ok(table(&manifest.settings, "ruff"));
-        }
+    if path == PYPROJECT
+        && let Some(manifest) = project.root_manifest(Ecosystem::Python)
+    {
+        return Ok(table(&manifest.settings, "ruff"));
     }
     let Some(text) = project.reader.text(path) else {
         return Err(ConfigError::new(path, format!("{path} is unreadable")));

@@ -37,7 +37,7 @@ fn run_structural_clones(context: &PathCheckContext<'_>) -> Vec<Finding> {
         return Vec::new();
     }
     let checked: FxHashSet<&str> = paths.iter().map(String::as_str).collect();
-    let expanded = io::expand_clone_files(paths, context.outcomes);
+    let expanded = io::expand_clone_files(paths);
     let (groups, failures) = collect_groups(
         &expanded,
         context.outcomes,

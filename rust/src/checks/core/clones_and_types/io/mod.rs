@@ -9,7 +9,6 @@ use crate::files::path_roles::{PYTEST_CONFTEST, TEST_FILE_NAME, VENDORED_DIRECTO
 use crate::imports::edges::cwd_realpath;
 use crate::imports::repository::files::path_suffix;
 use crate::imports::repository::graph::current_session;
-use crate::reports::outcomes::Outcome;
 
 pub(crate) use listing::Suffixes;
 
@@ -89,17 +88,17 @@ fn compares_directory(directory: &str) -> bool {
         && !directory.split('/').any(exempt_folder)
 }
 
-pub fn expand_clone_files(paths: &[String], outcomes: &FxHashMap<String, Outcome>) -> Arc<Vec<String>> {
-    expand(paths, Suffixes::clones(paths), outcomes)
+pub fn expand_clone_files(paths: &[String]) -> Arc<Vec<String>> {
+    expand(paths, Suffixes::clones(paths))
 }
 
-pub fn expand_compared_files(paths: &[String], outcomes: &FxHashMap<String, Outcome>) -> Arc<Vec<String>> {
-    expand(paths, Suffixes::Compared, outcomes)
+pub fn expand_compared_files(paths: &[String]) -> Arc<Vec<String>> {
+    expand(paths, Suffixes::Compared)
 }
 
-fn expand(paths: &[String], suffixes: Suffixes, outcomes: &FxHashMap<String, Outcome>) -> Arc<Vec<String>> {
+fn expand(paths: &[String], suffixes: Suffixes) -> Arc<Vec<String>> {
     let Some(session) = current_session() else {
-        return Arc::new(expand_uncached(paths, &cwd_realpath(), suffixes, outcomes));
+        return Arc::new(expand_uncached(paths, &cwd_realpath(), suffixes));
     };
     let current = cwd_realpath();
     let key = (session, current.clone(), suffixes.key(), paths.to_vec());
@@ -108,7 +107,7 @@ fn expand(paths: &[String], suffixes: Suffixes, outcomes: &FxHashMap<String, Out
     if let Some(cached) = cache.get(&key) {
         return cached.clone();
     }
-    let expanded = Arc::new(expand_uncached(paths, &current, suffixes, outcomes));
+    let expanded = Arc::new(expand_uncached(paths, &current, suffixes));
     cache.insert(key, expanded.clone());
     expanded
 }
@@ -120,16 +119,8 @@ fn lock() -> MutexGuard<'static, FxHashMap<ExpansionKey, Arc<Vec<String>>>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) fn expand_uncached(
-    paths: &[String],
-    current: &str,
-    suffixes: Suffixes,
-    outcomes: &FxHashMap<String, Outcome>,
-) -> Vec<String> {
-    if let Some(covered) = covered_by_paths(paths, current, suffixes, outcomes) {
-        return covered;
-    }
-    let (_, inspected) = path_spellings(paths, current);
+pub(super) fn expand_uncached(paths: &[String], current: &str, suffixes: Suffixes) -> Vec<String> {
+    let inspected = path_spellings(paths, current);
     let candidates: Vec<ProbePath> = roots_for(paths, current)
         .iter()
         .flat_map(|root| listing_candidates(root, current, suffixes))
@@ -144,29 +135,4 @@ pub(super) fn expand_uncached(
     all.sort_unstable();
     all.dedup();
     all
-}
-
-fn covered_by_paths(
-    paths: &[String],
-    current: &str,
-    suffixes: Suffixes,
-    outcomes: &FxHashMap<String, Outcome>,
-) -> Option<Vec<String>> {
-    if paths.is_empty() || !paths.iter().all(|path| outcomes.contains_key(path)) {
-        return None;
-    }
-    let (written, relative) = path_spellings(paths, current);
-    let mut all: Vec<String> = paths.iter().filter(|path| suffixes.matches(path)).cloned().collect();
-    for name in outcomes.keys() {
-        if !suffixes.matches(name) || written.contains(name.as_str()) {
-            continue;
-        }
-        if !relative.contains(name.as_str()) {
-            return None;
-        }
-        all.push(name.clone());
-    }
-    all.sort_unstable();
-    all.dedup();
-    Some(all)
 }

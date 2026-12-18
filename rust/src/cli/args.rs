@@ -66,7 +66,7 @@ pub struct CheckArgs {
         long,
         value_name = "N",
         value_parser = parse_positive_usize,
-        help = "Run at most N worker threads, at least 1"
+        help = "Run at most N worker processes (default: half the CPU cores, at least 1)"
     )]
     pub jobs: Option<usize>,
     #[arg(long, help = "Check every file again instead of reusing cached results")]

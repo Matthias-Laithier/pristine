@@ -138,12 +138,12 @@ pub fn encode_script_specifiers(specs: &[ScriptSpec]) -> Vec<Value> {
 }
 
 pub fn decode_script_specifiers(raw: &Value) -> Option<Vec<ScriptSpec>> {
-    let items = raw.as_array()?;
-    if items.len() % 2 != 0 {
+    let (pairs, remainder) = raw.as_array()?.as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    items
-        .chunks_exact(2)
+    pairs
+        .iter()
         .map(|pair| Some((pair[0].as_str()?.to_string(), pair[1].as_u64()? as usize)))
         .collect()
 }

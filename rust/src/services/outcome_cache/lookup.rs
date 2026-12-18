@@ -85,7 +85,8 @@ impl OutcomeCache {
             return None;
         }
         let signature = located.signature(cached_stats)?;
-        (entry.key.signature == signature).then_some(entry)
+        (entry.key.signature == signature && entry.key.contract_hash == self.contract_hash(&entry.key.path)?)
+            .then_some(entry)
     }
 
     fn restored(&self, relative_path: &str, light: &LightOutcome) -> Outcome {

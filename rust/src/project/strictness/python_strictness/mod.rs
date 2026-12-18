@@ -74,10 +74,10 @@ pub fn mypy_configuration(project: &Project) -> Result<(String, bool), ConfigErr
         let strict = table(&manifest.settings, MYPY).get("strict") == Some(&Value::Bool(true));
         return Ok((manifest.path.clone(), strict));
     }
-    if project.entries.contains(SETUP_CFG) {
-        if let Some(strict) = ini_strict(project, SETUP_CFG)? {
-            return Ok((SETUP_CFG.to_string(), strict));
-        }
+    if project.entries.contains(SETUP_CFG)
+        && let Some(strict) = ini_strict(project, SETUP_CFG)?
+    {
+        return Ok((SETUP_CFG.to_string(), strict));
     }
     Ok((
         manifest.map_or_else(|| SETUP_CFG.to_string(), |manifest| manifest.path.clone()),

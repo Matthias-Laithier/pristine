@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Code structure, architecture, and defect checks for Python, JavaScript, and TypeScript.</p>
+<p align="center">Code structure, architecture, and defect checks for Python, JavaScript, TypeScript, and Rust.</p>
 
 <p align="center">
   <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/badge/PyPI-pristine--cli-blue" alt="PyPI"></a>
@@ -25,6 +25,8 @@ uv tool install --python 3.15 pristine-cli
 
 To update later, run `uv tool upgrade pristine-cli`. The installed command is `pristine`.
 
+The wheels ship the native Rust executable with bundled grammars. To build from a source checkout, use Rust 1.90+ and `cargo install --locked --path .`. Run `make check` with Python 3.15+ and uv to compare the native CLI against the Python reference in `src/pristine`.
+
 ## Quick start
 
 ```sh
@@ -32,7 +34,7 @@ pristine check src tests            # scan source and tests
 pristine check --changed --context  # check git-modified files with source lines
 pristine project .                  # check Makefile, lint/type config, and lockfiles
 pristine guide                      # print the 7-line guide for coding agents
-pristine checks                     # list all 100 checks
+pristine checks                     # list the checks and their scope
 ```
 
 To use Pristine with an AI coding agent, add this to `AGENTS.md` or `CLAUDE.md`:
@@ -43,7 +45,7 @@ Before coding, run `pristine guide`. Run `pristine check` on touched directories
 
 ## What it checks
 
-100 checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, and `.cts`. Run Pristine alongside your formatter, linter, type checker, and test suite.
+Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, and `.rs`. Run Pristine alongside your formatter, linter, type checker, and test suite.
 
 - **Structure (`STR`)** - file and function size, nesting depth, comments, exact and structural (renamed-variable) function clones, directory layout, and module cohesion.
 - **Dependencies (`DEP`)** - import cycles, unidirectional directory flow, public facades, fan-out and unstable hubs, dead modules, scattered contract strings, full-stack API parity, and declared package dependencies.
@@ -86,7 +88,7 @@ reason = "centralize filesystem paths"
 
 ## Performance
 
-Pristine runs across parallel worker processes and caches unchanged files in `.pristine_cache/` (pass `--no-cache` to bypass it).
+Pristine inspects files in isolated worker processes. `--jobs N` limits concurrency to N workers and defaults to half the CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Repository checks run on every scan, including when files are cached. Pass `--no-cache` to recheck every selected file.
 
 | Repository | Language | Files | Lines | First run | Repeat run |
 | --- | --- | ---: | ---: | ---: | ---: |

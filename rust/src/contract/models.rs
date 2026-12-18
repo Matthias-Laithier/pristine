@@ -24,21 +24,21 @@ impl fmt::Display for ContractError {
 
 impl Error for ContractError {}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct BoundaryRule {
     pub source: String,
     pub forbid: Vec<String>,
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ForbiddenImportRule {
     pub module: String,
     pub reason: String,
     pub allow_in: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct OwnershipRule {
     pub only_in: Vec<String>,
     pub calls: Vec<String>,
@@ -46,7 +46,7 @@ pub struct OwnershipRule {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Contract {
     pub source_path: Option<String>,
     pub root_dir: Option<String>,

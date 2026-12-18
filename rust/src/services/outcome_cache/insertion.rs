@@ -14,13 +14,18 @@ use super::store::{ENTRY_LIMIT, STORE_VERSION, ensure_gitignore, write_store};
 
 impl OutcomeCache {
     pub fn insert_with_bytes(&mut self, path: &str, bytes: &[u8], outcome: Outcome) -> bool {
+        self.insert_digest(path, blake3::hash(bytes).into(), outcome)
+    }
+
+    pub(crate) fn insert_digest(&mut self, path: &str, digest: [u8; 32], outcome: Outcome) -> bool {
         let Some(located) = self.locate(path) else {
             return false;
         };
         let Some(signature) = with_discovered_file_stats(|cached_stats| located.signature(cached_stats)) else {
             return false;
         };
-        self.insert_with_signature(path, bytes, signature, outcome)
+        let key = self.key(located.key.into_owned(), signature, digest);
+        key.is_some_and(|key| self.record(key, outcome))
     }
 
     pub fn insert_with_signature(
@@ -34,7 +39,7 @@ impl OutcomeCache {
             return false;
         };
         let key = self.key(located.key.into_owned(), signature, blake3::hash(bytes).into());
-        self.record(key, outcome)
+        key.is_some_and(|key| self.record(key, outcome))
     }
 
     pub fn insert(&mut self, path: &str, outcome: Outcome) -> bool {
@@ -73,16 +78,22 @@ impl OutcomeCache {
         if signature != StatSignature::from_metadata(&after) {
             return None;
         }
-        Some(self.key(path.to_string(), signature, content_hash))
+        self.key(path.to_string(), signature, content_hash)
     }
 
-    fn key(&self, path: String, signature: StatSignature, content_hash: [u8; 32]) -> CacheKey {
-        CacheKey {
+    pub(super) fn contract_hash(&self, path: &str) -> Option<[u8; 32]> {
+        let contract = crate::contract::load_contract(Some(&self.repository_root.join(path))).ok()?;
+        Some(blake3::hash(&bincode::serialize(&contract).ok()?).into())
+    }
+
+    fn key(&self, path: String, signature: StatSignature, content_hash: [u8; 32]) -> Option<CacheKey> {
+        Some(CacheKey {
+            contract_hash: self.contract_hash(&path)?,
             path,
             signature,
             content_hash,
             toolchain_fingerprint: self.toolchain_fingerprint.clone(),
-        }
+        })
     }
 
     fn record(&mut self, key: CacheKey, outcome: Outcome) -> bool {

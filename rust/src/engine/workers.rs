@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checks::definitions::{PathCheck, PathCheckContext};
@@ -13,10 +12,7 @@ use crate::reports::findings::{Finding, FindingKind, Severity};
 use crate::reports::outcomes::{CheckedOutcome, Outcome, PythonImportRecord, ScriptSpecifierRecord};
 use crate::syntax::Language;
 
-use super::inspect::inspect_file_impl;
-use super::plan::{FactNeeds, GRAPH_CONTEXT_CHECKS, run_in_pool};
-
-pub(super) type Fresh = (String, Outcome, Option<Vec<u8>>);
+use super::plan::GRAPH_CONTEXT_CHECKS;
 
 #[derive(Default)]
 struct ImportSeeds {
@@ -30,42 +26,6 @@ pub(super) struct PathRun<'a> {
     pub(super) files: &'a [String],
     pub(super) graph_files: Option<&'a [String]>,
     pub(super) outcomes: &'a FxHashMap<String, Outcome>,
-    pub(super) pool: &'a Option<rayon::ThreadPool>,
-    pub(super) jobs: usize,
-}
-
-pub(super) fn custom_pool(jobs: usize) -> Option<rayon::ThreadPool> {
-    if jobs == super::plan::default_jobs() {
-        return None;
-    }
-    rayon::ThreadPoolBuilder::new().num_threads(jobs).build().ok()
-}
-
-fn inspect_one(path: &str, keep_bytes: bool, only: &[String], needs: FactNeeds) -> Fresh {
-    let (outcome, bytes) = inspect_file_impl(path, keep_bytes, only, needs);
-    (path.to_string(), outcome, bytes)
-}
-
-pub(super) fn inspect_files(
-    paths: &[String],
-    jobs: usize,
-    pool: &Option<rayon::ThreadPool>,
-    keep_bytes: bool,
-    only: &[String],
-    needs: FactNeeds,
-) -> Vec<Fresh> {
-    if jobs == 1 {
-        return paths
-            .iter()
-            .map(|path| inspect_one(path, keep_bytes, only, needs))
-            .collect();
-    }
-    run_in_pool(pool, || {
-        paths
-            .par_iter()
-            .map(|path| inspect_one(path, keep_bytes, only, needs))
-            .collect()
-    })
 }
 
 fn python_import(record: &PythonImportRecord) -> PythonImport {
@@ -151,30 +111,11 @@ fn run_path_check(
     }
 }
 
-pub(super) fn run_path_checks(run: PathRun<'_>) -> Vec<Finding> {
-    let PathRun {
-        checks,
-        files,
-        graph_files,
-        outcomes,
-        pool,
-        jobs,
-    } = run;
-    if checks.is_empty() {
-        return Vec::new();
-    }
-    if jobs == 1 {
-        return checks
-            .iter()
-            .flat_map(|check| run_path_check(check, files, graph_files, outcomes))
-            .collect();
-    }
-    run_in_pool(pool, || {
-        checks
-            .par_iter()
-            .flat_map(|check| run_path_check(check, files, graph_files, outcomes))
-            .collect()
-    })
+pub(super) fn run_live_path_checks_serially(run: PathRun<'_>) -> Vec<Finding> {
+    run.checks
+        .iter()
+        .flat_map(|check| run_path_check(check, run.files, run.graph_files, run.outcomes))
+        .collect()
 }
 
 pub(super) fn filter_graph_findings(files: &[String], graph_files: Option<&[String]>, findings: &mut Vec<Finding>) {
