@@ -1,0 +1,11 @@
+items.forEach(async (x) => { await work(x); });
+items.forEach(async function (x) { await work(x); });
+items.forEach((x) => work(x));
+new Promise(async (resolve) => { resolve(await work()); });
+new Promise(async function (resolve) { resolve(1); });
+new Promise((resolve) => { resolve(1); });
+void save().catch(() => {});
+void save().catch(function () { /* comment only */ });
+void save().catch(() => { log(error); });
+void readOptional().catch(() => null);
+void import('./lazy').catch(() => {});

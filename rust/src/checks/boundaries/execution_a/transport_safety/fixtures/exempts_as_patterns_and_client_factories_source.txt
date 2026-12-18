@@ -1,0 +1,17 @@
+import httpx
+async def managed_as() -> None:
+    client = httpx.AsyncClient()
+    async with client as c:
+        await c.get('https://example.com', timeout=5)
+def factory_return() -> httpx.Client:
+    client = httpx.Client()
+    return client
+async def factory_yield():
+    client = httpx.AsyncClient()
+    yield client
+async def factory_stack(stack) -> None:
+    client = httpx.AsyncClient()
+    await stack.enter_async_context(client)
+def factory_state(app) -> None:
+    client = httpx.AsyncClient()
+    app.state.client = client

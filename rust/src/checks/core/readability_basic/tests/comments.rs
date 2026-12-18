@@ -1,17 +1,13 @@
-use super::parsing::{Case, Expected, assert_cases, assert_check, assert_findings, python};
+use super::{Case, Expected, assert_cases, assert_check, assert_findings, python};
 use crate::checks::core::readability_basic::comments;
 use crate::syntax::Language;
-
 const COMMENT_SOURCE: &str = "#!/usr/bin/env python3\nimport os  # noqa: F401\n\ndef total(lines):\n    \"\"\"Sum the lines.\"\"\"\n    # add them up\n    return sum(lines)  # type: ignore[arg-type]\n";
 const JSDOC_SOURCE: &str = "/** @type {import('next').NextConfig} */\nconst config = {};\n/**\n * @param {string} name\n * @returns {string}\n */\nconst greet = (name) => name;\n/** @param {string} name the user name */\nconst shout = (name) => name;\n";
 const RUST_COMMENTS: &str = "#!/usr/bin/env rust-script\n#![forbid(unsafe_code)]\n//! Module documentation.\n/// Sums the lines.\nfn total() {\n    // add them up\n    /* block comment */\n    /** Block documentation. */\n    /*! Inner documentation. */\n    let value = 1;\n}\n";
 const RUST_SAFETY: &str = "// SAFETY: the pointer is valid for reads\n// rustfmt:skip\n#![forbid(unsafe_code)]\n/// SAFETY: documentation is still documentation\nfn total() {}\n";
 const FRAMEWORK_DOCSTRINGS: &str = concat!(
-    "@mcp.tool(annotations=READ_ONLY)\ndef find_overdue_invoices(customer_identifier):\n",
-    "    \"\"\"List a customer's unpaid invoices past their due date.\"\"\"\n",
-    "    return list_overdue_invoices(customer_identifier)\n\n@router.get(\"/invoices\", description=\"Every invoice.\")\n",
-    "def list_invoices():\n    \"\"\"Every invoice.\"\"\"\n    return []\n\n@cache\ndef invoice_total(invoice):\n",
-    "    \"\"\"Sum the lines.\"\"\"\n    return sum(invoice.lines)\n"
+    "@mcp.tool(annotations=READ_ONLY)\ndef find_overdue_invoices(customer_identifier):\n    \"\"\"List a customer's unpaid invoices past their due date.\"\"\"\n    return list_overdue_invoices(customer_identifier)\n\n",
+    "@router.get(\"/invoices\", description=\"Every invoice.\")\ndef list_invoices():\n    \"\"\"Every invoice.\"\"\"\n    return []\n\n@cache\ndef invoice_total(invoice):\n    \"\"\"Sum the lines.\"\"\"\n    return sum(invoice.lines)\n"
 );
 const CASES: &[Case] = &[
     (
@@ -96,7 +92,6 @@ const CASES: &[Case] = &[
         &[(1, "error"), (3, "error"), (8, "error")],
     ),
 ];
-
 fn metadata(newline: &str) -> String {
     [
         "# explain the script",
@@ -109,12 +104,10 @@ fn metadata(newline: &str) -> String {
     ]
     .join(newline)
 }
-
 #[test]
 fn comments_match_the_contract() {
     assert_cases(&comments::CHECK, CASES);
 }
-
 #[test]
 fn guidance_forbids_blind_deletion_and_blocks_noqa_prose() {
     let source = "def compute(x: int) -> int:\n    \"\"\"Explain the invariant.\"\"\"\n    # subtle rounding step\n    y = x + 1  # noqa: explain why we add one\n    return y  # noqa: F401\n";
@@ -131,7 +124,6 @@ fn guidance_forbids_blind_deletion_and_blocks_noqa_prose() {
         "guidance is present"
     );
 }
-
 #[test]
 fn complete_script_metadata_is_allowed_and_surrounding_comments_are_errors() {
     for newline in ["\n", "\r\n"] {
@@ -139,7 +131,6 @@ fn complete_script_metadata_is_allowed_and_surrounding_comments_are_errors() {
         assert_check(&python(&source), &comments::CHECK, &[(1, "error"), (7, "error")]);
     }
 }
-
 #[test]
 fn incomplete_or_non_script_metadata_stays_an_error() {
     let cases: [(&str, Expected); 3] = [
@@ -160,7 +151,6 @@ fn incomplete_or_non_script_metadata_stays_an_error() {
         assert_check(&python(source), &comments::CHECK, expected);
     }
 }
-
 #[test]
 fn script_metadata_blocks_after_code_are_allowed() {
     let source = concat!(

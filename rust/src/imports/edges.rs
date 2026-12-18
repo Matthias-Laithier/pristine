@@ -1,12 +1,10 @@
-//! Shared import graph primitives: source files, signatures, and edges.
-
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`, matching the Python
-/// implementation and [`crate::reports::outcomes::FileSignature`].
+use crate::imports::paths::{join, normpath};
+
 pub type FileSignature = (u64, u64, u64, i128, i128);
 
 pub fn stat_signature(meta: &std::fs::Metadata) -> FileSignature {
@@ -33,12 +31,15 @@ pub fn stat_signature(meta: &std::fs::Metadata) -> FileSignature {
     }
 }
 
-/// Read a whole file as UTF-8 with replacement and capture its stat signature
-/// from the same open descriptor, mirroring `open(...).read()` + `os.fstat`.
+pub(crate) fn regular_stat(path: &str) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+}
+
 pub fn read_text_with_sig(path: &str) -> (String, Option<FileSignature>) {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return (String::new(), None),
+    let Ok(mut file) = File::open(path) else {
+        return (String::new(), None);
     };
     let signature = file.metadata().ok().map(|meta| stat_signature(&meta));
     let mut bytes = Vec::new();
@@ -48,7 +49,6 @@ pub fn read_text_with_sig(path: &str) -> (String, Option<FileSignature>) {
     (String::from_utf8_lossy(&bytes).into_owned(), signature)
 }
 
-/// `read_with_stat`: returns `None` when the file cannot be opened.
 pub fn read_with_stat(path: &str) -> Option<(String, FileSignature)> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -57,11 +57,32 @@ pub fn read_with_stat(path: &str) -> Option<(String, FileSignature)> {
     Some((String::from_utf8_lossy(&bytes).into_owned(), stat_signature(&meta)))
 }
 
-/// Read a source file, returning `None` for unreadable files.
 pub fn read_source_text(path: &str) -> Option<String> {
-    std::fs::read(path)
+    Some(String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned())
+}
+
+fn lexical_realpath(path: &str) -> String {
+    if Path::new(path).is_absolute() {
+        return normpath(path);
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return normpath(path);
+    };
+    normpath(&join(&cwd.to_string_lossy(), path))
+}
+
+pub fn realpath(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| lexical_realpath(path))
+}
+
+pub fn cwd_realpath() -> String {
+    std::env::current_dir()
         .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("."))
 }
 
 #[derive(Debug, Clone)]
@@ -72,16 +93,12 @@ pub struct SourceFile {
 
 impl SourceFile {
     pub fn new(path: impl Into<String>, text: impl Into<String>) -> Self {
-        let cell = OnceLock::new();
-        let _ = cell.set(Some(text.into()));
         Self {
             path: path.into(),
-            text: cell,
+            text: OnceLock::from(Some(text.into())),
         }
     }
 
-    /// Lazy source that only hits the filesystem when [`SourceFile::text`] is
-    /// first called.
     pub fn lazy(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),
@@ -128,72 +145,4 @@ impl std::fmt::Display for SourceFile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ImportEdge {
-    pub source: String,
-    pub target: String,
-    pub line: usize,
-}
-
-impl ImportEdge {
-    pub fn new(source: impl Into<String>, target: impl Into<String>, line: usize) -> Self {
-        Self {
-            source: source.into(),
-            target: target.into(),
-            line,
-        }
-    }
-}
-
-/// Resolve a path-like string without requiring it to exist, falling back to
-/// lexical normalisation.
-pub fn realpath(path: &str) -> String {
-    match std::fs::canonicalize(path) {
-        Ok(resolved) => resolved.to_string_lossy().into_owned(),
-        Err(_) => {
-            if Path::new(path).is_absolute() {
-                crate::imports::paths::normpath(path)
-            } else if let Ok(cwd) = std::env::current_dir() {
-                crate::imports::paths::normpath(&crate::imports::paths::join(&cwd.to_string_lossy(), path))
-            } else {
-                crate::imports::paths::normpath(path)
-            }
-        }
-    }
-}
-
-pub fn cwd_realpath() -> String {
-    std::env::current_dir()
-        .ok()
-        .and_then(|path| std::fs::canonicalize(path).ok())
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| String::from("."))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_file_lazy_and_eager() {
-        let eager = SourceFile::new("a.py", "import os\n");
-        assert_eq!(eager.text(), "import os\n");
-        assert!(eager.is_loaded());
-        assert_eq!(eager, SourceFile::new("a.py", "import os\n"));
-        assert_ne!(eager, SourceFile::new("a.py", "import sys\n"));
-    }
-
-    #[test]
-    fn lazy_source_reads_missing_file_as_empty() {
-        let source = SourceFile::lazy("/definitely/not/a/real/file.py");
-        assert_eq!(source.text(), "");
-        assert!(source.is_loaded());
-    }
-
-    #[test]
-    fn edge_helpers_are_value_based() {
-        let edge = ImportEdge::new("a.py", "b.py", 3);
-        assert_eq!(edge, ImportEdge::new("a.py", "b.py", 3));
-        assert_ne!(edge, ImportEdge::new("a.py", "b.py", 4));
-    }
-}
+pub use crate::cli::architecture::graph::ImportEdge;

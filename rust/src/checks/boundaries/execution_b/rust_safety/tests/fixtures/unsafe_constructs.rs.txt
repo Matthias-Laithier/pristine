@@ -1,0 +1,8 @@
+unsafe impl Send for Cache {}
+pub unsafe trait Unsafe {}
+unsafe fn raw(pointer: *const u8) -> u8 { *pointer }
+#[allow(unsafe_code)]
+fn escape() {
+    unsafe { do_io(); }
+}
+fn clean() {}

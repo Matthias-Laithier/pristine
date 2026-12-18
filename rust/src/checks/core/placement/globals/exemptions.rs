@@ -1,0 +1,136 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
+use tree_sitter::Node;
+
+use crate::checks::core::placement::cohesion::shared::Set;
+use crate::syntax::python_calls::qualified_callee;
+
+use super::bindings::{ModuleState, value_of};
+
+const IMPORT_CALL_PREFIXES: &[&str] = &["require(", "import(", "await import("];
+const IMPORT_PREFIX_LEN: usize = 13;
+const TYPING_MODULES: &[&str] = &["typing.", "typing_extensions.", "collections.abc."];
+const BUILTIN_TYPES: &[&str] = &[
+    "dict",
+    "list",
+    "set",
+    "frozenset",
+    "tuple",
+    "type",
+    "str",
+    "int",
+    "float",
+    "bool",
+    "bytes",
+];
+const TYPE_CONSTRUCTOR_NAMES: &[&str] = &[
+    "TypeVar",
+    "ParamSpec",
+    "TypeVarTuple",
+    "NewType",
+    "TypedDict",
+    "NamedTuple",
+];
+
+static SPECIAL_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\A(?:_|__\w*)\z").ok());
+
+fn is_type_reference(node: Option<Node<'_>>, state: &ModuleState<'_>) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    if !matches!(node.kind(), "identifier" | "attribute") {
+        return false;
+    }
+    let text = state.parsed.node_text(node);
+    BUILTIN_TYPES.contains(&text)
+        || qualified_callee(text, &state.imports)
+            .is_some_and(|qualified| TYPING_MODULES.iter().any(|module| qualified.starts_with(module)))
+}
+
+fn union_members<'tree>(node: Node<'tree>, parsed: &crate::syntax::ParsedFile) -> Vec<Node<'tree>> {
+    if node.kind() != "binary_operator"
+        || node
+            .child_by_field_name("operator")
+            .map(|operator| parsed.node_text(operator))
+            != Some("|")
+    {
+        return vec![node];
+    }
+    let mut members = Vec::new();
+    for side in ["left", "right"] {
+        if let Some(child) = node.child_by_field_name(side) {
+            members.extend(union_members(child, parsed));
+        }
+    }
+    members
+}
+
+fn is_type_constructor(name: &str) -> bool {
+    if name == "pydantic.create_model" {
+        return true;
+    }
+    ["typing.", "typing_extensions."].iter().any(|module| {
+        name.strip_prefix(module)
+            .is_some_and(|tail| TYPE_CONSTRUCTOR_NAMES.contains(&tail))
+    })
+}
+
+fn is_type_call(node: Node<'_>, state: &ModuleState<'_>) -> bool {
+    node.child_by_field_name("function")
+        .map(|function| state.parsed.node_text(function))
+        .is_some_and(|function| {
+            qualified_callee(function, &state.imports).is_some_and(|qualified| is_type_constructor(&qualified))
+        })
+}
+
+fn is_union_type(node: Node<'_>, state: &ModuleState<'_>) -> bool {
+    let members = union_members(node, state.parsed);
+    members.len() > 1
+        && members
+            .iter()
+            .any(|member| member.kind() == "none" || is_type_expression(Some(*member), state))
+}
+
+fn is_type_expression(node: Option<Node<'_>>, state: &ModuleState<'_>) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    match node.kind() {
+        "subscript" => is_type_reference(node.child_by_field_name("value"), state),
+        "call" => is_type_call(node, state),
+        "binary_operator" => is_union_type(node, state),
+        _ => is_type_reference(Some(node), state),
+    }
+}
+
+fn is_special_name(name: &str) -> bool {
+    SPECIAL_NAME.as_ref().is_some_and(|pattern| pattern.is_match(name))
+}
+
+pub(super) fn is_exempt(binding: Node<'_>, names: &Set, state: &ModuleState<'_>) -> bool {
+    if names.iter().all(|name| is_special_name(name)) {
+        return true;
+    }
+    let parsed = state.parsed;
+    let type_node = binding.child_by_field_name("type");
+    if type_node.is_some_and(|node| parsed.node_text(node).ends_with("TypeAlias")) {
+        return true;
+    }
+    let value = value_of(binding);
+    let prefix = match value {
+        None => "",
+        Some(value) if parsed.is_ascii() => {
+            let end = (value.start_byte() + IMPORT_PREFIX_LEN).min(parsed.text.len());
+            parsed.text.get(value.start_byte()..end).unwrap_or("")
+        }
+        Some(value) => parsed.node_text(value),
+    };
+    if IMPORT_CALL_PREFIXES
+        .iter()
+        .any(|candidate| prefix.starts_with(candidate))
+    {
+        return true;
+    }
+    type_node.is_none() && is_type_expression(value, state)
+}

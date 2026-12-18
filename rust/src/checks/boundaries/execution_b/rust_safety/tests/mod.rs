@@ -1,0 +1,133 @@
+mod rules;
+
+use super::super::tests::{check_rust, lines, parse, rust};
+use super::{CHECK, check_rust_safety, is_in_rust_test_scope};
+use crate::checks::definitions::CheckLanguages;
+use crate::syntax::Language;
+
+const LOCK_GUARDS: &str = include_str!("fixtures/lock_guards.rs.txt");
+
+const LOCK_CHAINS: &str = include_str!("fixtures/lock_chains.rs.txt");
+
+const LOCK_EXEMPTIONS: &str = include_str!("fixtures/lock_exemptions.rs.txt");
+
+const TEST_MODULES: &str = include_str!("fixtures/test_modules.rs.txt");
+
+const SCOPE_MARKERS: &str = include_str!("fixtures/scope_markers.rs.txt");
+
+#[test]
+fn exports_check_metadata() {
+    assert_eq!(CHECK.check_id, "SAFE-42");
+    assert_eq!(CHECK.title, "Rust Safety, Panic, and Footgun Hygiene");
+    assert_eq!(CHECK.languages, CheckLanguages::RustOnly);
+}
+
+#[test]
+fn recognizes_every_test_attribute_form() {
+    let source = r#"#[async_std::test]
+async fn one() {
+    load().unwrap();
+}
+#[rstest]
+fn two() {
+    load().unwrap();
+}
+#[proptest]
+fn three() {
+    load().unwrap();
+}
+#[cfg(all(test, feature = "slow"))]
+mod gated {
+    fn four() {
+        load().unwrap();
+    }
+}
+fn production() {
+    load().unwrap();
+}
+"#;
+    assert_eq!(lines(&rust(source)), [20]);
+}
+
+#[test]
+fn cfg_not_test_remains_production() {
+    let source = r#"#[cfg(not(test))]
+fn run() -> u8 {
+    load().unwrap()
+}
+"#;
+    assert_eq!(lines(&rust(source)), [3]);
+}
+
+#[test]
+fn test_modules_suppress_every_rule() {
+    assert!(rust(TEST_MODULES).is_empty());
+}
+
+#[test]
+fn struct_and_impl_test_attributes_suppress_findings() {
+    let source = r#"#[cfg(test)]
+struct Fixture {
+    value: u8,
+}
+
+#[cfg(test)]
+impl Fixture {
+    fn load(&self) -> u8 {
+        self.value
+    }
+}
+
+fn production() -> u8 {
+    panic!("no")
+}
+"#;
+    assert_eq!(lines(&rust(source)), [14]);
+}
+
+#[test]
+fn public_test_scope_helper_detects_markers() {
+    let parsed = parse("src/lib.rs", Language::Rust, SCOPE_MARKERS);
+    assert_eq!(lines(&check_rust_safety(&parsed)), [13]);
+    let functions = parsed.nodes_of(&["function_item"]);
+    assert_eq!(functions.len(), 3);
+    assert!(is_in_rust_test_scope(&parsed, functions[0]));
+    assert!(is_in_rust_test_scope(&parsed, functions[1]));
+    assert!(!is_in_rust_test_scope(&parsed, functions[2]));
+    let modules = parsed.nodes_of(&["mod_item"]);
+    assert_eq!(modules.len(), 1);
+    assert!(is_in_rust_test_scope(&parsed, modules[0]));
+}
+
+#[test]
+fn test_files_and_other_languages_are_exempt() {
+    let bad = "fn fail() -> u8 { panic!(\"boom\") }\n";
+    assert!(check_rust("tests/handler.rs", bad).is_empty());
+    assert!(check_rust("src/service_test.rs", bad).is_empty());
+    let python = parse(
+        "app/service.py",
+        Language::Python,
+        "def fail():\n    raise RuntimeError\n",
+    );
+    assert!(check_rust_safety(&python).is_empty());
+}
+
+#[test]
+fn findings_are_sorted_and_deduplicated() {
+    let source = r#"fn fail() {
+    panic!("one");
+    dbg!(1);
+    panic!("two");
+}
+"#;
+    let findings = rust(source);
+    assert_eq!(lines(&findings), [2, 3, 4]);
+    assert!(findings.windows(2).all(|pair| pair[0].line <= pair[1].line));
+}
+
+#[test]
+fn flags_lock_guards_held_across_await_with_exemptions() {
+    assert_eq!(lines(&rust(LOCK_GUARDS)), [2, 5, 6]);
+    assert_eq!(lines(&rust(LOCK_CHAINS)), [2, 2]);
+    assert!(rust(LOCK_EXEMPTIONS).is_empty());
+}

@@ -1,0 +1,5 @@
+import subprocess
+def ok() -> int:
+    proc = subprocess.Popen(["cat"], stdout=subprocess.PIPE)
+    _ = proc.stdout.read()
+    return proc.wait()

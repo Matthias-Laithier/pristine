@@ -3,6 +3,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, PathCheck};
 mod mock_discipline;
 mod reachability;
 mod rtl_craft;
+mod rust_attributes;
 mod script_scopes;
 mod skipped_tests;
 #[cfg(test)]
@@ -13,14 +14,19 @@ pub const FILE_CHECKS: &[FileCheck] = &[
     FileCheck {
         check_id: "TEST-6",
         title: "Skipped and Focused Tests",
-        summary: "Unconditionally skipped tests (Python @pytest.mark.skip, @pytest.mark.skipif(True/1==1, ...), @unittest.skipUnless(False, ...), non-strict @pytest.mark.xfail, pytestmark skip/xfail, @unittest.skip, pytest.skip/self.skipTest including inside 'if True:'; JS/TS *.skip, *.skip.each, *.skipIf(true/1===1), *.runIf(false), *.todo, xit, xtest, xdescribe) and focused JS/TS tests (*.only, fit, fdescribe).",
+        summary: "Unconditionally skipped tests (Python @pytest.mark.skip, @pytest.mark.skipif(True/1==1, ...), \
+                  @unittest.skipUnless(False, ...), non-strict @pytest.mark.xfail, pytestmark skip/xfail, @unittest.skip, \
+                  pytest.skip/self.skipTest including inside 'if True:'; JS/TS *.skip, *.skip.each, *.skipIf(true/1===1), \
+                  *.runIf(false), *.todo, xit, xtest, xdescribe) and focused JS/TS tests (*.only, fit, fdescribe).",
         languages: CheckLanguages::All,
         run: skipped_tests::run,
     },
     FileCheck {
         check_id: "TEST-7",
         title: "Assertion-Free and Weak Tests",
-        summary: "Python test_* functions and JS/TS/JSX/TSX test/it callbacks with no assertions (error), or whose only assertions check bare existence or truthiness ('assert x is not None', 'toBeDefined()'), only verify mock calls ('assert_called*', 'toHaveBeenCalled*'), or are all nested inside conditionals or loops (warning).",
+        summary: "Python test_* functions and JS/TS/JSX/TSX test/it callbacks with no assertions (error), or whose only \
+                  assertions check bare existence or truthiness ('assert x is not None', 'toBeDefined()'), only verify mock \
+                  calls ('assert_called*', 'toHaveBeenCalled*'), or are all nested inside conditionals or loops (warning).",
         languages: CheckLanguages::All,
         run: weak_tests::run,
     },
@@ -34,7 +40,10 @@ pub const FILE_CHECKS: &[FileCheck] = &[
     FileCheck {
         check_id: "TEST-10",
         title: "Over-Mocking and Unspecced Mocks",
-        summary: "Python test modules that construct Mock/MagicMock/AsyncMock without spec=, spec_set=, or wraps=, or call patch/patch.object without autospec=True, spec=, spec_set=, wraps=, new=, new_callable=, or a positional replacement. JS/TS/JSX/TSX test files that mock relative or local internal modules with vi.mock, vi.doMock, jest.mock, or jest.unstable_mockModule.",
+        summary: "Python test modules that construct Mock/MagicMock/AsyncMock without spec=, spec_set=, or wraps=, or call \
+                  patch/patch.object without autospec=True, spec=, spec_set=, wraps=, new=, new_callable=, or a positional \
+                  replacement. JS/TS/JSX/TSX test files that mock relative or local internal modules with vi.mock, vi.doMock, \
+                  jest.mock, or jest.unstable_mockModule.",
         languages: CheckLanguages::All,
         run: mock_discipline::run,
     },
@@ -43,7 +52,9 @@ pub const FILE_CHECKS: &[FileCheck] = &[
 pub const PATH_CHECKS: &[PathCheck] = &[PathCheck {
     check_id: "TEST-9",
     title: "Untested Production Modules",
-    summary: "Non-test production modules (20+ non-blank lines) in an ecosystem with at least one test file that are not imported directly or transitively by any test. Pure barrels, types.py, schemas.py, .d.ts, paths.py, __main__.py, conftest.py, migrations, stories, and generated files are exempt.",
+    summary: "Non-test production modules (20+ non-blank lines) in an ecosystem with at least one test file that are not \
+              imported directly or transitively by any test. Pure barrels, types.py, schemas.py, .d.ts, paths.py, \
+              __main__.py, conftest.py, migrations, stories, and generated files are exempt.",
     run: reachability::run,
 }];
 

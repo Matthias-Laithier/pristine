@@ -1,0 +1,14 @@
+export async function loadBad(url: string): Promise<unknown> {
+  const res = await fetch(url);
+  return res.json();
+}
+export async function loadInline(url: string): Promise<unknown> {
+  return (await fetch(url)).text();
+}
+export async function loadGood(url: string): Promise<unknown> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error('request failed');
+  }
+  return res.json();
+}

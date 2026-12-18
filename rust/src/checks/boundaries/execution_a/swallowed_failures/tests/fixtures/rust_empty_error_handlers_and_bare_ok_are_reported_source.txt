@@ -1,0 +1,14 @@
+fn production(result: Result<i32, Error>) {
+    match result {
+        Err(_) => {}
+        Err(_error) => (),
+        Err(error) => { report(error); }
+        Ok(_) => {}
+    }
+    if let Err(_) = result {}
+    if let Err(error) = result { report(error); }
+    result.ok();
+    let _ = result.ok();
+    let value = result.ok();
+    result.ok().unwrap();
+}

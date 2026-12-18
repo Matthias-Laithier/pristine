@@ -1,0 +1,15 @@
+import subprocess
+import tempfile
+def bad_open(path: str) -> str:
+    handle = open(path)
+    return handle.read()
+def bad_temp() -> str:
+    tmp = tempfile.NamedTemporaryFile()
+    return tmp.name
+def bad_popen() -> object:
+    proc = subprocess.Popen(['ls'])
+    return proc.pid
+def bad_lock(lock) -> None:
+    lock.acquire()
+    work()
+    lock.release()

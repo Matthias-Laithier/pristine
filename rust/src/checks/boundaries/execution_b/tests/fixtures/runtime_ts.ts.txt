@@ -1,0 +1,17 @@
+enum Color { Red, Blue }
+declare enum AmbientColor { Red }
+namespace Legacy { export const x = 1; }
+declare namespace AmbientLegacy { export const x: number; }
+declare module 'ext' { export const x: number; }
+const obj = { a: 1 } as MyType;
+const frozen = { a: 1 } as const;
+const anyObj = { a: 1 } as any;
+const unkObj = { a: 1 } as unknown;
+const cssVar = { '--gap': '8px' } as React.CSSProperties;
+const cssVarShort = { '--color': 'red', padding: 4 } as CSSProperties;
+const plainCss = { color: 'red' } as React.CSSProperties;
+const emptyMap = {} as Record<string, string>;
+const chained = val as Foo as Bar;
+const chainedAngle = <Bar>(<Foo>val);
+const viaUnknown = val as unknown as Bar;
+const viaAny = val as any as Bar;

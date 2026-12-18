@@ -1,5 +1,3 @@
-//! Project-level checks: Makefile contract, gates, static analysis and dependencies.
-
 pub mod automation;
 pub mod commands;
 pub mod contract;
@@ -12,8 +10,8 @@ pub mod repository;
 pub mod runtimes;
 pub mod strict_mode;
 pub mod strictness;
+#[cfg(test)]
+#[path = "tests/support.rs"]
+pub(crate) mod tests_support;
 
 pub use inspection::{CHECK_GROUPS, inspect_project};
-
-#[cfg(test)]
-pub(crate) mod tests_support;

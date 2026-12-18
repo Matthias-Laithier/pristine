@@ -1,0 +1,9 @@
+import axios from "axios";
+await fetch(url);
+await fetch(url, { signal: AbortSignal.timeout(3000) });
+await fetch(url, init);
+await fetch("/api/orders");
+await fetch(url, { credentials: "include" });
+await axios.post(url, order);
+await axios.post(url, order, { timeout: 3000 });
+await axios({ url });

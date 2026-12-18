@@ -6,14 +6,14 @@ use crate::syntax::{ParsedFile, line_of, named_children};
 
 use super::super::contract::{children, finding, is_ellipsis, sole_statement};
 use super::{
-    MAX_ELEMENTS, MAX_LENGTH, SEMICOLON_MSG, for_each_line, line_finding, long_line_length, nested_ternaries,
+    Errors, MAX_ELEMENTS, MAX_LENGTH, SEMICOLON_MSG, for_each_line, line_finding, long_line_length, nested_ternaries,
     ordered_findings, record_element_count, same_line_lines,
 };
 
 const MAX_HELPER_PARAMS: usize = 10;
 
 fn dense_lines(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut errors: FxHashMap<usize, String> = FxHashMap::default();
+    let mut errors = Errors::default();
     let mut dense = false;
     for_each_line(&parsed.text, |line, _, text| {
         if let Some(length) = long_line_length(text) {
@@ -40,7 +40,7 @@ fn literal_line_counts(literal: Node<'_>) -> FxHashMap<usize, usize> {
     counts
 }
 
-fn collect_dense_literals(parsed: &ParsedFile, errors: &mut FxHashMap<usize, String>) {
+fn collect_dense_literals(parsed: &ParsedFile, errors: &mut Errors) {
     for literal in parsed.nodes_of(&["list", "tuple", "set", "dictionary"]) {
         if literal.named_child_count() <= MAX_ELEMENTS {
             continue;

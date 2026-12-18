@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! fixtures {
+    ($($path:literal => $source:expr),* $(,)?) => {
+        &[$(($path, $source)),*]
+    };
+}
+#[cfg(test)]
+macro_rules! cases {
+    ($($label:literal => ($($value:expr),* $(,)?)),* $(,)?) => {
+        &[$(($label, $($value),*)),*]
+    };
+}
+
 mod common;
 mod contract_strings;
 mod dead_modules;

@@ -41,6 +41,30 @@ static ALL_PATH_CHECKS: LazyLock<Vec<&'static PathCheck>> = LazyLock::new(|| {
     out
 });
 
+static PYTHON_FILE_CHECKS: LazyLock<Vec<&'static FileCheck>> = LazyLock::new(|| {
+    ALL_FILE_CHECKS
+        .iter()
+        .copied()
+        .filter(|c| matches_language(c.languages, Language::Python))
+        .collect()
+});
+
+static SCRIPT_FILE_CHECKS: LazyLock<Vec<&'static FileCheck>> = LazyLock::new(|| {
+    ALL_FILE_CHECKS
+        .iter()
+        .copied()
+        .filter(|c| matches_language(c.languages, Language::TypeScript))
+        .collect()
+});
+
+static RUST_FILE_CHECKS: LazyLock<Vec<&'static FileCheck>> = LazyLock::new(|| {
+    ALL_FILE_CHECKS
+        .iter()
+        .copied()
+        .filter(|c| matches_language(c.languages, Language::Rust))
+        .collect()
+});
+
 fn check_order(check_id: &str) -> (usize, usize) {
     let (prefix, num_str) = check_id.split_once('-').unwrap_or((check_id, "0"));
     let group_idx = match prefix {
@@ -58,16 +82,22 @@ pub fn file_checks() -> &'static [&'static FileCheck] {
     &ALL_FILE_CHECKS
 }
 
-pub fn file_checks_for(language: Language) -> Vec<&'static FileCheck> {
-    ALL_FILE_CHECKS
-        .iter()
-        .copied()
-        .filter(|c| match c.languages {
-            CheckLanguages::All => true,
-            CheckLanguages::PythonOnly => language == Language::Python,
-            CheckLanguages::ScriptOnly => language.is_script(),
-        })
-        .collect()
+fn matches_language(langs: CheckLanguages, language: Language) -> bool {
+    match langs {
+        CheckLanguages::All => true,
+        CheckLanguages::PythonOnly => language == Language::Python,
+        CheckLanguages::ScriptOnly => language.is_script(),
+        CheckLanguages::RustOnly => language == Language::Rust,
+        CheckLanguages::PythonAndScript => language == Language::Python || language.is_script(),
+    }
+}
+
+pub fn file_checks_for(language: Language) -> &'static [&'static FileCheck] {
+    match language {
+        Language::Python => &PYTHON_FILE_CHECKS,
+        Language::TypeScript | Language::Tsx | Language::JavaScript => &SCRIPT_FILE_CHECKS,
+        Language::Rust => &RUST_FILE_CHECKS,
+    }
 }
 
 pub fn path_checks() -> &'static [&'static PathCheck] {

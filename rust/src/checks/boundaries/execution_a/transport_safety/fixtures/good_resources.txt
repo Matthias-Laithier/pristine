@@ -1,0 +1,19 @@
+from contextlib import ExitStack
+import subprocess
+import tempfile
+def good_all(path: str, lock, stack: ExitStack) -> object:
+    with open(path) as handle:
+        _ = handle.read()
+    tmp = stack.enter_context(tempfile.NamedTemporaryFile())
+    proc = subprocess.Popen(['ls'])
+    try:
+        lock.acquire()
+        try:
+            return tmp.name
+        finally:
+            lock.release()
+    finally:
+        proc.wait()
+class Holder:
+    def __init__(self, path: str) -> None:
+        self.handle = open(path)

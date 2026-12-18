@@ -1,19 +1,16 @@
-//! Frontend boundary checks: React/TypeScript structure and safety rules.
-//!
-//! Ports `checks/boundaries/frontend/` (STR-16, STR-17, STR-18, SAFE-20,
-//! SAFE-21, SAFE-22, SAFE-25, SAFE-26).
-
 pub mod banned_use_effect;
-pub mod common;
 pub mod component_complexity;
 pub mod hooks_rules;
 pub mod index_keys;
 pub mod jsx_accessibility;
+pub mod jsx_support;
 pub mod tailwind_tokens;
 pub mod vite_tailwind;
 pub mod zod_type_drift;
 
 use crate::checks::definitions::FileCheck;
+
+pub use jsx_support as common;
 
 pub const FILE_CHECKS: &[FileCheck] = &[
     zod_type_drift::CHECK,

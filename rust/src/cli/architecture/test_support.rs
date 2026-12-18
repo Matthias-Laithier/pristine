@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::graph::{ArchitectureBackend, ImportEdge, ImportGraph};
+use crate::cli::architecture::types::{ArchitectureBackend, ImportEdge, ImportGraph};
+use crate::contract::Contract;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -12,7 +14,8 @@ pub(crate) struct TestDir(PathBuf);
 impl TestDir {
     pub(crate) fn new() -> Self {
         let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("pristine-architecture-test-{}-{sequence}", std::process::id()));
+        let name = format!("pristine-architecture-test-{}-{sequence}", std::process::id());
+        let path = std::env::temp_dir().join(name);
         if path.exists() {
             fs::remove_dir_all(&path).expect("clear stale test directory");
         }
@@ -60,23 +63,15 @@ impl FakeBackend {
         }
     }
 
-    pub(crate) fn with_changed(mut self, changed: Vec<String>) -> Self {
-        self.changed = Some(changed);
-        self
-    }
-
-    pub(crate) fn with_root(mut self, root: PathBuf) -> Self {
-        self.root = root;
-        self
+    fn record(&self, paths: &[PathBuf], excludes: &[String]) {
+        let entry = (paths.to_vec(), excludes.to_vec());
+        self.discoveries.lock().expect("discovery log").push(entry);
     }
 }
 
 impl ArchitectureBackend for FakeBackend {
     fn discover_files(&self, paths: &[PathBuf], excludes: &[String]) -> Vec<String> {
-        self.discoveries
-            .lock()
-            .expect("discovery log")
-            .push((paths.to_vec(), excludes.to_vec()));
+        self.record(paths, excludes);
         if paths.len() == 1 && !paths[0].is_dir() {
             return vec![paths[0].to_string_lossy().into_owned()];
         }
@@ -96,10 +91,7 @@ impl ArchitectureBackend for FakeBackend {
         excludes: &[String],
         _diff: Option<&str>,
     ) -> Option<Vec<String>> {
-        self.discoveries
-            .lock()
-            .expect("discovery log")
-            .push((paths.to_vec(), excludes.to_vec()));
+        self.record(paths, excludes);
         self.changed.clone()
     }
 
@@ -114,4 +106,90 @@ pub(crate) fn strings(items: &[&str]) -> Vec<String> {
 
 pub(crate) fn edge(source: &str, target: &str) -> ImportEdge {
     ImportEdge::new(source, target, 1)
+}
+
+fn write_files(temp: &TestDir, files: &[&str], pairs: &[(&str, &str)]) -> (Vec<String>, Vec<ImportEdge>) {
+    for file in files {
+        temp.write(file, "VALUE = 1\n");
+    }
+    let edges = pairs
+        .iter()
+        .map(|(s, t)| edge(&temp.absolute(s), &temp.absolute(t)))
+        .collect();
+    (files.iter().map(|file| temp.absolute(file)).collect(), edges)
+}
+
+pub(crate) fn write_atlas_sample(temp: &TestDir) -> (Vec<String>, Vec<ImportEdge>) {
+    let files = [
+        "api/routes.py",
+        "services/user.py",
+        "domain/model.py",
+        "alpha/one.py",
+        "beta/two.py",
+        "tests/test_model.py",
+    ];
+    let pairs = [
+        ("api/routes.py", "services/user.py"),
+        ("api/routes.py", "domain/model.py"),
+        ("services/user.py", "domain/model.py"),
+        ("alpha/one.py", "beta/two.py"),
+        ("beta/two.py", "alpha/one.py"),
+        ("tests/test_model.py", "domain/model.py"),
+    ];
+    write_files(temp, &files, &pairs)
+}
+
+pub(crate) fn layered_contract() -> Contract {
+    Contract {
+        source_path: Some("pristine.toml".to_string()),
+        layers: strings(&["api", "services", "domain"]),
+        ..Contract::default()
+    }
+}
+
+pub(crate) fn contract_backend(temp: &TestDir) -> FakeBackend {
+    let files = [
+        "src/api/routes.py",
+        "src/domain/user.py",
+        "src/features/auth/login.py",
+        "src/features/billing/invoice.py",
+        "generated/schema.py",
+    ];
+    let pairs = [("src/api/routes.py", "src/domain/user.py")];
+    let (files, edges) = write_files(temp, &files, &pairs);
+    FakeBackend::new(files, edges)
+}
+
+pub(crate) fn impact_sample() -> (Vec<String>, BTreeSet<String>, Vec<ImportEdge>) {
+    let touched = strings(&["pkg/core/base.py"]);
+    let sources = strings(&[
+        "pkg/__init__.py",
+        "pkg/core/base.py",
+        "pkg/services/worker.py",
+        "pkg/api/handler.py",
+        "pkg/other/leaf.py",
+        "tests/test_handler.py",
+    ])
+    .into_iter()
+    .collect();
+    let edges = vec![
+        edge("pkg/services/worker.py", "pkg/core/base.py"),
+        edge("pkg/api/handler.py", "pkg/services/worker.py"),
+        edge("tests/test_handler.py", "pkg/api/handler.py"),
+    ];
+    (touched, sources, edges)
+}
+
+pub(crate) fn absolute_impact_sample(temp: &TestDir) -> (Vec<String>, BTreeSet<String>, Vec<ImportEdge>) {
+    let (touched, sources, edges) = impact_sample();
+    for path in &sources {
+        temp.write(path, "VALUE = 1\n");
+    }
+    let touched = touched.iter().map(|path| temp.absolute(path)).collect();
+    let sources = sources.iter().map(|path| temp.absolute(path)).collect();
+    let edges = edges
+        .iter()
+        .map(|edge| ImportEdge::new(temp.absolute(&edge.source), temp.absolute(&edge.target), edge.line))
+        .collect();
+    (touched, sources, edges)
 }

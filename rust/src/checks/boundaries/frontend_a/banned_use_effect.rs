@@ -1,141 +1,22 @@
-//! SAFE-20: banned `useEffect` and `useLayoutEffect`.
+use std::borrow::Cow;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
-use super::common::{SCRIPT_LANGUAGES_SET, ScriptContext, callee_text, is_eligible, non_comment_children, text_of};
+use super::common::{
+    SCRIPT_LANGUAGES_SET, ScriptContext, callee_text, check_finding, is_eligible, non_comment_children, text_of,
+};
 use crate::checks::definitions::{CheckLanguages, FileCheck};
 use crate::clients::script_calls::{ScriptScopes, imported_names};
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::ParsedFile;
 use crate::syntax::parsing::subtree_nodes;
-use crate::syntax::{ParsedFile, line_of};
 
 const CHECK_ID: &str = "SAFE-20";
 const REACT_MODULES: &[&str] = &["react", "preact/hooks", "preact/compat"];
 const BANNED_EFFECTS: &[&str] = &["useEffect", "useLayoutEffect"];
 const OTHER_IMPORT_TOKENS: &[&str] = &["useEffect", "useLayoutEffect", "React"];
 const USE_EFFECT_FIX: &str = "derive state during render, run side effects in event handlers, or use query/external-store primitives (useSyncExternalStore, TanStack Query, router loaders) — do NOT move side effects into the render body";
-
-fn use_effect_alias<'a>(parsed: &'a ParsedFile, node: Node<'_>) -> Option<&'a str> {
-    let name = parsed.text_of(node.child_by_field_name("name"))?;
-    if !BANNED_EFFECTS.contains(&name) {
-        return None;
-    }
-    Some(text_of(
-        parsed,
-        node.child_by_field_name("alias")
-            .or_else(|| node.child_by_field_name("name")),
-    ))
-}
-
-fn collect_import_bindings<'a>(
-    parsed: &'a ParsedFile,
-    statement: Node<'a>,
-    direct: &mut FxHashSet<&'a str>,
-    namespaces: &mut FxHashSet<&'a str>,
-) {
-    for node in subtree_nodes(statement) {
-        if node.kind() == "import_specifier" {
-            if let Some(alias) = use_effect_alias(parsed, node) {
-                direct.insert(alias);
-            }
-        } else if matches!(node.kind(), "import_clause" | "namespace_import") {
-            for child in non_comment_children(node) {
-                if child.kind() == "identifier" {
-                    namespaces.insert(parsed.node_text(child));
-                }
-            }
-        }
-    }
-}
-
-struct EffectBindings<'a> {
-    direct: FxHashSet<&'a str>,
-    namespaces: FxHashSet<&'a str>,
-    other_imports: FxHashSet<String>,
-    has_react_import: bool,
-}
-
-fn react_effect_bindings<'a>(parsed: &'a ParsedFile) -> EffectBindings<'a> {
-    let mut direct: FxHashSet<&'a str> = FxHashSet::default();
-    let mut namespaces: FxHashSet<&'a str> = FxHashSet::default();
-    let mut other_imports: FxHashSet<String> = FxHashSet::default();
-    let mut has_react_import = false;
-    for statement in parsed.nodes_of(&["import_statement"]) {
-        let source = text_of(parsed, statement.child_by_field_name("source")).trim_matches(['"', '\'']);
-        if REACT_MODULES.contains(&source) {
-            has_react_import = true;
-            collect_import_bindings(parsed, statement, &mut direct, &mut namespaces);
-        } else {
-            let statement_text = parsed.node_text(statement);
-            if OTHER_IMPORT_TOKENS.iter().any(|token| statement_text.contains(token)) {
-                other_imports.extend(imported_names(parsed, statement));
-            }
-        }
-    }
-    EffectBindings {
-        direct,
-        namespaces,
-        other_imports,
-        has_react_import,
-    }
-}
-
-fn use_effect_calls(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Finding> {
-    let EffectBindings {
-        mut direct,
-        mut namespaces,
-        other_imports,
-        has_react_import,
-    } = react_effect_bindings(parsed);
-    let has_context = has_react_import || context.has_jsx();
-    if has_context {
-        for effect in BANNED_EFFECTS {
-            if !other_imports.contains(*effect) {
-                direct.insert(*effect);
-            }
-        }
-    }
-    if !other_imports.contains("React") {
-        namespaces.insert("React");
-    }
-    let mut qualified: FxHashSet<String> = FxHashSet::default();
-    for namespace in &namespaces {
-        for effect in BANNED_EFFECTS {
-            qualified.insert(format!("{namespace}.{effect}"));
-        }
-    }
-    let mut scopes = ScriptScopes::new();
-    let mut findings = Vec::new();
-    for call in parsed.nodes_of(&["call_expression"]) {
-        let callee = callee_text(parsed, call);
-        if !(direct.contains(callee.as_ref()) || qualified.contains(callee.as_ref())) {
-            continue;
-        }
-        let head = callee.split('.').next().unwrap_or("");
-        if scopes.is_shadowed(parsed, call, head, false) {
-            continue;
-        }
-        findings.push(Finding::code(
-            parsed.path.clone(),
-            line_of(call),
-            CHECK_ID,
-            Severity::Error,
-            format!("do not use '{callee}'; {USE_EFFECT_FIX}"),
-        ));
-    }
-    findings
-}
-
-pub fn check_banned_use_effect(parsed: &ParsedFile) -> Vec<Finding> {
-    let text = &parsed.text;
-    if !is_eligible(parsed, SCRIPT_LANGUAGES_SET, false)
-        || !(text.contains("useEffect") || text.contains("useLayoutEffect"))
-    {
-        return Vec::new();
-    }
-    use_effect_calls(parsed, &ScriptContext::new(parsed))
-}
 
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
@@ -145,39 +26,150 @@ pub const CHECK: FileCheck = FileCheck {
     run: check_banned_use_effect,
 };
 
+type Banned<'a> = (Cow<'a, str>, String);
+type Candidates<'a> = Vec<(Node<'a>, Banned<'a>)>;
+
+#[derive(Default)]
+struct EffectBindings<'a> {
+    direct: FxHashSet<&'a str>,
+    namespaces: FxHashSet<&'a str>,
+    other_imports: FxHashSet<String>,
+    has_react_import: bool,
+}
+
+impl<'a> EffectBindings<'a> {
+    fn absorb(&mut self, parsed: &'a ParsedFile, statement: Node<'a>) {
+        for node in subtree_nodes(statement) {
+            self.absorb_node(parsed, node);
+        }
+    }
+
+    fn absorb_node(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        if node.kind() == "import_specifier" {
+            let name = node.child_by_field_name("name");
+            let alias = node.child_by_field_name("alias").or(name);
+            if let Some(name) = parsed.text_of(name)
+                && BANNED_EFFECTS.contains(&name)
+            {
+                self.direct.insert(text_of(parsed, alias));
+            }
+        }
+        if matches!(node.kind(), "import_clause" | "namespace_import") {
+            self.namespaces.extend(
+                non_comment_children(node)
+                    .into_iter()
+                    .filter(|child| child.kind() == "identifier")
+                    .map(|child| parsed.node_text(child)),
+            );
+        }
+    }
+
+    fn of(parsed: &'a ParsedFile) -> Self {
+        let mut bindings = Self::default();
+        for statement in parsed.nodes_of(&["import_statement"]) {
+            let source = text_of(parsed, statement.child_by_field_name("source")).trim_matches(['"', '\'']);
+            let raw = parsed.node_text(statement);
+            let mentioned = OTHER_IMPORT_TOKENS.iter().any(|token| raw.contains(token));
+            if REACT_MODULES.contains(&source) {
+                bindings.has_react_import = true;
+                bindings.absorb(parsed, statement);
+            } else if mentioned {
+                bindings.other_imports.extend(imported_names(parsed, statement));
+            }
+        }
+        bindings
+    }
+
+    fn assume_react(&mut self, has_jsx: bool) {
+        if self.has_react_import || has_jsx {
+            let missing = BANNED_EFFECTS
+                .iter()
+                .filter(|effect| !self.other_imports.contains(**effect));
+            self.direct.extend(missing.copied());
+        }
+        if !self.other_imports.contains("React") {
+            self.namespaces.insert("React");
+        }
+    }
+}
+
+fn report_calls(
+    parsed: &ParsedFile,
+    candidates: Candidates<'_>,
+    counts: &FxHashMap<String, usize>,
+    imported: &FxHashSet<&str>,
+) -> Vec<Finding> {
+    let mut scopes = ScriptScopes::new();
+    let mut found = Vec::new();
+    for (call, (callee, head)) in candidates {
+        let accounted = counts[&head] + usize::from(imported.contains(head.as_str()));
+        if parsed.text.matches(head.as_str()).take(accounted + 1).count() > accounted
+            && scopes.is_shadowed(parsed, call, &head, false)
+        {
+            continue;
+        }
+        let message = format!("do not use '{callee}'; {USE_EFFECT_FIX}");
+        found.push(check_finding!(parsed, call, Severity::Error, message));
+    }
+    found
+}
+
+fn use_effect_calls(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Finding> {
+    let mut bindings = EffectBindings::of(parsed);
+    let imported: FxHashSet<&str> = bindings.direct.iter().chain(&bindings.namespaces).copied().collect();
+    bindings.assume_react(context.has_jsx());
+    let mut counts: FxHashMap<String, usize> = FxHashMap::default();
+    let mut candidates = Vec::new();
+    for call in parsed.nodes_of(&["call_expression"]) {
+        let callee = callee_text(parsed, call);
+        let qualified = callee
+            .split_once('.')
+            .is_some_and(|(space, effect)| bindings.namespaces.contains(space) && BANNED_EFFECTS.contains(&effect));
+        if !bindings.direct.contains(callee.as_ref()) && !qualified {
+            continue;
+        }
+        let head = callee.split('.').next().unwrap_or("").to_string();
+        *counts.entry(head.clone()).or_default() += 1;
+        candidates.push((call, (callee, head)));
+    }
+    report_calls(parsed, candidates, &counts, &imported)
+}
+
+pub fn check_banned_use_effect(parsed: &ParsedFile) -> Vec<Finding> {
+    let mentions = parsed.text.contains("useEffect") || parsed.text.contains("useLayoutEffect");
+    if !mentions || !is_eligible(parsed, SCRIPT_LANGUAGES_SET, false) {
+        return Vec::new();
+    }
+    use_effect_calls(parsed, &ScriptContext::new(parsed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::boundaries::frontend_a::common::tests::parse;
+    use crate::checks::boundaries::frontend_a::common::tests::{lines, parse};
     use crate::syntax::Language;
 
-    fn run(path: &str, source: &str, language: Language) -> Vec<Finding> {
+    fn run(path: &str, language: Language, source: &str) -> Vec<Finding> {
         check_banned_use_effect(&parse(path, language, source))
-    }
-
-    fn lines(findings: &[Finding]) -> Vec<(usize, Severity)> {
-        findings
-            .iter()
-            .map(|finding| (finding.line, finding.severity))
-            .collect()
     }
 
     #[test]
     fn bans_use_effect_direct_aliased_and_namespace_calls() {
         let source = "import React, { useEffect, useEffect as runEffect } from \"react\";\nexport function Panel() {\n  useEffect(() => {}, []);\n  runEffect(() => {}, []);\n  React.useEffect(() => {}, []);\n  return <div />;\n}\n";
+        let found = lines(&run("Panel.tsx", Language::Tsx, source));
         assert_eq!(
-            lines(&run("Panel.tsx", source, Language::Tsx)),
-            [(3, Severity::Error), (4, Severity::Error), (5, Severity::Error),]
+            found,
+            [(3, Severity::Error), (4, Severity::Error), (5, Severity::Error)]
         );
     }
 
     #[test]
     fn bans_use_effect_and_use_layout_effect_in_typescript() {
         let source = "import * as ReactLib from \"react\";\nimport { useLayoutEffect } from \"react\";\nexport function useBadSync(fn: () => void): void {\n  ReactLib.useEffect(fn, [fn]);\n  useLayoutEffect(fn, [fn]);\n  ReactLib.useLayoutEffect(fn, [fn]);\n}\n";
-        let findings = run("useBadSync.ts", source, Language::TypeScript);
+        let findings = run("useBadSync.ts", Language::TypeScript, source);
         assert_eq!(
             lines(&findings),
-            [(4, Severity::Error), (5, Severity::Error), (6, Severity::Error),]
+            [(4, Severity::Error), (5, Severity::Error), (6, Severity::Error)]
         );
         assert!(findings[0].message.starts_with("do not use 'ReactLib.useEffect';"));
     }
@@ -185,8 +177,8 @@ mod tests {
     #[test]
     fn ignores_shadowed_and_non_react_unqualified_use_effect() {
         let plain = "export function run(useEffect: () => void) {\n  useEffect();\n}\ndeclare function useLayoutEffect(fn: () => void): void;\nexport function plain() { useLayoutEffect(() => {}); }\n";
-        assert!(run("plain.ts", plain, Language::TypeScript).is_empty());
+        assert!(run("plain.ts", Language::TypeScript, plain).is_empty());
         let shadowed = "import { useEffect } from \"react\";\nexport function helper(useEffect: () => void) {\n  useEffect();\n}\nexport function Box() {\n  return <div />;\n}\n";
-        assert!(run("Box.tsx", shadowed, Language::Tsx).is_empty());
+        assert!(run("Box.tsx", Language::Tsx, shadowed).is_empty());
     }
 }

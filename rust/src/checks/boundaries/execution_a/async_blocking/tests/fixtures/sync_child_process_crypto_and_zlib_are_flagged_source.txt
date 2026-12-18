@@ -1,0 +1,17 @@
+import { execSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import zlib from 'zlib';
+async function handler() {
+  execSync('ls');
+  spawnSync('ls');
+  crypto.pbkdf2Sync('p', 's', 100, 32, 'sha256');
+  crypto.scryptSync('p', 's', 32);
+  zlib.gzipSync('hello');
+  zlib.gunzipSync(buf);
+  zlib.deflateSync('hello');
+  zlib.inflateSync(buf);
+}
+function syncHelper() {
+  execSync('ls');
+  zlib.gzipSync('hello');
+}

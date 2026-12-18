@@ -1,0 +1,18 @@
+def bad_chain() -> None:
+    try: work()
+    except ValueError as err:
+        raise RuntimeError('failed')
+def good_chains(primary_error: Exception) -> None:
+    try: work()
+    except ValueError as err:
+        raise RuntimeError('failed') from err
+    try: work()
+    except ValueError as err:
+        log(err); raise err
+    try: cleanup()
+    except RuntimeError:
+        raise primary_error
+def redundant() -> None:
+    try: work()
+    except ValueError:
+        raise

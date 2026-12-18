@@ -8,6 +8,9 @@ mod transport_safety;
 mod unbounded_calls;
 mod unbounded_fan_out;
 
+#[cfg(test)]
+mod test_support;
+
 use crate::checks::definitions::FileCheck;
 
 pub const FILE_CHECKS: &[FileCheck] = &[
@@ -22,17 +25,4 @@ pub const FILE_CHECKS: &[FileCheck] = &[
 ];
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exports_expected_file_check_metadata() {
-        let ids: Vec<_> = FILE_CHECKS.iter().map(|check| check.check_id).collect();
-        assert_eq!(
-            ids,
-            [
-                "SAFE-3", "SAFE-4", "SAFE-5", "SAFE-7", "SAFE-8", "SAFE-17", "SAFE-18", "SAFE-19"
-            ]
-        );
-    }
-}
+mod tests;

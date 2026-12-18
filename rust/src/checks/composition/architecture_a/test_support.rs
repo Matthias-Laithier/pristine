@@ -1,83 +1,31 @@
-//! Shared fixtures for the architecture_a check tests.
-
+use crate::checks::core::placement::test_support::{
+    TempRepo as PlacementTempRepo, context as path_context, no_outcomes,
+};
+use crate::checks::definitions::PathCheckContext;
+use crate::reports::findings::{Finding, Severity};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use rustc_hash::FxHashMap;
-
-use crate::checks::definitions::PathCheckContext;
-use crate::reports::findings::Finding;
-use crate::reports::outcomes::Outcome;
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let raw = env::temp_dir().join(format!(
-            "pristine-architecture-a-{label}-{}-{unique}",
-            std::process::id()
-        ));
-        if raw.exists() {
-            fs::remove_dir_all(&raw).expect("clear stale fixture directory");
-        }
-        fs::create_dir_all(&raw).expect("create fixture directory");
-        let path = fs::canonicalize(&raw).unwrap_or(raw);
-        Self { path }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-pub struct TempRepo {
-    directory: TempDir,
-}
-
+pub struct TempRepo(PlacementTempRepo);
 impl TempRepo {
     pub fn new(label: &str) -> Self {
-        let directory = TempDir::new(label);
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(directory.path())
-            .args(["init", "--quiet"])
-            .status()
-            .expect("run git init");
-        assert!(status.success(), "git init");
-        Self { directory }
+        Self(PlacementTempRepo::new(label))
     }
-
     pub fn path(&self) -> &Path {
-        self.directory.path()
+        Path::new(self.0.root())
     }
 }
-
 pub fn with_repo<R>(root: &Path, operation: impl FnOnce() -> R) -> R {
     struct Restore {
         previous: PathBuf,
         _guard: MutexGuard<'static, ()>,
     }
-
     impl Drop for Restore {
         fn drop(&mut self) {
             let _ = env::set_current_dir(&self.previous);
         }
     }
-
     let guard = crate::TEST_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous = env::current_dir().expect("read current directory");
     env::set_current_dir(root).expect("change current directory");
@@ -89,7 +37,6 @@ pub fn with_repo<R>(root: &Path, operation: impl FnOnce() -> R) -> R {
     drop(restore);
     outcome
 }
-
 pub fn write_tree<S: AsRef<str>, T: AsRef<str>>(root: &Path, files: &[(S, T)]) {
     for (name, content) in files {
         let target = root.join(name.as_ref());
@@ -99,19 +46,89 @@ pub fn write_tree<S: AsRef<str>, T: AsRef<str>>(root: &Path, files: &[(S, T)]) {
         fs::write(&target, content.as_ref()).expect("write fixture file");
     }
 }
-
 pub fn run_path_check(
     root: &Path,
     paths: &[String],
     run: impl FnOnce(&PathCheckContext) -> Vec<Finding>,
 ) -> Vec<Finding> {
     with_repo(root, || {
-        let outcomes: FxHashMap<String, Outcome> = FxHashMap::default();
-        let context = PathCheckContext {
-            files: paths,
-            outcomes: &outcomes,
-            graph_files: None,
-        };
+        let outcomes = no_outcomes();
+        let context = path_context(paths, &outcomes);
         run(&context)
     })
+}
+pub fn write_and_check<S: AsRef<str>, T: AsRef<str>>(
+    repo: &TempRepo,
+    files: &[(S, T)],
+    run: fn(&PathCheckContext) -> Vec<Finding>,
+) -> Vec<Finding> {
+    write_tree(repo.path(), files);
+    let paths: Vec<String> = files.iter().map(|(path, _)| path.as_ref().to_string()).collect();
+    run_path_check(repo.path(), &paths, run)
+}
+pub fn check_repo_paths(repo: &TempRepo, paths: &[&str], run: fn(&PathCheckContext) -> Vec<Finding>) -> Vec<Finding> {
+    let owned: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+    run_path_check(repo.path(), &owned, run)
+}
+pub fn check_tree<S: AsRef<str>, T: AsRef<str>>(
+    label: &str,
+    files: &[(S, T)],
+    run: fn(&PathCheckContext) -> Vec<Finding>,
+) -> Vec<Finding> {
+    let repo = TempRepo::new(label);
+    write_and_check(&repo, files, run)
+}
+pub fn check_contract_tree<S: AsRef<str>, T: AsRef<str>>(
+    label: &str,
+    files: &[(S, T)],
+    paths: &[&str],
+) -> Vec<Finding> {
+    let repo = TempRepo::new(label);
+    write_tree(repo.path(), files);
+    check_repo_paths(&repo, paths, super::contract_boundaries::check_contract_boundaries)
+}
+pub fn expect_scoped(findings: &[Finding], check_id: &str, expected: &[(&str, Severity)]) {
+    let actual: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.check_id == check_id)
+        .map(|finding| (finding.path.as_str(), finding.severity))
+        .collect();
+    assert_eq!(actual.as_slice(), expected);
+}
+pub fn expect_errors(findings: &[Finding], check_id: &str, expected: &[(&str, usize)]) {
+    let actual: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.check_id == check_id)
+        .map(|finding| (finding.path.as_str(), finding.line, finding.severity))
+        .collect();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(path, line)| (*path, *line, Severity::Error))
+        .collect();
+    assert_eq!(actual, expected);
+}
+pub fn locations(findings: &[Finding]) -> Vec<(String, usize)> {
+    findings
+        .iter()
+        .map(|finding| (finding.path.clone(), finding.line))
+        .collect()
+}
+pub fn expect_locations(findings: &[Finding], expected: &[(&str, usize)]) {
+    let actual: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.path.as_str(), finding.line))
+        .collect();
+    assert_eq!(actual.as_slice(), expected);
+}
+pub fn lines(findings: &[Finding]) -> Vec<(usize, Severity)> {
+    findings
+        .iter()
+        .map(|finding| (finding.line, finding.severity))
+        .collect()
+}
+pub fn message_contains(findings: &[Finding], index: usize, text: &str) -> bool {
+    findings[index].message.contains(text)
+}
+pub fn any_message(findings: &[Finding], text: &str) -> bool {
+    findings.iter().any(|finding| finding.message.contains(text))
 }

@@ -1,0 +1,13 @@
+async fn production() {
+    std::thread::sleep(duration);
+    thread::sleep(duration);
+    std::fs::read(path);
+    reqwest::blocking::get(url);
+    std::process::Command::new("sh");
+    tokio::task::spawn_blocking(|| { std::fs::read(path); });
+    let closure = || std::thread::sleep(duration);
+}
+fn synchronous() { std::fs::read(path); }
+async fn blocks() {
+    let future = async { std::fs::write(path, data); };
+}

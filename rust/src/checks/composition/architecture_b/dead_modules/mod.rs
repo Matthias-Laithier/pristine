@@ -1,144 +1,165 @@
-mod islands;
+mod findings;
 mod roots;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use super::common::is_test_str;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::common::{is_declaration_name, is_test_str};
 use crate::checks::definitions::{PathCheck, PathCheckContext};
-use crate::imports::barrels::{SCRIPT_INDEX_NAMES, is_pure_barrel_source};
-use crate::imports::edges::{ImportEdge, cwd_realpath};
-use crate::imports::repository::graph::build_import_graph_at;
-use crate::reports::findings::{Finding, Severity};
-use islands::dead_island_members;
-use roots::{discover_fast_roots, find_python_content_roots};
+use crate::imports::barrels::SCRIPT_INDEX_NAMES;
+use crate::imports::edges::{ImportEdge, SourceFile, cwd_realpath};
+use crate::imports::paths::{basename, dirname};
+use crate::imports::repository::graph::build_import_graph_arc_at;
+use crate::imports::repository::session::ImportGraph;
+use crate::imports::rust_imports::is_rust_test_support;
+use crate::reports::findings::Finding;
+use roots::discover_fast_roots;
+use roots::manifest::{find_python_content_roots, manifest_roots};
 
 pub const CHECK_ID: &str = "DEP-12";
+const RUST_SOURCE_ROOTS: &[&str] = &["main.rs", "lib.rs"];
+const RUST_TARGET_DIRECTORIES: &[&str] = &["bin", "examples", "benches"];
 const PYTHON_INIT: &str = "__init__.py";
-const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
-const ZERO_MSG: &str =
-    "unreachable production module with zero importers; remove dead code or wire it from an entrypoint";
-const TEST_MSG: &str =
-    "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it";
-const ISLAND_MSG: &str =
-    "module belongs to an unreachable dead import island ({}); remove dead code or wire it from an entrypoint";
+const INIT_SUFFIX: &str = "/__init__.py";
 
-fn dir_parent_inits(
-    directory: &str,
-    inits: &BTreeSet<String>,
-    cache: &mut BTreeMap<String, Vec<String>>,
-) -> Vec<String> {
-    if let Some(cached) = cache.get(directory) {
-        return cached.clone();
+pub const CHECK: PathCheck = PathCheck {
+    check_id: CHECK_ID,
+    title: "Unreachable Production Modules",
+    summary: "Production modules unreachable from discovered entrypoints (pyproject scripts/entry-points, \
+              package.json main/module/bin/exports, index.html scripts, standard entrypoint filenames/folders, \
+              __main__ guards, package root __init__.py with __all__, Rust crate roots, bin/examples/benches \
+              targets and build scripts, or contract.entrypoints) with zero importers or only test importers. \
+              Skips tests, pure barrels, and repositories with no discovered entrypoints.",
+    run,
+};
+
+fn is_rust_root(path: &str) -> bool {
+    if !path.ends_with(".rs") {
+        return false;
     }
-    let mut found = Vec::new();
-    let mut current = directory.to_string();
-    while !current.is_empty() {
-        let candidate = format!("{current}/{PYTHON_INIT}");
-        if inits.contains(&candidate) {
-            found.push(candidate);
-        }
-        current = current
-            .rfind('/')
-            .filter(|index| *index > 0)
-            .map_or(String::new(), |index| current[..index].to_string());
+    let name = basename(path);
+    let directory = dirname(path);
+    if name == "build.rs" {
+        return true;
     }
-    if inits.contains(PYTHON_INIT) {
-        found.push(PYTHON_INIT.to_string());
+    if RUST_SOURCE_ROOTS.contains(&name) {
+        return directory.is_empty() || directory == "src" || directory.ends_with("/src");
     }
-    cache.insert(directory.to_string(), found.clone());
-    found
+    directory.split('/').any(|part| RUST_TARGET_DIRECTORIES.contains(&part))
 }
 
-fn enqueue(targets: &[String], reachable: &mut BTreeSet<String>, pending: &mut Vec<String>) {
-    for target in targets {
-        if reachable.insert(target.clone()) {
-            pending.push(target.clone());
-        }
-    }
-}
-
-fn expand_reachable(
-    starts: &BTreeSet<String>,
-    outgoing: &BTreeMap<String, Vec<String>>,
-    inits: &BTreeSet<String>,
-    reachable: &mut BTreeSet<String>,
-    dir_inits: &mut BTreeMap<String, Vec<String>>,
-) {
-    let fresh: Vec<String> = starts
+fn starting_points<'a>(fast_roots: &'a BTreeSet<String>, sources: &'a FxHashMap<String, SourceFile>) -> Vec<&'a str> {
+    fast_roots
         .iter()
-        .filter(|path| !reachable.contains(*path))
-        .cloned()
-        .collect();
-    if fresh.is_empty() {
-        return;
-    }
-    reachable.extend(fresh.iter().cloned());
-    let mut pending = fresh;
-    while let Some(current) = pending.pop() {
-        if let Some(neighbors) = outgoing.get(&current) {
-            enqueue(neighbors, reachable, &mut pending);
-        }
-        if !inits.is_empty() && current.ends_with(".py") {
-            let directory = current
-                .rfind('/')
-                .filter(|index| *index > 0)
-                .map_or("", |index| &current[..index]);
-            let parents = dir_parent_inits(directory, inits, dir_inits);
-            enqueue(&parents, reachable, &mut pending);
+        .map(String::as_str)
+        .chain(sources.keys().map(String::as_str).filter(|path| is_rust_root(path)))
+        .collect()
+}
+
+fn is_python_init(path: &str) -> bool {
+    path == PYTHON_INIT || path.ends_with(INIT_SUFFIX)
+}
+
+fn enqueue<'a>(
+    targets: impl IntoIterator<Item = &'a str>,
+    reachable: &mut FxHashSet<&'a str>,
+    pending: &mut Vec<&'a str>,
+) {
+    for target in targets {
+        if reachable.insert(target) {
+            pending.push(target);
         }
     }
 }
 
-fn build_outgoing(edges: &[ImportEdge]) -> BTreeMap<String, Vec<String>> {
-    let mut outgoing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn enqueue_parent_inits<'a>(
+    path: &str,
+    dir_inits: &FxHashMap<&'a str, &'a str>,
+    reachable: &mut FxHashSet<&'a str>,
+    pending: &mut Vec<&'a str>,
+) {
+    let mut directory = dirname(path);
+    while !directory.is_empty() && directory != "/" {
+        if let Some(init) = dir_inits.get(directory).copied()
+            && reachable.insert(init)
+        {
+            pending.push(init);
+        }
+        directory = dirname(directory);
+    }
+    if let Some(init) = dir_inits.get("").copied()
+        && reachable.insert(init)
+    {
+        pending.push(init);
+    }
+}
+
+fn expand_reachable<'a>(
+    starts: impl IntoIterator<Item = &'a str>,
+    outgoing: &FxHashMap<&'a str, Vec<&'a str>>,
+    dir_inits: &FxHashMap<&'a str, &'a str>,
+    reachable: &mut FxHashSet<&'a str>,
+) {
+    let mut pending: Vec<&'a str> = starts.into_iter().filter(|path| reachable.insert(*path)).collect();
+    while let Some(current) = pending.pop() {
+        if let Some(neighbors) = outgoing.get(current) {
+            enqueue(neighbors.iter().copied(), reachable, &mut pending);
+        }
+        if !dir_inits.is_empty() && current.ends_with(".py") {
+            enqueue_parent_inits(current, dir_inits, reachable, &mut pending);
+        }
+    }
+}
+
+fn merged_edges(graph: &ImportGraph) -> Vec<ImportEdge> {
+    graph.edges.iter().chain(&graph.rust_mod_edges).cloned().collect()
+}
+
+fn build_outgoing(edges: &[ImportEdge]) -> FxHashMap<&str, Vec<&str>> {
+    let mut outgoing: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for edge in edges {
         if edge.source != edge.target {
             outgoing
-                .entry(edge.source.clone())
+                .entry(edge.source.as_str())
                 .or_default()
-                .push(edge.target.clone());
+                .push(edge.target.as_str());
         }
     }
     outgoing
 }
 
-fn importer_status(
-    edges: &[ImportEdge],
-    targets: &BTreeSet<String>,
-) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
-    let mut has_any = BTreeSet::new();
-    let mut production: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for edge in edges {
-        if !targets.contains(&edge.target) || edge.source == edge.target {
-            continue;
-        }
-        has_any.insert(edge.target.clone());
-        if !is_test_str(&edge.source) {
-            production
-                .entry(edge.target.clone())
-                .or_default()
-                .insert(edge.source.clone());
-        }
-    }
-    (has_any, production)
+fn python_dir_inits(sources: &FxHashMap<String, SourceFile>) -> FxHashMap<&str, &str> {
+    sources
+        .iter()
+        .filter(|(path, _)| is_python_init(path))
+        .map(|(path, _)| (dirname(path), path.as_str()))
+        .collect()
 }
 
-fn candidate_paths(
-    paths: &BTreeSet<String>,
-    reachable: &BTreeSet<String>,
-    sources: &rustc_hash::FxHashMap<String, crate::imports::edges::SourceFile>,
-) -> BTreeSet<String> {
+fn remaining_candidates(candidates: Vec<String>, reachable: &FxHashSet<&str>) -> Vec<String> {
+    candidates
+        .into_iter()
+        .filter(|path| !reachable.contains(path.as_str()))
+        .collect()
+}
+
+fn candidate_paths<'a>(
+    targets: &FxHashSet<&'a str>,
+    reachable: &FxHashSet<&'a str>,
+    sources: &'a FxHashMap<String, SourceFile>,
+) -> BTreeSet<&'a str> {
     sources
         .keys()
-        .filter(|path| paths.contains(*path) && !reachable.contains(*path))
+        .map(String::as_str)
+        .filter(|path| targets.contains(path) && !reachable.contains(path))
         .filter(|path| {
-            let name = crate::imports::paths::basename(path);
-            let lower = name.to_lowercase();
+            let name = basename(path);
             !SCRIPT_INDEX_NAMES.contains(&name)
-                && !DECLARATION_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+                && !is_declaration_name(name)
                 && !is_test_str(path)
+                && !is_rust_test_support(path)
         })
-        .cloned()
         .collect()
 }
 
@@ -146,70 +167,32 @@ pub(super) fn run_at(paths: &[String], checked_paths: &[String], current: &str) 
     if paths.is_empty() {
         return Vec::new();
     }
-    let checked: BTreeSet<String> = checked_paths.iter().cloned().collect();
-    let target_paths: BTreeSet<String> = paths.iter().cloned().collect();
-    let graph = build_import_graph_at(paths, current, None);
-    let (fast_roots, python_candidates) = discover_fast_roots(paths, &graph.sources, !graph.edges.is_empty(), current);
-    if fast_roots.is_empty() && python_candidates.is_empty() {
+    let graph = build_import_graph_arc_at(paths, current);
+    let edges = merged_edges(&graph);
+    let sources = &graph.sources;
+    let manifest = manifest_roots(paths, sources, current);
+    let (fast_roots, python_candidates) = discover_fast_roots(sources, !edges.is_empty(), manifest);
+    let starts = starting_points(&fast_roots, sources);
+    if starts.is_empty() && python_candidates.is_empty() {
         return Vec::new();
     }
-    let outgoing = build_outgoing(&graph.edges);
-    let inits: BTreeSet<String> = graph
-        .sources
-        .keys()
-        .filter(|path| path.as_str() == PYTHON_INIT || path.ends_with(&format!("/{PYTHON_INIT}")))
-        .cloned()
-        .collect();
-    let mut reachable = BTreeSet::new();
-    let mut dir_inits = BTreeMap::new();
-    expand_reachable(&fast_roots, &outgoing, &inits, &mut reachable, &mut dir_inits);
-    let remaining: Vec<String> = python_candidates
-        .into_iter()
-        .filter(|path| !reachable.contains(path))
-        .collect();
-    let content_roots = find_python_content_roots(&remaining, &graph.sources);
-    if fast_roots.is_empty() && content_roots.is_empty() {
+    let (outgoing, dir_inits) = (build_outgoing(&edges), python_dir_inits(sources));
+    let mut reachable: FxHashSet<&str> = FxHashSet::default();
+    expand_reachable(starts.iter().copied(), &outgoing, &dir_inits, &mut reachable);
+    let remaining = remaining_candidates(python_candidates, &reachable);
+    let content_roots = find_python_content_roots(&remaining, sources);
+    if starts.is_empty() && content_roots.is_empty() {
         return Vec::new();
     }
-    expand_reachable(&content_roots, &outgoing, &inits, &mut reachable, &mut dir_inits);
-    let unreached = candidate_paths(&target_paths, &reachable, &graph.sources);
-    if unreached.is_empty() {
-        return Vec::new();
-    }
-    let (has_any, production) = importer_status(&graph.edges, &unreached);
-    let islands = dead_island_members(&unreached, &graph.edges, &production);
-    let mut findings = Vec::new();
-    for path in unreached {
-        if !checked.contains(&path) {
-            continue;
-        }
-        let source = &graph.sources[&path];
-        if (path == PYTHON_INIT || path.ends_with(&format!("/{PYTHON_INIT}"))) && is_pure_barrel_source(source) {
-            continue;
-        }
-        let message = if let Some(peers) = islands.get(&path) {
-            ISLAND_MSG.replacen("{}", peers, 1)
-        } else if !production.contains_key(&path) {
-            if has_any.contains(&path) {
-                TEST_MSG.to_string()
-            } else {
-                ZERO_MSG.to_string()
-            }
-        } else {
-            continue;
-        };
-        findings.push(Finding::code(path, 1, CHECK_ID, Severity::Warning, message));
-    }
-    findings
+    expand_reachable(
+        content_roots.iter().map(String::as_str),
+        &outgoing,
+        &dir_inits,
+        &mut reachable,
+    );
+    findings::for_paths(paths, checked_paths, sources, &edges, &reachable)
 }
 
 fn run(ctx: &PathCheckContext<'_>) -> Vec<Finding> {
     run_at(ctx.graph_files.unwrap_or(ctx.files), ctx.files, &cwd_realpath())
 }
-
-pub const CHECK: PathCheck = PathCheck {
-    check_id: CHECK_ID,
-    title: "Unreachable Production Modules",
-    summary: "Production modules unreachable from discovered entrypoints (pyproject scripts/entry-points, package.json main/module/bin/exports, index.html scripts, standard entrypoint filenames/folders, __main__ guards, package root __init__.py with __all__, or contract.entrypoints) with zero importers or only test importers. Skips tests, pure barrels, and repositories with no discovered entrypoints.",
-    run,
-};

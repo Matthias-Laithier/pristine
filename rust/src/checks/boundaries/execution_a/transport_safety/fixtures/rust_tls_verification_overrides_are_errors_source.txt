@@ -1,0 +1,14 @@
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_hostnames(true)
+        .build()
+        .unwrap()
+}
+fn safe() -> reqwest::Client {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(false)
+        .danger_accept_invalid_hostnames(enabled)
+        .build()
+        .unwrap()
+}

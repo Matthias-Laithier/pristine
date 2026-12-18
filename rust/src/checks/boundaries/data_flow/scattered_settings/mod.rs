@@ -1,32 +1,57 @@
-//! SAFE-1: environment reads scattered outside config/settings modules.
+use crate::checks::definitions::{CheckLanguages, FileCheck};
+use crate::reports::findings::{Finding, Severity};
+use crate::syntax::{Language, ParsedFile, line_of, named_children};
+use rules::{is_rust_app_setting, is_settings_file};
+use shared::{ancestors, has_env_marker, sorted_lines};
+use tree_sitter::Node;
 
+pub const CHECK_ID: &str = rules::CHECK_ID;
+pub const SCATTERED_SETTINGS: FileCheck = FileCheck {
+    check_id: CHECK_ID,
+    title: "Scattered Settings Reads",
+    summary: "Flags application environment reads outside config/settings modules: Python os.environ/os.getenv and \
+              proven env aliases; JS/TS process.env, destructuring, and forwarding; Rust std::env::var/var_os/vars/\
+              vars_os and env::var/var_os. Tests, config/settings modules (and Rust services modules), subprocess/\
+              settings forwarding, and OS process variables are exempt.",
+    languages: CheckLanguages::All,
+    run: check_scattered_settings,
+};
+const EXEMPT_MODULES: &[&str] = &["config", "settings", "services"];
 pub mod branches;
 pub mod python;
 pub mod rules;
 pub mod script;
-pub mod timeline;
-
-use crate::checks::definitions::{CheckLanguages, FileCheck};
-use crate::reports::findings::{Finding, Severity};
-use crate::syntax::{Language, ParsedFile};
-
-pub const CHECK_ID: &str = rules::CHECK_ID;
-
+mod shared;
+pub use shared::{NodeBatch, NodeCache};
 fn mentions_environment(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
     match parsed.language {
         Language::Python => text.contains("env") || text.contains("_Environ"),
-        language if language.is_script() => text.contains("env") || text.contains("ProcessEnv"),
+        Language::Rust => has_env_marker(text),
+        language if language.is_script() => {
+            has_env_marker(text)
+                || ["process", "ProcessEnv", "dotenv"]
+                    .iter()
+                    .any(|marker| text.contains(marker))
+        }
         _ => true,
     }
 }
-
+fn is_exempt_path(parsed: &ParsedFile) -> bool {
+    match parsed.language {
+        Language::Python => rules::is_settings_file(parsed, false),
+        Language::Rust => is_exempt_file(parsed),
+        language if language.is_script() => rules::is_settings_file(parsed, true),
+        _ => false,
+    }
+}
 fn check_scattered_settings(parsed: &ParsedFile) -> Vec<Finding> {
-    if parsed.is_test || !mentions_environment(parsed) {
+    if parsed.is_test || is_exempt_path(parsed) || !mentions_environment(parsed) {
         return Vec::new();
     }
     let lines = match parsed.language {
         Language::Python => python::python_read_lines(parsed),
+        Language::Rust => rust_read_lines(parsed),
         language if language.is_script() => script::script_read_lines(parsed),
         _ => Vec::new(),
     };
@@ -35,21 +60,103 @@ fn check_scattered_settings(parsed: &ParsedFile) -> Vec<Finding> {
         .map(|line| Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Warning, rules::MESSAGE))
         .collect()
 }
-
-pub const SCATTERED_SETTINGS: FileCheck = FileCheck {
-    check_id: CHECK_ID,
-    title: "Scattered Settings Reads",
-    summary: "Python reads of app settings outside config/settings modules or folders and BaseSettings modules: \
-              os.environ[...], os.environ.get/pop/setdefault, os.getenv, passing os.environ or proven env aliases to \
-              non-subprocess non-settings calls, and UPPER_CASE lookups on env-map parameters or os.environ aliases. \
-              Tests, pytest hooks, WSGI handlers, and OS process variables are exempt. JS/TS process.env and \
-              node:process env reads, destructuring, forwarding proven env sources to non-subprocess non-settings \
-              calls, and UPPER_CASE lookups on env-map parameters or process.env aliases outside config/settings \
-              modules or folders and known tool *.config.* files; tests, .d.ts files, process variables, \
-              NODE_ENV/NODE_OPTIONS/NEXT_RUNTIME, and framework public-env prefixes are exempt.",
-    languages: CheckLanguages::All,
-    run: check_scattered_settings,
-};
-
 #[cfg(test)]
+#[path = "../tests/scattered_settings/mod.rs"]
 mod tests;
+
+pub fn is_exempt_file(parsed: &ParsedFile) -> bool {
+    if parsed.is_test || is_settings_file(parsed, false) {
+        return true;
+    }
+    let path = parsed.pure_path();
+    path.components()
+        .any(|part| matches!(part.as_os_str().to_str(), Some("tests") | Some("services")))
+        || path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem == "services")
+}
+fn is_test_attribute(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    let compact: String = parsed
+        .node_text(node)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    compact.contains("#[cfg(test)]") || compact.contains("#[test]")
+}
+fn has_test_attributes(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    if node
+        .child_by_field_name("attributes")
+        .is_some_and(|attributes| is_test_attribute(parsed, attributes))
+        || (node.kind() != "source_file"
+            && named_children(node)
+                .into_iter()
+                .any(|child| child.kind() == "attribute_item" && is_test_attribute(parsed, child)))
+    {
+        return true;
+    }
+    let mut current = node.prev_named_sibling();
+    while let Some(sibling) = current {
+        if sibling.kind() != "attribute_item" {
+            break;
+        }
+        if is_test_attribute(parsed, sibling) {
+            return true;
+        }
+        current = sibling.prev_named_sibling();
+    }
+    false
+}
+fn in_exempt_scope(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    ancestors(node).into_iter().any(|ancestor| {
+        has_test_attributes(parsed, ancestor)
+            || (ancestor.kind() == "mod_item"
+                && parsed
+                    .text_of(ancestor.child_by_field_name("name"))
+                    .is_some_and(|name| EXEMPT_MODULES.contains(&name)))
+    })
+}
+enum EnvRead {
+    Keyed,
+    All,
+}
+fn env_read(parsed: &ParsedFile, call: Node<'_>) -> Option<EnvRead> {
+    let function = call
+        .child_by_field_name("function")
+        .filter(|function| function.kind() == "scoped_identifier")?;
+    let callee: String = parsed.node_text(function).split_whitespace().collect();
+    match callee.trim_start_matches("::") {
+        "std::env::var" | "std::env::var_os" | "env::var" | "env::var_os" => Some(EnvRead::Keyed),
+        "std::env::vars" | "std::env::vars_os" => Some(EnvRead::All),
+        _ => None,
+    }
+}
+fn string_key<'a>(parsed: &'a ParsedFile, call: Node<'_>) -> Option<&'a str> {
+    let arguments = call.child_by_field_name("arguments")?;
+    let first = named_children(arguments).into_iter().next()?;
+    if !matches!(first.kind(), "string_literal" | "raw_string_literal") {
+        return None;
+    }
+    let children = named_children(first);
+    let [content] = children.as_slice() else {
+        return None;
+    };
+    (content.kind() == "string_content").then(|| parsed.node_text(*content))
+}
+pub fn rust_read_lines(parsed: &ParsedFile) -> Vec<usize> {
+    if is_exempt_file(parsed) {
+        return Vec::new();
+    }
+    let nodes = NodeCache::new(parsed);
+    let lines = nodes.nodes(&["call_expression"]).filter_map(|call| {
+        if in_exempt_scope(parsed, call) {
+            return None;
+        }
+        let is_app_read = match env_read(parsed, call)? {
+            EnvRead::All => true,
+            EnvRead::Keyed => string_key(parsed, call).is_some_and(is_rust_app_setting),
+        };
+        is_app_read.then(|| line_of(call))
+    });
+    sorted_lines(lines)
+}

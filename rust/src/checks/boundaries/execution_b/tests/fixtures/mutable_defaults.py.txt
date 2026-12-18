@@ -1,0 +1,19 @@
+from collections import defaultdict, deque
+from collections.abc import AbstractSet, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import ClassVar, Final
+from pydantic import BaseModel
+def bad_args(a: list[str] = [], b={}, c=set(), d=defaultdict(int), e=deque()) -> None: pass
+def good_args(a: list[str] | None = None) -> None: pass
+@dataclass
+class BadDC:
+    items: list[str] = []
+    ok: list[str] = field(default_factory=list)
+    shared: ClassVar[list[str]] = []
+class Plain:
+    cache: dict[str, int] = {}; CONST_MAP: dict[str, int] = {}; allowed: Final[list[str]] = []
+    _fields_ = [('x', int)]; __slots__ = ['a']
+    ro_map: Mapping[str, int] = {'a': 1}; ro_seq: Sequence[str] = ['a']; ro_col: Collection[str] = ['a']
+    ro_set: AbstractSet[str] = {'a'}; ro_iter: Iterable[str] = ['a']
+class Schema(BaseModel):
+    tags: list[str] = []

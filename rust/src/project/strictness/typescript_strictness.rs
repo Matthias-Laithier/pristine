@@ -1,29 +1,27 @@
-//! TypeScript strictness probes and advisories.
-
 use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 use crate::project::repository::loading::Project;
 use crate::project::repository::manifests::{array, nested_table};
 use crate::project::repository::tools::Ecosystem;
-use crate::project::strictness::strictness::{
-    Arguments, Probe, Shortfall, StrictnessResult, UnverifiedConfigError, passes_strict_flag, read_json_config,
-    resolve_local_relative, string_list,
+use crate::project::strictness::linting::shared::{
+    Arguments, Probe, Shortfall, StrictnessResult, UnverifiedConfigError as ConfigError, passes_strict_flag,
+    read_json_config, resolve_local_relative, string_list,
 };
 
+const TYPESCRIPT_PROBE: Probe = Probe {
+    subject: "TypeScript",
+    check: typescript_shortfall,
+};
+pub const TYPESCRIPT_PROBES: &[(&str, Probe)] = &[
+    ("tsc", TYPESCRIPT_PROBE),
+    ("vue-tsc", TYPESCRIPT_PROBE),
+    ("tsgo", TYPESCRIPT_PROBE),
+];
 const TYPESCRIPT_CONFIG: &str = "tsconfig.json";
 const CONFIG_SUFFIXES: &[&str] = &["", ".json", "/tsconfig.json"];
 const TYPESCRIPT_FIX: &str = "set \"strict\": true in compilerOptions";
-const STRICT_SUBFLAGS: &[&str] = &[
-    "noImplicitAny",
-    "strictNullChecks",
-    "strictFunctionTypes",
-    "strictBindCallApply",
-    "strictPropertyInitialization",
-    "noImplicitThis",
-    "useUnknownInCatchVariables",
-    "alwaysStrict",
-];
+const STRICT_SUBFLAGS: &str = "noImplicitAny strictNullChecks strictFunctionTypes strictBindCallApply strictPropertyInitialization noImplicitThis useUnknownInCatchVariables alwaysStrict";
 const UNCHECKED_INDEX_WARNING: &str = "TypeScript does not enable \"noUncheckedIndexedAccess\"; set \"noUncheckedIndexedAccess\": true in compilerOptions";
 const VERBATIM_MODULE_WARNING: &str = "TypeScript explicitly disables \"verbatimModuleSyntax\"; remove \"verbatimModuleSyntax\": false or set it to true in compilerOptions";
 const VITE_MODULE_WARNING: &str = "Vite TypeScript project explicitly disables both \"verbatimModuleSyntax\" and \"isolatedModules\"; enable \"verbatimModuleSyntax\": true in compilerOptions";
@@ -33,27 +31,24 @@ const EXPLICIT_FALSE_ADVISORIES: &[(&str, &str)] = &[
     ("erasableSyntaxOnly", ERASABLE_SYNTAX_WARNING),
     ("noImplicitOverride", IMPLICIT_OVERRIDE_WARNING),
 ];
-
-fn local_extension(origin: &str, name: &str) -> Result<(), UnverifiedConfigError> {
+fn local_extension(origin: &str, name: &str) -> Result<(), ConfigError> {
     if name.starts_with("./") || name.starts_with("../") {
         Ok(())
     } else {
-        Err(UnverifiedConfigError::new(
+        Err(ConfigError::new(
             origin,
             format!("{origin} extends {name}, which is not a local file"),
         ))
     }
 }
-
-/// Read a compiler option, following local `extends` chains.
 pub fn compiler_option(
     project: &Project,
     path: &str,
     option: &str,
     visited: &FxHashSet<String>,
-) -> Result<Option<bool>, UnverifiedConfigError> {
+) -> Result<Option<bool>, ConfigError> {
     if visited.contains(path) {
-        return Err(UnverifiedConfigError::new(
+        return Err(ConfigError::new(
             path,
             format!("the extends chain of {path} is circular"),
         ));
@@ -75,8 +70,7 @@ pub fn compiler_option(
     }
     Ok(None)
 }
-
-fn checked_configs(project: &Project) -> Result<Vec<String>, UnverifiedConfigError> {
+fn checked_configs(project: &Project) -> Result<Vec<String>, ConfigError> {
     let document = read_json_config(project, TYPESCRIPT_CONFIG)?;
     let names: Vec<String> = array(&document, "references")
         .iter()
@@ -93,15 +87,14 @@ fn checked_configs(project: &Project) -> Result<Vec<String>, UnverifiedConfigErr
         .map(|name| resolve_local_relative(project, TYPESCRIPT_CONFIG, name, CONFIG_SUFFIXES))
         .collect()
 }
-
-fn config_shortfall(project: &Project, path: &str) -> Result<Option<Shortfall>, UnverifiedConfigError> {
+fn config_shortfall(project: &Project, path: &str) -> Result<Option<Shortfall>, ConfigError> {
     if compiler_option(project, path, "strict", &FxHashSet::default())? != Some(true) {
         return Ok(Some(Shortfall::new(path, TYPESCRIPT_FIX)));
     }
     let mut disabled = Vec::new();
-    for option in STRICT_SUBFLAGS {
+    for option in STRICT_SUBFLAGS.split_whitespace() {
         if compiler_option(project, path, option, &FxHashSet::default())? == Some(false) {
-            disabled.push(*option);
+            disabled.push(option);
         }
     }
     if !disabled.is_empty() {
@@ -115,7 +108,6 @@ fn config_shortfall(project: &Project, path: &str) -> Result<Option<Shortfall>, 
     }
     Ok(None)
 }
-
 fn typescript_shortfall(project: &Project, calls: &Arguments) -> StrictnessResult {
     if passes_strict_flag(calls) || !project.entries.contains(TYPESCRIPT_CONFIG) {
         return Ok(None);
@@ -127,21 +119,18 @@ fn typescript_shortfall(project: &Project, calls: &Arguments) -> StrictnessResul
     }
     Ok(None)
 }
-
 fn is_vite_project(project: &Project) -> bool {
     match project.root_manifest(Ecosystem::JavaScript) {
         Some(manifest) if manifest.dependencies.contains("vite") => true,
         _ => project.entries.iter().any(|entry| entry.starts_with("vite.config.")),
     }
 }
-
 fn safe_compiler_option(project: &Project, path: &str, option: &str) -> (Option<bool>, bool) {
     match compiler_option(project, path, option, &FxHashSet::default()) {
         Ok(value) => (value, true),
         Err(_) => (None, false),
     }
 }
-
 fn config_advisories(project: &Project, path: &str, vite: bool) -> Vec<(String, &'static str)> {
     let strict = safe_compiler_option(project, path, "strict").0;
     if strict != Some(true) {
@@ -166,8 +155,6 @@ fn config_advisories(project: &Project, path: &str, vite: bool) -> Vec<(String, 
     }
     advisories
 }
-
-/// TypeScript configuration advisories that do not block the gate.
 pub fn typescript_advisories(project: &Project) -> Vec<(String, &'static str)> {
     if !project.entries.contains(TYPESCRIPT_CONFIG) {
         return Vec::new();
@@ -181,15 +168,3 @@ pub fn typescript_advisories(project: &Project) -> Vec<(String, &'static str)> {
         .flat_map(|path| config_advisories(project, path, vite))
         .collect()
 }
-
-const TYPESCRIPT_PROBE: Probe = Probe {
-    subject: "TypeScript",
-    check: typescript_shortfall,
-};
-
-/// Probes for every TypeScript checker, in declaration order.
-pub const TYPESCRIPT_PROBES: &[(&str, Probe)] = &[
-    ("tsc", TYPESCRIPT_PROBE),
-    ("vue-tsc", TYPESCRIPT_PROBE),
-    ("tsgo", TYPESCRIPT_PROBE),
-];

@@ -1,6 +1,3 @@
-//! Test-only helpers: temporary directories, git fixtures, and a serialized
-//! working-directory guard.
-
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,8 +16,18 @@ impl TempDir {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let raw = env::temp_dir().join(format!("pristine-files-{label}-{}-{unique}", std::process::id()));
         fs::create_dir_all(&raw).expect("create temporary directory");
-        let path = PathBuf::from(crate::files::paths::realpath(&raw.to_string_lossy()));
-        Self { path }
+        Self {
+            path: PathBuf::from(crate::files::paths::realpath(&raw.to_string_lossy())),
+        }
+    }
+
+    pub fn repository(label: &str) -> Option<Self> {
+        if !git_available() {
+            return None;
+        }
+        let temp = Self::new(label);
+        init_repo(temp.path());
+        Some(temp)
     }
 
     pub fn path(&self) -> &Path {
@@ -57,7 +64,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Runs `operation` with the process working directory set to `directory`.
 pub fn with_current_dir<R>(directory: &Path, operation: impl FnOnce() -> R) -> R {
     struct Restore {
         previous: PathBuf,
@@ -70,7 +76,7 @@ pub fn with_current_dir<R>(directory: &Path, operation: impl FnOnce() -> R) -> R
         }
     }
 
-    let guard = crate::TEST_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = crate::TEST_CWD_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let previous = env::current_dir().expect("read current directory");
     env::set_current_dir(directory).expect("change current directory");
     let restore = Restore {
@@ -99,7 +105,6 @@ pub fn git(directory: &Path, arguments: &[&str]) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Initializes a repository with a deterministic identity.
 pub fn init_repo(directory: &Path) {
     assert!(git(directory, &["init", "--quiet"]), "git init");
     assert!(git(directory, &["config", "user.email", "test@example.com"]));

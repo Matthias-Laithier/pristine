@@ -1,0 +1,67 @@
+import asyncio
+
+from billing import ReportKind
+
+REGIONS = ("eu", "us")
+PAGE_SIZE = 50
+
+
+async def warm_regions(cache):
+    await asyncio.gather(*(cache.warm(region) for region in ("eu", "us", "asia")))
+    await asyncio.gather(*(cache.warm(region) for region in REGIONS))
+    await asyncio.gather(*(cache.render(kind) for kind in ReportKind))
+
+
+async def drain_workers(queue, worker_count):
+    await asyncio.gather(*(drain(queue) for _ in range(worker_count)))
+
+
+async def summarize_documents(summarizer, documents):
+    return await asyncio.gather(*(summarizer.summarize(document) for document in documents))
+
+
+async def export_recent(exporter, store, limit: int):
+    records = await store.list_records(50)
+    await asyncio.gather(*(exporter.export(record) for record in records))
+    paged = await store.list_records(size=PAGE_SIZE)
+    await asyncio.gather(*(exporter.export(record) for record in paged))
+    asked = await store.list_records(limit=min(limit, PAGE_SIZE))
+    await asyncio.gather(*(exporter.export(record) for record in asked))
+
+
+async def export_first(exporter, store):
+    records = await store.list_records()
+    await asyncio.gather(*(exporter.export(record) for record in records[:10]))
+
+
+async def export_sample_files(reader, jobs, job_id):
+    job = await jobs.get(job_id)
+    await asyncio.gather(*(reader.read(file) for file in job.files))
+
+
+async def rerank(rankers, groups):
+    current = groups
+    for ranker in rankers:
+        current = await ranker.rank(current)
+    await asyncio.gather(*(publish(group) for group in current))
+
+
+async def claim_items(batch_id):
+    return []
+
+
+async def dispatch_claimed(dispatcher, batch_id):
+    await asyncio.gather(*(dispatcher.dispatch(item) for item in await claim_items(batch_id)))
+
+
+class BatchConsumer:
+    async def fetch_batch(self, subscription):
+        return await subscription.fetch(batch=10)
+
+    async def run(self, subscription):
+        messages = await self.fetch_batch(subscription)
+        await asyncio.gather(*(self.process(message) for message in messages))
+
+
+async def gather_all(*awaitables):
+    await asyncio.gather(*(asyncio.ensure_future(awaitable) for awaitable in awaitables))

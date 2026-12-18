@@ -8,6 +8,8 @@ pub enum CheckLanguages {
     All,
     PythonOnly,
     ScriptOnly,
+    RustOnly,
+    PythonAndScript,
 }
 
 pub struct FileCheck {

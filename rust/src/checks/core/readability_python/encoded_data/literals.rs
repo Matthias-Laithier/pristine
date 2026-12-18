@@ -2,7 +2,6 @@ pub(super) struct Literal {
     value: Vec<u8>,
     bytes: bool,
 }
-
 impl Literal {
     fn new(bytes: bool) -> Self {
         Self {
@@ -10,7 +9,6 @@ impl Literal {
             bytes,
         }
     }
-
     fn push(&mut self, character: char) -> Option<()> {
         if self.bytes && !character.is_ascii() {
             return None;
@@ -20,12 +18,10 @@ impl Literal {
             .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
         Some(())
     }
-
     fn push_codepoint(&mut self, codepoint: u32) -> Option<()> {
         self.push(char::from_u32(codepoint)?)
     }
 }
-
 fn hex(text: &str, start: usize, count: usize) -> Option<(u32, usize)> {
     let mut value = 0u32;
     for &byte in text.as_bytes().get(start..start.checked_add(count)?)? {
@@ -33,7 +29,6 @@ fn hex(text: &str, start: usize, count: usize) -> Option<(u32, usize)> {
     }
     Some((value, start + count))
 }
-
 fn simple_escape(escape: u8) -> Option<char> {
     match escape {
         b'\\' | b'\'' | b'"' => Some(char::from(escape)),
@@ -47,7 +42,6 @@ fn simple_escape(escape: u8) -> Option<char> {
         _ => None,
     }
 }
-
 fn hex_byte(text: &str, next: usize, part: &mut Literal) -> Option<usize> {
     let (value, end) = hex(text, next, 2)?;
     if part.bytes {
@@ -57,7 +51,6 @@ fn hex_byte(text: &str, next: usize, part: &mut Literal) -> Option<usize> {
     }
     Some(end)
 }
-
 fn octal(bytes: &[u8], cursor: usize, first: u8, part: &mut Literal) -> Option<usize> {
     let mut value = u32::from(first - b'0');
     let mut end = cursor;
@@ -75,7 +68,6 @@ fn octal(bytes: &[u8], cursor: usize, first: u8, part: &mut Literal) -> Option<u
     }
     Some(end)
 }
-
 fn escape(text: &str, cursor: usize, part: &mut Literal) -> Option<usize> {
     let bytes = text.as_bytes();
     let escaped = *bytes.get(cursor)?;
@@ -102,7 +94,6 @@ fn escape(text: &str, cursor: usize, part: &mut Literal) -> Option<usize> {
         }
     }
 }
-
 fn prefix(text: &str, start: usize) -> Option<(usize, usize, bool, bool, bool)> {
     let bytes = text.as_bytes();
     let quote = (start..bytes.len()).find(|&index| !bytes[index].is_ascii_alphabetic())?;
@@ -116,13 +107,11 @@ fn prefix(text: &str, start: usize) -> Option<(usize, usize, bool, bool, bool)> 
     let delimiter = if triple { 3 } else { 1 };
     Some((quote, delimiter, triple, lower.contains('r'), lower.contains('b')))
 }
-
 fn line_end(text: &str, cursor: usize) -> usize {
     text[cursor..]
         .find(['\n', '\r'])
         .map_or(text.len(), |end| cursor + end + 1)
 }
-
 fn literal_character(text: &str, current: usize, triple: bool, part: &mut Literal) -> Option<usize> {
     let character = text[current..].chars().next()?;
     if !triple && matches!(character, '\r' | '\n') {
@@ -131,7 +120,6 @@ fn literal_character(text: &str, current: usize, triple: bool, part: &mut Litera
     part.push(character)?;
     Some(current + character.len_utf8())
 }
-
 fn raw_character(text: &str, current: usize, part: &mut Literal) -> Option<usize> {
     part.push('\\')?;
     let next = current + 1;
@@ -139,7 +127,6 @@ fn raw_character(text: &str, current: usize, part: &mut Literal) -> Option<usize
     part.push(character)?;
     Some(next + character.len_utf8())
 }
-
 fn parse_literal(text: &str, cursor: &mut usize, part: &mut Literal) -> Option<()> {
     let bytes = text.as_bytes();
     let (quote, delimiter, triple, raw, is_bytes) = prefix(text, *cursor)?;
@@ -160,7 +147,6 @@ fn parse_literal(text: &str, cursor: &mut usize, part: &mut Literal) -> Option<(
     }
     None
 }
-
 pub(super) fn literal(text: &str) -> Option<String> {
     let mut cursor = 0;
     let mut part: Option<Literal> = None;

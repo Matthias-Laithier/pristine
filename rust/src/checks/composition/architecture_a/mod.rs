@@ -1,6 +1,14 @@
-//! Composition checks: dependency architecture, contracts, facades, coupling
-//! budgets, bundle hygiene, and singleton resources.
-
+macro_rules! string_list {
+    ($($value:literal =>),* $(,)?) => {
+        &[$($value),*]
+    };
+}
+#[cfg(test)]
+macro_rules! fixtures {
+    ($($path:literal => $source:expr),* $(,)?) => {
+        &[$(($path, $source)),*]
+    };
+}
 mod bundle_hygiene;
 mod common;
 mod contract_boundaries;
@@ -9,9 +17,8 @@ mod facade_boundaries;
 mod singleton_resources;
 #[cfg(test)]
 mod test_support;
-
 use crate::checks::definitions::{FileCheck, PathCheck};
-
+pub use singleton_resources::extract_singleton_facts_from_parsed;
 pub const FILE_CHECKS: &[FileCheck] = &[bundle_hygiene::CHECK];
 pub const PATH_CHECKS: &[PathCheck] = &[
     contract_boundaries::CHECK,
@@ -19,11 +26,9 @@ pub const PATH_CHECKS: &[PathCheck] = &[
     coupling_budgets::CHECK,
     singleton_resources::CHECK,
 ];
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn exports_expected_check_metadata() {
         let file_ids: Vec<_> = FILE_CHECKS.iter().map(|check| check.check_id).collect();

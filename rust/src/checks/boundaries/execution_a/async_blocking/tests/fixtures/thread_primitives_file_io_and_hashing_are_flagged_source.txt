@@ -1,0 +1,25 @@
+import asyncio
+import bcrypt
+import concurrent.futures
+import hashlib
+import queue
+import threading
+from pathlib import Path
+LOCK = threading.Lock()
+Q = queue.Queue()
+async def bad(fut: concurrent.futures.Future[int], p: Path) -> None:
+    LOCK.acquire()
+    Q.get()
+    Q.put(1)
+    fut.result()
+    open('a.txt')
+    p.read_text()
+    p.write_bytes(b'x')
+    bcrypt.hashpw(b'p', b's')
+    bcrypt.checkpw(b'p', b'h')
+    hashlib.pbkdf2_hmac('sha256', b'p', b's', 100)
+    hashlib.scrypt(b'p', salt=b's', n=16, r=8, p=1)
+async def good(p: Path) -> None:
+    Q.get(block=False)
+    await asyncio.to_thread(p.read_text)
+    await asyncio.to_thread(open, 'a.txt')

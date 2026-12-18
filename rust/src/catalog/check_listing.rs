@@ -35,52 +35,48 @@ pub struct CheckEntry {
     pub summary: String,
 }
 
+impl CheckEntry {
+    fn new(check_id: &str, title: &str, checked_by: &str, summary: &str) -> Self {
+        Self {
+            check_id: check_id.to_string(),
+            title: title.to_string(),
+            checked_by: checked_by.to_string(),
+            summary: summary.to_string(),
+        }
+    }
+}
+
 fn check_order(check_id: &str) -> (usize, usize) {
     let (prefix, num_str) = check_id.split_once('-').unwrap_or((check_id, "0"));
     let group_idx = GROUP_ORDER
         .iter()
-        .position(|&g| g == prefix)
+        .position(|&group| group == prefix)
         .unwrap_or(GROUP_ORDER.len());
-    let num = num_str.parse::<usize>().unwrap_or(0);
-    (group_idx, num)
+    (group_idx, num_str.parse::<usize>().unwrap_or(0))
 }
 
 pub fn check_entries() -> Vec<CheckEntry> {
     let mut entries = Vec::with_capacity(100);
     for check in file_checks() {
-        entries.push(CheckEntry {
-            check_id: check.check_id.to_string(),
-            title: check.title.to_string(),
-            checked_by: "check".to_string(),
-            summary: check.summary.to_string(),
-        });
+        entries.push(CheckEntry::new(check.check_id, check.title, "check", check.summary));
     }
     for check in path_checks() {
-        entries.push(CheckEntry {
-            check_id: check.check_id.to_string(),
-            title: check.title.to_string(),
-            checked_by: "check".to_string(),
-            summary: check.summary.to_string(),
-        });
+        entries.push(CheckEntry::new(check.check_id, check.title, "check", check.summary));
     }
     for (id, title, summary) in PROJECT_CHECKS {
-        entries.push(CheckEntry {
-            check_id: id.to_string(),
-            title: title.to_string(),
-            checked_by: "project".to_string(),
-            summary: summary.to_string(),
-        });
+        entries.push(CheckEntry::new(id, title, "project", summary));
     }
-    entries.sort_by_key(|e| check_order(&e.check_id));
+    entries.sort_by_key(|entry| check_order(&entry.check_id));
     entries
 }
 
 pub fn matches_selector(check_id: &str, selector: &str) -> bool {
     let upper = selector.to_ascii_uppercase();
-    if check_id == upper {
-        return true;
-    }
-    check_id.strip_prefix(&upper).is_some_and(|rest| rest.starts_with('-'))
+    check_id == upper || check_id.strip_prefix(&upper).is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn matches_filters(check_id: &str, filters: &[String]) -> bool {
+    filters.iter().any(|selector| matches_selector(check_id, selector))
 }
 
 pub fn select_entries(filters: &[String]) -> (Vec<CheckEntry>, Vec<String>) {
@@ -90,12 +86,12 @@ pub fn select_entries(filters: &[String]) -> (Vec<CheckEntry>, Vec<String>) {
     }
     let unknown: Vec<String> = filters
         .iter()
-        .filter(|sel| !entries.iter().any(|e| matches_selector(&e.check_id, sel)))
+        .filter(|selector| !entries.iter().any(|entry| matches_selector(&entry.check_id, selector)))
         .cloned()
         .collect();
     let matched: Vec<CheckEntry> = entries
         .into_iter()
-        .filter(|e| filters.iter().any(|sel| matches_selector(&e.check_id, sel)))
+        .filter(|entry| matches_filters(&entry.check_id, filters))
         .collect();
     (matched, unknown)
 }
@@ -104,10 +100,14 @@ pub fn render_checks_json(entries: &[CheckEntry]) -> String {
     serde_json::to_string_pretty(entries).unwrap_or_else(|_| "[]".to_string())
 }
 
+fn render_entry(entry: &CheckEntry) -> String {
+    let id = &entry.check_id;
+    let title = &entry.title;
+    let kind = &entry.checked_by;
+    let summary = &entry.summary;
+    format!("{id} {title} ({kind}): {summary}")
+}
+
 pub fn render_checks_text(entries: &[CheckEntry]) -> String {
-    entries
-        .iter()
-        .map(|e| format!("{} {} ({}): {}", e.check_id, e.title, e.checked_by, e.summary))
-        .collect::<Vec<_>>()
-        .join("\n")
+    entries.iter().map(render_entry).collect::<Vec<_>>().join("\n")
 }

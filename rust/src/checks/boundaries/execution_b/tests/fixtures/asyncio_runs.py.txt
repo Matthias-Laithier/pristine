@@ -1,0 +1,7 @@
+import asyncio
+async def nested() -> None:
+    await asyncio.sleep(0)
+    asyncio.run(work())
+def lib_entry() -> None: asyncio.run(work())
+def legacy_loop() -> object: return asyncio.get_event_loop()
+if __name__ == '__main__': asyncio.run(work())

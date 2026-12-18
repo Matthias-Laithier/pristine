@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
 use tree_sitter::Node;
 
 use crate::reports::findings::{Finding, Severity};
@@ -5,6 +8,18 @@ use crate::syntax::parsing::is_docstring;
 use crate::syntax::{Language, ParsedFile};
 
 pub(crate) use crate::syntax::named_children as children;
+
+pub(crate) const SCRIPT_FUNCTION_KINDS: &[&str] = &[
+    "function_declaration",
+    "method_definition",
+    "arrow_function",
+    "function_expression",
+];
+const PLACEHOLDER_RETURN_MSG: &str =
+    "production function returns placeholder string {}; implement the real logic instead of shipping a stub";
+static PLACEHOLDER_TEXT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:todo|fixme|tbd|placeholder|not implemented|unimplemented|stub)(?:[:!\s].*)?$").ok()
+});
 
 pub(crate) fn finding(
     parsed: &ParsedFile,
@@ -87,4 +102,44 @@ pub(crate) fn is_future_import(parsed: &ParsedFile, node: Node<'_>) -> bool {
             && node
                 .child_by_field_name("module_name")
                 .is_some_and(|module| parsed.node_text(module) == "__future__"))
+}
+
+fn strip_quotes(raw: &str) -> Option<&str> {
+    if raw.len() >= 6
+        && (raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") || raw.starts_with("'''") && raw.ends_with("'''"))
+    {
+        return Some(&raw[3..raw.len() - 3]);
+    }
+    if raw.len() >= 2
+        && raw.as_bytes().first() == raw.as_bytes().last()
+        && matches!(raw.as_bytes().first(), Some(b'\'' | b'"' | b'`'))
+    {
+        return Some(&raw[1..raw.len() - 1]);
+    }
+    None
+}
+
+fn placeholder_text(text: &str) -> bool {
+    PLACEHOLDER_TEXT.as_ref().is_some_and(|regex| regex.is_match(text))
+}
+
+pub(crate) fn placeholder_return(parsed: &ParsedFile, ret: Node<'_>, kinds: &[&str]) -> Option<Finding> {
+    if ret.named_child_count() != 1 {
+        return None;
+    }
+    let value = ret.named_child(0)?;
+    if !kinds.contains(&value.kind()) {
+        return None;
+    }
+    let raw = parsed.node_text(value);
+    if !placeholder_text(strip_quotes(raw)?) {
+        return None;
+    }
+    Some(finding(
+        parsed,
+        ret,
+        "STR-24",
+        Severity::Error,
+        PLACEHOLDER_RETURN_MSG.replace("{}", raw),
+    ))
 }

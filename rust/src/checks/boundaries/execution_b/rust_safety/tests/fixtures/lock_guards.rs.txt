@@ -1,0 +1,10 @@
+async fn handler(mutex: std::sync::Mutex<u8>, rw: std::sync::RwLock<u8>) {
+    let guard = mutex.lock();
+    work().await;
+    drop(guard);
+    let read_guard = rw.read();
+    let write_guard = rw.write();
+    more().await;
+    drop(read_guard);
+    drop(write_guard);
+}

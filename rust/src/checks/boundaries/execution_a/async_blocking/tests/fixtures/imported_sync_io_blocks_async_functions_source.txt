@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import { readFileSync as read } from 'fs';
+async function load() {
+  fs.readFileSync('data');
+  read('data');
+  const later = () => fs.readFileSync('data');
+  return later;
+}
+function synchronous() { fs.readFileSync('data'); }
+async function shadowed(fs) { fs.readFileSync('data'); }

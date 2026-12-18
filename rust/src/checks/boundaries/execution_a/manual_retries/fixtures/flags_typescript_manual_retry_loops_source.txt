@@ -1,0 +1,10 @@
+export async function fetchWithRetry(action: () => Promise<string>): Promise<string> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await action();
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  throw new Error('failed');
+}

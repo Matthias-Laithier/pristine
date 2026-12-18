@@ -1,12 +1,11 @@
 use tree_sitter::Node;
 
-use super::super::common::{SCRIPT_FUNCTION_KINDS, callee_of, children, finding, unwrap_parens};
-use super::CHECK_ID;
-use crate::reports::findings::{Finding, Severity};
+use super::super::common::{SCRIPT_FUNCTION_KINDS, callee_of, error, unwrap_parens, warning};
+use super::{CALLBACK_KINDS, CHECK_ID, method_name};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::{line_of, owned_nodes, returns_jsx};
-use crate::syntax::{Language, ParsedFile};
+use crate::syntax::{Language, ParsedFile, named_children};
 
-const CALLBACK_KINDS: &[&str] = &["arrow_function", "function_expression"];
 const MUTATING_ARRAY_METHODS: &[&str] = &["sort", "reverse"];
 const COPY_SUFFIXES: &[&str] = &[".slice", ".concat", ".filter", ".map", ".flat", ".flatMap"];
 const COPY_CALLS: &[&str] = &[
@@ -27,10 +26,10 @@ fn is_jsx_language(parsed: &ParsedFile) -> bool {
 }
 
 fn is_react_name(parsed: &ParsedFile, function: Node<'_>, name: &str) -> bool {
-    if name.starts_with("use") && name.chars().count() > 3 && name.chars().nth(3).is_some_and(|ch| ch.is_uppercase()) {
-        return true;
-    }
-    name.chars().next().is_some_and(|ch| ch.is_uppercase()) && (is_jsx_language(parsed) || returns_jsx(function))
+    let hook =
+        name.starts_with("use") && name.chars().count() > 3 && name.chars().nth(3).is_some_and(|ch| ch.is_uppercase());
+    hook || (name.chars().next().is_some_and(|ch| ch.is_uppercase())
+        && (is_jsx_language(parsed) || returns_jsx(function)))
 }
 
 fn enclosing_react_name<'text>(parsed: &'text ParsedFile, node: Node<'_>) -> Option<&'text str> {
@@ -59,90 +58,76 @@ fn is_fresh_copy(parsed: &ParsedFile, object: Node<'_>) -> bool {
     COPY_CALLS.contains(&callee.as_ref()) || COPY_SUFFIXES.iter().any(|suffix| callee.ends_with(suffix))
 }
 
-fn is_object_keys_call(parsed: &ParsedFile, object: Node<'_>) -> bool {
-    let target = unwrap_parens(object);
-    target.kind() == "call_expression" && callee_of(parsed, target) == "Object.keys"
+fn mutation_warning(parsed: &ParsedFile, call: Node<'_>, method: &str, object: Option<Node<'_>>) -> Option<Finding> {
+    if object.is_none_or(|object| is_fresh_copy(parsed, object)) {
+        return None;
+    }
+    let react_fn = enclosing_react_name(parsed, call)?;
+    let message = format!(
+        "mutating '{method}()' inside React component/hook '{react_fn}' mutates props or state in place; copy first or use toSorted()/toReversed()"
+    );
+    Some(warning(parsed, CHECK_ID, line_of(call), message))
 }
 
-fn sort_and_reverse_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    if !parsed.text.contains("sort") && !parsed.text.contains("reverse") {
-        return findings;
+fn mutation_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
+    let function = super::member_function(call)?;
+    let method = parsed.node_text(function.child_by_field_name("property")?);
+    if !MUTATING_ARRAY_METHODS.contains(&method) {
+        return None;
     }
-    for call in parsed.nodes_of(&["call_expression"]) {
-        let Some(function) = call.child_by_field_name("function") else {
-            continue;
-        };
-        if function.kind() != "member_expression" {
-            continue;
-        }
-        let method = function
-            .child_by_field_name("property")
-            .map(|node| parsed.node_text(node))
-            .unwrap_or("");
-        if !MUTATING_ARRAY_METHODS.contains(&method) {
-            continue;
-        }
-        let arguments = call.child_by_field_name("arguments");
-        let object = function.child_by_field_name("object");
-        if method == "sort"
-            && arguments.is_none_or(|args| args.named_child_count() == 0)
-            && object.is_none_or(|obj| !is_object_keys_call(parsed, obj))
-        {
-            findings.push(finding(
-                parsed,
-                CHECK_ID,
-                line_of(call),
-                Severity::Error,
-                SORT_NO_CMP_MSG,
-            ));
-            continue;
-        }
-        if object.is_none_or(|obj| is_fresh_copy(parsed, obj)) {
-            continue;
-        }
-        if let Some(react_fn) = enclosing_react_name(parsed, call) {
-            findings.push(finding(
-                parsed,
-                CHECK_ID,
-                line_of(call),
-                Severity::Warning,
-                format!("mutating '{method}()' inside React component/hook '{react_fn}' mutates props or state in place; copy first or use toSorted()/toReversed()"),
-            ));
-        }
+    let arguments = call.child_by_field_name("arguments");
+    let object = function.child_by_field_name("object");
+    let keys_call = object.is_some_and(|object| {
+        let target = unwrap_parens(object);
+        target.kind() == "call_expression" && callee_of(parsed, target) == "Object.keys"
+    });
+    let sorts_lexicographically =
+        method == "sort" && arguments.is_none_or(|arguments| arguments.named_child_count() == 0) && !keys_call;
+    if sorts_lexicographically {
+        return Some(error(parsed, CHECK_ID, line_of(call), SORT_NO_CMP_MSG));
     }
-    findings
+    mutation_warning(parsed, call, method, object)
 }
 
 fn first_param_name<'text>(parsed: &'text ParsedFile, callback: Node<'_>) -> Option<&'text str> {
-    if let Some(parameters) = callback.child_by_field_name("parameters") {
-        if parameters.named_child_count() == 0 {
-            return None;
-        }
-        let first = parameters.named_child(0)?;
-        if first.kind() == "identifier" {
-            return Some(parsed.node_text(first));
-        }
-        let pattern = first.child_by_field_name("pattern")?;
-        return (pattern.kind() == "identifier").then(|| parsed.node_text(pattern));
+    let Some(parameters) = callback.child_by_field_name("parameters") else {
+        let parameter = callback.child_by_field_name("parameter")?;
+        return (parameter.kind() == "identifier").then(|| parsed.node_text(parameter));
+    };
+    if parameters.named_child_count() == 0 {
+        return None;
     }
-    let parameter = callback.child_by_field_name("parameter")?;
-    (parameter.kind() == "identifier").then(|| parsed.node_text(parameter))
+    let first = parameters.named_child(0)?;
+    let identifier = if first.kind() == "identifier" {
+        first
+    } else {
+        first.child_by_field_name("pattern")?
+    };
+    (identifier.kind() == "identifier").then(|| parsed.node_text(identifier))
+}
+
+fn is_accumulator_spread(parsed: &ParsedFile, child: Node<'_>, accumulator: &str) -> bool {
+    child.kind() == "spread_element"
+        && child.named_child_count() > 0
+        && child
+            .named_child(0)
+            .is_some_and(|inner| inner.kind() == "identifier" && parsed.node_text(inner) == accumulator)
 }
 
 fn spreads_acc(parsed: &ParsedFile, expression: Node<'_>, accumulator: &str) -> bool {
     let target = unwrap_parens(expression);
-    if !matches!(target.kind(), "object" | "array") {
-        return false;
-    }
-    children(target).into_iter().any(|child| {
-        if child.kind() != "spread_element" || child.named_child_count() == 0 {
-            return false;
-        }
-        child
+    matches!(target.kind(), "object" | "array")
+        && named_children(target)
+            .into_iter()
+            .any(|child| is_accumulator_spread(parsed, child, accumulator))
+}
+
+fn returns_acc_spread(parsed: &ParsedFile, node: Node<'_>, accumulator: &str) -> bool {
+    node.kind() == "return_statement"
+        && node.named_child_count() > 0
+        && node
             .named_child(0)
-            .is_some_and(|inner| inner.kind() == "identifier" && parsed.node_text(inner) == accumulator)
-    })
+            .is_some_and(|expression| spreads_acc(parsed, expression, accumulator))
 }
 
 fn callback_spreads_acc(parsed: &ParsedFile, callback: Node<'_>, accumulator: &str) -> bool {
@@ -152,62 +137,40 @@ fn callback_spreads_acc(parsed: &ParsedFile, callback: Node<'_>, accumulator: &s
     if body.kind() != "statement_block" {
         return spreads_acc(parsed, body, accumulator);
     }
-    owned_nodes(body, SCRIPT_FUNCTION_KINDS).into_iter().any(|node| {
-        node.kind() == "return_statement"
-            && node.named_child_count() > 0
-            && node
-                .named_child(0)
-                .is_some_and(|expression| spreads_acc(parsed, expression, accumulator))
-    })
+    owned_nodes(body, SCRIPT_FUNCTION_KINDS)
+        .into_iter()
+        .any(|node| returns_acc_spread(parsed, node, accumulator))
 }
 
-fn reduce_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    if !parsed.text.contains("reduce") || !parsed.text.contains("...") {
-        return findings;
+fn reduce_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
+    if method_name(parsed, call)? != "reduce" {
+        return None;
     }
-    for call in parsed.nodes_of(&["call_expression"]) {
-        let Some(function) = call.child_by_field_name("function") else {
-            continue;
-        };
-        if function.kind() != "member_expression"
-            || function
-                .child_by_field_name("property")
-                .map(|node| parsed.node_text(node))
-                != Some("reduce")
-        {
-            continue;
-        }
-        let Some(arguments) = call.child_by_field_name("arguments") else {
-            continue;
-        };
-        if arguments.named_child_count() == 0 {
-            continue;
-        }
-        let Some(first) = arguments.named_child(0) else {
-            continue;
-        };
-        let callback = unwrap_parens(first);
-        if !CALLBACK_KINDS.contains(&callback.kind()) {
-            continue;
-        }
-        if let Some(accumulator) = first_param_name(parsed, callback)
-            && callback_spreads_acc(parsed, callback, accumulator)
-        {
-            findings.push(finding(
-                parsed,
-                CHECK_ID,
-                line_of(call),
-                Severity::Error,
-                REDUCE_SPREAD_MSG,
-            ));
-        }
+    let arguments = call.child_by_field_name("arguments")?;
+    let callback = unwrap_parens(arguments.named_child(0)?);
+    if !CALLBACK_KINDS.contains(&callback.kind()) {
+        return None;
     }
-    findings
+    let accumulator = first_param_name(parsed, callback)?;
+    callback_spreads_acc(parsed, callback, accumulator)
+        .then(|| error(parsed, CHECK_ID, line_of(call), REDUCE_SPREAD_MSG))
+}
+
+fn each_call(parsed: &ParsedFile, finding: impl Fn(Node<'_>) -> Option<Finding>) -> Vec<Finding> {
+    parsed
+        .nodes_of(&["call_expression"])
+        .into_iter()
+        .filter_map(finding)
+        .collect()
 }
 
 pub(super) fn array_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = sort_and_reverse_findings(parsed);
-    findings.extend(reduce_findings(parsed));
+    let mut findings = Vec::new();
+    if parsed.text.contains("sort") || parsed.text.contains("reverse") {
+        findings.extend(each_call(parsed, |call| mutation_finding(parsed, call)));
+    }
+    if parsed.text.contains("reduce") && parsed.text.contains("...") {
+        findings.extend(each_call(parsed, |call| reduce_finding(parsed, call)));
+    }
     findings
 }

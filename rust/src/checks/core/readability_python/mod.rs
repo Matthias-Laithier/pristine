@@ -1,14 +1,14 @@
+mod bypasses;
 mod code_golf;
 mod contract;
+mod dunder_all;
 mod encoded_data;
+mod python_stubs;
 mod simple;
 mod stubs;
-
 #[cfg(test)]
 mod tests;
-
 use crate::checks::definitions::FileCheck;
-
 pub const FILE_CHECKS: &[FileCheck] = &[
     simple::INIT_FILES,
     stubs::PRODUCTION_STUBS,
@@ -20,10 +20,8 @@ pub const FILE_CHECKS: &[FileCheck] = &[
     simple::BYPASSES,
     encoded_data::ENCODED_DATA,
 ];
-
 #[cfg(test)]
 use crate::checks::definitions::CheckLanguages::{self, All, PythonOnly};
-
 #[cfg(test)]
 const EXPECTED_METADATA: [(&str, &str, CheckLanguages); 9] = [
     ("STR-20", "Empty __init__.py", PythonOnly),
@@ -36,7 +34,6 @@ const EXPECTED_METADATA: [(&str, &str, CheckLanguages); 9] = [
     ("STR-30", "Python Formatter and Linter Bypasses", All),
     ("STR-31", "Encoded Python Data Structures", PythonOnly),
 ];
-
 #[cfg(test)]
 #[test]
 fn metadata_matches_the_ported_checks() {

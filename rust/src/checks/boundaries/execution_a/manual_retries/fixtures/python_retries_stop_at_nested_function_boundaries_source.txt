@@ -1,0 +1,11 @@
+import time
+def not_retry(items: list[str], register) -> None:
+    for item in items:
+        try:
+            def helper() -> int:
+                return 1
+            register(helper)
+        except RuntimeError:
+            def later() -> None:
+                time.sleep(1)
+            register(later)

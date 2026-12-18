@@ -1,0 +1,14 @@
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unit() {}
+
+    #[tokio::test]
+    async fn async_unit() {
+        let value = load().unwrap();
+    }
+}
+
+fn production() {
+    let value = load().unwrap();
+}

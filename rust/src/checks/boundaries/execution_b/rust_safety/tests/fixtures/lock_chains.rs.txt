@@ -1,0 +1,5 @@
+async fn handler(mutex: std::sync::Mutex<u8>) {
+    let guard = mutex.lock().unwrap();
+    work().await;
+    drop(guard);
+}

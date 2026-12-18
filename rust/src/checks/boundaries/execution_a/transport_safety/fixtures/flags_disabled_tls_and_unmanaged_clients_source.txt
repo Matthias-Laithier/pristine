@@ -1,0 +1,11 @@
+import httpx
+def bad_client(url: str) -> object:
+    client = httpx.Client(verify=False)
+    response = client.get(url, timeout=5)
+    response.raise_for_status()
+    return response.json()
+def good_client(url: str) -> object:
+    with httpx.Client() as client:
+        response = client.get(url, timeout=5)
+        response.raise_for_status()
+        return response.json()

@@ -1,0 +1,8 @@
+import { loadItems } from './services/items';
+async function refresh(Promise) {
+  const items = await loadItems();
+  return Promise.all(items.map(async item => await save(item)));
+}
+async function refreshGiven(items) {
+  return Promise.all(items.map(async item => await save(item)));
+}

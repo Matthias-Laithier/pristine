@@ -1,43 +1,14 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::reports::outcomes::{CheckedOutcome, Outcome};
 use crate::services::outcome_cache::{CACHE_DIRECTORY, OutcomeCache, STORE_NAME, cache_directory_with_override};
-
-static DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TestDirectory {
-    path: PathBuf,
-}
-
-impl TestDirectory {
-    fn new() -> Self {
-        let identifier = DIRECTORY_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pristine-outcome-cache-test-{}-{identifier}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::services::test_support::TestDirectory;
 
 fn checked() -> Outcome {
-    Outcome::Checked(CheckedOutcome::new(Vec::new()))
+    Outcome::checked(CheckedOutcome::new(Vec::new()))
 }
 
 fn opened(root: &Path, fingerprint: &str) -> OutcomeCache {
@@ -46,7 +17,7 @@ fn opened(root: &Path, fingerprint: &str) -> OutcomeCache {
 
 #[test]
 fn bincode_round_trip_reuses_deterministic_outcomes_only() {
-    let directory = TestDirectory::new();
+    let directory = TestDirectory::new("pristine-outcome-cache-test");
     let root = directory.path();
     for name in ["app.py", "notes.md", "data.bin"] {
         fs::write(root.join(name), name).unwrap();
@@ -69,18 +40,17 @@ fn bincode_round_trip_reuses_deterministic_outcomes_only() {
     for (path, outcome) in outcomes {
         assert_eq!(reopened.lookup(path), Some(outcome));
     }
+    let entries = fs::read_dir(root.join("cache")).unwrap();
     assert!(
-        !root.join("cache").read_dir().unwrap().any(|entry| entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".tmp"))
+        !entries
+            .map(|entry| entry.unwrap())
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
     );
 }
 
 #[test]
 fn stat_signature_invalidates_even_when_content_is_unchanged() {
-    let directory = TestDirectory::new();
+    let directory = TestDirectory::new("pristine-outcome-cache-test");
     let root = directory.path();
     let path = root.join("app.py");
     fs::write(&path, "VALUE = 1\n").unwrap();
@@ -97,7 +67,7 @@ fn stat_signature_invalidates_even_when_content_is_unchanged() {
 
 #[test]
 fn content_hash_and_toolchain_fingerprint_are_independent_guards() {
-    let directory = TestDirectory::new();
+    let directory = TestDirectory::new("pristine-outcome-cache-test");
     let root = directory.path();
     fs::write(root.join("app.py"), "VALUE = 1\n").unwrap();
     let mut cache = opened(root, "toolchain-a");
@@ -117,7 +87,7 @@ fn content_hash_and_toolchain_fingerprint_are_independent_guards() {
 
 #[test]
 fn corrupt_and_truncated_stores_are_misses_and_can_be_replaced() {
-    let directory = TestDirectory::new();
+    let directory = TestDirectory::new("pristine-outcome-cache-test");
     let root = directory.path();
     fs::write(root.join("app.py"), "VALUE = 1\n").unwrap();
     let mut cache = opened(root, "toolchain-a");
@@ -147,7 +117,7 @@ fn corrupt_and_truncated_stores_are_misses_and_can_be_replaced() {
 
 #[test]
 fn unwritable_cache_and_unsafe_paths_fall_back_without_panicking() {
-    let directory = TestDirectory::new();
+    let directory = TestDirectory::new("pristine-outcome-cache-test");
     let root = directory.path();
     fs::write(root.join("app.py"), "VALUE = 1\n").unwrap();
     let blocked = root.join("blocked");
@@ -176,7 +146,7 @@ fn cache_location_honors_override_and_repository_default() {
 
 #[test]
 fn five_hundred_file_save_and_load_meet_the_binary_cache_budget() {
-    let directory = TestDirectory::new();
+    let directory = TestDirectory::new("pristine-outcome-cache-test");
     let root = directory.path();
     let mut cache = opened(root, "toolchain-a");
     for index in 0..500 {

@@ -1,5 +1,3 @@
-//! Recognised client libraries and client entry points.
-
 use std::sync::LazyLock;
 
 use rustc_hash::FxHashSet;
@@ -72,17 +70,11 @@ const SCRIPT_LIBRARY_CLIENTS: &[&str] = &[
     "nodemailer",
 ];
 
-pub static PYTHON_CLIENTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let mut clients: Vec<&'static str> = PYTHON_LIBRARY_CLIENTS.to_vec();
-    clients.extend_from_slice(PYTHON_MODEL_CLIENTS);
-    clients
-});
+pub static PYTHON_CLIENTS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| combined(PYTHON_LIBRARY_CLIENTS, PYTHON_MODEL_CLIENTS));
 
-pub static SCRIPT_CLIENTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let mut clients: Vec<&'static str> = SCRIPT_LIBRARY_CLIENTS.to_vec();
-    clients.extend_from_slice(SCRIPT_MODEL_CLIENTS);
-    clients
-});
+pub static SCRIPT_CLIENTS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| combined(SCRIPT_LIBRARY_CLIENTS, SCRIPT_MODEL_CLIENTS));
 
 pub static PYTHON_ENTRY_POINTS: LazyLock<FxHashSet<&'static str>> = LazyLock::new(|| {
     [
@@ -137,87 +129,53 @@ pub static SCRIPT_ENTRY_POINTS: LazyLock<FxHashSet<&'static str>> = LazyLock::ne
 });
 
 pub fn python_client_set() -> &'static FxHashSet<String> {
-    static SET: LazyLock<FxHashSet<String>> =
-        LazyLock::new(|| PYTHON_CLIENTS.iter().map(|client| client.to_string()).collect());
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| owned_set(&PYTHON_CLIENTS));
     &SET
 }
 
 pub fn python_model_client_set() -> &'static FxHashSet<String> {
-    static SET: LazyLock<FxHashSet<String>> =
-        LazyLock::new(|| PYTHON_MODEL_CLIENTS.iter().map(|client| client.to_string()).collect());
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| owned_set(PYTHON_MODEL_CLIENTS));
     &SET
 }
 
 pub fn script_client_set() -> &'static FxHashSet<String> {
-    static SET: LazyLock<FxHashSet<String>> =
-        LazyLock::new(|| SCRIPT_CLIENTS.iter().map(|client| client.to_string()).collect());
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| owned_set(&SCRIPT_CLIENTS));
     &SET
 }
 
 pub fn script_model_client_set() -> &'static FxHashSet<String> {
-    static SET: LazyLock<FxHashSet<String>> =
-        LazyLock::new(|| SCRIPT_MODEL_CLIENTS.iter().map(|client| client.to_string()).collect());
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| owned_set(SCRIPT_MODEL_CLIENTS));
     &SET
 }
 
 pub fn python_entry_prefixes() -> &'static FxHashSet<String> {
-    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| {
-        PYTHON_ENTRY_POINTS
-            .iter()
-            .flat_map(|entry| {
-                let parts: Vec<&str> = entry.split('.').collect();
-                (1..=parts.len()).map(move |end| parts[..end].join("."))
-            })
-            .collect()
-    });
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| entry_prefixes(&PYTHON_ENTRY_POINTS, '.'));
     &SET
 }
 
 pub fn script_entry_prefixes() -> &'static FxHashSet<String> {
-    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| {
-        SCRIPT_ENTRY_POINTS
-            .iter()
-            .flat_map(|entry| {
-                let parts: Vec<&str> = entry.split('/').collect();
-                (1..=parts.len()).map(move |end| parts[..end].join("/"))
-            })
-            .collect()
-    });
+    static SET: LazyLock<FxHashSet<String>> = LazyLock::new(|| entry_prefixes(&SCRIPT_ENTRY_POINTS, '/'));
     &SET
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_sets_include_model_clients() {
-        assert!(PYTHON_CLIENTS.contains(&"httpx"));
-        assert!(PYTHON_CLIENTS.contains(&"openai"));
-        assert!(SCRIPT_CLIENTS.contains(&"axios"));
-        assert!(SCRIPT_CLIENTS.contains(&"openai"));
-    }
-
-    #[test]
-    fn entry_points_build_dotted_prefixes() {
-        let prefixes = python_entry_prefixes();
-        assert!(prefixes.contains("httpx"));
-        assert!(prefixes.contains("httpx.AsyncClient"));
-        assert!(prefixes.contains("mistralai.client"));
-        assert!(prefixes.contains("mistralai.client.Mistral"));
-        let script = script_entry_prefixes();
-        assert!(script.contains("axios"));
-        assert!(script.contains("@aws-sdk/client-s3/S3Client"));
-    }
-
-    #[test]
-    fn model_client_sets_are_subsets() {
-        for client in PYTHON_MODEL_CLIENTS {
-            assert!(python_client_set().contains(*client));
-        }
-        for client in SCRIPT_MODEL_CLIENTS {
-            assert!(script_client_set().contains(*client));
-        }
-        assert!(python_model_client_set().contains("openai"));
-    }
+fn combined(clients: &[&'static str], models: &[&'static str]) -> Vec<&'static str> {
+    clients.iter().chain(models).copied().collect()
 }
+
+fn owned_set(names: &[&str]) -> FxHashSet<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+fn entry_prefixes(entries: &FxHashSet<&'static str>, separator: char) -> FxHashSet<String> {
+    entries.iter().flat_map(|entry| prefixes_of(entry, separator)).collect()
+}
+
+fn prefixes_of(entry: &str, separator: char) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(entry.len())
+        .chain(entry.match_indices(separator).map(|(index, _)| index))
+        .map(move |end| entry[..end].to_string())
+}
+
+#[cfg(test)]
+#[path = "libraries_tests.rs"]
+mod tests;

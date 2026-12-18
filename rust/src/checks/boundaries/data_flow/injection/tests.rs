@@ -1,24 +1,8 @@
 use super::*;
-use crate::syntax::Language;
-
-fn parse(name: &str, text: &str) -> ParsedFile {
-    ParsedFile::parse(name.to_string(), Language::Python, text.to_string(), false).expect("parse")
-}
-
-fn parse_script(name: &str, text: &str) -> ParsedFile {
-    let language = if name.ends_with(".tsx") {
-        Language::Tsx
-    } else {
-        Language::TypeScript
-    };
-    ParsedFile::parse(name.to_string(), language, text.to_string(), false).expect("parse")
-}
+use crate::checks::boundaries::data_flow::common::test_support::{finding_lines, parse, parse_rust, parse_script};
 
 fn lines(parsed: &ParsedFile) -> Vec<usize> {
-    check_injection(parsed)
-        .into_iter()
-        .map(|finding| finding.line)
-        .collect()
+    finding_lines(parsed, check_injection)
 }
 
 #[test]
@@ -124,4 +108,47 @@ fn a_comprehension_reusing_its_loop_name_is_resolved_without_recursion() {
                   \x20   for call in (call for call in calls):\n\
                   \x20       cursor.execute(f\"SELECT * FROM invoices WHERE id = {call}\")\n";
     assert_eq!(lines(&parse("billing.py", source)), vec![3]);
+}
+
+#[test]
+fn rust_sql_format_queries_are_errors() {
+    let source = "fn queries(pool: &Pool, id: i64) {\n\
+        \x20   sqlx::query(&format!(\"SELECT * FROM users WHERE id = {}\", id));\n\
+        \x20   pool.execute(format!(\"UPDATE users SET active = true WHERE id = {}\", id));\n\
+        \x20   pool.query_as(format!(\"DELETE FROM users WHERE id = {}\", id));\n\
+        \x20   pool.query(format!(\"INSERT INTO logs VALUES ({})\", id));\n\
+        \x20   sqlx::query(\"SELECT * FROM users WHERE id = ?\");\n\
+        \x20   pool.execute(format!(\"hello {}\", id));\n\
+        \x20   pool.execute(query);\n\
+        }\n";
+    assert_eq!(lines(&parse_rust("src/queries.rs", source)), vec![2, 3, 4, 5]);
+}
+
+#[test]
+fn rust_dynamic_shell_chains_are_errors() {
+    let source = "fn run(input: &str) {\n\
+        \x20   Command::new(\"sh\").arg(\"-c\").arg(format!(\"echo {}\", input));\n\
+        \x20   std::process::Command::new(\"/bin/bash\")\n\
+        \x20       .arg(format!(\"echo {}\", input))\n\
+        \x20       .arg(\"-c\")\n\
+        \x20       .spawn();\n\
+        \x20   Command::new(\"bash\").arg(\"-c\").arg(\"echo static\");\n\
+        \x20   Command::new(\"sh\").arg(\"-c\").arg(input);\n\
+        \x20   Command::new(\"program\").arg(\"-c\").arg(input);\n\
+        \x20   Command::new(\"sh\").arg(\"-c\");\n\
+        }\n";
+    assert_eq!(lines(&parse_rust("src/commands.rs", source)), vec![2, 3, 8]);
+}
+
+#[test]
+fn rust_injection_test_scopes_are_exempt() {
+    let source = "#[cfg(test)]\nmod tests {\n    fn helper() {\n        sqlx::query(&format!(\"SELECT * FROM users WHERE id = {}\", id));\n        Command::new(\"sh\").arg(\"-c\").arg(input);\n    }\n}\n#[test]\nfn injection_test() { pool.execute(format!(\"DROP TABLE {}\", table)); }\n";
+    assert!(lines(&parse_rust("src/injection.rs", source)).is_empty());
+    assert!(
+        lines(&parse_rust(
+            "tests/injection.rs",
+            "fn helper() { Command::new(\"bash\").arg(\"-c\").arg(input); }\n"
+        ))
+        .is_empty()
+    );
 }

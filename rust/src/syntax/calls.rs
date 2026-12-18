@@ -28,28 +28,25 @@ pub fn call_name<'a>(text: &'a str, call: Node<'_>) -> Cow<'a, str> {
     callee_of(text, call)
 }
 
+fn call_parts<'tree, 'text>(text: &'text str, node: Node<'tree>) -> Option<Call<'tree, 'text>> {
+    let arguments = node.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let values = arguments.named_children(&mut cursor).collect();
+    Some((node, callee_of(text, node), values))
+}
+
 pub fn calls_of<'a>(source: &'a ParsedFile, call_kind: &str) -> Vec<Call<'a, 'a>> {
     source
         .nodes_of(&[call_kind])
         .into_iter()
-        .filter_map(|node| {
-            let arguments = node.child_by_field_name("arguments")?;
-            let mut cursor = arguments.walk();
-            let values = arguments.named_children(&mut cursor).collect();
-            Some((node, callee_of(&source.text, node), values))
-        })
+        .filter_map(|node| call_parts(&source.text, node))
         .collect()
 }
 
 pub fn calls_in<'tree, 'text>(text: &'text str, source: Node<'tree>, call_kind: &str) -> Vec<Call<'tree, 'text>> {
     typed_subtree_nodes(source, &[call_kind])
         .into_iter()
-        .filter_map(|node| {
-            let arguments = node.child_by_field_name("arguments")?;
-            let mut cursor = arguments.walk();
-            let values = arguments.named_children(&mut cursor).collect();
-            Some((node, callee_of(text, node), values))
-        })
+        .filter_map(|node| call_parts(text, node))
         .collect()
 }
 

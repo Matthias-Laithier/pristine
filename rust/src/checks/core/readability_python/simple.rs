@@ -1,18 +1,14 @@
-mod bypasses;
-mod dunder_all;
-
-pub(crate) use bypasses::BYPASSES;
-pub(crate) use dunder_all::BANNED_DUNDER_ALL;
-
 use tree_sitter::Node;
 
 use crate::checks::definitions::{CheckLanguages, FileCheck};
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::{Language, ParsedFile};
 
+pub(crate) use super::bypasses::BYPASSES;
 use super::contract::{
     children, finding, is_docstring_statement, is_future_import, is_python_init, migration_exempt, unwrap_expression,
 };
+pub(crate) use super::dunder_all::BANNED_DUNDER_ALL;
 
 const INIT_MESSAGE: &str = "__init__.py must be empty; move definitions and re-exports to named modules";
 const MATCH_MESSAGE: &str =
@@ -27,7 +23,6 @@ pub(crate) const INIT_FILES: FileCheck = FileCheck {
     languages: CheckLanguages::PythonOnly,
     run: check_init_files,
 };
-
 pub(crate) const BANNED_MATCH: FileCheck = FileCheck {
     check_id: "STR-26",
     title: "Banned Python Match Statements",
@@ -35,7 +30,6 @@ pub(crate) const BANNED_MATCH: FileCheck = FileCheck {
     languages: CheckLanguages::PythonOnly,
     run: check_banned_match,
 };
-
 pub(crate) const REDUNDANT_IMPORT_ALIASES: FileCheck = FileCheck {
     check_id: "STR-28",
     title: "Redundant Python Import Aliases",
@@ -46,7 +40,6 @@ pub(crate) const REDUNDANT_IMPORT_ALIASES: FileCheck = FileCheck {
     languages: CheckLanguages::PythonOnly,
     run: check_redundant_import_aliases,
 };
-
 pub(crate) const REEXPORT_BARRELS: FileCheck = FileCheck {
     check_id: "STR-29",
     title: "Python Re-Export Barrel Modules",
@@ -68,7 +61,6 @@ fn check_init_files(parsed: &ParsedFile) -> Vec<Finding> {
         .map(|node| finding(parsed, node, "STR-20", Severity::Error, INIT_MESSAGE))
         .collect()
 }
-
 fn check_banned_match(parsed: &ParsedFile) -> Vec<Finding> {
     if parsed.language != Language::Python || !parsed.text.contains("match") {
         return Vec::new();
@@ -79,21 +71,18 @@ fn check_banned_match(parsed: &ParsedFile) -> Vec<Finding> {
         .map(|node| finding(parsed, node, "STR-26", Severity::Error, MATCH_MESSAGE))
         .collect()
 }
-
 fn alias_applies(parsed: &ParsedFile) -> bool {
     parsed.language == Language::Python
         && !parsed.is_test
         && !parsed.path.ends_with(".pyi")
         && parsed.text.contains("as")
 }
-
 fn redundant_alias(parsed: &ParsedFile, node: Node<'_>) -> bool {
     let (Some(name), Some(alias)) = (node.child_by_field_name("name"), node.child_by_field_name("alias")) else {
         return false;
     };
     parsed.node_text(name) == parsed.node_text(alias)
 }
-
 fn alias_message(parsed: &ParsedFile, node: Node<'_>) -> String {
     let name = node
         .child_by_field_name("name")
@@ -102,7 +91,6 @@ fn alias_message(parsed: &ParsedFile, node: Node<'_>) -> String {
         "Redundant Python import alias '{name} as {name}' is banned; drop the redundant alias and import directly from the owning module"
     )
 }
-
 fn check_redundant_import_aliases(parsed: &ParsedFile) -> Vec<Finding> {
     if !alias_applies(parsed) {
         return Vec::new();
@@ -114,7 +102,6 @@ fn check_redundant_import_aliases(parsed: &ParsedFile) -> Vec<Finding> {
         .map(|node| finding(parsed, node, "STR-28", Severity::Error, alias_message(parsed, node)))
         .collect()
 }
-
 fn barrel_applies(parsed: &ParsedFile) -> bool {
     parsed.language == Language::Python
         && parsed.text.contains("from")
@@ -124,7 +111,6 @@ fn barrel_applies(parsed: &ParsedFile) -> bool {
         && !parsed.is_test
         && !migration_exempt(parsed)
 }
-
 fn barrel_statements(parsed: &ParsedFile) -> Option<Vec<Node<'_>>> {
     let mut statements: Vec<Node<'_>> = children(parsed.root())
         .into_iter()
@@ -138,7 +124,6 @@ fn barrel_statements(parsed: &ParsedFile) -> Option<Vec<Node<'_>>> {
     }
     (!statements.is_empty()).then_some(statements)
 }
-
 fn first_regular_from_import<'a>(parsed: &ParsedFile, statements: &[Node<'a>]) -> Option<Node<'a>> {
     let mut first = None;
     for statement in statements.iter().map(|node| unwrap_expression(*node)) {
@@ -154,7 +139,6 @@ fn first_regular_from_import<'a>(parsed: &ParsedFile, statements: &[Node<'a>]) -
     }
     first
 }
-
 fn check_reexport_barrels(parsed: &ParsedFile) -> Vec<Finding> {
     if !barrel_applies(parsed) {
         return Vec::new();

@@ -9,6 +9,8 @@ use crate::services::native_tools::downloader::NativeToolUnavailable;
 use crate::services::native_tools::processes::{ProcessResult, run_process};
 use crate::services::native_tools::resolver::resolve_tool;
 
+mod validation;
+
 pub const SCAN_TIMEOUT_IN_SECONDS: f64 = 300.0;
 pub const OUTPUT_LIMIT_IN_BYTES: usize = 8 * 1024 * 1024;
 pub const LOCKFILE_LIMIT_IN_BYTES: u64 = 8 * 1024 * 1024;
@@ -29,8 +31,8 @@ pub const SCAN_OPTIONS: [&str; 11] = [
 ];
 const DIAGNOSTIC_PROBLEM: &str = "osv-scanner reported an incomplete or unrecognized scan diagnostic";
 const WALK_END_PATTERN: &str = r"^End status: 0 dirs visited, 1 inodes visited, 1 Extract calls, (?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+ elapsed, (?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+ wall time$";
+static WALK_END: OnceLock<Option<Regex>> = OnceLock::new();
 static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
-static WALK_END: OnceLock<Regex> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannerResult {
@@ -51,65 +53,6 @@ impl ScannerResult {
             extracted_packages: None,
         }
     }
-}
-
-#[derive(Debug)]
-enum ValidationError {
-    Stopped(&'static str),
-    Input,
-}
-
-fn symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-fn path_bytes(path: &Path) -> usize {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes().len()
-}
-
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> usize {
-    path.as_os_str().to_string_lossy().len()
-}
-
-fn printable_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|path| {
-        path.chars()
-            .all(|character| character == ' ' || (!character.is_control() && !character.is_whitespace()))
-    })
-}
-
-fn validated_lockfile(path: &Path) -> Result<PathBuf, ValidationError> {
-    if symlink(path) {
-        return Err(ValidationError::Stopped("symlink audit paths are not supported"));
-    }
-    let lockfile = if fs::metadata(path).map(|meta| meta.is_dir()).unwrap_or(false) {
-        path.join("uv.lock")
-    } else {
-        path.to_path_buf()
-    };
-    if lockfile.file_name().and_then(|name| name.to_str()) != Some("uv.lock") {
-        return Err(ValidationError::Stopped("only a root uv.lock file is supported"));
-    }
-    if symlink(&lockfile) {
-        return Err(ValidationError::Stopped("symlink uv.lock files are not supported"));
-    }
-    let resolved = lockfile.canonicalize().map_err(|_| ValidationError::Input)?;
-    if path_bytes(&resolved) > PATH_LIMIT_IN_BYTES || !printable_path(&resolved) {
-        return Err(ValidationError::Stopped("the lockfile path exceeds supported bounds"));
-    }
-    let metadata = fs::metadata(&resolved).map_err(|_| ValidationError::Input)?;
-    if !metadata.file_type().is_file() {
-        return Err(ValidationError::Stopped("uv.lock must be a regular file"));
-    }
-    if metadata.len() > LOCKFILE_LIMIT_IN_BYTES {
-        return Err(ValidationError::Stopped("uv.lock exceeds the scanner input limit"));
-    }
-    Ok(resolved)
 }
 
 pub fn scan_evidence(returncode: Option<i32>, stderr: &str, lockfile: &Path) -> (Option<String>, Option<usize>) {
@@ -133,9 +76,9 @@ pub fn scan_evidence(returncode: Option<i32>, stderr: &str, lockfile: &Path) -> 
             .and_then(|captures| captures.get(1))
             .and_then(|matched| matched.as_str().parse::<usize>().ok())
     });
-    let walk_end = WALK_END.get_or_init(|| Regex::new(WALK_END_PATTERN).expect("valid scanner diagnostic regex"));
+    let walk_end = WALK_END.get_or_init(|| Regex::new(WALK_END_PATTERN).ok());
     match extraction {
-        Some(packages) if walk_end.is_match(lines[2]) => (None, Some(packages)),
+        Some(packages) if walk_end.as_ref().is_some_and(|regex| regex.is_match(lines[2])) => (None, Some(packages)),
         _ => (Some(DIAGNOSTIC_PROBLEM.to_string()), None),
     }
 }
@@ -148,18 +91,12 @@ fn scanner_result(result: ProcessResult, lockfile: &Path) -> ScannerResult {
         problem,
     } = result;
     let mut problem = problem.map(|problem| problem.replace("native tool", "osv-scanner"));
-    let (stdout, stderr) = match (std::str::from_utf8(&stdout), std::str::from_utf8(&stderr)) {
-        (Ok(stdout), Ok(stderr)) => (stdout.to_string(), stderr.to_string()),
-        _ => {
-            if problem.as_deref().unwrap_or_default().is_empty() {
-                problem = Some("osv-scanner output is not UTF-8".to_string());
-            }
-            (
-                String::from_utf8_lossy(&stdout).into_owned(),
-                String::from_utf8_lossy(&stderr).into_owned(),
-            )
-        }
-    };
+    let valid_utf8 = std::str::from_utf8(&stdout).is_ok() && std::str::from_utf8(&stderr).is_ok();
+    if !valid_utf8 && problem.as_deref().unwrap_or_default().is_empty() {
+        problem = Some("osv-scanner output is not UTF-8".to_string());
+    }
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let (diagnostic_problem, package_count) = scan_evidence(returncode, &stderr, lockfile);
     if problem.as_deref().unwrap_or_default().is_empty() {
         problem = diagnostic_problem;
@@ -173,9 +110,7 @@ fn scanner_result(result: ProcessResult, lockfile: &Path) -> ScannerResult {
     }
 }
 
-struct TempDirectory {
-    path: PathBuf,
-}
+struct TempDirectory(PathBuf);
 
 impl TempDirectory {
     fn new() -> std::io::Result<Self> {
@@ -190,26 +125,47 @@ impl TempDirectory {
             #[cfg(not(unix))]
             let created = fs::create_dir(&path);
             match created {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "temporary directory namespace exhausted",
-        ))
+        Err(std::io::Error::other("temporary directory namespace exhausted"))
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        &self.0
     }
 }
 
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+type Prepared = (Vec<String>, TempDirectory, PathBuf);
+
+fn input_failure() -> ScannerResult {
+    ScannerResult::failure("the scanner could not read uv.lock or prepare its input")
+}
+
+fn prepare<F>(path: &Path, resolver: &F) -> Result<Prepared, ScannerResult>
+where
+    F: Fn(&str) -> Result<String, NativeToolUnavailable>,
+{
+    let lockfile = validation::validated_lockfile(path)?;
+    let executable = resolver("osv-scanner").map_err(|error| ScannerResult::failure(error.0))?;
+    let directory = TempDirectory::new().map_err(|_| input_failure())?;
+    let config = directory.path().join("empty.toml");
+    fs::File::create(&config).map_err(|_| input_failure())?;
+    let mut command = vec![executable];
+    command.extend(SCAN_OPTIONS.iter().map(|option| option.to_string()));
+    command.push("--config".to_string());
+    command.push(config.to_string_lossy().into_owned());
+    command.push("--lockfile".to_string());
+    command.push(format!(":{}", lockfile.to_string_lossy()));
+    Ok((command, directory, lockfile))
 }
 
 pub fn scan_lockfile_with<F, R>(path: &Path, resolver: F, runner: R) -> ScannerResult
@@ -220,33 +176,10 @@ where
     if !cfg!(unix) {
         return ScannerResult::failure("the native scanner boundary requires POSIX process control");
     }
-    let lockfile = match validated_lockfile(path) {
-        Ok(lockfile) => lockfile,
-        Err(ValidationError::Stopped(problem)) => return ScannerResult::failure(problem),
-        Err(ValidationError::Input) => {
-            return ScannerResult::failure("the scanner could not read uv.lock or prepare its input");
-        }
+    let (command, directory, lockfile) = match prepare(path, &resolver) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
     };
-    let executable = match resolver("osv-scanner") {
-        Ok(executable) => executable,
-        Err(error) => return ScannerResult::failure(error.0),
-    };
-    let directory = match TempDirectory::new() {
-        Ok(directory) => directory,
-        Err(_) => {
-            return ScannerResult::failure("the scanner could not read uv.lock or prepare its input");
-        }
-    };
-    let config = directory.path().join("empty.toml");
-    if fs::File::create(&config).is_err() {
-        return ScannerResult::failure("the scanner could not read uv.lock or prepare its input");
-    }
-    let mut command = vec![executable];
-    command.extend(SCAN_OPTIONS.iter().map(|option| option.to_string()));
-    command.push("--config".to_string());
-    command.push(config.to_string_lossy().into_owned());
-    command.push("--lockfile".to_string());
-    command.push(format!(":{}", lockfile.to_string_lossy()));
     let result = runner(
         &command,
         directory.path(),
@@ -257,9 +190,7 @@ where
 }
 
 pub fn scan_lockfile(path: &Path) -> ScannerResult {
-    scan_lockfile_with(path, resolve_tool, |command, cwd, timeout, limit| {
-        run_process(command, cwd, timeout, limit)
-    })
+    scan_lockfile_with(path, resolve_tool, run_process)
 }
 
 #[cfg(test)]

@@ -1,20 +1,19 @@
-//! PROJ-4: lockfile presence and conflicts.
-
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use rustc_hash::FxHashSet;
 
+use crate::files::path_roles::holds_test_material;
 use crate::project::repository::loading::Project;
-use crate::project::repository::paths::{basename, dirname};
+use crate::project::repository::manifests::{Manifest, array, table};
+use crate::project::repository::paths::{basename, dirname, git_stdout, join};
+use crate::project::repository::tools::Ecosystem;
 use crate::reports::findings::{Finding, Severity};
 
 pub const CHECK_ID: &str = "PROJ-4";
-const MIN_CONFLICTING_LOCKFILES: usize = 2;
-const JS_LOCKFILES: &[&str] = &[
+pub(super) const JS_LOCKFILES: &[&str] = &[
     "package-lock.json",
     "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
@@ -25,100 +24,21 @@ const JS_LOCKFILES: &[&str] = &[
 const LOCKFILES: &[(&str, &[&str])] = &[
     ("pyproject.toml", &["uv.lock", "poetry.lock", "pdm.lock", "pylock.toml"]),
     ("package.json", JS_LOCKFILES),
+    ("Cargo.toml", &["Cargo.lock"]),
 ];
-
-const TEST_SUPPORT_FOLDERS: &[&str] = &["__mocks__", "testdata", "fixtures", "__fixtures__", "__snapshots__"];
-
-static TEST_FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:test_.+\.py|.+_test\.(?:py|[cm]?[jt]sx?)|.+\.(?:test|spec|cy)\.[cm]?[jt]sx?)$")
-        .expect("valid regex")
+pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[uncommitted_lockfiles, conflicting_lockfiles];
+static TEST_FILE_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^(?:test_.+\.py|.+_test\.(?:py|[cm]?[jt]sx?)|.+\.(?:test|spec|cy)\.[cm]?[jt]sx?)$").ok()
 });
-static TEST_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:.+[-_.])?(?:tests?|e2e)|testing|specs?|__tests__|cypress)$").expect("valid regex")
-});
-
-fn holds_test_material(name: &str) -> bool {
-    TEST_FOLDER.is_match(&name.to_lowercase()) || TEST_SUPPORT_FOLDERS.contains(&name.to_lowercase().as_str())
-}
-
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let name = parts.last().copied().unwrap_or(path);
-    let in_test_material = parts[..parts.len().saturating_sub(1)]
-        .iter()
-        .any(|part| holds_test_material(part));
-    in_test_material
-        || TEST_FILE_NAME.is_match(name)
-        || parts[..parts.len().saturating_sub(1)].contains(&"__tests__")
+    let parents = &parts[..parts.len().saturating_sub(1)];
+    parents.iter().any(|part| holds_test_material(part))
+        || TEST_FILE_NAME.as_ref().is_some_and(|regex| regex.is_match(name))
+        || parents.contains(&"__tests__")
         || name == "conftest.py"
 }
-
-fn tracked_files(root: &Path) -> Option<FxHashSet<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--cached", "-z"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(
-        text.split('\0')
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect(),
-    )
-}
-
-fn uncommitted_lockfiles(project: &Project) -> Vec<Finding> {
-    let container_files = project.container_build_files();
-    let manifests: Vec<&str> = LOCKFILES
-        .iter()
-        .map(|(manifest, _)| *manifest)
-        .filter(|manifest| project.entries.contains(*manifest))
-        .collect();
-    let Some(container) = container_files.first() else {
-        return Vec::new();
-    };
-    if manifests.is_empty() {
-        return Vec::new();
-    }
-    let Some(tracked) = tracked_files(&project.root) else {
-        return vec![Finding::verification(
-            project.shown(manifests[0]),
-            1,
-            CHECK_ID,
-            Severity::Warning,
-            "cannot verify that the lockfile is committed: 'git ls-files' failed, so this is not a readable git repository",
-        )];
-    };
-    manifests
-        .iter()
-        .filter_map(|manifest| {
-            let names = LOCKFILES
-                .iter()
-                .find(|(known, _)| known == manifest)
-                .map(|(_, names)| *names)
-                .unwrap_or(&[]);
-            if names.iter().any(|name| tracked.contains(*name)) {
-                return None;
-            }
-            let joined = names.join(", ");
-            Some(Finding::code(
-                project.shown(manifest),
-                1,
-                CHECK_ID,
-                Severity::Warning,
-                format!(
-                    "deployable application (container build file {container}) has no committed lockfile for {manifest}; commit one of {joined}"
-                ),
-            ))
-        })
-        .collect()
-}
-
 fn js_lockfiles_by_directory(project: &Project) -> BTreeMap<String, Vec<String>> {
     let mut discovered: Vec<String> = project
         .files
@@ -142,11 +62,10 @@ fn js_lockfiles_by_directory(project: &Project) -> BTreeMap<String, Vec<String>>
     }
     by_directory
 }
-
 fn conflicting_lockfiles(project: &Project) -> Vec<Finding> {
     js_lockfiles_by_directory(project)
         .into_iter()
-        .filter(|(_, paths)| paths.len() >= MIN_CONFLICTING_LOCKFILES)
+        .filter(|(_, paths)| paths.len() >= 2)
         .map(|(_, paths)| {
             let joined = paths.join(", ");
             Finding::code(
@@ -159,76 +78,113 @@ fn conflicting_lockfiles(project: &Project) -> Vec<Finding> {
         })
         .collect()
 }
-
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[uncommitted_lockfiles, conflicting_lockfiles];
-
+fn cargo_auto_bin(path: &str, directory: &str) -> bool {
+    let prefix = join(directory, "src/bin/");
+    let Some(relative) = path.strip_prefix(prefix.as_str()) else {
+        return false;
+    };
+    (relative.ends_with(".rs") && !relative.contains('/')) || relative.ends_with("/main.rs")
+}
+fn cargo_manifest_has_binary(project: &Project, manifest: &Manifest) -> bool {
+    let document = &manifest.settings;
+    if !array(document, "bin").is_empty() {
+        return true;
+    }
+    let package = table(document, "package");
+    if package.is_empty() || package.get("autobins").and_then(|value| value.as_bool()) == Some(false) {
+        return false;
+    }
+    let directory = dirname(&manifest.path);
+    let main = join(directory, "src/main.rs");
+    if project.files.contains(&main) || project.files.iter().any(|path| cargo_auto_bin(path, directory)) {
+        return true;
+    }
+    !document.contains_key("lib") && !project.files.contains(&join(directory, "src/lib.rs"))
+}
+pub(crate) fn cargo_lockfile_expected(project: &Project) -> bool {
+    if project.reader.is_local_file("Cargo.lock") {
+        return true;
+    }
+    let manifests = project.manifests(Ecosystem::Rust);
+    let Some(root) = project.root_manifest(Ecosystem::Rust) else {
+        return project.entries.contains("Cargo.toml")
+            || manifests
+                .iter()
+                .any(|manifest| cargo_manifest_has_binary(project, manifest));
+    };
+    if cargo_manifest_has_binary(project, root) {
+        return true;
+    }
+    !table(&root.settings, "workspace").is_empty()
+        && manifests
+            .iter()
+            .any(|manifest| cargo_manifest_has_binary(project, manifest))
+}
+pub(crate) fn tracked_files(root: &Path) -> Option<FxHashSet<String>> {
+    let text = git_stdout(root, &["ls-files", "--cached", "-z"])?;
+    Some(
+        text.split('\0')
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+fn deployable_manifests(project: &Project) -> Vec<&'static str> {
+    LOCKFILES
+        .iter()
+        .map(|(manifest, _)| *manifest)
+        .filter(|manifest| project.entries.contains(*manifest))
+        .filter(|manifest| *manifest != "Cargo.toml" || cargo_lockfile_expected(project))
+        .collect()
+}
+fn missing_lockfile(
+    project: &Project,
+    manifest: &str,
+    container: &str,
+    tracked: &FxHashSet<String>,
+) -> Option<Finding> {
+    let names: &[&str] = LOCKFILES
+        .iter()
+        .find(|(known, _)| *known == manifest)
+        .map_or(&[], |(_, names)| *names);
+    if names.iter().any(|name| tracked.contains(*name)) {
+        return None;
+    }
+    Some(Finding::code(
+        project.shown(manifest),
+        1,
+        CHECK_ID,
+        Severity::Warning,
+        format!(
+            "deployable application (container build file {container}) has no committed lockfile for {manifest}; commit one of {}",
+            names.join(", ")
+        ),
+    ))
+}
+pub(super) fn uncommitted_lockfiles(project: &Project) -> Vec<Finding> {
+    let container_files = project.container_build_files();
+    let manifests = deployable_manifests(project);
+    let Some(container) = container_files.first() else {
+        return Vec::new();
+    };
+    if manifests.is_empty() {
+        return Vec::new();
+    }
+    let Some(tracked) = tracked_files(&project.root) else {
+        return vec![Finding::verification(
+            project.shown(manifests[0]),
+            1,
+            CHECK_ID,
+            Severity::Warning,
+            "cannot verify that the lockfile is committed: 'git ls-files' failed, so this is not a readable git repository",
+        )];
+    };
+    manifests
+        .iter()
+        .filter_map(|manifest| missing_lockfile(project, manifest, container, &tracked))
+        .collect()
+}
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::project::repository::loading::load_project;
-    use crate::project::tests_support::TempProject;
-
-    fn messages(project: &TempProject) -> Vec<(Severity, String)> {
-        let loaded = load_project(&project.path());
-        CHECKS
-            .iter()
-            .flat_map(|check| check(&loaded))
-            .map(|finding| (finding.severity, finding.message))
-            .collect()
-    }
-
-    #[test]
-    fn test_paths_cover_folders_and_names() {
-        assert!(is_test_path("tests/fixtures/sample/package-lock.json"));
-        assert!(is_test_path("src/app.test.ts"));
-        assert!(is_test_path("web/__tests__/x.ts"));
-        assert!(!is_test_path("apps/web/package-lock.json"));
-    }
-
-    #[test]
-    fn conflicting_root_lockfiles_are_errors() {
-        for (lockfiles, expected) in [
-            (
-                ["package-lock.json", "pnpm-lock.yaml"],
-                "package-lock.json, pnpm-lock.yaml",
-            ),
-            (["npm-shrinkwrap.json", "yarn.lock"], "npm-shrinkwrap.json, yarn.lock"),
-            (["yarn.lock", "bun.lock"], "bun.lock, yarn.lock"),
-            (["bun.lock", "bun.lockb"], "bun.lock, bun.lockb"),
-        ] {
-            let project = TempProject::new();
-            project.write("package.json", "{\"engines\":{\"node\":\"22\"}}");
-            for name in lockfiles {
-                project.write(name, "");
-            }
-            assert_eq!(
-                messages(&project),
-                vec![(
-                    Severity::Error,
-                    format!("conflicting JavaScript lockfiles ({expected}); keep a single package manager lockfile")
-                )]
-            );
-        }
-    }
-
-    #[test]
-    fn distinct_directories_and_test_fixtures_do_not_conflict() {
-        let project = TempProject::new();
-        project.write("pnpm-lock.yaml", "");
-        project.write("apps/web/package-lock.json", "");
-        project.write("tests/fixtures/sample/package-lock.json", "");
-        project.write("tests/fixtures/sample/yarn.lock", "");
-        assert!(messages(&project).is_empty());
-    }
-
-    #[test]
-    fn cold_verification_when_git_is_unavailable() {
-        // A non-git directory still lets the check run; git exists on the host but not in this tree.
-        let project = TempProject::new();
-        project.write("Dockerfile", "FROM python\n");
-        project.write("package.json", "{\"engines\":{\"node\":\"22\"}}");
-        let loaded = load_project(&project.path());
-        let tracked = tracked_files(&loaded.root);
-        assert!(tracked.is_none(), "temporary directories are not git repositories");
-    }
+    include!("tests/lockfiles.rs");
 }

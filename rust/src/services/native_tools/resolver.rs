@@ -2,12 +2,17 @@ use std::path::{Path, PathBuf};
 
 use crate::services::native_tools::artifacts::{ReleaseArtifact, cached_executable, download_artifact};
 use crate::services::native_tools::downloader::NativeToolUnavailable;
-use crate::services::native_tools::paths::native_cache_directory;
+use crate::services::native_tools::paths::{find_installed, native_cache_directory};
 use crate::services::native_tools::processes::{ProcessResult, run_process};
 
 pub const VERSION_TIMEOUT_IN_SECONDS: f64 = 5.0;
 pub const VERSION_OUTPUT_LIMIT_IN_BYTES: usize = 4096;
 pub const OSV_RELEASE_URL: &str = "https://github.com/google/osv-scanner/releases/download/v2.7.0/";
+const ARTIFACT_ROWS: &str =
+    "Darwin x86_64 osv-scanner_darwin_amd64 e82c5df7ab0a42dff29a1cd0660711447b56b4c0483ff66ad8634df10fd81a45
+Darwin arm64 osv-scanner_darwin_arm64 d4926ef8da134332543be276dff157e4c170f99ad91fc48e89448a8816bdf70b
+Linux x86_64 osv-scanner_linux_amd64 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+Linux arm64 osv-scanner_linux_arm64 4061ef4c021ed3c47f203b818f337e351336cc5cd67c0274fc36bd1dfc728dd7";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRelease {
@@ -24,39 +29,6 @@ impl ToolRelease {
             artifacts,
         }
     }
-}
-
-pub fn default_releases() -> Vec<ToolRelease> {
-    vec![ToolRelease::new(
-        "osv-scanner",
-        "2.7.0",
-        vec![
-            ReleaseArtifact::new(
-                "Darwin",
-                "x86_64",
-                format!("{OSV_RELEASE_URL}osv-scanner_darwin_amd64"),
-                "e82c5df7ab0a42dff29a1cd0660711447b56b4c0483ff66ad8634df10fd81a45",
-            ),
-            ReleaseArtifact::new(
-                "Darwin",
-                "arm64",
-                format!("{OSV_RELEASE_URL}osv-scanner_darwin_arm64"),
-                "d4926ef8da134332543be276dff157e4c170f99ad91fc48e89448a8816bdf70b",
-            ),
-            ReleaseArtifact::new(
-                "Linux",
-                "x86_64",
-                format!("{OSV_RELEASE_URL}osv-scanner_linux_amd64"),
-                "160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b",
-            ),
-            ReleaseArtifact::new(
-                "Linux",
-                "arm64",
-                format!("{OSV_RELEASE_URL}osv-scanner_linux_arm64"),
-                "4061ef4c021ed3c47f203b818f337e351336cc5cd67c0274fc36bd1dfc728dd7",
-            ),
-        ],
-    )]
 }
 
 type Finder = dyn Fn(&str) -> Option<PathBuf> + Send + Sync;
@@ -117,12 +89,11 @@ impl NativeToolResolver {
         boundaries: NativeBoundaries,
     ) -> Self {
         let cache_directory = cache_directory.into();
-        let cache_directory = if cache_directory.is_absolute() {
-            cache_directory
-        } else {
-            std::env::current_dir()
-                .map(|directory| directory.join(&cache_directory))
-                .unwrap_or(cache_directory)
+        let cache_directory = match cache_directory.is_absolute() {
+            true => cache_directory,
+            false => std::env::current_dir()
+                .map(|d| d.join(&cache_directory))
+                .unwrap_or(cache_directory),
         };
         let machine = machine.into();
         Self {
@@ -149,17 +120,19 @@ impl NativeToolResolver {
             return None;
         }
         let executable = executable.into_os_string().into_string().ok()?;
-        let command = vec![executable.clone(), "--version".to_string()];
+        let compiled = vec![executable.clone(), "--version".to_string()];
         let cwd = self.cache_directory.parent().unwrap_or(Path::new("/"));
-        let result = (self.boundaries.runner)(&command, cwd, VERSION_TIMEOUT_IN_SECONDS, VERSION_OUTPUT_LIMIT_IN_BYTES);
+        let result = (self.boundaries.runner)(
+            &compiled,
+            cwd,
+            VERSION_TIMEOUT_IN_SECONDS,
+            VERSION_OUTPUT_LIMIT_IN_BYTES,
+        );
         let expected = format!("{} version: {}", release.name, release.version);
         let first_line = result.stdout.split(|byte| *byte == b'\n').next().unwrap_or_default();
         let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
-        if result.problem.is_none() && result.returncode == Some(0) && first_line == expected.as_bytes() {
-            Some(executable)
-        } else {
-            None
-        }
+        (result.problem.is_none() && result.returncode == Some(0) && first_line == expected.as_bytes())
+            .then_some(executable)
     }
 
     pub fn resolve_tool(&self, name: &str) -> Result<String, NativeToolUnavailable> {
@@ -172,41 +145,32 @@ impl NativeToolResolver {
             .artifacts
             .iter()
             .find(|artifact| artifact.system == self.system && artifact.machine == self.machine)
-            .ok_or_else(|| {
-                NativeToolUnavailable(
-                    "native tool platform is unsupported; use macOS or Linux on arm64 or x86_64".to_string(),
-                )
-            })?;
-        if let Some(installed) = self.compatible_installed(release) {
-            return Ok(installed);
+            .ok_or_else(platform_unsupported)?;
+        match self.compatible_installed(release) {
+            Some(installed) => Ok(installed),
+            None => cached_executable(artifact, &self.cache_directory, |url| (self.boundaries.download)(url)),
         }
-        cached_executable(artifact, &self.cache_directory, |url| (self.boundaries.download)(url))
     }
 }
 
-#[cfg(unix)]
-fn executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+fn platform_unsupported() -> NativeToolUnavailable {
+    NativeToolUnavailable("native tool platform is unsupported; use macOS or Linux on arm64 or x86_64".to_string())
 }
 
-#[cfg(not(unix))]
-fn executable_file(path: &Path) -> bool {
-    path.is_file()
-}
-
-fn find_installed(name: &str) -> Option<PathBuf> {
-    let path = Path::new(name);
-    if path.components().count() > 1 {
-        return executable_file(path).then(|| path.to_path_buf());
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|directory| directory.join(name))
-            .find(|candidate| executable_file(candidate))
-    })
+pub fn default_releases() -> Vec<ToolRelease> {
+    let artifacts = ARTIFACT_ROWS
+        .lines()
+        .map(|row| {
+            let fields: Vec<&str> = row.split_whitespace().collect();
+            ReleaseArtifact::new(
+                fields[0],
+                fields[1],
+                format!("{OSV_RELEASE_URL}{}", fields[2]),
+                fields[3],
+            )
+        })
+        .collect();
+    vec![ToolRelease::new("osv-scanner", "2.7.0", artifacts)]
 }
 
 pub fn resolve_tool(name: &str) -> Result<String, NativeToolUnavailable> {

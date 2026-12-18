@@ -1,44 +1,30 @@
-//! Clone and duplicate-type path checks.
-//!
-//! Faithful port of the Python `function_clones` (STR-10),
-//! `structural_clones` (STR-22), and `duplicate_types` (STR-23) checks.
-
-mod compared;
 mod contract_features;
 mod duplicate_types;
 mod function_clones;
 mod io;
-mod python_clone;
+mod python;
 mod python_dump;
-mod python_structural;
-mod script_clone;
-mod script_shapes;
-mod script_structural;
+mod rust;
+mod script;
 mod structural;
 mod structural_clones;
 
+#[cfg(test)]
+mod tests;
+
 use crate::checks::definitions::PathCheck;
 
-pub use python_clone::{extract_python_clone_blocks, extract_python_clone_blocks_with_tree};
-pub use python_structural::extract_python_structural_blocks;
-pub use script_clone::extract_script_clone_blocks;
-pub use script_structural::extract_script_structural_blocks;
+pub use duplicate_types::extract_type_facts;
+pub use python::clone::{extract_python_clone_blocks, extract_python_clone_blocks_with_tree};
+pub use python::structural::extract_python_structural_blocks;
+pub use rust::{extract_rust_clone_blocks, extract_rust_structural_blocks};
+pub use script::clone::extract_script_clone_blocks;
+pub use script::structural::extract_script_structural_blocks;
+
+pub const EXTRACTION_ADVICE: &str = "extract the shared behavior into one function or method that every caller uses";
+pub const DEFAULT_ADVICE: &str =
+    "parameterize and extract the shared logic into one function or method that every caller uses";
+pub const ISOLATED_ADVICE: &str =
+    "extract the shared logic into a lower shared module if these isolated features share the same domain";
 
 pub const PATH_CHECKS: &[PathCheck] = &[function_clones::CHECK, structural_clones::CHECK, duplicate_types::CHECK];
-
-#[cfg(test)]
-mod check_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exports_the_three_clone_and_type_checks() {
-        let ids: Vec<&str> = PATH_CHECKS.iter().map(|check| check.check_id).collect();
-        assert_eq!(ids, ["STR-10", "STR-22", "STR-23"]);
-        assert_eq!(PATH_CHECKS[0].title, "Identical Function Bodies");
-        assert_eq!(PATH_CHECKS[1].title, "Structural Function Clones");
-        assert_eq!(PATH_CHECKS[2].title, "Duplicate Type and Model Definitions");
-    }
-}

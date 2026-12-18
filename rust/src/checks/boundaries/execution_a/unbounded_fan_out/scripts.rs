@@ -1,31 +1,18 @@
-//! Script fan-out over collections of awaited imported loads.
-
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use super::common::{self, enclosing_function};
+use super::super::common::{self, Bindings, enclosing_function, text};
+use super::{CHECK_ID, PROMISE_ALL, SCRIPT_FIX, SIZE_KEYS, WORKFLOW_PREFIXES};
 use crate::clients::script_calls::{ScriptScopes, qualified_script_call, script_bindings};
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::{owned_nodes, subtree_nodes};
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 
-const SIZE_KEYS: &[&str] = &["limit", "size", "pageSize", "take", "maxResults", "count"];
-const WORKFLOW_PREFIXES: &[&str] = &["@temporalio/", "@mistralai/workflows/"];
-const PROMISE_ALL: &str = "Promise.all";
-
-fn imported_load(
-    parsed: &ParsedFile,
-    value: Option<Node<'_>>,
-    bindings: &rustc_hash::FxHashMap<String, String>,
-    scopes: &mut ScriptScopes,
-) -> bool {
-    let Some(value) = value else {
-        return false;
-    };
-    if value.kind() != "await_expression" {
-        return false;
-    }
-    let Some(call) = named_children(value).first().copied() else {
+fn imported_load(parsed: &ParsedFile, value: Option<Node<'_>>, bindings: &Bindings, scopes: &mut ScriptScopes) -> bool {
+    let Some(call) = value
+        .filter(|value| value.kind() == "await_expression")
+        .and_then(|value| named_children(value).first().copied())
+    else {
         return false;
     };
     if call.kind() != "call_expression" || qualified_script_call(parsed, call, bindings, scopes).is_none() {
@@ -34,7 +21,7 @@ fn imported_load(
     let keys: FxHashSet<&str> = subtree_nodes(call)
         .into_iter()
         .filter(|node| node.kind() == "pair")
-        .map(|node| common::text(parsed, node.child_by_field_name("key")))
+        .map(|node| text(parsed, node.child_by_field_name("key")))
         .collect();
     let has_number = call.child_by_field_name("arguments").is_some_and(|arguments| {
         named_children(arguments)
@@ -44,36 +31,42 @@ fn imported_load(
     !has_number && keys.iter().all(|key| !SIZE_KEYS.contains(key))
 }
 
+fn assignments<'a>(parsed: &ParsedFile, body: Node<'a>, name: &str) -> Vec<Node<'a>> {
+    std::iter::once(body)
+        .chain(owned_nodes(body, FUNCTION_KINDS))
+        .filter(|node| matches!(node.kind(), "variable_declarator" | "assignment_expression"))
+        .filter(|node| {
+            let target = node
+                .child_by_field_name("name")
+                .or_else(|| node.child_by_field_name("left"));
+            target.is_some_and(|target| parsed.node_text(target) == name)
+        })
+        .collect()
+}
+
+fn is_parameter(parsed: &ParsedFile, scope: Node<'_>, name: &str) -> bool {
+    scope.child_by_field_name("parameters").is_some_and(|params| {
+        subtree_nodes(params)
+            .into_iter()
+            .any(|node| parsed.node_text(node) == name)
+    })
+}
+
 fn loaded_collection(
     parsed: &ParsedFile,
     mapped: Node<'_>,
     name: &str,
-    bindings: &rustc_hash::FxHashMap<String, String>,
+    bindings: &Bindings,
     scopes: &mut ScriptScopes,
 ) -> bool {
     let Some(scope) = enclosing_function(mapped) else {
         return false;
     };
-    if scope.child_by_field_name("parameters").is_some_and(|params| {
-        subtree_nodes(params)
-            .into_iter()
-            .any(|node| parsed.node_text(node) == name)
-    }) {
+    if is_parameter(parsed, scope, name) {
         return false;
     }
     let body = scope.child_by_field_name("body").unwrap_or(scope);
-    let mut assignments: Vec<Node<'_>> = Vec::new();
-    for node in std::iter::once(body).chain(owned_nodes(body, FUNCTION_KINDS)) {
-        if !matches!(node.kind(), "variable_declarator" | "assignment_expression") {
-            continue;
-        }
-        let target = node
-            .child_by_field_name("name")
-            .or_else(|| node.child_by_field_name("left"));
-        if target.is_some_and(|target| parsed.node_text(target) == name) {
-            assignments.push(node);
-        }
-    }
+    let assignments = assignments(parsed, body, name);
     !assignments.is_empty()
         && assignments
             .iter()
@@ -102,9 +95,7 @@ fn fanned_map<'a>(parsed: &ParsedFile, arguments: &[Node<'a>]) -> Option<(Node<'
     }
     let callbacks = mapped.child_by_field_name("arguments")?;
     let callback = named_children(callbacks).first().copied()?;
-    if !FUNCTION_KINDS.contains(&callback.kind())
-        || !(0..callback.child_count()).any(|index| callback.child(index).is_some_and(|child| child.kind() == "async"))
-    {
+    if !FUNCTION_KINDS.contains(&callback.kind()) || !common::async_token(callback) {
         return None;
     }
     let body = callback.child_by_field_name("body")?;
@@ -115,10 +106,26 @@ fn fanned_map<'a>(parsed: &ParsedFile, arguments: &[Node<'a>]) -> Option<(Node<'
     awaited.then(|| (mapped, parsed.node_text(receiver).to_string()))
 }
 
+fn limiter_names(parsed: &ParsedFile, factories: &FxHashSet<&str>, scopes: &mut ScriptScopes) -> FxHashSet<String> {
+    parsed
+        .nodes_of(&["variable_declarator"])
+        .into_iter()
+        .filter_map(|node| {
+            let value = node
+                .child_by_field_name("value")
+                .filter(|value| value.kind() == "call_expression")?;
+            let callee = common::callee(parsed, value);
+            let name = node.child_by_field_name("name")?;
+            (factories.contains(callee.as_ref()) && !scopes.is_shadowed(parsed, value, callee.as_ref(), false))
+                .then(|| parsed.node_text(name).to_string())
+        })
+        .collect()
+}
+
 fn callback_uses_limiter(
     parsed: &ParsedFile,
     mapped: Node<'_>,
-    bindings: &rustc_hash::FxHashMap<String, String>,
+    bindings: &Bindings,
     scopes: &mut ScriptScopes,
 ) -> bool {
     let factories: FxHashSet<&str> = bindings
@@ -129,30 +136,41 @@ fn callback_uses_limiter(
     if factories.is_empty() {
         return false;
     }
-    let mut limiters: FxHashSet<String> = FxHashSet::default();
-    for node in parsed.nodes_of(&["variable_declarator"]) {
-        let Some(value) = node.child_by_field_name("value") else {
-            continue;
-        };
-        if value.kind() != "call_expression" {
-            continue;
-        }
-        let callee = common::callee(parsed, value);
-        if factories.contains(callee.as_ref()) && !scopes.is_shadowed(parsed, value, callee.as_ref(), false) {
-            if let Some(name) = node.child_by_field_name("name") {
-                limiters.insert(parsed.node_text(name).to_string());
-            }
-        }
-    }
-    let Some(callback) = mapped
+    let limiters = limiter_names(parsed, &factories, scopes);
+    mapped
         .child_by_field_name("arguments")
         .and_then(|arguments| named_children(arguments).first().copied())
-    else {
-        return false;
-    };
-    subtree_nodes(callback)
-        .into_iter()
-        .any(|node| node.kind() == "call_expression" && limiters.contains(common::callee(parsed, node).as_ref()))
+        .is_some_and(|callback| {
+            subtree_nodes(callback).into_iter().any(|node| {
+                node.kind() == "call_expression" && limiters.contains(common::callee(parsed, node).as_ref())
+            })
+        })
+}
+
+fn script_finding(
+    parsed: &ParsedFile,
+    call: Node<'_>,
+    bindings: &Bindings,
+    scopes: &mut ScriptScopes,
+) -> Option<Finding> {
+    let callee = common::callee(parsed, call);
+    if callee != PROMISE_ALL {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let (mapped, name) = fanned_map(parsed, &named_children(arguments))?;
+    if scopes.is_shadowed(parsed, call, "Promise", false)
+        || !loaded_collection(parsed, mapped, &name, bindings, scopes)
+        || callback_uses_limiter(parsed, mapped, bindings, scopes)
+    {
+        return None;
+    }
+    Some(common::check_finding!(
+        parsed,
+        line_of(call),
+        Severity::Warning,
+        format!("'{callee}' fans out over '{name}' with no concurrency bound; {SCRIPT_FIX}"),
+    ))
 }
 
 pub fn script_fan_out(parsed: &ParsedFile) -> Vec<Finding> {
@@ -160,39 +178,16 @@ pub fn script_fan_out(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     let bindings = script_bindings(parsed);
-    if bindings.is_empty()
-        || bindings
-            .values()
-            .any(|target| WORKFLOW_PREFIXES.iter().any(|prefix| target.starts_with(prefix)))
-    {
+    let durable = bindings
+        .values()
+        .any(|target| WORKFLOW_PREFIXES.iter().any(|prefix| target.starts_with(prefix)));
+    if bindings.is_empty() || durable {
         return Vec::new();
     }
     let mut scopes = ScriptScopes::new();
-    let mut findings = Vec::new();
-    for call in parsed.nodes_of(&["call_expression"]) {
-        let callee = common::callee(parsed, call);
-        if callee != PROMISE_ALL {
-            continue;
-        }
-        let Some(arguments) = call.child_by_field_name("arguments") else {
-            continue;
-        };
-        let Some((mapped, name)) = fanned_map(parsed, &named_children(arguments)) else {
-            continue;
-        };
-        if scopes.is_shadowed(parsed, call, "Promise", false)
-            || !loaded_collection(parsed, mapped, &name, &bindings, &mut scopes)
-            || callback_uses_limiter(parsed, mapped, &bindings, &mut scopes)
-        {
-            continue;
-        }
-        findings.push(common::finding(
-            parsed,
-            super::CHECK_ID,
-            line_of(call),
-            Severity::Warning,
-            format!("'{callee}' fans out over '{name}' with no concurrency bound; use a bounded concurrency limiter"),
-        ));
-    }
-    findings
+    parsed
+        .nodes_of(&["call_expression"])
+        .into_iter()
+        .filter_map(|call| script_finding(parsed, call, &bindings, &mut scopes))
+        .collect()
 }

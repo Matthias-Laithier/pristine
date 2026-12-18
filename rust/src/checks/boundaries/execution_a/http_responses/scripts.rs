@@ -1,32 +1,19 @@
-//! Script HTTP response status checks.
-
-use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
-use super::super::common::{self, enclosing_function, text};
+use super::super::common::{self, enclosing_function, text, unwrapped};
+use super::{CHECK_ID, Clients, ScopeReads, read_findings};
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::owned_nodes;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 
-const CHECK_ID: &str = "SAFE-17";
 const BODY_METHODS: &[&str] = &["json", "text", "arrayBuffer", "blob"];
 const STATUS_PROPS: &[&str] = &["ok", "status"];
-const FETCH_CALLEES: &[&str] = &["fetch", "globalThis.fetch", "window.fetch"];
-type ScopeReads = FxHashMap<usize, Vec<(String, (usize, String))>>;
 const FETCH_FIX: &str = "check 'response.ok' or 'response.status' before reading the response body";
-
-fn unwrap(mut node: Option<Node<'_>>) -> Option<Node<'_>> {
-    while let Some(current) = node {
-        if !matches!(current.kind(), "parenthesized_expression" | "await_expression") {
-            return Some(current);
-        }
-        node = named_children(current).first().copied();
-    }
-    None
-}
+const FETCH_CALLEES: &[&str] = &["fetch", "globalThis.fetch", "window.fetch"];
+const UNWRAP_KINDS: &[&str] = &["parenthesized_expression", "await_expression"];
 
 fn is_fetch_call(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
-    let Some(call) = unwrap(node) else {
+    let Some(call) = unwrapped(node, UNWRAP_KINDS) else {
         return false;
     };
     call.kind() == "call_expression" && FETCH_CALLEES.contains(&common::callee(parsed, call).as_ref())
@@ -47,6 +34,24 @@ fn first_param_name(parsed: &ParsedFile, callback: Node<'_>) -> Option<String> {
     (pattern.kind() == "identifier").then(|| parsed.node_text(pattern).to_string())
 }
 
+fn callback_member(parsed: &ParsedFile, node: Node<'_>, param: &str) -> Option<(bool, usize, String)> {
+    if node.kind() != "member_expression" {
+        return None;
+    }
+    let prop = text(parsed, node.child_by_field_name("property"));
+    let object = node.child_by_field_name("object")?;
+    if object.kind() != "identifier" || parsed.node_text(object) != param {
+        return None;
+    }
+    if STATUS_PROPS.contains(&prop) {
+        return Some((true, 0, String::new()));
+    }
+    if !BODY_METHODS.contains(&prop) || !node.parent().is_some_and(|parent| parent.kind() == "call_expression") {
+        return None;
+    }
+    Some((false, line_of(node), prop.to_string()))
+}
+
 fn then_fetch_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     let callback = call
         .child_by_field_name("arguments")
@@ -55,32 +60,21 @@ fn then_fetch_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
         return None;
     }
     let param = first_param_name(parsed, callback)?;
-    let mut first_read: Option<(usize, String)> = None;
+    let mut first_read = None;
     for node in owned_nodes(callback, FUNCTION_KINDS) {
-        if node.kind() != "member_expression" {
-            continue;
-        }
-        let prop = text(parsed, node.child_by_field_name("property"));
-        let Some(object) = node.child_by_field_name("object") else {
+        let Some((status, line, method)) = callback_member(parsed, node, &param) else {
             continue;
         };
-        if !BODY_METHODS.contains(&prop) && !STATUS_PROPS.contains(&prop) {
-            continue;
-        }
-        if object.kind() != "identifier" || parsed.node_text(object) != param {
-            continue;
-        }
-        if STATUS_PROPS.contains(&prop) {
+        if status {
             return None;
         }
-        if first_read.is_none() && node.parent().is_some_and(|parent| parent.kind() == "call_expression") {
-            first_read = Some((line_of(node), prop.to_string()));
+        if first_read.is_none() {
+            first_read = Some((line, method));
         }
     }
     let (line, method) = first_read?;
-    Some(common::finding(
+    Some(common::check_finding!(
         parsed,
-        CHECK_ID,
         line,
         Severity::Error,
         format!("reads '{param}.{method}()' without checking '{param}.ok' or '{param}.status'; {FETCH_FIX}"),
@@ -103,9 +97,8 @@ fn inline_fetch_reads(parsed: &ParsedFile) -> Vec<Finding> {
             continue;
         }
         if BODY_METHODS.contains(&member) {
-            findings.push(common::finding(
+            findings.push(common::check_finding!(
                 parsed,
-                CHECK_ID,
                 line_of(call),
                 Severity::Error,
                 format!("reads fetch response '.{member}()' without checking 'response.ok'; {FETCH_FIX}"),
@@ -117,58 +110,59 @@ fn inline_fetch_reads(parsed: &ParsedFile) -> Vec<Finding> {
     findings
 }
 
-fn var_fetch_findings(parsed: &ParsedFile, candidates_by_scope: &FxHashMap<usize, FxHashSet<String>>) -> Vec<Finding> {
-    let root_id = parsed.root().id();
-    let mut checked: FxHashMap<usize, FxHashSet<String>> = FxHashMap::default();
-    let mut reads: ScopeReads = FxHashMap::default();
+struct ReadState {
+    root_id: usize,
+    checked: Clients,
+    reads: ScopeReads,
+}
+
+fn collect_member(parsed: &ParsedFile, node: Node<'_>, candidates: &Clients, state: &mut ReadState) {
+    let prop = text(parsed, node.child_by_field_name("property"));
+    let Some(object) = node.child_by_field_name("object") else {
+        return;
+    };
+    if (!BODY_METHODS.contains(&prop) && !STATUS_PROPS.contains(&prop)) || object.kind() != "identifier" {
+        return;
+    }
+    let scope = enclosing_function(node).map_or(state.root_id, |function| function.id());
+    let name = parsed.node_text(object);
+    if !candidates.get(&scope).is_some_and(|names| names.contains(name)) {
+        return;
+    }
+    if STATUS_PROPS.contains(&prop) {
+        state.checked.entry(scope).or_default().insert(name.to_string());
+        return;
+    }
+    if !node.parent().is_some_and(|parent| parent.kind() == "call_expression") {
+        return;
+    }
+    let reads = state.reads.entry(scope).or_default();
+    if !reads.iter().any(|(known, _)| known == name) {
+        reads.push((name.to_string(), (line_of(node), prop.to_string())));
+    }
+}
+
+fn var_fetch_findings(parsed: &ParsedFile, candidates: &Clients) -> Vec<Finding> {
+    let mut state = ReadState {
+        root_id: parsed.root().id(),
+        checked: Clients::default(),
+        reads: ScopeReads::default(),
+    };
     for node in parsed.nodes_of(&["member_expression"]) {
-        let prop = text(parsed, node.child_by_field_name("property"));
-        let Some(object) = node.child_by_field_name("object") else {
-            continue;
-        };
-        if (!BODY_METHODS.contains(&prop) && !STATUS_PROPS.contains(&prop)) || object.kind() != "identifier" {
-            continue;
-        }
-        let scope = enclosing_function(node).map_or(root_id, |function| function.id());
-        let name = parsed.node_text(object);
-        if !candidates_by_scope
-            .get(&scope)
-            .is_some_and(|names| names.contains(name))
-        {
-            continue;
-        }
-        if STATUS_PROPS.contains(&prop) {
-            checked.entry(scope).or_default().insert(name.to_string());
-        } else if node.parent().is_some_and(|parent| parent.kind() == "call_expression") {
-            let scope_reads = reads.entry(scope).or_default();
-            if !scope_reads.iter().any(|(known, _)| known == name) {
-                scope_reads.push((name.to_string(), (line_of(node), prop.to_string())));
-            }
-        }
+        collect_member(parsed, node, candidates, &mut state);
     }
     let mut findings = Vec::new();
-    for (scope, mut scope_reads) in reads {
-        scope_reads.sort_by(|left, right| left.0.cmp(&right.0));
-        for (name, (line, method)) in scope_reads {
-            if checked.get(&scope).is_some_and(|names| names.contains(&name)) {
-                continue;
-            }
-            findings.push(common::finding(
-                parsed,
-                CHECK_ID,
-                line,
-                Severity::Error,
-                format!("reads '{name}.{method}()' without checking '{name}.ok' or '{name}.status'; {FETCH_FIX}"),
-            ));
-        }
+    for (scope, reads) in state.reads {
+        findings.extend(read_findings(parsed, &state.checked, scope, reads, |name, method| {
+            format!("reads '{name}.{method}()' without checking '{name}.ok' or '{name}.status'; {FETCH_FIX}")
+        }));
     }
     findings
 }
 
-pub fn script_http_responses(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = inline_fetch_reads(parsed);
+fn variable_fetch_findings(parsed: &ParsedFile) -> Vec<Finding> {
     let root_id = parsed.root().id();
-    let mut candidates: FxHashMap<usize, FxHashSet<String>> = FxHashMap::default();
+    let mut candidates = Clients::default();
     for node in parsed.nodes_of(&["variable_declarator"]) {
         let Some(target) = node.child_by_field_name("name") else {
             continue;
@@ -182,9 +176,15 @@ pub fn script_http_responses(parsed: &ParsedFile) -> Vec<Finding> {
             .or_default()
             .insert(parsed.node_text(target).to_string());
     }
-    if !candidates.is_empty() {
-        findings.extend(var_fetch_findings(parsed, &candidates));
+    if candidates.is_empty() {
+        return Vec::new();
     }
+    var_fetch_findings(parsed, &candidates)
+}
+
+pub fn script_http_responses(parsed: &ParsedFile) -> Vec<Finding> {
+    let mut findings = inline_fetch_reads(parsed);
+    findings.extend(variable_fetch_findings(parsed));
     findings.sort_by_key(|finding| finding.line);
     findings
 }
