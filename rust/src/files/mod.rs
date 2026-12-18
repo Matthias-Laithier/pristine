@@ -18,8 +18,6 @@ pub use discovery::{
     display_path, display_paths, exclude_matcher, expand, glob_translate, is_excluded, missing_paths, relative_to,
     walked_files,
 };
-pub use git::ignore as ignore_rules;
-pub use git::index as git_index;
 pub use git::{
     GIT_ENTRY, UNIGNORED_FILES, cache_ls_files, changed_files, changed_line_ranges, default_branch,
     edited_since_default_branch, git_output, ls_files, ls_files_with_paths, parse_unified_hunks,

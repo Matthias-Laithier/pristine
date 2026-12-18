@@ -1,46 +1,39 @@
 use std::borrow::Cow;
 use std::fs;
-use std::path::{Component, Path};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use rustc_hash::FxHashMap;
 
+use crate::files::classification::BINARY_SNIFF_BYTES;
 use crate::files::paths::{FileStat, realpath};
 
 use super::entries::StatSignature;
 
-pub(super) struct Located<'a> {
-    pub(super) key: Cow<'a, str>,
-    pub(super) source: &'a str,
-    pub(super) base: &'a Path,
-}
-
-impl Located<'_> {
-    pub(super) fn root<'a>(key: &'a str, source: &'a str, base: &'a Path) -> Located<'a> {
-        Located {
-            key: Cow::Borrowed(key),
-            source,
-            base,
-        }
+pub(super) fn is_valid_key(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
     }
-
-    pub(super) fn signature(&self, cached: Option<&FxHashMap<String, FileStat>>) -> Option<StatSignature> {
-        file_stat_signature(Path::new(self.source), self.base, cached)
-    }
-}
-
-pub(super) fn relative_key(path: &str) -> Option<&str> {
-    let relative = path.trim_start_matches("./");
-    if relative.is_empty()
-        || Path::new(relative).components().any(|component| {
+    let parsed = Path::new(path);
+    if parsed.is_absolute() {
+        !parsed.components().any(|component| component == Component::ParentDir)
+    } else {
+        !parsed.components().any(|component| {
             matches!(
                 component,
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         })
-    {
-        return None;
     }
-    Some(relative)
+}
+
+pub(super) fn resolve_path(base: &Path, path: &str) -> PathBuf {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    }
 }
 
 pub(super) fn stat_location<'a>(path: &'a Path, base: &Path) -> Cow<'a, Path> {
@@ -90,6 +83,55 @@ pub(super) fn file_stat_signature(
             .filter(|metadata| metadata.is_file())
             .map(|metadata| StatSignature::from_metadata(&metadata)),
     }
+}
+
+fn read_head(file: &mut fs::File, head: &mut [u8]) -> Option<usize> {
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
+fn finish_hash(file: &mut fs::File, hasher: &mut blake3::Hasher) -> Option<[u8; 32]> {
+    let mut buffer = [0u8; 65_536];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Some(hasher.finalize().into()),
+            Ok(count) => {
+                hasher.update(&buffer[..count]);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+pub(super) fn hash_file(file: &mut fs::File) -> Option<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    finish_hash(file, &mut hasher)
+}
+
+pub(super) fn matches_content_hash(location: &Path, expected: &[u8; 32], allow_head: bool) -> bool {
+    let Ok(mut file) = fs::File::open(location) else {
+        return false;
+    };
+    let mut head = [0u8; BINARY_SNIFF_BYTES];
+    let Some(filled) = read_head(&mut file, &mut head) else {
+        return false;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&head[..filled]);
+    if (allow_head || filled < head.len()) && hasher.finalize().as_bytes() == expected {
+        return true;
+    }
+    if filled < head.len() {
+        return false;
+    }
+    finish_hash(&mut file, &mut hasher).is_some_and(|digest| &digest == expected)
 }
 
 pub(super) fn hash_stat(hasher: &mut blake3::Hasher, signature: StatSignature) {

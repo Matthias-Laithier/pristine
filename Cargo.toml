@@ -5,6 +5,16 @@ edition = "2024"
 rust-version = "1.90"
 description = "Predictable code structure and defect checks for AI coding agents."
 license = "MIT"
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+    "/rust/**",
+    "/src/pristine/reports/outcome_lines.py",
+    "/tests/fixtures/audit/clean.json",
+    "/tests/fixtures/audit/vulnerable.json",
+]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -43,3 +53,6 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.6", features = ["process"] }

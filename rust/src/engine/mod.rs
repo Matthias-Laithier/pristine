@@ -8,7 +8,6 @@ use std::path::Path;
 
 use rustc_hash::FxHashMap;
 
-use crate::files::git::repository_root;
 use crate::reports::findings::Finding;
 use crate::reports::outcomes::Outcome;
 use crate::services::outcome_cache::OutcomeCache;
@@ -37,17 +36,13 @@ struct Execution<'a> {
 
 type Lookup = (FxHashMap<String, Outcome>, Vec<String>);
 
-fn open_cache(no_cache: bool) -> Option<OutcomeCache> {
-    if no_cache {
-        return None;
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let cache_root = repository_root(&cwd).unwrap_or_else(|| cwd.clone());
-    Some(OutcomeCache::open(&cache_root))
+fn open_cache(cache_root: Option<&Path>) -> Option<OutcomeCache> {
+    cache_root.map(OutcomeCache::open)
 }
 
-fn lookup(cache: &Option<OutcomeCache>, files: &[String]) -> Lookup {
+fn lookup(cache: &Option<OutcomeCache>, files: &[String], need_facts: bool) -> Lookup {
     match cache.as_ref() {
+        Some(store) if need_facts => store.lookup_fast_batch(files),
         Some(store) => store.lookup_fast_light_batch(files),
         None => (FxHashMap::default(), files.to_vec()),
     }
@@ -72,12 +67,6 @@ impl Execution<'_> {
         }
     }
 
-    fn hydrate(&mut self) {
-        if let Some(store) = self.cache.as_mut() {
-            store.hydrate_facts(&mut self.outcomes);
-        }
-    }
-
     fn result(
         self,
         path_findings: Vec<Finding>,
@@ -90,12 +79,10 @@ impl Execution<'_> {
         }
     }
 
-    fn finish(mut self) -> ExecutionResult {
-        let selected = selected_path_checks(self.only);
+    fn finish(self, selected: Vec<&'static crate::checks::definitions::PathCheck>) -> ExecutionResult {
         if selected.is_empty() && !self.need_edges {
             return self.result(Vec::new(), None);
         }
-        self.hydrate();
         let _graph_session = workers::seed_graph(&self.outcomes);
         let mut findings = workers::run_live_path_checks_serially(PathRun {
             checks: &selected,
@@ -112,13 +99,15 @@ impl Execution<'_> {
 pub fn execute_checks(
     files: &[String],
     jobs: usize,
-    no_cache: bool,
+    cache_root: Option<&Path>,
     only: &[String],
     need_edges: bool,
     graph_files: Option<&[String]>,
 ) -> ExecutionResult {
-    let cache = open_cache(no_cache);
-    let (outcomes, unchecked) = lookup(&cache, files);
+    let selected = selected_path_checks(only);
+    let need_facts = !selected.is_empty() || need_edges;
+    let cache = open_cache(cache_root);
+    let (outcomes, unchecked) = lookup(&cache, files, need_facts);
     let jobs = jobs.max(1);
     let mut execution = Execution {
         files,
@@ -130,5 +119,78 @@ pub fn execute_checks(
         outcomes,
     };
     execution.inspect_pending(unchecked);
-    execution.finish()
+    execution.finish(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::reports::findings::{Finding, Severity};
+    use crate::reports::outcomes::{CheckedOutcome, Outcome};
+    use crate::services::outcome_cache::OutcomeCache;
+
+    use super::lookup;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn with_temp_root(operation: impl FnOnce(&Path)) {
+        let root = std::env::temp_dir().join(format!(
+            "pristine-engine-cache-lookup-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        operation(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn seed_cached_app(root: &Path) -> Outcome {
+        fs::write(root.join("app.py"), "import os\n").unwrap();
+        let mut checked = CheckedOutcome::new(vec![Finding::code("app.py", 1, "STR-1", Severity::Warning, "long")]);
+        checked.py_imports.push((1, 0, "os".to_string(), Vec::new()));
+        let expected = Outcome::checked(checked);
+        let mut cache = OutcomeCache::with_cwd_and_fingerprint(root, root, root.join("cache"), "toolchain-a");
+        assert!(cache.insert("app.py", expected.clone()));
+        assert!(cache.save());
+        expected
+    }
+
+    fn opened(root: &Path) -> Option<OutcomeCache> {
+        Some(OutcomeCache::with_cwd_and_fingerprint(
+            root,
+            root,
+            root.join("cache"),
+            "toolchain-a",
+        ))
+    }
+
+    #[test]
+    fn lookup_loads_facts_when_path_checks_need_them_and_misses_on_corrupt_store() {
+        with_temp_root(|root| {
+            let expected = seed_cached_app(root);
+            let reopened = opened(root);
+            let files = vec!["app.py".to_string()];
+
+            let (full_hits, full_misses) = lookup(&reopened, &files, true);
+            assert!(full_misses.is_empty());
+            assert_eq!(full_hits.get("app.py"), Some(&expected));
+
+            let (light_hits, light_misses) = lookup(&reopened, &files, false);
+            assert!(light_misses.is_empty());
+            let Outcome::Checked(checked) = light_hits.get("app.py").unwrap() else {
+                panic!("expected checked light hit");
+            };
+            assert!(checked.py_imports.is_empty());
+
+            let store_path = reopened.as_ref().unwrap().store_path().to_path_buf();
+            fs::write(&store_path, b"corrupt").unwrap();
+            let (hits, misses) = lookup(&opened(root), &files, true);
+            assert!(hits.is_empty());
+            assert_eq!(misses, files);
+        });
+    }
 }

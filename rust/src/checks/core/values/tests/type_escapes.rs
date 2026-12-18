@@ -29,7 +29,8 @@ export function first<InvoiceT>(invoices: InvoiceT[]): unknown {
 
 #[test]
 fn type_escapes_sorted_reporting_matrix() {
-    let cases: &[(&str, &str, &str, &[(usize, crate::reports::findings::Severity)])] = &[
+    type Expected<'a> = &'a [(usize, crate::reports::findings::Severity)];
+    let cases: &[(&str, &str, &str, Expected<'_>)] = &[
         (
             "python Any, suppressions, and cast",
             "billing.py",

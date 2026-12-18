@@ -9,7 +9,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::files::paths::realpath;
 
 use super::consts::{GIT_ENTRY, GIT_TIMEOUT_SECONDS, UNCHANGED_LINE_COUNTS};
-use super::listing::native_ls_files;
 
 fn read_all(mut source: impl Read) -> Vec<u8> {
     let mut buffer = Vec::new();
@@ -145,7 +144,7 @@ pub(crate) fn ls_files_cached(directory: &Path, options: &[&str], paths: &[Strin
     if let Some(cached) = key.as_ref().and_then(cached_listing) {
         return cached;
     }
-    let result = native_ls_files(directory, options, paths).or_else(|| spawned_ls_files(directory, options, paths));
+    let result = spawned_ls_files(directory, options, paths);
     if let Some(key) = key {
         store_listing(key, &result);
     }

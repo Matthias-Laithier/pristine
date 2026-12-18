@@ -80,6 +80,53 @@ fn downloads_follow_only_trusted_redirects() {
 }
 
 #[test]
+fn downloads_reject_empty_and_non_https_redirect_locations() {
+    for empty in ["", "   "] {
+        let transport = FakeTransport::new(vec![Ok(response(302, Some(empty), b""))]);
+        assert_eq!(failure(&transport).0, DOWNLOAD_FAILURE);
+        assert_eq!(transport.calls(), vec![FIXTURE_URL.to_string()]);
+    }
+    for non_https in [
+        "http://github.com/google/osv-scanner/releases/download/v2.7.0/fixture",
+        "HTTP://github.com/google/osv-scanner/releases/download/v2.7.0/fixture",
+        "file:///etc/passwd",
+        "ftp://github.com/pinned",
+    ] {
+        let transport = FakeTransport::new(vec![Ok(response(302, Some(non_https), b""))]);
+        assert_eq!(failure(&transport).0, UNTRUSTED_URL);
+        assert_eq!(transport.calls(), vec![FIXTURE_URL.to_string()]);
+    }
+}
+
+fn assert_redirect(start: &str, location: &str, expected: &str) {
+    let transport = FakeTransport::new(vec![
+        Ok(response(302, Some(location), b"")),
+        Ok(response(200, None, b"ok")),
+    ]);
+    let body = download_with_transport(start, Duration::from_secs(1), Duration::from_secs(5), &transport).unwrap();
+    assert_eq!(body, b"ok");
+    assert_eq!(transport.calls(), vec![start.to_string(), expected.to_string()]);
+}
+
+#[test]
+fn downloads_resolve_relative_redirects_like_python() {
+    let with_slashes = "https://github.com/org/repo/fixture?a=/b/c#d/e";
+    assert_redirect(with_slashes, "?token=1", "https://github.com/org/repo/fixture?token=1");
+    assert_redirect(
+        "https://github.com/org/repo/fixture?a=1#old",
+        "#new",
+        "https://github.com/org/repo/fixture?a=1#new",
+    );
+    assert_redirect(with_slashes, "next", "https://github.com/org/repo/next");
+    assert_redirect(
+        "https://github.com/fixture?a=/b/c#d/e",
+        "next",
+        "https://github.com/next",
+    );
+    assert_redirect(with_slashes, "/other/path", "https://github.com/other/path");
+}
+
+#[test]
 fn downloads_reject_untrusted_initial_urls() {
     let initial = FakeTransport::new(Vec::new());
     let error = download_with_transport(

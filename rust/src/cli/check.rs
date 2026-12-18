@@ -9,6 +9,7 @@ use crate::contract::{Contract, cwd_exclude_patterns, load_contract};
 use crate::engine::{default_jobs, execute_checks};
 use crate::files::discovery::{discover_changed_files, discover_changed_lines, discover_files, missing_paths};
 use crate::reports::report::{Report, build_report};
+use crate::services::outcome_cache::target_root_for_paths;
 
 pub fn run_check(args: CheckArgs) -> i32 {
     if let Some(code) = usage_code(&args) {
@@ -121,10 +122,11 @@ fn print_checked(
     options: RenderOptions<'_>,
 ) -> i32 {
     let graph_files = graph_files(args, excludes, files);
+    let cache_root = (!args.no_cache).then(|| target_root_for_paths(&args.paths)).flatten();
     let exec = execute_checks(
         files,
         args.jobs.unwrap_or_else(default_jobs),
-        args.no_cache,
+        cache_root.as_deref(),
         &args.only,
         args.triage == "topo",
         graph_files.as_deref(),

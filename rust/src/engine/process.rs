@@ -1,161 +1,140 @@
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+mod worker;
+
+use std::io;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
 
 use crate::reports::outcomes::Outcome;
 
-use super::inspect::inspect_file_impl;
-use super::plan::FactNeeds;
+pub use self::worker::worker_main;
+use self::worker::{Fresh, UNSTARTABLE_WORKER_REASON, Worker, inspect};
+#[cfg(all(test, unix))]
+use self::worker::{LOST_FILE_REASON, wait_for_exit};
 
-type Reply = (Outcome, Option<[u8; 32]>);
-type Fresh = (String, Outcome, Option<[u8; 32]>);
-const MAX_REPLY: u64 = 64 * 1024 * 1024;
-const DEADLINE: Duration = Duration::from_secs(70);
+struct WorkQueue<'a, F> {
+    paths: &'a [String],
+    next: AtomicUsize,
+    only: &'a [String],
+    edges: bool,
+    sender: Sender<Fresh>,
+    start_worker: F,
+}
 
-pub fn worker_main() -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let (path, only, edges): (String, Vec<String>, bool) = serde_json::from_str(&line?)?;
-        let needs = FactNeeds::for_selectors(&only, edges);
-        let reply = inspect_file_impl(&path, &only, needs);
-        serde_json::to_writer(&mut output, &reply)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
+impl<F: Fn() -> io::Result<Worker> + Sync> WorkQueue<'_, F> {
+    fn ensure_worker(&self, worker: &mut Option<Worker>) -> bool {
+        if worker.is_some() {
+            return true;
+        }
+        if self.next.load(Ordering::Relaxed) >= self.paths.len() {
+            return false;
+        }
+        *worker = (self.start_worker)().ok();
+        worker.is_some()
     }
-    Ok(())
-}
 
-struct Worker {
-    child: Child,
-    input: Option<Sender<Vec<u8>>>,
-    replies: Receiver<Reply>,
-    reader: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.input.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+    fn consume(&self, mut worker: Option<Worker>) {
+        while self.ensure_worker(&mut worker) {
+            let Some(path) = self.paths.get(self.next.fetch_add(1, Ordering::Relaxed)) else {
+                return;
+            };
+            let (outcome, digest) = inspect(&mut worker, path, self.only, self.edges);
+            if self.sender.send((path.clone(), outcome, digest)).is_err() {
+                return;
+            }
         }
     }
 }
 
-fn read_reply(reader: &mut impl BufRead) -> Option<Reply> {
-    let mut line = Vec::new();
-    reader.take(MAX_REPLY).read_until(b'\n', &mut line).ok()?;
-    if line.last() != Some(&b'\n') {
-        return None;
-    }
-    serde_json::from_slice(&line).ok()
-}
-
-fn exchange(mut stdin: impl Write, mut output: impl BufRead, requests: Receiver<Vec<u8>>, sender: Sender<Reply>) {
-    for request in requests {
-        if stdin.write_all(&request).is_err() {
-            break;
-        }
-        let Some(reply) = read_reply(&mut output) else {
+fn start_workers<F: Fn() -> io::Result<Worker>>(count: usize, start_worker: &F) -> Vec<Worker> {
+    let mut workers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Ok(worker) = start_worker() else {
+            if workers.len() > 1 {
+                workers.pop();
+            }
             break;
         };
-        if sender.send(reply).is_err() {
+        workers.push(worker);
+    }
+    workers
+}
+
+fn unstartable_results(paths: &[String]) -> Vec<Fresh> {
+    paths
+        .iter()
+        .map(|path| (path.clone(), Outcome::Unchecked(UNSTARTABLE_WORKER_REASON.into()), None))
+        .collect()
+}
+
+fn spawn_consumer<'a, F>(scope: &'a thread::Scope<'a, '_>, queue: &'a WorkQueue<'a, F>, worker: Worker) -> bool
+where
+    F: Fn() -> io::Result<Worker> + Sync,
+{
+    thread::Builder::new()
+        .spawn_scoped(scope, || queue.consume(Some(worker)))
+        .is_ok()
+}
+
+fn spawn_consumers<'a, F>(scope: &'a thread::Scope<'a, '_>, queue: &'a WorkQueue<'a, F>, workers: Vec<Worker>)
+where
+    F: Fn() -> io::Result<Worker> + Sync,
+{
+    for worker in workers {
+        if !spawn_consumer(scope, queue, worker) {
             break;
         }
     }
 }
 
-impl Worker {
-    fn start(command: &mut Command) -> io::Result<Self> {
-        let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let (input, requests) = mpsc::channel::<Vec<u8>>();
-        let (sender, replies) = mpsc::channel();
-        let mut worker = Self {
-            child,
-            input: Some(input),
-            replies,
-            reader: None,
-        };
-        let stdin = worker
-            .child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("missing worker stdin"))?;
-        let output = BufReader::new(
-            worker
-                .child
-                .stdout
-                .take()
-                .ok_or_else(|| io::Error::other("missing worker stdout"))?,
-        );
-        worker.reader = Some(thread::Builder::new().spawn(move || exchange(stdin, output, requests, sender))?);
-        Ok(worker)
-    }
-
-    fn request(&mut self, path: &str, only: &[String], edges: bool, timeout: Duration) -> io::Result<Reply> {
-        let mut request = serde_json::to_vec(&(path, only, edges))?;
-        request.push(b'\n');
-        self.input
-            .as_ref()
-            .ok_or_else(|| io::Error::other("worker closed"))?
-            .send(request)
-            .map_err(io::Error::other)?;
-        self.replies.recv_timeout(timeout).map_err(io::Error::other)
-    }
+fn run_pool<F>(queue: &WorkQueue<'_, F>, mut workers: Vec<Worker>) -> usize
+where
+    F: Fn() -> io::Result<Worker> + Sync,
+{
+    let first = workers.swap_remove(0);
+    thread::scope(|scope| {
+        spawn_consumers(scope, queue, workers);
+        queue.consume(Some(first));
+    });
+    queue.next.load(Ordering::Relaxed).min(queue.paths.len())
 }
 
-fn inspect(worker: &mut Option<Worker>, path: &str, only: &[String], edges: bool) -> Reply {
-    if worker.is_none() {
-        *worker = std::env::current_exe()
-            .and_then(|exe| Worker::start(Command::new(exe).arg("--inspect-worker")))
-            .ok();
+fn inspect_files_with<F>(paths: &[String], jobs: usize, only: &[String], edges: bool, start_worker: F) -> Vec<Fresh>
+where
+    F: Fn() -> io::Result<Worker> + Sync,
+{
+    if paths.is_empty() {
+        return Vec::new();
     }
-    let Some(active) = worker else {
-        return (Outcome::Unchecked("could not start inspection worker".into()), None);
+    let count = jobs.max(1).min(paths.len());
+    let workers = start_workers(count, &start_worker);
+    if workers.is_empty() {
+        return unstartable_results(paths);
+    }
+    let (sender, receiver) = mpsc::channel();
+    let queue = WorkQueue {
+        paths,
+        next: AtomicUsize::new(0),
+        only,
+        edges,
+        sender,
+        start_worker,
     };
-    match active.request(path, only, edges, DEADLINE) {
-        Ok(reply) => reply,
-        Err(_) => {
-            *worker = None;
-            (
-                Outcome::Unchecked("the parser crashed or timed out on this file".into()),
-                None,
-            )
-        }
-    }
-}
-
-fn inspect_queue(paths: &[String], next: &AtomicUsize, only: &[String], edges: bool, sender: &Sender<Fresh>) {
-    let mut worker = None;
-    while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
-        let (outcome, digest) = inspect(&mut worker, path, only, edges);
-        if sender.send((path.clone(), outcome, digest)).is_err() {
-            break;
-        }
-    }
+    let claimed = run_pool(&queue, workers);
+    drop(queue);
+    let mut results: Vec<Fresh> = receiver.into_iter().collect();
+    results.extend(unstartable_results(&paths[claimed..]));
+    results
 }
 
 pub(super) fn inspect_files(paths: &[String], jobs: usize, only: &[String], edges: bool) -> Vec<Fresh> {
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-    let count = jobs.min(paths.len());
-    let consume = || inspect_queue(paths, &next, only, edges, &sender);
-    thread::scope(|scope| run_consumers(scope, count, consume));
-    drop(sender);
-    receiver.into_iter().collect()
-}
-
-fn run_consumers<'a>(scope: &'a thread::Scope<'a, '_>, count: usize, consume: impl Fn() + Copy + Send + 'a) {
-    for _ in 1..count {
-        if thread::Builder::new().spawn_scoped(scope, consume).is_err() {
-            break;
-        }
-    }
-    consume();
+    let Ok(exe) = std::env::current_exe() else {
+        return unstartable_results(paths);
+    };
+    inspect_files_with(paths, jobs, only, edges, || {
+        Worker::start(Command::new(&exe).arg("--inspect-worker"))
+    })
 }
 
 #[cfg(all(test, unix))]

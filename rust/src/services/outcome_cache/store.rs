@@ -1,34 +1,22 @@
-use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bincode::Options;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const CACHE_DIRECTORY: &str = ".pristine_cache";
-pub const STORE_NAME: &str = "outcomes-v1.bin";
-pub const STORE_VERSION: u32 = 5;
+pub const STORE_VERSION: u32 = 7;
 pub const STORE_LIMIT_IN_BYTES: u64 = 256 * 1024 * 1024;
 pub const ENTRY_LIMIT: usize = 200_000;
-pub(super) const FACTS_STORE_NAME: &str = "outcomes-facts-v2.bin";
 const TEMPORARY_SUFFIX: &str = ".tmp";
+const LOCK_ATTEMPTS: usize = 20;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
-
-pub fn cache_directory(repository_root: &Path) -> PathBuf {
-    cache_directory_with_override(repository_root, std::env::var_os("PRISTINE_CACHE_DIR"))
-}
-
-pub fn cache_directory_with_override(root: &Path, configured: Option<OsString>) -> PathBuf {
-    configured
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(CACHE_DIRECTORY))
-}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct StringArena {
@@ -44,6 +32,18 @@ impl StringArena {
             arena.ends.push(u32::try_from(arena.bytes.len()).ok()?);
         }
         Some(arena)
+    }
+
+    pub(super) fn is_valid(&self) -> bool {
+        let mut previous = 0usize;
+        for &end in &self.ends {
+            let end = end as usize;
+            if end < previous || end > self.bytes.len() || !self.bytes.is_char_boundary(end) {
+                return false;
+            }
+            previous = end;
+        }
+        true
     }
 
     pub(super) fn value(&self, position: u32) -> Option<&str> {
@@ -87,11 +87,16 @@ pub(super) fn codec() -> impl Options {
 }
 
 pub(super) fn read_store<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let metadata = fs::metadata(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > STORE_LIMIT_IN_BYTES {
         return None;
     }
-    let payload = fs::read(path).ok()?;
+    let mut payload = Vec::with_capacity(metadata.len() as usize);
+    file.take(STORE_LIMIT_IN_BYTES + 1).read_to_end(&mut payload).ok()?;
+    if payload.len() as u64 > STORE_LIMIT_IN_BYTES {
+        return None;
+    }
     codec().deserialize(&payload).ok()
 }
 
@@ -102,18 +107,48 @@ pub(super) fn write_store(path: &Path, store: &impl Serialize) -> std::io::Resul
     atomic_write(path, &payload)
 }
 
-pub(super) fn facts_tier_present(cache_directory: &Path) -> bool {
-    fs::metadata(cache_directory.join(FACTS_STORE_NAME))
-        .map(|metadata| metadata.is_file() && metadata.len() <= STORE_LIMIT_IN_BYTES)
-        .unwrap_or(false)
-}
-
 pub(super) fn ensure_gitignore(cache_directory: &Path) -> std::io::Result<()> {
     let path = cache_directory.join(".gitignore");
     if fs::read(&path).map(|payload| payload == b"*\n").unwrap_or(false) {
         return Ok(());
     }
     atomic_write(&path, b"*\n")
+}
+
+pub(super) struct StoreLock {
+    _file: fs::File,
+}
+
+pub(super) fn acquire_store_lock(store_path: &Path) -> Option<StoreLock> {
+    let name = format!(".{}.lock", store_path.file_name()?.to_string_lossy());
+    let lock_path = store_path.with_file_name(name);
+    let file = open_lock_file(&lock_path).ok()?;
+    for attempt in 0..LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Some(StoreLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) if attempt + 1 < LOCK_ATTEMPTS => {
+                std::thread::sleep(LOCK_RETRY_DELAY);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().write(true).create(true).truncate(false).open(path)
 }
 
 #[cfg(unix)]

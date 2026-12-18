@@ -10,22 +10,24 @@
 <p align="center">
   <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/badge/PyPI-pristine--cli-blue" alt="PyPI"></a>
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
-  <img src="https://img.shields.io/badge/python-3.15%2B-blue" alt="Python 3.15+">
+  <img src="https://img.shields.io/badge/python-3.9%2B-blue" alt="Python 3.9+">
 </p>
 
 Pristine checks codebases for structural decay, duplicated logic, architectural boundary violations, and common runtime bugs. Each finding reports a stable check ID, file and line, and the fix.
 
 ## Install
 
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.15+:
+Requires [uv](https://docs.astral.sh/uv/) (or `pip`/`pipx`) and Python 3.9+:
 
 ```sh
-uv tool install --python 3.15 pristine-cli
+uv tool install pristine-cli
 ```
 
 To update later, run `uv tool upgrade pristine-cli`. The installed command is `pristine`.
 
-The wheels ship the native Rust executable with bundled grammars. To build from a source checkout, use Rust 1.90+ and `cargo install --locked --path .`. Run `make check` with Python 3.15+ and uv to compare the native CLI against the Python reference in `src/pristine`.
+`pristine-cli` is a **CLI-only** distribution: wheels ship only the native Rust `pristine` executable with bundled grammars and no importable `pristine` Python package (breaking change from earlier pure-Python releases). Prebuilt wheels are published for Linux (`x86_64`, `aarch64`) and macOS (`universal2`); Windows is not supported.
+
+To build from a source checkout, use Rust 1.90+ and `cargo install --locked --path .`. Repository development and reference parity checks (`make check`) require Python 3.15+ and `uv`.
 
 ## Quick start
 

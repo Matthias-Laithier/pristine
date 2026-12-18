@@ -5,7 +5,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use walkdir::WalkDir;
 
-use crate::project::repository::paths::{basename, contains_word, git_stdout};
+use crate::files::git::{UNIGNORED_FILES, ls_files};
+use crate::project::repository::paths::{basename, contains_word};
 use crate::project::repository::tools::Ecosystem;
 
 const TEMPLATE_DIRECTORIES: &str = "template templates";
@@ -42,11 +43,10 @@ pub fn project_files(root: &Path) -> Vec<String> {
     files
 }
 fn git_ls_files(root: &Path) -> Option<Vec<String>> {
-    let text = git_stdout(root, &["ls-files", "--cached", "--others", "--exclude-standard", "-z"])?;
     Some(
-        text.split('\0')
-            .filter(|name| !name.is_empty() && kept_project_file(root, name))
-            .map(str::to_string)
+        ls_files(root, &UNIGNORED_FILES)?
+            .into_iter()
+            .filter(|name| kept_project_file(root, name))
             .collect(),
     )
 }

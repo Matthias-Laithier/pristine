@@ -1,17 +1,13 @@
 use std::fs;
-use std::path::Path;
-
-use rustc_hash::FxHashMap;
+use std::path::{Path, PathBuf};
 
 use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::{CheckedOutcome, Outcome};
-use crate::services::outcome_cache::{OutcomeCache, STORE_NAME};
+use crate::services::outcome_cache::OutcomeCache;
 use crate::services::test_support::TestDirectory;
 
-use super::store::FACTS_STORE_NAME;
-
 fn opened(root: &Path, fingerprint: &str) -> OutcomeCache {
-    OutcomeCache::with_fingerprint(root, root.join("cache"), fingerprint)
+    OutcomeCache::with_cwd_and_fingerprint(root, root, root.join("cache"), fingerprint)
 }
 
 fn checked_with_facts() -> Outcome {
@@ -29,81 +25,91 @@ fn light_only(outcome: &Outcome) -> Outcome {
     }
 }
 
-fn seed(root: &Path) -> Outcome {
+fn seed(root: &Path) -> (Outcome, PathBuf) {
     fs::write(root.join("app.py"), "VALUE = 1\n").unwrap();
     let outcome = checked_with_facts();
     let mut cache = opened(root, "toolchain-a");
     assert!(cache.insert("app.py", outcome.clone()));
     assert!(cache.save());
-    assert!(root.join("cache").join(FACTS_STORE_NAME).is_file());
-    outcome
+    let store_path = cache.store_path().to_path_buf();
+    assert!(store_path.is_file());
+    let stored: Vec<String> = fs::read_dir(root.join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!stored.iter().any(|name| name.contains("facts")));
+    (outcome, store_path)
 }
 
 #[test]
-fn light_batch_returns_findings_without_heavy_facts() {
-    let directory = TestDirectory::new("pristine-outcome-cache-two-tier");
+fn light_and_full_batches_restore_from_the_single_atomic_store() {
+    let directory = TestDirectory::new("pristine-outcome-cache-atomic");
     let root = directory.path();
-    let outcome = seed(root);
+    let (outcome, _) = seed(root);
     let reopened = opened(root, "toolchain-a");
-    let (hits, misses) = reopened.lookup_fast_light_batch(&["app.py".to_string()]);
-    assert!(misses.is_empty());
-    assert_eq!(hits.get("app.py"), Some(&light_only(&outcome)));
+    let (light_hits, light_misses) = reopened.lookup_fast_light_batch(&["app.py".to_string()]);
+    assert!(light_misses.is_empty());
+    assert_eq!(light_hits.get("app.py"), Some(&light_only(&outcome)));
+
+    let (full_hits, full_misses) = reopened.lookup_fast_batch(&["app.py".to_string()]);
+    assert!(full_misses.is_empty());
+    assert_eq!(full_hits.get("app.py"), Some(&outcome));
     assert_eq!(reopened.lookup("app.py"), Some(outcome));
 }
 
 #[test]
-fn hydration_restores_cached_heavy_facts() {
-    let directory = TestDirectory::new("pristine-outcome-cache-two-tier");
+fn corrupt_store_invalidates_all_entries_instead_of_dropping_facts() {
+    let directory = TestDirectory::new("pristine-outcome-cache-atomic");
     let root = directory.path();
-    let outcome = seed(root);
-    let mut reopened = opened(root, "toolchain-a");
-    let (mut hits, _) = reopened.lookup_fast_light_batch(&["app.py".to_string()]);
-    assert_eq!(hits.get("app.py"), Some(&light_only(&outcome)));
-    reopened.hydrate_facts(&mut hits);
-    assert_eq!(hits.get("app.py"), Some(&outcome));
+    let (_, store_path) = seed(root);
+    fs::write(&store_path, b"not bincode").unwrap();
+    let reopened = opened(root, "toolchain-a");
+    assert!(reopened.is_empty());
+    let (light_hits, light_misses) = reopened.lookup_fast_light_batch(&["app.py".to_string()]);
+    assert!(light_hits.is_empty());
+    assert_eq!(light_misses, vec!["app.py".to_string()]);
+    let (full_hits, full_misses) = reopened.lookup_fast_batch(&["app.py".to_string()]);
+    assert!(full_hits.is_empty());
+    assert_eq!(full_misses, vec!["app.py".to_string()]);
+    assert_eq!(reopened.lookup("app.py"), None);
 }
 
 #[test]
-fn corrupt_facts_store_degrades_to_light_hits() {
-    let directory = TestDirectory::new("pristine-outcome-cache-two-tier");
+fn missing_facts_for_checked_entry_is_a_cache_miss() {
+    let directory = TestDirectory::new("pristine-outcome-cache-atomic");
     let root = directory.path();
-    let outcome = seed(root);
-    fs::write(root.join("cache").join(FACTS_STORE_NAME), b"not bincode").unwrap();
-    let reopened = opened(root, "toolchain-a");
+    seed(root);
+    let mut reopened = opened(root, "toolchain-a");
+    reopened.facts.remove("app.py");
+    assert_eq!(reopened.lookup("app.py"), None);
+    assert_eq!(reopened.lookup_fast("app.py"), None);
     let (hits, misses) = reopened.lookup_fast_light_batch(&["app.py".to_string()]);
-    assert!(misses.is_empty());
-    assert_eq!(hits.get("app.py"), Some(&light_only(&outcome)));
-    assert_eq!(reopened.lookup("app.py"), Some(light_only(&outcome)));
+    assert!(hits.is_empty());
+    assert_eq!(misses, vec!["app.py".to_string()]);
+    let (hits, misses) = reopened.lookup_fast_batch(&["app.py".to_string()]);
+    assert!(hits.is_empty());
+    assert_eq!(misses, vec!["app.py".to_string()]);
+
+    reopened.dirty = true;
+    assert!(reopened.save());
+    assert!(opened(root, "toolchain-a").is_empty());
 }
 
 #[test]
 fn replacing_a_checked_file_drops_stale_facts() {
-    let directory = TestDirectory::new("pristine-outcome-cache-two-tier");
+    let directory = TestDirectory::new("pristine-outcome-cache-atomic");
     let root = directory.path();
     seed(root);
     let mut reopened = opened(root, "toolchain-a");
     assert!(reopened.insert("app.py", Outcome::Unsupported("no grammar".to_string())));
     assert!(reopened.save());
 
-    let mut hydrated: FxHashMap<String, Outcome> = FxHashMap::default();
-    hydrated.insert("app.py".to_string(), Outcome::checked(CheckedOutcome::new(Vec::new())));
-    let mut third = opened(root, "toolchain-a");
-    third.hydrate_facts(&mut hydrated);
+    let third = opened(root, "toolchain-a");
+    assert!(!third.facts.contains_key("app.py"));
     assert_eq!(
-        hydrated.get("app.py"),
-        Some(&Outcome::checked(CheckedOutcome::new(Vec::new())))
+        third.lookup("app.py"),
+        Some(Outcome::Unsupported("no grammar".to_string()))
     );
-}
-
-#[test]
-fn missing_facts_tier_invalidates_light_entries() {
-    let directory = TestDirectory::new("pristine-outcome-cache-two-tier");
-    let root = directory.path();
-    seed(root);
-    fs::remove_file(root.join("cache").join(FACTS_STORE_NAME)).unwrap();
-    let reopened = opened(root, "toolchain-a");
-    assert!(reopened.is_empty());
-    assert_eq!(reopened.lookup("app.py"), None);
 }
 
 #[test]
@@ -153,7 +159,7 @@ fn repeated_findings_stay_compact_on_disk() {
     assert!(cache.insert("app.py", checked.clone()));
     assert!(cache.save());
 
-    let size = fs::metadata(root.join("cache").join(STORE_NAME)).unwrap().len();
+    let size = fs::metadata(cache.store_path()).unwrap().len();
     assert!(size < 8_192, "200 repeated findings took {size} bytes");
     assert_eq!(opened(root, "toolchain-a").lookup("app.py"), Some(checked));
 }

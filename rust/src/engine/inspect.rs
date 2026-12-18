@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
 use crate::checks::registry::file_checks_for;
@@ -26,16 +26,28 @@ fn head_outcome(path: &Path, head: &[u8]) -> Inspection {
     (outcome, Some(blake3::hash(head).into()))
 }
 
+fn read_error_reason(err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return "could not read the file: Permission denied".to_string();
+    }
+    let message = err.to_string();
+    let reason = message
+        .rsplit_once(" (os error ")
+        .filter(|(_, tail)| tail.ends_with(')'))
+        .map_or(message.as_str(), |(head, _)| head);
+    format!("could not read the file: {reason}")
+}
+
 fn inspect_head(path: &Path) -> Inspection {
     let mut head = [0u8; BINARY_SNIFF_BYTES];
     match read_head_stack(path, &mut head) {
         Ok(count) => head_outcome(path, &head[..count]),
-        Err(err) => (Outcome::Unchecked(format!("could not read the file: {err}")), None),
+        Err(err) => (Outcome::Unchecked(read_error_reason(&err)), None),
     }
 }
 
 fn read_content(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|err| format!("could not read the file: {err}"))
+    fs::read(path).map_err(|err| read_error_reason(&err))
 }
 
 fn decode_content(content: Vec<u8>) -> String {
@@ -108,4 +120,61 @@ pub(super) fn inspect_file_impl(shown_path: &str, only: &[String], needs: FactNe
 
 pub fn inspect_file(shown_path: &str) -> Outcome {
     inspect_file_impl(shown_path, &[], FactNeeds::all()).0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::read_error_reason;
+
+    #[test]
+    fn permission_denied_error_matches_python_suffix() {
+        let synthetic = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            read_error_reason(&synthetic),
+            "could not read the file: Permission denied"
+        );
+        let with_os_suffix = io::Error::other("No such file or directory (os error 2)");
+        assert_eq!(
+            read_error_reason(&with_os_suffix),
+            "could not read the file: No such file or directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_report_python_permission_denied_reason() {
+        use std::fs::{self, File};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::inspect_file;
+        use crate::reports::outcomes::Outcome;
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pristine-inspect-perm-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let locked_py = dir.join("locked.py");
+        let locked_unknown = dir.join("locked.unknownlang");
+        fs::write(&locked_py, "value = 1\n").unwrap();
+        fs::write(&locked_unknown, "raw\n").unwrap();
+        fs::set_permissions(&locked_py, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked_unknown, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let unreadable = File::open(&locked_py).is_err();
+        let py_outcome = inspect_file(locked_py.to_str().unwrap());
+        let unknown_outcome = inspect_file(locked_unknown.to_str().unwrap());
+
+        fs::set_permissions(&locked_py, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&locked_unknown, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        if unreadable {
+            let expected = Outcome::Unchecked("could not read the file: Permission denied".into());
+            assert_eq!(py_outcome, expected);
+            assert_eq!(unknown_outcome, expected);
+        }
+    }
 }

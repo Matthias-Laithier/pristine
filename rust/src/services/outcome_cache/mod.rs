@@ -1,9 +1,13 @@
 mod compact;
 mod entries;
 mod insertion;
+mod locations;
 mod lookup;
 mod stats;
 mod store;
+
+#[cfg(test)]
+mod cross_cwd_tests;
 
 #[cfg(test)]
 mod directory_tests;
@@ -18,67 +22,86 @@ mod tests;
 mod two_tier_tests;
 
 pub use entries::{CacheEntry, CacheKey, CheckedFacts, FactsMap, LightOutcome, StatSignature};
-pub use store::{
-    CACHE_DIRECTORY, ENTRY_LIMIT, STORE_LIMIT_IN_BYTES, STORE_NAME, STORE_VERSION, cache_directory,
-    cache_directory_with_override,
+pub use locations::{
+    CACHE_DIRECTORY, cache_directory, cache_directory_with_override, target_root_for_paths,
+    target_root_for_paths_with_override,
 };
+pub use store::{ENTRY_LIMIT, STORE_LIMIT_IN_BYTES, STORE_VERSION};
 
-use std::borrow::Cow;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use self::stats::{Located, relative_key};
-use self::store::FACTS_STORE_NAME;
+use self::locations::partitioned_store_name;
+use self::stats::resolve_path;
 
 const PARALLEL_MINIMUM: usize = 128;
 
 #[derive(Debug)]
 pub struct OutcomeCache {
-    repository_root: PathBuf,
+    base_directory: PathBuf,
     cache_directory: PathBuf,
+    store_path: PathBuf,
     toolchain_fingerprint: String,
-    working_directory: Option<WorkingDirectory>,
     entries: FxHashMap<String, CacheEntry>,
-    facts: OnceLock<FactsMap>,
+    facts: FactsMap,
+    dirty_keys: FxHashSet<String>,
     dirty: bool,
 }
 
-#[derive(Debug)]
-struct WorkingDirectory {
-    prefix: String,
-    base: PathBuf,
-}
-
 impl OutcomeCache {
-    pub fn open(repository_root: impl Into<PathBuf>) -> Self {
-        let repository_root = repository_root.into();
-        let directory = cache_directory(&repository_root);
-        Self::assemble(repository_root, directory, binary_toolchain_fingerprint())
+    pub fn open(target_root: impl Into<PathBuf>) -> Self {
+        let target_root = target_root.into();
+        let directory = cache_directory(&target_root);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| target_root.clone());
+        Self::assemble(target_root, cwd, directory, binary_toolchain_fingerprint())
     }
 
     pub fn with_fingerprint(
-        repository_root: impl Into<PathBuf>,
+        target_root: impl Into<PathBuf>,
         cache_directory: impl Into<PathBuf>,
         toolchain_fingerprint: impl Into<String>,
     ) -> Self {
-        Self::assemble(repository_root.into(), cache_directory.into(), toolchain_fingerprint)
+        let target_root = target_root.into();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| target_root.clone());
+        Self::assemble(target_root, cwd, cache_directory.into(), toolchain_fingerprint)
     }
 
-    fn assemble(repository_root: PathBuf, cache_directory: PathBuf, toolchain_fingerprint: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_cwd_and_fingerprint(
+        target_root: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+        cache_directory: impl Into<PathBuf>,
+        toolchain_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self::assemble(
+            target_root.into(),
+            cwd.into(),
+            cache_directory.into(),
+            toolchain_fingerprint,
+        )
+    }
+
+    fn assemble(
+        target_root: PathBuf,
+        cwd: PathBuf,
+        cache_directory: PathBuf,
+        toolchain_fingerprint: impl Into<String>,
+    ) -> Self {
         let toolchain_fingerprint = toolchain_fingerprint.into();
-        let entries = compact::read_entries(&cache_directory, &toolchain_fingerprint)
-            .filter(|_| store::facts_tier_present(&cache_directory))
-            .unwrap_or_default();
+        let canonical_root = fs::canonicalize(&target_root).unwrap_or(target_root);
+        let canonical_cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+        let store_path = cache_directory.join(partitioned_store_name(&canonical_cwd, &canonical_root));
+        let (entries, facts) = compact::read_entries(&store_path, &toolchain_fingerprint).unwrap_or_default();
         Self {
-            working_directory: WorkingDirectory::detect(&repository_root),
-            repository_root,
+            base_directory: canonical_cwd,
             cache_directory,
+            store_path,
             toolchain_fingerprint,
             entries,
-            facts: OnceLock::new(),
+            facts,
+            dirty_keys: FxHashSet::default(),
             dirty: false,
         }
     }
@@ -95,72 +118,12 @@ impl OutcomeCache {
         &self.cache_directory
     }
 
-    fn store_path(&self) -> PathBuf {
-        self.cache_directory.join(STORE_NAME)
+    pub fn store_path(&self) -> &Path {
+        &self.store_path
     }
 
-    fn facts_path(&self) -> PathBuf {
-        self.cache_directory.join(FACTS_STORE_NAME)
-    }
-
-    fn facts(&self) -> &FactsMap {
-        self.facts.get_or_init(|| self.load_facts())
-    }
-
-    fn load_facts(&self) -> FactsMap {
-        lookup::read_facts(&self.cache_directory, &self.toolchain_fingerprint, &self.entries)
-    }
-
-    fn take_facts(&mut self) -> FactsMap {
-        self.facts.take().unwrap_or_else(|| self.load_facts())
-    }
-
-    fn replace_facts(&mut self, facts: FactsMap) {
-        let loaded = OnceLock::new();
-        let _ = loaded.set(facts);
-        self.facts = loaded;
-    }
-
-    fn locate<'a>(&'a self, path: &'a str) -> Option<Located<'a>> {
-        if Path::new(path).is_absolute() {
-            let relative = Path::new(path).strip_prefix(&self.repository_root).ok()?.to_str()?;
-            return Some(Located::root(relative_key(relative)?, path, &self.repository_root));
-        }
-        let relative = relative_key(path)?;
-        match &self.working_directory {
-            Some(directory) if !directory.holds(relative) => Some(Located {
-                key: Cow::Owned(format!("{}/{}", directory.prefix, relative)),
-                source: path,
-                base: &directory.base,
-            }),
-            _ => Some(Located::root(relative, path, &self.repository_root)),
-        }
-    }
-}
-
-impl WorkingDirectory {
-    fn detect(repository_root: &Path) -> Option<Self> {
-        let current = fs::canonicalize(std::env::current_dir().ok()?).ok()?;
-        let root = fs::canonicalize(repository_root).ok()?;
-        let mut parts: Vec<&str> = Vec::new();
-        for component in current.strip_prefix(&root).ok()?.components() {
-            let Component::Normal(text) = component else {
-                return None;
-            };
-            parts.push(text.to_str()?);
-        }
-        if parts.is_empty() {
-            return None;
-        }
-        Some(Self {
-            prefix: parts.join("/"),
-            base: current,
-        })
-    }
-
-    fn holds(&self, path: &str) -> bool {
-        path.strip_prefix(&self.prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
+    pub(super) fn resolve_path(&self, path: &str) -> PathBuf {
+        resolve_path(&self.base_directory, path)
     }
 }
 

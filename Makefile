@@ -3,7 +3,7 @@ export UV_NO_ENV_FILE := 1
 export PYTHONPATH := $(CURDIR)/src
 
 dev:
-	uv run pristine check src tests
+	cargo run --locked -- check src tests
 
 install:
 	uv sync --locked
