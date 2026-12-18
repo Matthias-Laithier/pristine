@@ -1,5 +1,8 @@
 mod findings;
 mod roots;
+mod rust;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeSet;
 
@@ -12,14 +15,12 @@ use crate::imports::edges::{ImportEdge, SourceFile, cwd_realpath};
 use crate::imports::paths::{basename, dirname};
 use crate::imports::repository::graph::build_import_graph_arc_at;
 use crate::imports::repository::session::ImportGraph;
-use crate::imports::rust_imports::is_rust_test_support;
 use crate::reports::findings::Finding;
 use roots::discover_fast_roots;
 use roots::manifest::{find_python_content_roots, manifest_roots};
+use rust::{is_rust_non_production, is_rust_root};
 
 pub const CHECK_ID: &str = "DEP-12";
-const RUST_SOURCE_ROOTS: &[&str] = &["main.rs", "lib.rs"];
-const RUST_TARGET_DIRECTORIES: &[&str] = &["bin", "examples", "benches"];
 const PYTHON_INIT: &str = "__init__.py";
 const INIT_SUFFIX: &str = "/__init__.py";
 
@@ -33,21 +34,6 @@ pub const CHECK: PathCheck = PathCheck {
               Skips tests, pure barrels, and repositories with no discovered entrypoints.",
     run,
 };
-
-fn is_rust_root(path: &str) -> bool {
-    if !path.ends_with(".rs") {
-        return false;
-    }
-    let name = basename(path);
-    let directory = dirname(path);
-    if name == "build.rs" {
-        return true;
-    }
-    if RUST_SOURCE_ROOTS.contains(&name) {
-        return directory.is_empty() || directory == "src" || directory.ends_with("/src");
-    }
-    directory.split('/').any(|part| RUST_TARGET_DIRECTORIES.contains(&part))
-}
 
 fn starting_points<'a>(fast_roots: &'a BTreeSet<String>, sources: &'a FxHashMap<String, SourceFile>) -> Vec<&'a str> {
     fast_roots
@@ -158,7 +144,7 @@ fn candidate_paths<'a>(
             !SCRIPT_INDEX_NAMES.contains(&name)
                 && !is_declaration_name(name)
                 && !is_test_str(path)
-                && !is_rust_test_support(path)
+                && !is_rust_non_production(path)
         })
         .collect()
 }

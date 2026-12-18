@@ -131,7 +131,7 @@ pub fn loop_clauses(loop_node: Node<'_>) -> Vec<Node<'_>> {
 }
 
 fn may_fan_out(parsed: &ParsedFile) -> bool {
-    if parsed.is_test {
+    if parsed.is_test || (parsed.language == Language::Rust && super::rust_paths::is_cargo_support(parsed)) {
         return false;
     }
     match parsed.language {

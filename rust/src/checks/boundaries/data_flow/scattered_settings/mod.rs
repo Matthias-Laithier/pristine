@@ -11,8 +11,8 @@ pub const SCATTERED_SETTINGS: FileCheck = FileCheck {
     title: "Scattered Settings Reads",
     summary: "Flags application environment reads outside config/settings modules: Python os.environ/os.getenv and \
               proven env aliases; JS/TS process.env, destructuring, and forwarding; Rust std::env::var/var_os/vars/\
-              vars_os and env::var/var_os. Tests, config/settings modules (and Rust services modules), subprocess/\
-              settings forwarding, and OS process variables are exempt.",
+              vars_os and env::var/var_os. Tests, config/settings modules (and Rust services modules), Cargo build \
+              scripts, benches/, examples/, subprocess/settings forwarding, and OS process variables are exempt.",
     languages: CheckLanguages::All,
     run: check_scattered_settings,
 };
@@ -61,6 +61,8 @@ fn check_scattered_settings(parsed: &ParsedFile) -> Vec<Finding> {
         .collect()
 }
 #[cfg(test)]
+mod rust_path_tests;
+#[cfg(test)]
 #[path = "../tests/scattered_settings/mod.rs"]
 mod tests;
 
@@ -69,8 +71,15 @@ pub fn is_exempt_file(parsed: &ParsedFile) -> bool {
         return true;
     }
     let path = parsed.pure_path();
-    path.components()
-        .any(|part| matches!(part.as_os_str().to_str(), Some("tests") | Some("services")))
+    path.components().any(|part| {
+        matches!(
+            part.as_os_str().to_str(),
+            Some("tests" | "services" | "benches" | "examples")
+        )
+    }) || path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "build.rs")
         || path
             .file_stem()
             .and_then(|stem| stem.to_str())

@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::common::is_test_str;
+use super::rust::is_rust_non_production;
 use super::{candidate_paths, is_python_init};
 use crate::imports::barrels::is_pure_barrel_source;
 use crate::imports::cycles::{DependencyGraph, cyclic_components};
 use crate::imports::edges::{ImportEdge, SourceFile};
-use crate::imports::rust_imports::is_rust_test_support;
 use crate::reports::findings::{Finding, Severity};
 
 const CHECK_ID: &str = "DEP-12";
@@ -29,7 +29,7 @@ fn target_importers<'a>(
             continue;
         }
         has_any.insert(edge.target.as_str());
-        if !is_test_str(&edge.source) && !is_rust_test_support(&edge.source) {
+        if !is_test_str(&edge.source) && !is_rust_non_production(&edge.source) {
             production
                 .entry(edge.target.clone())
                 .or_default()

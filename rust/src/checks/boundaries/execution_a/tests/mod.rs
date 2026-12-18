@@ -3,6 +3,7 @@ mod calls;
 mod failures;
 mod fanout;
 mod operations;
+mod rust_exemptions;
 
 use crate::reports::findings::Finding;
 use crate::syntax::Language;

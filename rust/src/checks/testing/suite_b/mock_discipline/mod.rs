@@ -9,7 +9,10 @@ use crate::syntax::python_calls::{import_bindings, keyword_values, positional_ar
 use crate::syntax::python_tests::is_python_test_module;
 use crate::syntax::{Language, line_of};
 
+mod over_mocking;
 mod rust;
+#[cfg(test)]
+mod rust_regression;
 #[cfg(test)]
 mod tests;
 

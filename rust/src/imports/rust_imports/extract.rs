@@ -1,6 +1,7 @@
 use tree_sitter::{Node, Tree};
 
-use super::declarations::{preceded_by_path_attribute, previous_attributes, record_include};
+use super::declarations::{attribute_mentions_test, preceded_by_path_attribute, previous_attributes, record_include};
+use super::macros::record_cfg_mods;
 use crate::imports::paths::basename;
 use crate::reports::outcomes::RustImport;
 use crate::syntax::node_text;
@@ -55,37 +56,14 @@ fn collect_items(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustIm
         match kind {
             "mod_item" => record_mod(child, text, item_test, out),
             "use_declaration" => record_use(child, text, item_test, out),
-            "macro_invocation" => record_include(child, text, item_test, out),
+            "macro_invocation" => {
+                record_include(child, text, item_test, out);
+                record_cfg_mods(child, text, item_test, out);
+            }
             kind if ITEM_CONTAINERS.contains(&kind) => collect_items(child, text, item_test, out),
             _ => {}
         }
     }
-}
-
-fn attribute_mentions_test(attribute: &str) -> bool {
-    if attribute
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect::<String>()
-        .contains("not(test)")
-    {
-        return false;
-    }
-    let mut word = String::new();
-    let mut quoted = false;
-    for ch in attribute.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                word.clear();
-            }
-            _ if quoted => {}
-            _ if ch.is_alphanumeric() || ch == '_' => word.push(ch),
-            _ if std::mem::take(&mut word) == "test" => return true,
-            _ => {}
-        }
-    }
-    word == "test"
 }
 
 fn preceded_by_test_attribute(node: Node<'_>, text: &str) -> bool {

@@ -12,6 +12,9 @@ use rules::{RULE_KINDS, message};
 const TEST_ATTRIBUTES: &[&str] = &["test", "tokio::test", "async_std::test", "rstest", "proptest"];
 const TEST_SCOPE_KINDS: &[&str] = &["mod_item", "function_item", "impl_item", "struct_item", "trait_item"];
 const ATTRIBUTE_KINDS: &[&str] = &["attributes", "attribute_item", "inner_attribute_item"];
+const NON_PRODUCTION_TARGET_DIRS: &[&str] = &["benches", "examples", "test_helpers"];
+const NON_PRODUCTION_TARGET_FILES: &[&str] =
+    &["build.rs", "testutil.rs", "test_util.rs", "test_utils.rs", "testing.rs"];
 
 pub const CHECK: FileCheck = FileCheck {
     check_id: "SAFE-42",
@@ -20,15 +23,15 @@ pub const CHECK: FileCheck = FileCheck {
         "Rust safety and footgun hygiene in production code: unsafe blocks/functions/impls/traits and ",
         "#[allow(unsafe_code)], .unwrap()/.expect(), panic!/dbg!, transmute/mem::forget/mem::zeroed/mem::uninitialized/",
         "Box::leak and *_unchecked calls, static mut, std::process::exit/abort from library code, and sync lock guards ",
-        "held across .await (all error). Test files, #[cfg(test)]/#[test]/#[tokio::test] scopes, and main.rs or bin/ ",
-        "paths for process exits are exempt."
+        "held across .await (all error). Test files, #[cfg(test)]/#[test]/#[tokio::test] scopes, Cargo benches/, ",
+        "examples/, build.rs and test-utility paths are exempt; main.rs or bin/ paths are exempt only for process exits."
     ),
     languages: CheckLanguages::RustOnly,
     run: check_rust_safety,
 };
 
 pub fn check_rust_safety(parsed: &ParsedFile) -> Vec<Finding> {
-    if !parsed.language.is_rust() || parsed.is_test {
+    if !parsed.language.is_rust() || parsed.is_test || is_non_production_cargo_target(parsed) {
         return Vec::new();
     }
     let mut findings: Vec<Finding> = parsed
@@ -56,6 +59,16 @@ fn compare_findings(left: &Finding, right: &Finding) -> std::cmp::Ordering {
     left.line
         .cmp(&right.line)
         .then_with(|| left.message.cmp(&right.message))
+}
+
+fn is_non_production_cargo_target(parsed: &ParsedFile) -> bool {
+    let path = parsed.pure_path();
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    file_name.is_some_and(|name| NON_PRODUCTION_TARGET_FILES.contains(&name))
+        || path
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .any(|name| NON_PRODUCTION_TARGET_DIRS.contains(&name))
 }
 
 pub fn is_in_rust_test_scope(parsed: &ParsedFile, node: Node<'_>) -> bool {

@@ -18,6 +18,7 @@ use crate::syntax::{Language, ParsedFile, line_of};
 const CHECK_ID: &str = "SAFE-7";
 const SCRIPT_MODULE_HINTS: &[&str] = &["node:fs", "'fs", "\"fs", "child_process", "crypto", "zlib"];
 const RUST_BLOCKING_HINTS: &[&str] = &["thread", "std", "reqwest", "Command"];
+const RUST_IN_MEMORY_FS_CONSTRUCTORS: &[&str] = &["std::fs::DirBuilder::new", "std::fs::OpenOptions::new"];
 const SYNC_HTTPX_CALLS: &[&str] = &[
     "httpx.get",
     "httpx.post",
@@ -145,11 +146,12 @@ fn rust_blocking_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding>
     }
     let callee = super::common::compact(parsed, Some(function));
     let normalized = callee.trim_start_matches("::");
-    let blocking = matches!(
-        normalized,
-        "std::thread::sleep" | "thread::sleep" | "std::process::Command::new"
-    ) || normalized.starts_with("std::fs::")
-        || normalized.starts_with("reqwest::blocking::");
+    let blocking = !RUST_IN_MEMORY_FS_CONSTRUCTORS.contains(&normalized)
+        && (matches!(
+            normalized,
+            "std::thread::sleep" | "thread::sleep" | "std::process::Command::new"
+        ) || normalized.starts_with("std::fs::")
+            || normalized.starts_with("reqwest::blocking::"));
     if !blocking || super::common::rust_test_scope(parsed, call) || !in_rust_async_scope(parsed, call) {
         return None;
     }

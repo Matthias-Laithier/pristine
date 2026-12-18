@@ -26,7 +26,8 @@ const SUMMARY: &str = concat!(
     "Detects heavyweight singleton resources (database engines/pools, Prisma/Redis/Supabase/QueryClient/HTTP client pools, ",
     "AI/vector/cloud SDK clients, Rust HTTP/database/Redis clients and Tokio runtimes, and Python pydantic-settings ",
     "BaseSettings subclasses) constructed in more than one non-test Python, JS/TS, or Rust module. Tests, migrations, ",
-    "alembic, scripts, and __main__.py are exempt."
+    "alembic, scripts, and __main__.py are exempt. Cargo benches, examples, test helpers, and Rust test-support files ",
+    "are also exempt."
 );
 pub const CHECK: PathCheck = PathCheck {
     check_id: CHECK_ID,

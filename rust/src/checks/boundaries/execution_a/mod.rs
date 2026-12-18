@@ -2,6 +2,7 @@ mod async_blocking;
 mod common;
 mod http_responses;
 mod manual_retries;
+mod rust_paths;
 mod swallowed_failures;
 mod task_ownership;
 mod transport_safety;

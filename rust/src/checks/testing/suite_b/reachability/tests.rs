@@ -139,6 +139,24 @@ fn rust_tests_do_not_complete_the_python_script_pair() {
 }
 
 #[test]
+fn exempts_non_production_cargo_files() {
+    let (inline, body, orphan) = (inline_rust_body(), rust_body("cargo"), rust_body("orphan"));
+    let files = [
+        ("src/inline.rs", inline.as_str()),
+        ("benches/bench.rs", body.as_str()),
+        ("examples/demo.rs", body.as_str()),
+        ("build.rs", body.as_str()),
+        ("src/testutil.rs", body.as_str()),
+        ("src/test_helpers/mod.rs", body.as_str()),
+        ("src/test_util.rs", body.as_str()),
+        ("src/test_utils.rs", body.as_str()),
+        ("src/testing.rs", body.as_str()),
+        ("src/orphan.rs", orphan.as_str()),
+    ];
+    assert_eq!(flagged(&files, &[]), ["src/orphan.rs"]);
+}
+
+#[test]
 fn follows_rust_module_edges_and_exempts_test_support() {
     let (inline, helper, orphan, support) = (
         inline_rust_body(),

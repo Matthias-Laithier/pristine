@@ -19,6 +19,8 @@ pub(super) const RUST_SUFFIX: &str = ".rs";
 pub(super) const SCRIPT_SUFFIXES: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
 const TYPE_DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 const EXEMPT_FILE_NAMES: &[&str] = &["types.py", "schemas.py", "__main__.py", "conftest.py", "paths.py"];
+const CARGO_EXEMPT_FILE_NAMES: &[&str] = &["build.rs", "testutil.rs", "test_util.rs", "test_utils.rs", "testing.rs"];
+const CARGO_EXEMPT_DIRECTORIES: &[&str] = &["benches", "examples", "test_helpers"];
 
 static PYTHON_MODULE_RUN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"['"]-m['"]\s*,\s*['"]([A-Za-z_][\w.]*)['"]"#).ok());
@@ -124,10 +126,17 @@ fn is_migration(parent: &str, cache: &mut FxHashMap<String, bool>) -> bool {
     })
 }
 
+fn is_cargo_exempt(path: &str, name: &str) -> bool {
+    if !path.ends_with(RUST_SUFFIX) {
+        return false;
+    }
+    CARGO_EXEMPT_FILE_NAMES.contains(&name) || path.split('/').any(|part| CARGO_EXEMPT_DIRECTORIES.contains(&part))
+}
+
 pub(super) fn is_exempt(path: &str, source: &SourceFile, migration_cache: &mut FxHashMap<String, bool>) -> bool {
     let slash = path.rfind('/');
     let name = slash.map_or(path, |slash| &path[slash + 1..]);
-    if EXEMPT_FILE_NAMES.contains(&name) || exempt_suffix(name) {
+    if EXEMPT_FILE_NAMES.contains(&name) || exempt_suffix(name) || is_cargo_exempt(path, name) {
         return true;
     }
     if let Some(parent) = slash.filter(|slash| *slash > 0).map(|slash| &path[..slash])

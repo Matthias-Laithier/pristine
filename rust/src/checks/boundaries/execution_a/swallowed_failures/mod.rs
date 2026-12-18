@@ -134,6 +134,11 @@ fn rust_swallows(parsed: &ParsedFile) -> Vec<Finding> {
 }
 
 pub fn check_swallowed_failures(parsed: &ParsedFile) -> Vec<Finding> {
+    if parsed.language == Language::Rust
+        && (super::rust_paths::is_cargo_support(parsed) || super::rust_paths::is_build_script(parsed))
+    {
+        return Vec::new();
+    }
     match parsed.language {
         Language::Python => {
             let clauses = parsed.nodes_of(&["except_clause"]);

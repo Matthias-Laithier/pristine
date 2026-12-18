@@ -1,6 +1,6 @@
 mod rules;
 
-use super::super::tests::{check_rust, lines, parse, rust};
+use super::super::tests::{assert_messages, check_rust, lines, parse, rust};
 use super::{CHECK, check_rust_safety, is_in_rust_test_scope};
 use crate::checks::definitions::CheckLanguages;
 use crate::syntax::Language;
@@ -110,6 +110,28 @@ fn test_files_and_other_languages_are_exempt() {
         "def fail():\n    raise RuntimeError\n",
     );
     assert!(check_rust_safety(&python).is_empty());
+}
+
+#[test]
+fn non_production_cargo_targets_are_exempt() {
+    let source = "fn fail() {\n    load().unwrap();\n    panic!(\"boom\");\n    unsafe {}\n}\n";
+    for path in [
+        "benches/bench.rs",
+        "examples/demo.rs",
+        "build.rs",
+        "src/test_helpers/mod.rs",
+        "src/testutil.rs",
+        "src/test_util.rs",
+        "src/test_utils.rs",
+        "src/testing.rs",
+    ] {
+        assert!(check_rust(path, source).is_empty(), "{path}");
+    }
+    for path in ["src/lib.rs", "src/main.rs", "src/bin/tool.rs"] {
+        let findings = check_rust(path, source);
+        assert_eq!(lines(&findings), [2, 3, 4], "{path}");
+        assert_messages(&findings, &[(0, "`.unwrap()`"), (1, "`panic!`"), (2, "`unsafe`")]);
+    }
 }
 
 #[test]

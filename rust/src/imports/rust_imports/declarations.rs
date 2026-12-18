@@ -3,6 +3,8 @@ use tree_sitter::Node;
 use crate::reports::outcomes::RustImport;
 use crate::syntax::node_text;
 
+const NON_TEST_ATTRIBUTES: &[&str] = &["cfg_attr(", "doc(", "allow(", "warn(", "deny(", "expect("];
+
 pub(super) fn previous_attributes<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
     std::iter::successors(node.prev_named_sibling(), |previous| previous.prev_named_sibling())
         .take_while(|previous| matches!(previous.kind(), "attribute_item" | "inner_attribute_item"))
@@ -49,9 +51,16 @@ fn unescape_path(inner: &str) -> String {
     output
 }
 
-fn path_attribute(node: Node<'_>, text: &str) -> Option<String> {
-    let attribute = node_text(text, node).trim();
-    let inner = attribute.strip_prefix("#[")?.strip_suffix(']')?;
+fn attribute_inner(attribute: &str) -> Option<&str> {
+    let attribute = attribute.trim();
+    attribute
+        .strip_prefix("#[")
+        .or_else(|| attribute.strip_prefix('['))?
+        .strip_suffix(']')
+}
+
+pub(super) fn path_attribute(node: Node<'_>, text: &str) -> Option<String> {
+    let inner = attribute_inner(node_text(text, node))?;
     let (name, value) = inner.split_once('=')?;
     if name.trim() != "path" {
         return None;
@@ -63,14 +72,41 @@ pub(super) fn preceded_by_path_attribute(node: Node<'_>, text: &str) -> Option<S
     previous_attributes(node).find_map(|previous| path_attribute(previous, text))
 }
 
-fn include_arguments(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn attribute_mentions_test(attribute: &str) -> bool {
+    let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let inner = compact
+        .strip_prefix("#![")
+        .or_else(|| compact.strip_prefix("#["))
+        .or_else(|| compact.strip_prefix('['))
+        .unwrap_or(&compact);
+    if compact.contains("not(test)") || NON_TEST_ATTRIBUTES.iter().any(|prefix| inner.starts_with(prefix)) {
+        return false;
+    }
+    let mut word = String::new();
+    let mut quoted = false;
+    for ch in attribute.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                word.clear();
+            }
+            _ if quoted => {}
+            _ if ch.is_alphanumeric() || ch == '_' => word.push(ch),
+            _ if std::mem::take(&mut word) == "test" => return true,
+            _ => {}
+        }
+    }
+    word == "test"
+}
+
+pub(super) fn macro_arguments(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .find(|child| child.kind() == "token_tree")
 }
 
 fn include_literal(node: Node<'_>) -> Option<Node<'_>> {
-    let arguments = include_arguments(node)?;
+    let arguments = macro_arguments(node)?;
     let mut cursor = arguments.walk();
     arguments
         .named_children(&mut cursor)

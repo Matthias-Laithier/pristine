@@ -39,6 +39,13 @@ fn extracts_rust_facts_from_parsed_source() {
         "src/tests_support.rs",
         "src/client_tests.rs",
         "src/client_test.rs",
+        "benches/client.rs",
+        "examples/client.rs",
+        "test_helpers/client.rs",
+        "src/testutil.rs",
+        "src/test_util.rs",
+        "src/test_utils.rs",
+        "src/testing.rs",
     ] {
         let test_file = parsed(path, Language::Rust, CLIENT);
         assert_eq!(extract_singleton_facts_from_parsed(&test_file), None, "{path}");
@@ -98,6 +105,29 @@ fn flags_duplicate_rust_clients_through_disk_fallback() {
             .iter()
             .all(|finding| finding.severity == Severity::Error && finding.message.contains("reqwest::Client"))
     );
+}
+
+#[test]
+fn exempts_benchmark_runtimes_but_flags_source_runtimes() {
+    let runtime = "pub fn runtime() {\n    let _ = tokio::runtime::Runtime::new();\n}\n";
+    let benchmark_findings = check(
+        "dep10-rust-benches",
+        fixtures![
+            "Cargo.toml" => "[package]\nname = \"app\"\n",
+            "benches/a.rs" => runtime,
+            "benches/b.rs" => runtime,
+        ],
+    );
+    assert!(benchmark_findings.is_empty());
+    let source_findings = check(
+        "dep10-rust-source-runtimes",
+        fixtures![
+            "Cargo.toml" => "[package]\nname = \"app\"\n",
+            "src/a.rs" => runtime,
+            "src/b.rs" => runtime,
+        ],
+    );
+    expect_locations(&source_findings, &[("src/a.rs", 2), ("src/b.rs", 2)]);
 }
 
 #[test]

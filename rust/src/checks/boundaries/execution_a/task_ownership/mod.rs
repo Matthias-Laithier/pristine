@@ -52,6 +52,9 @@ pub const CHECK: FileCheck = FileCheck {
 };
 
 fn may_drop_task(parsed: &ParsedFile) -> bool {
+    if parsed.language == Language::Rust && super::rust_paths::is_cargo_support(parsed) {
+        return false;
+    }
     match parsed.language {
         Language::Python => {
             parsed.text.contains("create_task")

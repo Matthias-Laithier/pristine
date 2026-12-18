@@ -1,0 +1,69 @@
+use super::run;
+use crate::checks::testing::suite_b::test_support::{lines, parse};
+use crate::syntax::Language;
+
+const TRANSITIVE_HELPERS: &str = r#"fn inner(value: u8) {
+    assert_eq!(value, 1);
+}
+fn outer(value: u8) {
+    inner(value);
+}
+#[test]
+fn delegated() { outer(1); }
+#[test]
+fn smokes() {
+    let x = compute(1);
+    let _ = x;
+}
+fn compute(value: u8) -> u8 { value }
+"#;
+
+fn checked(source: &str) -> Vec<(usize, &'static str)> {
+    lines(&run(&parse("src/lib.rs", source, Language::Rust)))
+}
+
+fn allows_body(body: &str) -> bool {
+    let source = format!("#[test]\nfn evidence() {{ {body} }}\n");
+    run(&parse("src/lib.rs", &source, Language::Rust)).is_empty()
+}
+
+#[test]
+fn allows_assertion_macro_families() {
+    for body in [
+        "assert_snapshot!(value);",
+        "insta::assert_debug_snapshot!(value);",
+        "assert_matches!(value, Some(_));",
+        "pretty_assertions::assert_eq!(value, 1);",
+        "debug_assert_eq!(value, 1);",
+        "insta::with_settings!({filters => vec![]}, { assert_snapshot!(value); });",
+        "proptest!();",
+        "quickcheck!();",
+    ] {
+        assert!(allows_body(body), "{body}");
+    }
+}
+
+#[test]
+fn allows_named_assertion_helpers() {
+    for body in [
+        "crate::run_ui_tests(\"ui\");",
+        "crate::is_unpin::<Value>();",
+        "is_send::<Value>();",
+        "is_sync::<Value>();",
+        "test_case();",
+        "test_path();",
+        "trybuild();",
+        "trybuild::TestCases::new();",
+        "value.assert_ready();",
+        "value.expect_ready();",
+        "value.verify_ready();",
+        "value.check_ready();",
+    ] {
+        assert!(allows_body(body), "{body}");
+    }
+}
+
+#[test]
+fn follows_same_file_helpers_transitively() {
+    assert_eq!(checked(TRANSITIVE_HELPERS), [(10, "error")]);
+}
