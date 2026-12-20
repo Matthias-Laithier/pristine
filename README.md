@@ -27,7 +27,7 @@ To update later, run `uv tool upgrade pristine-cli`. The installed command is `p
 
 `pristine-cli` is a **CLI-only** distribution: wheels ship only the native Rust `pristine` executable with bundled grammars and no importable `pristine` Python package (breaking change from earlier pure-Python releases). Prebuilt wheels are published for Linux (`x86_64`, `aarch64`) and macOS (`universal2`); Windows is not supported.
 
-To build from a source checkout, use Rust 1.90+ and `cargo install --locked --path .`. Repository development and reference parity checks (`make check`) require Python 3.15+ and `uv`.
+To build from a source checkout, use Rust 1.90+ and `cargo install --locked --path .`. Repository development checks (`make check`) also use Python 3.15+ and `uv` for CLI integration tests and benchmarks.
 
 ## Quick start
 
@@ -61,7 +61,7 @@ Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`
 
 Run `pristine checks [ID|GROUP]` to print exact coverage and exemptions.
 
-To add a native file, path or project check, put its descriptor, implementation and tests in `rust/src/checks/rules/<group>_<number>_<name>/mod.rs`. Cargo discovers the rule on the next build. See `docs/extending-checks.md` in the source checkout for examples and `benchmarks/README.md` for comparing two CLI builds.
+To add a native file, path or project check, put its descriptor, implementation and tests in `src/checks/rules/<group>_<number>_<name>/mod.rs`. Cargo discovers the rule on the next build. See `docs/extending-checks.md` in the source checkout for examples and `benchmarks/README.md` for comparing two CLI builds.
 
 For Rust, `pristine checks SAFE --language rust` lists patterns such as discarded I/O errors, detached Tokio tasks, synchronous lock guards held across `.await`, and unbounded queues. `pristine checks TEST --language rust` covers inline tests and separate test files. Pristine uses syntax and local bindings to recognize these patterns. It does not expand arbitrary macros, resolve all receiver types, or follow values through other functions. Run `cargo clippy` and `cargo test` alongside it.
 

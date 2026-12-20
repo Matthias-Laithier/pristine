@@ -196,8 +196,7 @@ jobs:
           assert len(paths) == 1, paths
           with tarfile.open(paths[0], "r:gz") as tf:
               members = [m.split("/", 1)[1] for m in tf.getnames() if "/" in m]
-          allowed_exceptions = {
-              "src/pristine/reports/outcome_lines.py",
+          allowed_test_fixtures = {
               "tests/fixtures/audit/clean.json",
               "tests/fixtures/audit/vulnerable.json",
           }
@@ -207,15 +206,16 @@ jobs:
               "pyproject.toml",
               "LICENSE",
               "README.md",
-              "rust/src/main.rs",
-              *allowed_exceptions,
+              "build.rs",
+              "src/main.rs",
+              *allowed_test_fixtures,
           }
           for path in required:
               assert path in members, f"missing {path}"
           for member in members:
-              assert not member.startswith(("assets/", ".github/")), f"unexpected {member}"
-              if member.startswith(("src/", "tests/")):
-                  assert member in allowed_exceptions, f"unexpected {member}"
+              assert not member.startswith(("assets/", ".github/", "rust/", "benchmarks/")), f"unexpected {member}"
+              if member.startswith("tests/"):
+                  assert member in allowed_test_fixtures, f"unexpected {member}"
           PY
           rustup toolchain install "${{ env.RUST_BUILDER_TOOLCHAIN }}" --profile minimal
           unpack_dir="$(mktemp -d)"

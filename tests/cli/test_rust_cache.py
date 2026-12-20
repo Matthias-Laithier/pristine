@@ -2,9 +2,26 @@ from pathlib import Path
 
 import pytest
 
-from tests.checks.core.readability.test_function_clones import SETTLE_BODY, module
-from tests.cli.test_rust_parity import SWALLOWED, commit
 from tests.conftest import parsed_report, run_git, run_rust
+
+SWALLOWED = "try:\n    load()\nexcept Exception:\n    pass\n"
+SETTLE_BODY = """    total = 0
+    for line in order.lines:
+        if line.refunded:
+            continue
+        total += line.amount
+    order.total = total
+    return total
+"""
+
+
+def module(name: str, body: str, header: str = "") -> str:
+    return f'{header}def {name}(order):\n    """Settle the order."""\n{body}'
+
+
+def commit(directory: Path, message: str) -> None:
+    run_git(directory, "add", ".")
+    run_git(directory, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", message)
 
 
 @pytest.fixture(autouse=True)

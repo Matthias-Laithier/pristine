@@ -3,7 +3,6 @@ name = "pristine"
 version = "0.25.0"
 edition = "2024"
 rust-version = "1.90"
-build = "rust/build.rs"
 description = "Predictable code structure and defect checks for AI coding agents."
 license = "MIT"
 include = [
@@ -11,22 +10,14 @@ include = [
     "/Cargo.lock",
     "/LICENSE",
     "/README.md",
-    "/rust/**",
-    "/src/pristine/reports/outcome_lines.py",
+    "/build.rs",
+    "/src/**",
     "/tests/fixtures/audit/clean.json",
     "/tests/fixtures/audit/vulnerable.json",
 ]
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[lib]
-name = "pristine"
-path = "rust/src/lib.rs"
-
-[[bin]]
-name = "pristine"
-path = "rust/src/main.rs"
 
 [dependencies]
 aho-corasick = "1"
