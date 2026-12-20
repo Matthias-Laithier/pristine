@@ -55,8 +55,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, platform: "2014", cross: false }
-          - { name: linux-aarch64, runner: ubuntu-latest, target: aarch64, platform: "2014", cross: true }
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, platform: "2_28", cross: false }
+          - { name: linux-aarch64, runner: ubuntu-latest, target: aarch64, platform: "2_28", cross: true }
           - { name: macos-universal2, runner: macos-latest, target: universal2, platform: auto, cross: false }
     runs-on: ${{ matrix.runner }}
     steps:
