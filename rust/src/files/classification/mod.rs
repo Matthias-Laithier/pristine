@@ -2,6 +2,7 @@ mod consts;
 mod generated;
 mod markers;
 pub mod roles;
+pub mod rust_targets;
 mod skip;
 
 pub use self::consts::{

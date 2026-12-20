@@ -3,7 +3,6 @@ use crate::project::repository::tools::Ecosystem;
 use crate::reports::findings::{Finding, Severity};
 
 pub const CHECK_ID: &str = "PROJ-4";
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[unpinned_runtimes];
 const NODE_FILES: &[&str] = &[".nvmrc", ".node-version"];
 const RUST_FILES: &[&str] = &["rust-toolchain.toml", "rust-toolchain"];
 const RUNTIME_PINS: &[Pin] = &[
@@ -32,7 +31,7 @@ fn unpinned(project: &Project, pin: &Pin) -> Vec<Finding> {
         format!("the {runtime} version is not pinned; {locations}"),
     )]
 }
-fn unpinned_runtimes(project: &Project) -> Vec<Finding> {
+pub fn unpinned_runtimes(project: &Project) -> Vec<Finding> {
     RUNTIME_PINS.iter().flat_map(|pin| unpinned(project, pin)).collect()
 }
 #[cfg(test)]
@@ -44,14 +43,14 @@ mod tests {
     fn unpinned_runtimes_are_warnings() {
         let project = TempProject::with_files(&[("pyproject.toml", "[project]\nname = \"app\"\n")]);
         assert_eq!(
-            messages(&project, CHECKS),
+            messages(&project, unpinned_runtimes),
             vec![
                 "the Python version is not pinned; set requires-python in pyproject.toml or add one of .python-version"
             ]
         );
         let project = TempProject::with_files(&[("package.json", "{}")]);
         assert_eq!(
-            messages(&project, CHECKS),
+            messages(&project, unpinned_runtimes),
             vec![
                 "the Node.js version is not pinned; set engines.node in package.json or add one of .nvmrc, .node-version"
             ]
@@ -61,7 +60,7 @@ mod tests {
     fn rust_runtime_pins_are_recognised() {
         let project = TempProject::with_files(&[("Cargo.toml", "[package]\nname = \"app\"\n")]);
         assert_eq!(
-            messages(&project, CHECKS),
+            messages(&project, unpinned_runtimes),
             vec![
                 "the Rust version is not pinned; set package.rust-version in Cargo.toml or add one of rust-toolchain.toml, rust-toolchain"
             ]
@@ -80,12 +79,15 @@ mod tests {
             if let Some((path, content)) = toolchain {
                 project.write(path, content);
             }
-            assert!(messages(&project, CHECKS).is_empty());
+            assert!(messages(&project, unpinned_runtimes).is_empty());
         }
     }
     fn assert_runtime_pin_form(files: Vec<(&str, &str)>, name: &str) {
         let project = TempProject::with_files(&files);
-        assert!(messages(&project, CHECKS).is_empty(), "unexpected findings for {name}");
+        assert!(
+            messages(&project, unpinned_runtimes).is_empty(),
+            "unexpected findings for {name}"
+        );
     }
     #[test]
     fn all_runtime_pin_forms_pass() {
@@ -94,7 +96,7 @@ mod tests {
             ("package.json", "{\"engines\":{\"node\":\"22\"}}"),
             ("Cargo.toml", "[package]\nrust-version = \"1.85\"\n"),
         ]);
-        assert!(messages(&mixed, CHECKS).is_empty());
+        assert!(messages(&mixed, unpinned_runtimes).is_empty());
         for (files, name) in [
             (
                 vec![("pyproject.toml", "[project]\nrequires-python = \">=3.13\"\n")],

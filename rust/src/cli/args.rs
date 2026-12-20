@@ -17,7 +17,7 @@ pub struct Cli {
 pub enum Commands {
     #[command(about = "Check files and directories")]
     Check(CheckArgs),
-    #[command(about = "Check the repository tooling contract (PROJ-1 to PROJ-4)")]
+    #[command(about = "Check the repository tooling contract (PROJ checks)")]
     Project(ProjectArgs),
     #[command(about = "Audit resolved dependencies with optional OSV-Scanner")]
     Audit(AuditArgs),
@@ -66,9 +66,14 @@ pub struct CheckArgs {
         long,
         value_name = "N",
         value_parser = parse_positive_usize,
-        help = "Run at most N worker processes (default: half the CPU cores, at least 1)"
+        help = "Run at most N file workers (default: half the CPU cores, at least 1)"
     )]
     pub jobs: Option<usize>,
+    #[arg(
+        long,
+        help = "Use threads for trusted files; no per-file timeout or native crash isolation"
+    )]
+    pub in_process: bool,
     #[arg(long, help = "Check every file again instead of reusing cached results")]
     pub no_cache: bool,
     #[arg(long, help = "Include the offending source line with each finding")]
@@ -160,6 +165,8 @@ pub struct InitArgs {
 #[derive(Args, Debug)]
 pub struct ChecksArgs {
     pub filters: Vec<String>,
+    #[arg(long, value_parser = ["python", "javascript", "typescript", "rust", "sql"], ignore_case = true, help = "Show checks for a language (SQL covers migration paths only)")]
+    pub language: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -171,3 +178,6 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
     }
     Ok(val)
 }
+
+#[cfg(test)]
+mod tests;

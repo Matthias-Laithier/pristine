@@ -1,13 +1,14 @@
 use tree_sitter::Node;
 
 mod functions;
+mod params;
 mod serialize;
+mod strings;
 
-pub use functions::{
-    FunctionRef, body_statements, default_expressions, is_docstring_statement, is_protocol_class, parameter_names,
-    signature_header, walk_functions,
-};
-pub use serialize::{dump_statements, string_token};
+pub use functions::{FunctionRef, body_statements, is_docstring_statement, is_protocol_class, walk_functions};
+pub use params::{default_expressions, parameter_names, signature_header};
+pub use serialize::{dump_statements, dump_statements_into};
+pub use strings::push_string_token;
 
 pub const FUNCTION_KIND: &str = "function_definition";
 pub const CLASS_KIND: &str = "class_definition";

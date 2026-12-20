@@ -1,13 +1,28 @@
 mod compact;
 mod entries;
+mod facts;
+mod hashing;
 mod insertion;
 mod locations;
 mod lookup;
+mod persistence;
 mod stats;
 mod store;
 
 #[cfg(test)]
+mod contract_tests;
+
+#[cfg(test)]
 mod cross_cwd_tests;
+
+#[cfg(test)]
+mod delta_corrupt_tests;
+
+#[cfg(test)]
+mod delta_edge_tests;
+
+#[cfg(test)]
+mod delta_tests;
 
 #[cfg(test)]
 mod directory_tests;
@@ -35,8 +50,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::locations::partitioned_store_name;
 use self::stats::resolve_path;
-
-const PARALLEL_MINIMUM: usize = 128;
+use self::store::StoreState;
 
 #[derive(Debug)]
 pub struct OutcomeCache {
@@ -44,6 +58,7 @@ pub struct OutcomeCache {
     cache_directory: PathBuf,
     store_path: PathBuf,
     toolchain_fingerprint: String,
+    store_state: StoreState,
     entries: FxHashMap<String, CacheEntry>,
     facts: FactsMap,
     dirty_keys: FxHashSet<String>,
@@ -93,12 +108,16 @@ impl OutcomeCache {
         let canonical_root = fs::canonicalize(&target_root).unwrap_or(target_root);
         let canonical_cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
         let store_path = cache_directory.join(partitioned_store_name(&canonical_cwd, &canonical_root));
-        let (entries, facts) = compact::read_entries(&store_path, &toolchain_fingerprint).unwrap_or_default();
+        let (entries, facts, store_state) = match compact::read_entries(&store_path, &toolchain_fingerprint) {
+            Some(loaded) => loaded.into_parts(),
+            None => (Default::default(), Default::default(), StoreState::default()),
+        };
         Self {
             base_directory: canonical_cwd,
             cache_directory,
             store_path,
             toolchain_fingerprint,
+            store_state,
             entries,
             facts,
             dirty_keys: FxHashSet::default(),
@@ -125,6 +144,10 @@ impl OutcomeCache {
     pub(super) fn resolve_path(&self, path: &str) -> PathBuf {
         resolve_path(&self.base_directory, path)
     }
+
+    pub(crate) fn now_ns() -> i64 {
+        store::current_time_ns()
+    }
 }
 
 pub fn binary_toolchain_fingerprint() -> String {
@@ -141,7 +164,7 @@ pub fn binary_toolchain_fingerprint() -> String {
         hasher.update(b"\0binary\0");
         hasher.update(path.to_string_lossy().as_bytes());
         if let Ok(metadata) = fs::metadata(&path) {
-            stats::hash_stat(&mut hasher, StatSignature::from_metadata(&metadata));
+            hashing::hash_stat(&mut hasher, StatSignature::from_metadata(&metadata));
         }
     }
     hasher.finalize().to_hex().to_string()

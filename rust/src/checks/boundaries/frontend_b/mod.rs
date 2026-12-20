@@ -1,5 +1,4 @@
-mod agent_patterns;
-mod common {
+pub(crate) mod common {
     pub(crate) use crate::checks::boundaries::frontend_a::common::{
         JSX_OPENING_KINDS, JsxAttrs, LazySet, Names, NodeMap, SCRIPT_FN_KINDS, SCRIPT_LANGUAGES_SET, ScopeRole,
         ScriptContext, callee_text, check_finding, enclosing_body_function, finding, has_hook_token, is_eligible,
@@ -128,15 +127,31 @@ mod common {
         })
     }
 }
-mod query_safety;
-mod render_safety;
-mod router_and_ui;
 #[cfg(test)]
-mod tests;
-use crate::checks::definitions::FileCheck;
-pub const FILE_CHECKS: &[FileCheck] = &[
-    render_safety::CHECK,
-    query_safety::CHECK,
-    router_and_ui::CHECK,
-    agent_patterns::CHECK,
-];
+mod tests {
+    use crate::checks::definitions::CheckLanguages;
+    use crate::checks::registry::file_checks;
+
+    #[test]
+    fn exports_exact_check_metadata() {
+        let expected = ["SAFE-34", "SAFE-35", "SAFE-36", "SAFE-41"];
+        let checks: Vec<_> = expected
+            .iter()
+            .map(|id| {
+                *file_checks()
+                    .iter()
+                    .find(|check| check.check_id == *id)
+                    .expect("registered check")
+            })
+            .collect();
+        assert_eq!(checks.len(), 4);
+        assert!(checks.iter().all(|check| check.languages == CheckLanguages::ScriptOnly));
+        assert_eq!(
+            checks[0].title,
+            "React Render Purity, Context Stability, and Allocations"
+        );
+        assert_eq!(checks[1].title, "TanStack Query Keys, Cancellation, and Waterfalls");
+        assert_eq!(checks[2].title, "UI Network Isolation and React Router Hygiene");
+        assert_eq!(checks[3].title, "React, Next.js, and Frontend Agent Patterns");
+    }
+}

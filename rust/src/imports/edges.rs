@@ -37,28 +37,43 @@ pub(crate) fn regular_stat(path: &str) -> Option<std::fs::Metadata> {
         .filter(|meta| meta.file_type().is_file())
 }
 
+fn decode_utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn path_to_string(path: std::path::PathBuf) -> String {
+    path.into_os_string()
+        .into_string()
+        .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+}
+
 pub fn read_text_with_sig(path: &str) -> (String, Option<FileSignature>) {
     let Ok(mut file) = File::open(path) else {
         return (String::new(), None);
     };
-    let signature = file.metadata().ok().map(|meta| stat_signature(&meta));
-    let mut bytes = Vec::new();
+    let meta = file.metadata().ok();
+    let signature = meta.as_ref().map(stat_signature);
+    let capacity = meta
+        .as_ref()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     if file.read_to_end(&mut bytes).is_err() {
         return (String::new(), None);
     }
-    (String::from_utf8_lossy(&bytes).into_owned(), signature)
+    (decode_utf8(bytes), signature)
 }
 
 pub fn read_with_stat(path: &str) -> Option<(String, FileSignature)> {
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.read_to_end(&mut bytes).ok()?;
-    Some((String::from_utf8_lossy(&bytes).into_owned(), stat_signature(&meta)))
+    Some((decode_utf8(bytes), stat_signature(&meta)))
 }
 
 pub fn read_source_text(path: &str) -> Option<String> {
-    Some(String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned())
+    Some(decode_utf8(std::fs::read(path).ok()?))
 }
 
 fn lexical_realpath(path: &str) -> String {
@@ -73,7 +88,7 @@ fn lexical_realpath(path: &str) -> String {
 
 pub fn realpath(path: &str) -> String {
     std::fs::canonicalize(path)
-        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .map(path_to_string)
         .unwrap_or_else(|_| lexical_realpath(path))
 }
 
@@ -81,7 +96,7 @@ pub fn cwd_realpath() -> String {
     std::env::current_dir()
         .ok()
         .and_then(|path| std::fs::canonicalize(path).ok())
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(path_to_string)
         .unwrap_or_else(|| String::from("."))
 }
 

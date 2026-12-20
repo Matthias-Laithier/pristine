@@ -14,4 +14,4 @@ pub mod strictness;
 #[path = "tests/support.rs"]
 pub(crate) mod tests_support;
 
-pub use inspection::{CHECK_GROUPS, inspect_project};
+pub use inspection::inspect_project;

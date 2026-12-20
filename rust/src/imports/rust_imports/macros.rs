@@ -1,3 +1,4 @@
+use memchr::memmem;
 use tree_sitter::Node;
 
 use super::declarations::{attribute_mentions_test, macro_arguments, path_attribute};
@@ -28,9 +29,6 @@ impl ScanState {
 }
 
 pub(super) fn record_macro_mods(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {
-    if !module_scope(node) {
-        return;
-    }
     let Some(mac) = node.child_by_field_name("macro") else {
         return;
     };
@@ -40,15 +38,14 @@ pub(super) fn record_macro_mods(node: Node<'_>, text: &str, in_test: bool, out: 
     let Some(arguments) = macro_arguments(node) else {
         return;
     };
+    let raw = node_text(text, arguments).as_bytes();
+    if memmem::find(raw, b"mod").is_none() || memchr::memchr(b';', raw).is_none() {
+        return;
+    }
     if !has_token(arguments, "mod") || !has_token(arguments, ";") {
         return;
     }
     scan_tree(arguments, text, in_test, out);
-}
-
-fn module_scope(node: Node<'_>) -> bool {
-    std::iter::successors(node.parent(), |parent| parent.parent())
-        .all(|ancestor| matches!(ancestor.kind(), "source_file" | "declaration_list" | "mod_item"))
 }
 
 fn skipped_macro(name: &str) -> bool {
@@ -67,9 +64,13 @@ fn has_token(node: Node<'_>, kind: &str) -> bool {
     node.children(&mut cursor).any(|child| has_token(child, kind))
 }
 
-fn is_attribute(node: Node<'_>, text: &str) -> bool {
+fn is_attribute(children: &[Node<'_>], index: usize, text: &str) -> bool {
+    let node = children[index];
     node.kind() == "token_tree"
-        && node.prev_sibling().is_some_and(|previous| previous.kind() == "#")
+        && index
+            .checked_sub(1)
+            .and_then(|previous| children.get(previous))
+            .is_some_and(|previous| previous.kind() == "#")
         && node_text(text, node).trim_start().starts_with('[')
 }
 
@@ -99,7 +100,7 @@ fn scan_child(
     state: &mut ScanState,
 ) -> usize {
     let node = children[index];
-    if is_attribute(node, text) {
+    if is_attribute(children, index, text) {
         record_attribute(node, text, state);
         return index + 1;
     }

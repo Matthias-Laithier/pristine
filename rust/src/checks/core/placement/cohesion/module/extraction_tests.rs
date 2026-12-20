@@ -3,9 +3,12 @@ use super::input::{
 };
 use super::python::{python_clusters, python_clusters_with_tree};
 use super::symbols::{encoded_script_imports, named_imports_at};
-use crate::checks::core::placement::common::test_support::parse;
+use crate::checks::core::placement::common::test_support::{context, no_outcomes, owned_fixture, parse};
+use crate::checks::rules::str_19_module_cohesion::check_module_cohesion_at;
 use crate::imports::python_statements::parse_python_ast;
 use crate::imports::script_imports::specifiers::{encode_script_named_imports, raw_script_specifiers, script_named_at};
+use crate::reports::findings::Severity;
+use crate::reports::outcomes::{CheckedOutcome, Outcome};
 use crate::syntax::Language;
 
 const TREE_A: &str = "def b2() -> int:\n    return 2\ndef a2() -> int:\n    return 2\ndef b1() -> int:\n    return 1\ndef a1() -> int:\n    return 1\n";
@@ -108,4 +111,42 @@ fn encoded_script_imports_match_the_specifier_encoding() {
     for source in ENCODING_SOURCES {
         assert_encoding(source);
     }
+}
+
+fn checked_py_outcome(clusters: &str, imported: Option<&str>) -> Outcome {
+    let mut checked = CheckedOutcome::new(Vec::new());
+    checked.cohesion_facts = Some((clusters.to_string(), String::new()));
+    if let Some(symbol) = imported {
+        checked.py_imports = vec![(1, 0, "src.shared.mixed".to_string(), vec![symbol.to_string()])];
+    }
+    Outcome::checked(checked)
+}
+
+#[test]
+fn reuses_checked_outcome_py_imports_without_re_parsing() {
+    let files = vec![
+        ("src/__init__.py".to_string(), String::new()),
+        ("src/shared/__init__.py".to_string(), String::new()),
+        ("src/shared/mixed.py".to_string(), TREE_SOURCE.to_string()),
+        (
+            "src/auth/login.py".to_string(),
+            "from src.shared.mixed import a2\nX = a2()\n".to_string(),
+        ),
+        (
+            "src/billing/invoice.py".to_string(),
+            "from src.shared.mixed import b2\nY = b2()\n".to_string(),
+        ),
+    ];
+    let (repo, paths) = owned_fixture("cohesion-py-outcomes", &files);
+    let mut outcomes = no_outcomes();
+    outcomes.insert(
+        "src/shared/mixed.py".to_string(),
+        checked_py_outcome("a1,a2|b1,b2", None),
+    );
+    outcomes.insert("src/auth/login.py".to_string(), checked_py_outcome("", Some("a2")));
+    outcomes.insert("src/billing/invoice.py".to_string(), checked_py_outcome("", Some("b2")));
+    let findings = check_module_cohesion_at(&context(&paths, &outcomes), repo.root());
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].path, "src/shared/mixed.py");
+    assert_eq!(findings[0].severity, Severity::Warning);
 }

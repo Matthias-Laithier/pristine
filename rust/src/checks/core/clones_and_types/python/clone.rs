@@ -9,7 +9,7 @@ use crate::imports::python_statements::parse_python_ast;
 use crate::reports::outcomes::{CloneBlockRecord, Outcome};
 use crate::syntax::ParsedFile;
 
-use super::super::io;
+use super::super::io::source as io;
 use super::super::python_dump::{FunctionRef, body_statements, dump_statements, text_of, walk_functions};
 use super::super::structural::{FunctionBody, sha256_hex};
 use super::exempt_decorator;
@@ -31,7 +31,7 @@ pub fn decode_clone_record(record: &str) -> Option<DecodedCloneRecord<'_>> {
     Some(DecodedCloneRecord { key, hash, name })
 }
 
-fn encode_clone_record(key: &str, hash: &str, name: &str) -> String {
+pub(super) fn encode_clone_record(key: &str, hash: &str, name: &str) -> String {
     format!("{RECORD_PREFIX}{hash}{RECORD_SEPARATOR}{name}{RECORD_SEPARATOR}{key}")
 }
 
@@ -70,7 +70,7 @@ fn clone_record(text: &str, function: FunctionRef<'_>) -> Option<CloneBlockRecor
     ))
 }
 
-fn is_long_python_body(statements: &[Node<'_>], minimum: usize) -> bool {
+pub(super) fn is_long_python_body(statements: &[Node<'_>], minimum: usize) -> bool {
     let mut remaining = minimum;
     let mut pending: Vec<(Node<'_>, bool)> = statements.iter().map(|node| (*node, true)).collect();
     while let Some((node, statement)) = pending.pop() {

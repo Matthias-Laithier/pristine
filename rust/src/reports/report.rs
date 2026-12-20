@@ -76,15 +76,16 @@ impl Report {
             }
             *counts.entry(f.check_id.as_str()).or_insert(0) += 1;
         }
-        let counts: FxHashMap<String, usize> = counts
+        let mut by_check: Vec<(String, usize)> = counts
             .into_iter()
             .map(|(check_id, count)| (check_id.to_string(), count))
             .collect();
+        by_check.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ReportTotals {
             errors,
             warnings: self.findings.len() - errors,
             verification_failures: verification,
-            by_check: ordered_checks(&counts),
+            by_check,
         }
     }
 }
@@ -96,60 +97,69 @@ pub fn ordered_checks(counts: &FxHashMap<String, usize>) -> Vec<(String, usize)>
 }
 
 fn finding_order(left: &Finding, right: &Finding) -> Ordering {
-    left.path
-        .cmp(&right.path)
-        .then_with(|| left.line.cmp(&right.line))
-        .then_with(|| left.check_id.cmp(&right.check_id))
+    (&left.path, left.line, &left.check_id).cmp(&(&right.path, right.line, &right.check_id))
+}
+
+fn line_order(left: &Finding, right: &Finding) -> Ordering {
+    (left.line, &left.check_id).cmp(&(right.line, &right.check_id))
 }
 
 #[derive(Default)]
 struct OutcomeBuckets {
-    findings: Vec<Finding>,
+    groups: Vec<(String, Vec<Finding>)>,
+    finding_count: usize,
     unchecked: BTreeMap<String, String>,
     unsupported: BTreeMap<String, String>,
     skipped: BTreeMap<String, String>,
 }
 
-fn absorb_outcome(buckets: &mut OutcomeBuckets, path: &str, outcome: &Outcome) {
+fn absorb_outcome(buckets: &mut OutcomeBuckets, path: String, outcome: Outcome) {
     match outcome {
-        Outcome::Checked(checked) => buckets.findings.extend(checked.findings.iter().cloned()),
+        Outcome::Checked(checked) if !checked.findings.is_empty() => {
+            buckets.finding_count += checked.findings.len();
+            buckets.groups.push((path, checked.findings));
+        }
+        Outcome::Checked(_) => {}
         Outcome::Unsupported(reason) => {
-            buckets.unchecked.insert(path.to_string(), reason.clone());
-            buckets.unsupported.insert(path.to_string(), reason.clone());
+            buckets.unchecked.insert(path.clone(), reason.clone());
+            buckets.unsupported.insert(path, reason);
         }
         Outcome::Unchecked(reason) => {
-            buckets.unchecked.insert(path.to_string(), reason.clone());
+            buckets.unchecked.insert(path, reason);
         }
         Outcome::Skipped(reason) => {
-            buckets.skipped.insert(path.to_string(), reason.clone());
+            buckets.skipped.insert(path, reason);
         }
     }
 }
 
-fn outcome_buckets(outcomes: &FxHashMap<String, Outcome>) -> OutcomeBuckets {
-    let capacity = outcomes
-        .values()
-        .map(|outcome| match outcome {
-            Outcome::Checked(checked) => checked.findings.len(),
-            _ => 0,
-        })
-        .sum();
-    let mut buckets = OutcomeBuckets {
-        findings: Vec::with_capacity(capacity),
-        ..OutcomeBuckets::default()
-    };
-    for (path, outcome) in outcomes {
-        absorb_outcome(&mut buckets, path, outcome);
+fn collect_findings(
+    mut groups: Vec<(String, Vec<Finding>)>,
+    group_findings: usize,
+    path_findings: Vec<Finding>,
+) -> Vec<Finding> {
+    groups.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut findings = Vec::with_capacity(group_findings + path_findings.len());
+    let mut aligned = true;
+    for (path, mut group) in groups {
+        let same_path = group.iter().all(|finding| finding.path == path);
+        aligned &= same_path;
+        if same_path && group.len() > 1 {
+            group.sort_by(line_order);
+        }
+        findings.extend(group);
     }
-    buckets
-}
-
-fn sort_findings(findings: &mut [Finding]) {
-    if findings.len() >= PARALLEL_SORT_MINIMUM {
+    let extra = path_findings.len();
+    findings.extend(path_findings);
+    if aligned && extra == 0 {
+        return findings;
+    }
+    if (!aligned || extra >= PARALLEL_SORT_MINIMUM) && findings.len() >= PARALLEL_SORT_MINIMUM {
         findings.par_sort_by(finding_order);
     } else {
         findings.sort_by(finding_order);
     }
+    findings
 }
 
 pub fn build_report(
@@ -157,17 +167,26 @@ pub fn build_report(
     path_findings: Vec<Finding>,
     missing: Vec<String>,
 ) -> Report {
-    let mut buckets = outcome_buckets(outcomes);
-    let mut findings = Vec::with_capacity(buckets.findings.len() + path_findings.len());
-    findings.append(&mut buckets.findings);
-    findings.extend(path_findings);
-    sort_findings(&mut findings);
+    build_report_owned(outcomes.clone(), path_findings, missing)
+}
 
-    let checked_files = outcomes
-        .len()
+pub fn build_report_owned(
+    outcomes: FxHashMap<String, Outcome>,
+    path_findings: Vec<Finding>,
+    missing: Vec<String>,
+) -> Report {
+    let total_outcomes = outcomes.len();
+    let mut buckets = OutcomeBuckets {
+        groups: Vec::with_capacity(total_outcomes),
+        ..OutcomeBuckets::default()
+    };
+    for (path, outcome) in outcomes {
+        absorb_outcome(&mut buckets, path, outcome);
+    }
+    let findings = collect_findings(buckets.groups, buckets.finding_count, path_findings);
+    let checked_files = total_outcomes
         .saturating_sub(buckets.unchecked.len())
         .saturating_sub(buckets.skipped.len());
-
     Report {
         findings,
         unchecked: buckets.unchecked,

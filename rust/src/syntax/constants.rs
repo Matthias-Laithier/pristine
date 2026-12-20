@@ -165,8 +165,8 @@ impl Language {
 }
 
 fn kind_id_table(language: Language) -> &'static FxHashMap<String, u16> {
-    static TABLES: OnceLock<[OnceLock<FxHashMap<String, u16>>; 5]> = OnceLock::new();
-    TABLES.get_or_init(Default::default)[language as usize].get_or_init(|| canonical_kind_ids(language))
+    static TABLES: [OnceLock<FxHashMap<String, u16>>; 5] = [const { OnceLock::new() }; 5];
+    TABLES[language as usize].get_or_init(|| canonical_kind_ids(language))
 }
 
 #[inline]

@@ -1,16 +1,32 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use super::literals::{EVENT_VALUE_PATTERN, HitIndices, ROUTE_VALUE_PATTERN, record_hit};
 use crate::reports::outcomes::ContractHit;
-use crate::syntax::{Language, line_of, named_children, node_text, parse_tree};
+use crate::syntax::{Language, is_rust_test_attribute, line_of, node_text, parse_tree};
 
 static ROUTE_VALUE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(&format!(r"\A(?:{})\z", ROUTE_VALUE_PATTERN)).ok());
 static EVENT_VALUE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(&format!(r"\A(?:{})\z", EVENT_VALUE_PATTERN)).ok());
+
+#[derive(Clone, Copy)]
+enum ChildCtx {
+    None,
+    Call(&'static str, usize),
+    Attr(usize),
+    AttrArgs(usize),
+    FirstArg(&'static str, usize),
+}
+
+struct Collector<'a> {
+    text: &'a str,
+    has_inner: bool,
+    found: Vec<ContractHit>,
+    indices: HitIndices<'a>,
+}
 
 pub(super) fn extract(text: &str) -> Vec<ContractHit> {
     if !has_marker(text) {
@@ -19,10 +35,21 @@ pub(super) fn extract(text: &str) -> Vec<ContractHit> {
     let Some(tree) = parse_tree(Language::Rust, text.as_bytes()) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    let mut indices = HitIndices::default();
-    collect(tree.root_node(), text, &mut found, &mut indices);
-    found
+    extract_with_tree(text, &tree)
+}
+
+pub(super) fn extract_with_tree(text: &str, tree: &Tree) -> Vec<ContractHit> {
+    if !has_marker(text) {
+        return Vec::new();
+    }
+    let mut collector = Collector {
+        text,
+        has_inner: text.contains("#!["),
+        found: Vec::new(),
+        indices: HitIndices::default(),
+    };
+    collector.visit(tree.root_node(), ChildCtx::None);
+    collector.found
 }
 
 fn has_marker(text: &str) -> bool {
@@ -31,75 +58,103 @@ fn has_marker(text: &str) -> bool {
         || ["emit", "publish", "subscribe"].iter().any(|name| text.contains(*name))
 }
 
-fn collect<'a>(node: Node<'_>, text: &'a str, found: &mut Vec<ContractHit>, indices: &mut HitIndices<'a>) {
-    if is_test_scope(text, node) {
-        return;
+impl<'a> Collector<'a> {
+    fn visit(&mut self, node: Node<'_>, ctx: ChildCtx) {
+        let kind = node.kind();
+        if matches!(kind, "string_literal" | "raw_string_literal") {
+            if let ChildCtx::FirstArg(hit_kind, line) = ctx {
+                self.collect_literal(node, hit_kind, line);
+            }
+            return;
+        }
+        if is_test_module(self.text, node) || (self.has_inner && has_inner_test_attr(self.text, node)) {
+            return;
+        }
+        if node.named_child_count() == 0 {
+            return;
+        }
+        let child_ctx = next_child_ctx(self.text, node, kind, ctx);
+        let first_ctx = first_child_ctx(kind, ctx);
+        self.walk_children(node, child_ctx, first_ctx);
     }
-    if matches!(node.kind(), "string_literal" | "raw_string_literal") {
-        collect_literal(node, text, found, indices);
+
+    fn walk_children(&mut self, node: Node<'_>, child_ctx: ChildCtx, first_ctx: Option<ChildCtx>) {
+        let mut cursor = node.walk();
+        let mut pending_test = false;
+        let mut first = true;
+        for child in node.named_children(&mut cursor) {
+            let ctx = if first {
+                first_ctx.unwrap_or(child_ctx)
+            } else {
+                child_ctx
+            };
+            first = false;
+            let skipped = pending_test;
+            pending_test = child.kind() == "attribute_item"
+                && (pending_test || is_rust_test_attribute(node_text(self.text, child)));
+            if !skipped {
+                self.visit(child, ctx);
+            }
+        }
     }
-    for child in named_children(node) {
-        collect(child, text, found, indices);
+
+    fn collect_literal(&mut self, node: Node<'_>, kind: &'static str, line: usize) {
+        if let Some(value) = string_value(self.text, node)
+            && valid_value(kind, value)
+        {
+            record_hit(&mut self.found, &mut self.indices, kind, value, line);
+        }
     }
 }
 
-fn collect_literal<'a>(node: Node<'_>, text: &'a str, found: &mut Vec<ContractHit>, indices: &mut HitIndices<'a>) {
-    let Some(value) = string_value(text, node) else {
-        return;
-    };
-    let Some((kind, line)) = contract_context(text, node) else {
-        return;
-    };
-    if valid_value(kind, value) {
-        record_hit(found, indices, kind, value, line);
+fn next_child_ctx(text: &str, node: Node<'_>, kind: &str, ctx: ChildCtx) -> ChildCtx {
+    match kind {
+        "call_expression" => call_hit_kind(text, node).map_or(ChildCtx::None, |hit| ChildCtx::Call(hit, line_of(node))),
+        "attribute_item" | "inner_attribute_item" => ChildCtx::Attr(line_of(node)),
+        "attribute" => match ctx {
+            ChildCtx::Attr(line) if is_route_attribute(text, node) => ChildCtx::AttrArgs(line),
+            _ => ChildCtx::None,
+        },
+        _ => ChildCtx::None,
     }
 }
 
-fn string_value<'a>(text: &'a str, node: Node<'_>) -> Option<&'a str> {
-    let children = named_children(node);
-    let [content] = children.as_slice() else {
-        return None;
-    };
-    (content.kind() == "string_content").then(|| node_text(text, *content))
-}
-
-fn contract_context(text: &str, literal: Node<'_>) -> Option<(&'static str, usize)> {
-    match literal.parent()?.kind() {
-        "arguments" => call_context(text, literal),
-        "token_tree" => attribute_context(text, literal),
+fn first_child_ctx(kind: &str, ctx: ChildCtx) -> Option<ChildCtx> {
+    match (kind, ctx) {
+        ("arguments", ChildCtx::Call(hit, line)) => Some(ChildCtx::FirstArg(hit, line)),
+        ("token_tree", ChildCtx::AttrArgs(line)) => Some(ChildCtx::FirstArg("route", line)),
         _ => None,
     }
 }
 
-fn call_context(text: &str, literal: Node<'_>) -> Option<(&'static str, usize)> {
-    let arguments = literal.parent().filter(|node| node.kind() == "arguments")?;
-    if named_children(arguments).first().copied() != Some(literal) {
+fn string_value<'a>(text: &'a str, node: Node<'_>) -> Option<&'a str> {
+    if node.named_child_count() != 1 {
         return None;
     }
-    let call = arguments.parent().filter(|node| node.kind() == "call_expression")?;
-    let function = call.child_by_field_name("function")?;
-    let kind = match callee_name(text, function) {
-        "get" | "post" | "put" | "patch" | "delete" | "route" | "fetch" => "route",
-        "emit" | "publish" | "subscribe" => "event",
-        _ => return None,
-    };
-    Some((kind, line_of(call)))
+    let content = node.named_child(0)?;
+    (content.kind() == "string_content").then(|| node_text(text, content))
 }
 
-fn attribute_context(text: &str, literal: Node<'_>) -> Option<(&'static str, usize)> {
-    let tree = literal.parent().filter(|node| node.kind() == "token_tree")?;
-    if named_children(tree).first().copied() != Some(literal) {
-        return None;
+fn call_hit_kind(text: &str, call: Node<'_>) -> Option<&'static str> {
+    let function = call.child_by_field_name("function")?;
+    match callee_name(text, function) {
+        "get" | "post" | "put" | "patch" | "delete" | "route" | "fetch" => Some("route"),
+        "emit" | "publish" | "subscribe" => Some("event"),
+        _ => None,
     }
-    let attribute = tree.parent().filter(|node| node.kind() == "attribute")?;
-    let name = named_children(attribute).first().copied()?;
-    if !matches!(
+}
+
+fn is_route_attribute(text: &str, attribute: Node<'_>) -> bool {
+    let Some(name) = (attribute.named_child_count() > 0)
+        .then(|| attribute.named_child(0))
+        .flatten()
+    else {
+        return false;
+    };
+    matches!(
         callee_name(text, name),
         "get" | "post" | "put" | "patch" | "delete" | "route"
-    ) {
-        return None;
-    }
-    Some(("route", line_of(attribute.parent()?)))
+    )
 }
 
 fn callee_name<'a>(text: &'a str, node: Node<'_>) -> &'a str {
@@ -120,36 +175,16 @@ fn valid_value(kind: &str, value: &str) -> bool {
     pattern.as_ref().is_some_and(|regex| regex.is_match(value))
 }
 
-fn is_test_scope(text: &str, node: Node<'_>) -> bool {
-    if is_test_module(text, node) {
-        return true;
+fn has_inner_test_attr(text: &str, node: Node<'_>) -> bool {
+    if !matches!(
+        node.kind(),
+        "source_file" | "declaration_list" | "block" | "match_block" | "field_declaration_list" | "enum_variant_list"
+    ) {
+        return false;
     }
-    if has_test_attributes(text, node) {
-        return true;
-    }
-    named_children(node)
-        .into_iter()
-        .any(|child| child.kind() == "inner_attribute_item" && is_test_attribute(text, child))
-}
-
-fn has_test_attributes(text: &str, node: Node<'_>) -> bool {
-    if node
-        .child_by_field_name("attributes")
-        .is_some_and(|attributes| is_test_attribute(text, attributes))
-    {
-        return true;
-    }
-    let mut sibling = node.prev_named_sibling();
-    while let Some(current) = sibling {
-        if current.kind() != "attribute_item" {
-            break;
-        }
-        if is_test_attribute(text, current) {
-            return true;
-        }
-        sibling = current.prev_named_sibling();
-    }
-    false
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| child.kind() == "inner_attribute_item" && is_rust_test_attribute(node_text(text, child)))
 }
 
 fn is_test_module(text: &str, node: Node<'_>) -> bool {
@@ -157,22 +192,4 @@ fn is_test_module(text: &str, node: Node<'_>) -> bool {
         && node
             .child_by_field_name("name")
             .is_some_and(|name| matches!(node_text(text, name), "test" | "tests"))
-}
-
-fn is_test_attribute(text: &str, node: Node<'_>) -> bool {
-    let compact: String = node_text(text, node)
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    [
-        "#[cfg(test)]",
-        "#![cfg(test)]",
-        "#[test]",
-        "#[cfg(all(test",
-        "#![cfg(all(test",
-        "#[cfg(any(test",
-        "#![cfg(any(test",
-    ]
-    .into_iter()
-    .any(|marker| compact.contains(marker))
 }

@@ -49,7 +49,7 @@ fn json_rendering_preserves_counts_order_limits_and_ascii_escapes() {
         vec![source("uv.lock", 1)],
         Vec::new(),
     );
-    let output = render_json(&report, Some(1));
+    let output = render_json(&report, Some(1)).expect("json");
     let document: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(document["summary"]["advisory_records"], 2);
     assert_eq!(document["summary"]["omitted"], 1);

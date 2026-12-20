@@ -1,78 +1,97 @@
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 
-use crate::checks::registry::{file_checks, path_checks};
+use crate::checks::definitions::FindingScope;
 
-const GROUP_ORDER: [&str; 5] = ["STR", "DEP", "SAFE", "TEST", "PROJ"];
+use crate::checks::registry::{check_order, file_checks, path_checks, project_checks};
 
-pub const PROJECT_CHECKS: [(&str, &str, &str); 4] = [
-    (
-        "PROJ-1",
-        "Makefile Contract",
-        "Root Makefile targets and component Makefile locations.",
-    ),
-    (
-        "PROJ-2",
-        "Verification Gates",
-        "The complete gate includes the fast gate.",
-    ),
-    (
-        "PROJ-3",
-        "Static Analysis",
-        "Supported formatter, lint, type-checker configuration and gate commands.",
-    ),
-    (
-        "PROJ-4",
-        "Reproducible Dependencies",
-        "Supported lockfiles, frozen installs and runtime declarations.",
-    ),
-];
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    File,
+    Path,
+    Project,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckEntry {
-    pub check_id: String,
-    pub title: String,
-    pub checked_by: String,
-    pub summary: String,
+    pub check_id: &'static str,
+    pub title: &'static str,
+    pub checked_by: &'static str,
+    pub scope: Scope,
+    pub summary: &'static str,
+    pub languages: &'static [&'static str],
 }
 
 impl CheckEntry {
-    fn new(check_id: &str, title: &str, checked_by: &str, summary: &str) -> Self {
+    fn new(
+        check_id: &'static str,
+        title: &'static str,
+        scope: Scope,
+        summary: &'static str,
+        languages: &'static [&'static str],
+    ) -> Self {
         Self {
-            check_id: check_id.to_string(),
-            title: title.to_string(),
-            checked_by: checked_by.to_string(),
-            summary: summary.to_string(),
+            check_id,
+            title,
+            checked_by: if matches!(scope, Scope::Project) {
+                "project"
+            } else {
+                "check"
+            },
+            scope,
+            summary,
+            languages,
         }
     }
 }
 
-fn check_order(check_id: &str) -> (usize, usize) {
-    let (prefix, num_str) = check_id.split_once('-').unwrap_or((check_id, "0"));
-    let group_idx = GROUP_ORDER
-        .iter()
-        .position(|&group| group == prefix)
-        .unwrap_or(GROUP_ORDER.len());
-    (group_idx, num_str.parse::<usize>().unwrap_or(0))
+pub(crate) fn finding_scope(id: &str) -> FindingScope {
+    static SCOPES: std::sync::LazyLock<FxHashMap<&str, FindingScope>> = std::sync::LazyLock::new(|| {
+        file_checks()
+            .iter()
+            .map(|check| (check.check_id, check.anchor))
+            .chain(path_checks().iter().map(|check| (check.check_id, check.anchor)))
+            .chain(project_checks().iter().map(|check| (check.check_id, check.anchor)))
+            .collect()
+    });
+    SCOPES.get(id).copied().unwrap_or(FindingScope::Line)
 }
 
 pub fn check_entries() -> Vec<CheckEntry> {
-    let mut entries = Vec::with_capacity(100);
+    let mut entries = Vec::with_capacity(file_checks().len() + path_checks().len() + project_checks().len());
     for check in file_checks() {
-        entries.push(CheckEntry::new(check.check_id, check.title, "check", check.summary));
+        entries.push(CheckEntry::new(
+            check.check_id,
+            check.title,
+            Scope::File,
+            check.summary,
+            check.languages.names(),
+        ));
     }
     for check in path_checks() {
-        entries.push(CheckEntry::new(check.check_id, check.title, "check", check.summary));
+        entries.push(CheckEntry::new(
+            check.check_id,
+            check.title,
+            Scope::Path,
+            check.summary,
+            check.languages,
+        ));
     }
-    for (id, title, summary) in PROJECT_CHECKS {
-        entries.push(CheckEntry::new(id, title, "project", summary));
-    }
-    entries.sort_by_key(|entry| check_order(&entry.check_id));
+    entries.extend(
+        project_checks()
+            .iter()
+            .map(|check| CheckEntry::new(check.check_id, check.title, Scope::Project, check.summary, &[])),
+    );
+    entries.sort_by_key(|entry| (check_order(entry.check_id), entry.check_id));
     entries
 }
 
 pub fn matches_selector(check_id: &str, selector: &str) -> bool {
-    let upper = selector.to_ascii_uppercase();
-    check_id == upper || check_id.strip_prefix(&upper).is_some_and(|rest| rest.starts_with('-'))
+    let Some((prefix, rest)) = check_id.split_at_checked(selector.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(selector) && (rest.is_empty() || rest.starts_with('-'))
 }
 
 fn matches_filters(check_id: &str, filters: &[String]) -> bool {
@@ -86,18 +105,14 @@ pub fn select_entries(filters: &[String]) -> (Vec<CheckEntry>, Vec<String>) {
     }
     let unknown: Vec<String> = filters
         .iter()
-        .filter(|selector| !entries.iter().any(|entry| matches_selector(&entry.check_id, selector)))
+        .filter(|selector| !entries.iter().any(|entry| matches_selector(entry.check_id, selector)))
         .cloned()
         .collect();
     let matched: Vec<CheckEntry> = entries
         .into_iter()
-        .filter(|entry| matches_filters(&entry.check_id, filters))
+        .filter(|entry| matches_filters(entry.check_id, filters))
         .collect();
     (matched, unknown)
-}
-
-pub fn render_checks_json(entries: &[CheckEntry]) -> String {
-    serde_json::to_string_pretty(entries).unwrap_or_else(|_| "[]".to_string())
 }
 
 fn render_entry(entry: &CheckEntry) -> String {
@@ -110,4 +125,19 @@ fn render_entry(entry: &CheckEntry) -> String {
 
 pub fn render_checks_text(entries: &[CheckEntry]) -> String {
     entries.iter().map(render_entry).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors_require_a_complete_group_or_id() {
+        for selector in ["str", "STR-10", "str-10"] {
+            assert!(matches_selector("STR-10", selector));
+        }
+        for selector in ["", "STR-", "STR-1", "str-100", "é"] {
+            assert!(!matches_selector("STR-10", selector));
+        }
+    }
 }

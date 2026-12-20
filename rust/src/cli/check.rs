@@ -6,9 +6,9 @@ use crate::cli::output::{
     EXIT_USAGE, LineRanges, RenderOptions, filter_by_diff_lines, print_report, validate_selectors,
 };
 use crate::contract::{Contract, cwd_exclude_patterns, load_contract};
-use crate::engine::{default_jobs, execute_checks};
+use crate::engine::{Workers, default_jobs, execute_checks, needs_repository_graph};
 use crate::files::discovery::{discover_changed_files, discover_changed_lines, discover_files, missing_paths};
-use crate::reports::report::{Report, build_report};
+use crate::reports::report::{Report, build_report_owned};
 use crate::services::outcome_cache::target_root_for_paths;
 
 pub fn run_check(args: CheckArgs) -> i32 {
@@ -89,6 +89,9 @@ fn graph_files(args: &CheckArgs, excludes: &[String], files: &[String]) -> Optio
     if !changed_scope(args) || files.is_empty() {
         return None;
     }
+    if args.triage != "topo" && !needs_repository_graph(&args.only) {
+        return None;
+    }
     let targets = if args.paths.is_empty() {
         vec![PathBuf::from(".")]
     } else {
@@ -114,6 +117,13 @@ fn run_discovered(args: &CheckArgs, excludes: &[String], options: RenderOptions<
     print_checked(args, excludes, &files, line_ranges, options)
 }
 
+fn file_workers(args: &CheckArgs) -> Workers {
+    Workers {
+        jobs: args.jobs.unwrap_or_else(default_jobs),
+        in_process: args.in_process,
+    }
+}
+
 fn print_checked(
     args: &CheckArgs,
     excludes: &[String],
@@ -125,13 +135,13 @@ fn print_checked(
     let cache_root = (!args.no_cache).then(|| target_root_for_paths(&args.paths)).flatten();
     let exec = execute_checks(
         files,
-        args.jobs.unwrap_or_else(default_jobs),
+        file_workers(args),
         cache_root.as_deref(),
         &args.only,
         args.triage == "topo",
         graph_files.as_deref(),
     );
-    let report = build_report(&exec.outcomes, exec.path_findings, missing_paths(&args.paths));
+    let report = build_report_owned(exec.outcomes, exec.path_findings, missing_paths(&args.paths));
     let report = match line_ranges {
         Some(ranges) => filter_by_diff_lines(report, &ranges),
         None => report,
@@ -143,4 +153,33 @@ fn print_checked(
             ..options
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::{Cli, Commands};
+    use crate::services::test_support::TestDirectory;
+    use clap::Parser;
+
+    #[test]
+    fn changed_file_selection_expands_for_graph_rules_and_topological_triage() {
+        let repo = TestDirectory::new("pristine-changed-selection");
+        let peer = repo.path().join("peer.rs");
+        std::fs::write(&peer, "fn peer() {}\n").unwrap();
+        let cli = Cli::try_parse_from(["pristine", "check", "--changed", "--only", "STR-1"]).unwrap();
+        let Commands::Check(mut args) = cli.command else {
+            panic!("expected check")
+        };
+        args.paths = vec![repo.path().to_owned()];
+        let files = ["changed.rs".into()];
+        assert!(graph_files(&args, &[], &files).is_none());
+        args.triage = "topo".into();
+        let expected = vec![peer.canonicalize().unwrap().to_string_lossy().into_owned()];
+        assert_eq!(graph_files(&args, &[], &files), Some(expected.clone()));
+        args.triage = "density".into();
+        args.only = vec!["DEP-3".into()];
+        assert_eq!(graph_files(&args, &[], &files), Some(expected));
+        assert!(graph_files(&args, &[], &[]).is_none());
+    }
 }

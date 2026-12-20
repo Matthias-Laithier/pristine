@@ -1,7 +1,6 @@
 mod declarations;
 mod imports;
-#[cfg(test)]
-mod integration_tests;
+mod references;
 #[cfg(test)]
 mod tests;
 
@@ -15,10 +14,10 @@ use crate::reports::outcomes::CohesionFacts;
 use crate::syntax::{Language, parse_tree};
 
 use declarations::{
-    Declarations, active_items, declarations, exempt_content, pure_barrel as pure_barrel_items, references,
-    supported_context,
+    Declarations, active_items, declarations, exempt_content, pure_barrel as pure_barrel_items, supported_context,
 };
 use imports::encoded_imports;
+use references::collect_references;
 
 const MIN_PUBLIC: usize = 4;
 const EXEMPT_NAMES: &[&str] = &[
@@ -41,6 +40,9 @@ pub(crate) fn exempt_path(path: &str) -> bool {
 }
 
 pub(crate) fn pure_barrel(text: &str) -> bool {
+    if !text.contains("use") {
+        return false;
+    }
     parse_tree(Language::Rust, text.as_bytes()).is_some_and(|tree| {
         !tree.root_node().has_error()
             && active_items(text, tree.root_node()).is_some_and(|items| pure_barrel_items(&items))
@@ -64,8 +66,10 @@ fn linked_clusters(text: &str, declarations: Declarations<'_, '_>) -> String {
     let declared: FxHashSet<&str> = declarations.items.iter().filter_map(|(_, name)| *name).collect();
     let public: Set = declarations.public.iter().map(|name| (*name).to_string()).collect();
     let mut graph = Graph::default();
-    for (node, name) in &declarations.items {
-        let found = references(text, *node, &declared);
+    let mut seen = FxHashSet::default();
+    let mut found = Vec::new();
+    for (item, name) in &declarations.items {
+        collect_references(text, item, &declared, &mut seen, &mut found);
         link_item(&mut graph, *name, &found);
     }
     compact_clusters(&public, &graph)
@@ -78,7 +82,7 @@ fn clusters(text: &str, root: Node<'_>) -> String {
     if exempt_content(&items) || !supported_context(&items) {
         return String::new();
     }
-    let declarations = declarations(text, &items);
+    let declarations = declarations(text, items);
     if declarations.public.len() < MIN_PUBLIC {
         return String::new();
     }

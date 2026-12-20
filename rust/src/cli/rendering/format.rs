@@ -3,16 +3,16 @@ use std::path::Path;
 
 use rustc_hash::FxHashMap;
 
+use crate::catalog::check_listing::finding_scope;
+use crate::checks::definitions::FindingScope;
 use crate::reports::findings::{Finding, FindingKind};
 use crate::reports::report::{Report, ReportTotals};
 
 const TOP_UNSUPPORTED_EXTS: usize = 8;
-const FILE_LEVEL_CHECKS: &[&str] = &["STR-1", "STR-7", "STR-9", "STR-12", "SAFE-12", "PROJ-1"];
-const FILE_LEVEL_FIRST_LINE_CHECKS: &[&str] = &["PROJ-3", "PROJ-4"];
 
 #[derive(Default)]
 pub struct SnippetCache {
-    lines: FxHashMap<String, Vec<String>>,
+    lines: FxHashMap<String, Option<Vec<String>>>,
 }
 
 impl SnippetCache {
@@ -20,21 +20,26 @@ impl SnippetCache {
         if is_file_finding(finding) {
             return None;
         }
-        let lines = self
-            .lines
-            .entry(finding.path.clone())
-            .or_insert_with(|| read_lines(&finding.path));
-        lines
+        if !self.lines.contains_key(&finding.path) {
+            self.lines.insert(finding.path.clone(), read_lines(&finding.path));
+        }
+        self.lines
+            .get(&finding.path)?
+            .as_deref()?
             .get(finding.line.checked_sub(1)?)
             .map(|line| line.trim().to_string())
             .filter(|line| !line.is_empty())
     }
 }
 
-fn read_lines(path: &str) -> Vec<String> {
+fn read_lines(path: &str) -> Option<Vec<String>> {
     match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect(),
-        Err(_) => Vec::new(),
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("pristine: cannot read snippet from {path}: {error}");
+            None
+        }
     }
 }
 
@@ -47,10 +52,10 @@ pub fn counted(count: usize, noun: &str) -> String {
 }
 
 pub(crate) fn is_file_finding(finding: &Finding) -> bool {
-    let check_id = finding.check_id.as_str();
-    let first_line = finding.line == 1
-        && (finding.kind == FindingKind::Verification || FILE_LEVEL_FIRST_LINE_CHECKS.contains(&check_id));
-    finding.line == 0 || FILE_LEVEL_CHECKS.contains(&check_id) || first_line
+    let scope = finding_scope(&finding.check_id);
+    let first_line =
+        finding.line == 1 && (finding.kind == FindingKind::Verification || scope == FindingScope::FileOnFirstLine);
+    finding.line == 0 || scope == FindingScope::File || first_line
 }
 
 pub(crate) fn location(finding: &Finding) -> String {

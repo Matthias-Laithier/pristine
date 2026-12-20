@@ -5,12 +5,13 @@ use crate::reports::findings::{Finding, Severity};
 
 pub const CHECK_ID: &str = "PROJ-1";
 const CONTRACT_TARGETS: &[&str] = &["dev", FAST_GATE, COMPLETE_GATE];
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[
-    missing_makefile,
-    missing_contract_targets,
-    missing_build_target,
-    component_makefiles,
-];
+pub fn check_layout(project: &Project) -> Vec<Finding> {
+    let mut findings = missing_makefile(project);
+    findings.extend(missing_contract_targets(project));
+    findings.extend(missing_build_target(project));
+    findings.extend(component_makefiles(project));
+    findings
+}
 fn missing_makefile(project: &Project) -> Vec<Finding> {
     if project.makefile_path.is_some() {
         return Vec::new();
@@ -105,7 +106,7 @@ mod tests {
         let project = TempProject::new();
         project.write("README.md", "readme\n");
         assert_eq!(
-            findings(&project, CHECKS),
+            findings(&project, check_layout),
             vec![(
                 Severity::Error,
                 "no Makefile at the repository root; add one with the dev, check, and check-all targets".to_string()
@@ -117,7 +118,7 @@ mod tests {
         project.write("node_modules/tool/Makefile", CONTRACT);
         project.write("copier/template/Makefile", CONTRACT);
         assert_eq!(
-            findings(&project, CHECKS),
+            findings(&project, check_layout),
             vec![(
                 Severity::Warning,
                 "component Makefiles found (web/Makefile); keep one Makefile at the repository root".to_string()
@@ -129,7 +130,7 @@ mod tests {
         let project = TempProject::new();
         project.write("Makefile", CONTRACT);
         project.write("deploy/Dockerfile.api", "FROM python\n");
-        assert_eq!(findings(&project, CHECKS), vec![(
+        assert_eq!(findings(&project, check_layout), vec![(
             Severity::Warning,
             "the project produces artifacts (container build file deploy/Dockerfile.api) but the Makefile has no 'build' target"
                 .to_string()
@@ -138,7 +139,7 @@ mod tests {
     #[test]
     fn missing_targets_are_errors() {
         let project = TempProject::with_makefile("dev:\n\t./run\n");
-        let messages: Vec<String> = findings(&project, CHECKS)
+        let messages: Vec<String> = findings(&project, check_layout)
             .into_iter()
             .map(|(_, message)| message)
             .collect();

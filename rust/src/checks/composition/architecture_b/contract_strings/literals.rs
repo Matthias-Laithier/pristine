@@ -1,18 +1,19 @@
 pub const CHECK_ID: &str = "DEP-13";
-pub(super) const MIN_DUPLICATE_FILES: usize = 2;
+pub(crate) const MIN_DUPLICATE_FILES: usize = 2;
 pub(super) const MIN_LITERAL_LENGTH: usize = 4;
 pub(super) const ELIGIBLE_SUFFIXES: &[&str] = &[".py", ".ts", ".tsx", ".js", ".jsx", ".rs"];
 pub(super) const EXEMPT_STEMS: &[&str] = &["constants", "contracts", "endpoints", "keys"];
 pub(super) const ROUTE_VALUE_PATTERN: &str = r"/(?:api|v\d+)/[A-Za-z0-9_/{}-]+";
 pub(super) const EVENT_VALUE_PATTERN: &str = r"[a-z][a-z0-9_.:-]{3,}";
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use rustc_hash::FxHashMap;
 
-use super::super::common::{is_test_str, strip_js_comments};
+use super::super::common::{ends_with_ignore_ascii_case, is_test_str, strip_js_comments};
 use crate::files::is_test_path;
 use crate::imports::rust_imports::is_rust_test_support;
 use crate::reports::outcomes::ContractHit;
@@ -45,19 +46,26 @@ static EVENT_TOPIC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-pub(super) fn is_eligible(path: &str) -> bool {
+fn eligible_name(path: &str, suffix: &str, stem: &str) -> bool {
+    if path.is_ascii() {
+        return ELIGIBLE_SUFFIXES.iter().any(|e| suffix.eq_ignore_ascii_case(e))
+            && !ends_with_ignore_ascii_case(path, ".d.ts")
+            && !(suffix.eq_ignore_ascii_case(".rs") && is_rust_test_support(path))
+            && !EXEMPT_STEMS.iter().any(|e| stem.eq_ignore_ascii_case(e));
+    }
+    let lower_suffix = suffix.to_lowercase();
+    ELIGIBLE_SUFFIXES.contains(&lower_suffix.as_str())
+        && !path.to_lowercase().ends_with(".d.ts")
+        && !(lower_suffix == ".rs" && is_rust_test_support(path))
+        && !EXEMPT_STEMS.contains(&stem.to_lowercase().as_str())
+}
+
+pub(crate) fn is_eligible(path: &str) -> bool {
     let stem_start = path.rfind('/').map_or(0, |index| index + 1);
     let Some(dot) = path.rfind('.').filter(|dot| *dot >= stem_start) else {
         return false;
     };
-    let suffix = path[dot..].to_lowercase();
-    if !ELIGIBLE_SUFFIXES.contains(&suffix.as_str()) || path.to_lowercase().ends_with(".d.ts") {
-        return false;
-    }
-    if suffix == ".rs" && is_rust_test_support(path) {
-        return false;
-    }
-    if EXEMPT_STEMS.contains(&path[stem_start..dot].to_lowercase().as_str()) {
+    if !eligible_name(path, &path[dot..], &path[stem_start..dot]) {
         return false;
     }
     if path.contains("//") || path.ends_with('/') {
@@ -66,22 +74,24 @@ pub(super) fn is_eligible(path: &str) -> bool {
     !is_test_str(path)
 }
 
-fn strip_python_comments(text: &str) -> String {
+fn strip_python_comments(text: &str) -> Cow<'_, str> {
     if !text.contains('#') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let Some(pattern) = PY_COMMENT_OR_STR.as_ref() else {
-        return text.to_string();
+        return Cow::Borrowed(text);
     };
-    pattern
-        .replace_all(text, |captures: &Captures<'_>| {
-            if captures.get(1).is_some() {
-                String::new()
-            } else {
-                captures[0].to_string()
-            }
-        })
-        .into_owned()
+    Cow::Owned(
+        pattern
+            .replace_all(text, |captures: &Captures<'_>| {
+                if captures.get(1).is_some() {
+                    String::new()
+                } else {
+                    captures[0].to_string()
+                }
+            })
+            .into_owned(),
+    )
 }
 
 fn capture_value<'h>(captures: &Captures<'h>) -> Option<&'h str> {
@@ -124,7 +134,7 @@ fn pattern_hits<'a>(
             continue;
         };
         let start = whole.start();
-        line += cleaned[last_pos..start].matches('\n').count();
+        line += memchr::memchr_iter(b'\n', &cleaned.as_bytes()[last_pos..start]).count();
         last_pos = start;
         let Some(value) = capture_value(&captures) else {
             continue;
@@ -157,10 +167,15 @@ fn active_patterns(text: &str, is_python: bool) -> Vec<(&'static str, &'static R
 
 pub(super) fn extract_literals(text: &str, is_python: bool) -> Vec<ContractHit> {
     let patterns = active_patterns(text, is_python);
+    if patterns.is_empty() {
+        return Vec::new();
+    }
     let cleaned = if is_python {
         strip_python_comments(text)
+    } else if !text.contains("//") && !text.contains("/*") {
+        Cow::Borrowed(text)
     } else {
-        strip_js_comments(text)
+        Cow::Owned(strip_js_comments(text))
     };
     let mut found = Vec::new();
     let mut indices = FxHashMap::default();

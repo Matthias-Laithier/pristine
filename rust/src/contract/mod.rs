@@ -7,7 +7,7 @@ mod paths;
 mod schema;
 
 use cache::contract_in_directory;
-use paths::{current_dir, path_text, realpath, relative_to, search_directories};
+use paths::{current_dir, directory_anchor, path_text, realpath, relative_to};
 
 pub use cache::{CONTRACT_FILE, PYPROJECT_FILE};
 pub use glob::{cwd_exclude_patterns, matches_glob};
@@ -17,10 +17,13 @@ pub use schema::{
 
 pub fn load_contract(start: Option<&Path>) -> Result<Contract, ContractError> {
     let current = path_text(&current_dir());
-    let start = start.unwrap_or_else(|| Path::new("."));
-    for directory in search_directories(start) {
-        if let Some(contract) = contract_in_directory(&directory, &current)? {
+    let start = realpath(start.unwrap_or_else(|| Path::new(".")));
+    for directory in directory_anchor(&start).ancestors() {
+        if let Some(contract) = contract_in_directory(directory, &current)? {
             return Ok(contract);
+        }
+        if directory.join(".git").exists() {
+            break;
         }
     }
     Ok(Contract::default())

@@ -73,12 +73,7 @@ pub(crate) fn is_test_directory(directory: &str) -> bool {
 }
 
 pub(crate) fn is_cfg_test_attribute(text: &str) -> bool {
-    let compact: String = text.chars().filter(|character| !character.is_whitespace()).collect();
-    matches!(
-        compact.as_str(),
-        "#[cfg(test)]" | "#![cfg(test)]" | "#[cfg(all(test))]" | "#![cfg(all(test))]"
-    ) || compact.starts_with("#[cfg(all(test,")
-        || compact.starts_with("#![cfg(all(test,")
+    crate::syntax::is_rust_cfg_test_attribute(text)
 }
 
 pub(crate) fn disk_path(base: &str, path: &str) -> PathBuf {

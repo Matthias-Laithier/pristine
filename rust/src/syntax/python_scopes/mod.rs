@@ -1,12 +1,13 @@
 use tree_sitter::Node;
 
+use crate::syntax::splat::{KindSet, next_bounded};
 use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children, node_text};
 
 mod parameters;
 
 pub use parameters::{
-    all_parameter_names, all_parameter_names_in, is_variadic, named_parameter_groups, named_parameters,
-    parameter_groups, parameter_names, parameters,
+    all_parameter_names, all_parameter_names_in, all_parameter_names_ref, is_variadic, named_parameter_groups,
+    named_parameters, parameter_groups, parameter_names, parameters,
 };
 
 use parameters::first_identifier;
@@ -46,25 +47,38 @@ pub fn enclosing_scope<'a>(node: Node<'a>) -> Node<'a> {
     node
 }
 
-fn matches_kind(kinds: Option<&[&str]>, kind: &str) -> bool {
-    kinds.is_none_or(|accepted| accepted.contains(&kind))
+fn accepts_kind(accepted: Option<&KindSet>, id: u16) -> bool {
+    accepted.is_none_or(|set| set.contains(id))
 }
 
 pub fn own_nodes<'a>(scope: Node<'a>, boundaries: &[&str], kinds: Option<&[&str]>) -> Vec<Node<'a>> {
-    let mut pending = named_children(scope);
-    pending.reverse();
     let mut output = Vec::new();
-    while let Some(node) = pending.pop() {
-        let kind = node.kind();
-        if matches_kind(kinds, kind) {
+    let mut cursor = scope.walk();
+    if !cursor.goto_first_child() {
+        return output;
+    }
+    let language = scope.language();
+    let accepted = kinds.map(|list| KindSet::from_kinds(&language, list));
+    if accepted.as_ref().is_some_and(KindSet::is_empty) {
+        return output;
+    }
+    let stops = KindSet::from_kinds(&language, boundaries);
+    let mut depth = 1usize;
+    loop {
+        let node = cursor.node();
+        let named = node.is_named();
+        let id = node.kind_id();
+        if named && accepts_kind(accepted.as_ref(), id) {
             output.push(node);
         }
-        if boundaries.contains(&kind) {
+        if named && !stops.contains(id) && cursor.goto_first_child() {
+            depth += 1;
             continue;
         }
-        pending.extend(named_children(node).into_iter().rev());
+        if !next_bounded(&mut cursor, &mut depth, 1) {
+            return output;
+        }
     }
-    output
 }
 
 pub fn own_scope_nodes<'a>(scope: Node<'a>) -> Vec<Node<'a>> {
@@ -92,9 +106,8 @@ pub fn receiver_name<'a>(text: &'a str, function: Node<'_>) -> Option<&'a str> {
 }
 
 pub fn assigned_values<'a>(text: &str, scope: Node<'a>, target: &str) -> Vec<Node<'a>> {
-    own_scope_nodes(scope)
+    own_nodes(scope, NESTED_SCOPE_KINDS, Some(&[ASSIGNMENT_KIND]))
         .into_iter()
-        .filter(|node| node.kind() == ASSIGNMENT_KIND)
         .filter_map(|node| {
             let left = node.child_by_field_name("left")?;
             let value = node.child_by_field_name("right")?;
@@ -104,16 +117,14 @@ pub fn assigned_values<'a>(text: &str, scope: Node<'a>, target: &str) -> Vec<Nod
 }
 
 pub fn defined_function<'a>(text: &str, scope: Node<'a>, name: Option<&str>) -> Option<Node<'a>> {
-    own_scope_nodes(scope)
+    own_nodes(scope, NESTED_SCOPE_KINDS, Some(&[FUNCTION_KIND]))
         .into_iter()
-        .filter(|node| node.kind() == FUNCTION_KIND)
         .find(|node| node.child_by_field_name("name").map(|found| node_text(text, found)) == name)
 }
 
 pub fn returned_values<'a>(definition: Node<'a>) -> Vec<Option<Node<'a>>> {
-    own_scope_nodes(definition)
+    own_nodes(definition, NESTED_SCOPE_KINDS, Some(&[RETURN_KIND]))
         .into_iter()
-        .filter(|node| node.kind() == RETURN_KIND)
         .map(|node| node.named_child(0))
         .collect()
 }
@@ -121,5 +132,9 @@ pub fn returned_values<'a>(definition: Node<'a>) -> Vec<Option<Node<'a>>> {
 impl ParsedFile {
     pub fn all_parameter_names(&self) -> Vec<String> {
         all_parameter_names(self)
+    }
+
+    pub fn all_parameter_names_ref(&self) -> &[String] {
+        all_parameter_names_ref(self)
     }
 }

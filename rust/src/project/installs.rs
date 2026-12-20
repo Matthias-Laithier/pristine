@@ -8,7 +8,6 @@ use crate::project::repository::makefile_syntax::Rule;
 use crate::reports::findings::{Finding, Severity};
 
 pub const CHECK_ID: &str = "PROJ-4";
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[unfrozen_installs];
 const NPM_LOCKFILES: &[&str] = &["package-lock.json", "npm-shrinkwrap.json"];
 const GLOBAL_OPTIONS: &[&str] = &["-g", "--global"];
 const NPM_LOCK_BYPASS_OPTIONS: &[&str] = &["-g", "--global", "--no-save", "--no-package-lock"];
@@ -68,7 +67,7 @@ fn rule_findings(
         .map(|installer| installer_finding(&path, rule.line, installer))
         .collect()
 }
-fn unfrozen_installs(project: &Project) -> Vec<Finding> {
+pub fn unfrozen_installs(project: &Project) -> Vec<Finding> {
     let Some(makefile) = &project.makefile else {
         return Vec::new();
     };

@@ -88,6 +88,20 @@ fn invalid_alias_siblings_keep_valid_aliases() {
 }
 
 #[test]
+fn lone_surrogate_sanitization_preserves_multibyte_utf8() {
+    let mut package = native_package();
+    package["vulnerabilities"] = json!([{
+        "id": "PYSEC-2026-1805",
+        "aliases": ["CVE-é-😀"],
+    }]);
+    remove_field(&mut package, "groups");
+    let output = native_output(vec![package]).replace("\"CVE-é-😀\"", "\"CVE-é-😀\",\"\\ud800\"");
+    let report = parse(&output);
+    assert!(report.verification_failed());
+    assert_eq!(report.findings[0].aliases, strings(&["CVE-é-😀"]));
+}
+
+#[test]
 fn invalid_json_is_an_explicit_failure() {
     let duplicate = replace_id("\"id\": \"PYSEC-2026-1805\", \"id\": \"PYSEC-2026-1805\"");
     assert_json_problem(&duplicate, "native JSON has duplicate fields");

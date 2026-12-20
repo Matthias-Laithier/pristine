@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::reports::findings::{Finding, FindingKind, Severity};
 
-use super::super::store::{StringArena, StringInterner};
+use super::strings::{StringArena, StringInterner};
 
 const WARNING_FLAG: u8 = 1;
 const VERIFICATION_FLAG: u8 = 2;
@@ -28,6 +28,7 @@ pub(super) fn compact_finding(finding: &Finding, path: &str, strings: &mut Strin
     })
 }
 
+#[inline]
 pub(super) fn expand_finding(finding: CompactFinding, path: &str, strings: &StringArena) -> Option<Finding> {
     let (severity, kind) = unpack(finding.flags);
     let path = match finding.path {
@@ -49,6 +50,7 @@ fn pack(severity: Severity, kind: FindingKind) -> u8 {
         | (u8::from(kind == FindingKind::Verification) * VERIFICATION_FLAG)
 }
 
+#[inline]
 fn unpack(flags: u8) -> (Severity, FindingKind) {
     let severity = if flags & WARNING_FLAG == 0 {
         Severity::Error

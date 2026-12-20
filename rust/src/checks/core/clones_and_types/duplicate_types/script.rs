@@ -21,7 +21,7 @@ fn strip_noise(text: &str) -> String {
     noise
         .replace_all(text, |captures: &Captures<'_>| {
             let matched = captures.get(0).map_or("", |found| found.as_str());
-            let newlines = matched.matches('\n').count();
+            let newlines = memchr::memchr_iter(b'\n', matched.as_bytes()).count();
             if newlines == 0 {
                 " ".to_string()
             } else {
@@ -161,7 +161,7 @@ fn declaration_record(cleaned: &str, captures: &Captures<'_>) -> Option<Extracte
     let fields = body_fields(&cleaned[brace_start + 1..(brace_end as usize) - 1]);
     (fields.len() >= MIN_FIELDS).then(|| ExtractedType {
         name: name.as_str().to_string(),
-        line: cleaned[..kind.start()].matches('\n').count() + 1,
+        line: memchr::memchr_iter(b'\n', &cleaned.as_bytes()[..kind.start()]).count() + 1,
         fields,
         bases,
     })

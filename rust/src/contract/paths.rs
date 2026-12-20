@@ -41,28 +41,10 @@ pub(super) fn relative_to(resolved: &str, current: &str) -> String {
     resolved.strip_prefix(&prefix).unwrap_or(resolved).to_string()
 }
 
-fn directory_anchor(path: &Path) -> Option<&Path> {
-    path.is_dir().then_some(path).or_else(|| path.parent())
-}
-
-fn repository_root(directory: &Path) -> Option<PathBuf> {
-    let resolved = realpath(directory);
-    directory_anchor(&resolved)?
-        .ancestors()
-        .find(|folder| folder.join(".git").exists())
-        .map(Path::to_path_buf)
-}
-
-pub(super) fn search_directories(start: &Path) -> Vec<PathBuf> {
-    let resolved = realpath(start);
-    let directory = directory_anchor(&resolved).unwrap_or(&resolved);
-    let git_root = repository_root(directory);
-    let mut directories = Vec::new();
-    for candidate in directory.ancestors() {
-        directories.push(candidate.to_path_buf());
-        if git_root.as_deref() == Some(candidate) {
-            break;
-        }
+pub(super) fn directory_anchor(path: &Path) -> &Path {
+    if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
     }
-    directories
 }

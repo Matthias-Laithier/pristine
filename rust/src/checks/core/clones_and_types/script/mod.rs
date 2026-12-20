@@ -1,9 +1,9 @@
-pub(super) mod clone;
+pub(crate) mod clone;
 mod emit;
 mod patterns;
 pub(super) mod shapes;
 mod source;
-pub(super) mod structural;
+pub(crate) mod structural;
 
 use tree_sitter::Node;
 

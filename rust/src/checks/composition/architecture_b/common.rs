@@ -25,7 +25,7 @@ pub(crate) fn absolute_path(current: &str, path: &str) -> String {
 }
 
 pub(crate) fn production_text_at(current: &str, path: &str) -> Option<String> {
-    let text = crate::imports::edges::read_source_text(&absolute_path(current, path))?;
+    let text = crate::checks::core::clones_and_types::io::source::read_text_at(&absolute_path(current, path))?;
     (!crate::files::classification::is_generated(&text)).then_some(text)
 }
 

@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
@@ -15,35 +14,82 @@ pub fn edited_since_default_branch(root: &Path, paths: &[String]) -> Option<FxHa
         return None;
     }
     let branch = default_branch(root)?;
-    let mut arguments: Vec<&str> = vec!["diff", "--merge-base", &branch];
-    arguments.extend(EDITED_DIFF_OPTIONS);
-    arguments.push("--");
-    arguments.extend(paths.iter().map(String::as_str));
-    let output = git_output(root, &arguments)?;
-    let mut edited = FxHashSet::default();
-    for entry in output.split('\0').filter(|entry| !entry.is_empty()) {
-        if content_edited(entry)
-            && let Some(path) = entry.splitn(3, '\t').nth(2)
-        {
-            edited.insert(path.to_string());
-        }
-    }
-    Some(edited)
+    let mut args = vec!["diff", "--merge-base", &branch];
+    args.extend(EDITED_DIFF_OPTIONS);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    let output = git_output(root, &args)?;
+    Some(
+        output
+            .split('\0')
+            .filter(|entry| !entry.is_empty() && content_edited(entry))
+            .filter_map(|entry| entry.splitn(3, '\t').nth(2).map(str::to_string))
+            .collect(),
+    )
 }
 
 pub fn ref_exists(root: &Path, reference: &str) -> bool {
     git_output(root, &["rev-parse", "--verify", "--quiet", reference]).is_some()
 }
 
-pub fn default_branch(root: &Path) -> Option<String> {
-    let git_dir = root.join(GIT_ENTRY);
-    let head_file = if git_dir.is_dir() {
-        fs::read_to_string(git_dir.join(DEFAULT_BRANCH_HEAD)).unwrap_or_default()
-    } else {
-        String::new()
+fn can_read_refs_directly(git_dir: &Path) -> bool {
+    git_dir.is_dir()
+        && ["GIT_DIR", "GIT_COMMON_DIR"]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+        && !git_dir.join("commondir").exists()
+        && !git_dir.join("reftable").exists()
+        && !git_dir.join("refs/reftable").exists()
+}
+
+fn read_git_file(path: &Path) -> Option<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Some(Some(contents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(error) => {
+            eprintln!("pristine: cannot read {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+fn packed_has_ref(packed: Option<&str>, reference: &str) -> bool {
+    let Some(text) = packed else { return false };
+    text.lines()
+        .filter(|l| !l.starts_with(['#', '^']))
+        .filter_map(|l| l.split_once(' '))
+        .any(|(_, name)| name.trim_end_matches('\r') == reference)
+}
+
+fn loose_ref_exists(git_dir: &Path, reference: &str) -> Option<bool> {
+    let Some(contents) = read_git_file(&git_dir.join(reference))? else {
+        return Some(false);
     };
-    if let Some(reference) = head_file.trim().strip_prefix("ref: ") {
-        return Some(reference.trim().to_string());
+    let trimmed = contents.trim();
+    (matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(true)
+}
+
+fn fast_default_branch(git_dir: &Path) -> Option<Option<String>> {
+    if !can_read_refs_directly(git_dir) {
+        return None;
+    }
+    if let Some(head) = read_git_file(&git_dir.join(DEFAULT_BRANCH_HEAD))?
+        && let Some(reference) = head.trim().strip_prefix("ref: ")
+    {
+        return Some(Some(reference.trim().to_string()));
+    }
+    let packed = read_git_file(&git_dir.join("packed-refs"))?;
+    for reference in DEFAULT_BRANCH_FALLBACKS {
+        if loose_ref_exists(git_dir, reference)? || packed_has_ref(packed.as_deref(), reference) {
+            return Some(Some(reference.to_string()));
+        }
+    }
+    Some(None)
+}
+
+pub fn default_branch(root: &Path) -> Option<String> {
+    if let Some(result) = fast_default_branch(&root.join(GIT_ENTRY)) {
+        return result;
     }
     if let Some(head) = git_output(root, &["symbolic-ref", "--quiet", DEFAULT_BRANCH_HEAD]) {
         return Some(head.trim().to_string());
@@ -56,52 +102,34 @@ pub fn default_branch(root: &Path) -> Option<String> {
 
 pub fn is_complete_history(root: &Path) -> bool {
     let git_dir = root.join(GIT_ENTRY);
-    if git_dir.is_dir() && !git_dir.join("shallow").exists() {
-        return true;
-    }
-    git_output(root, &["rev-parse", "--is-shallow-repository"]).is_some_and(|output| output.trim() == "false")
-}
-
-fn head_target(root: &Path) -> String {
-    if ref_exists(root, "HEAD") {
-        "HEAD".to_string()
-    } else {
-        "--cached".to_string()
-    }
+    (git_dir.is_dir() && !git_dir.join("shallow").exists())
+        || git_output(root, &["rev-parse", "--is-shallow-repository"]).is_some_and(|out| out.trim() == "false")
 }
 
 pub(super) fn resolve_diff_target(root: &Path, base: Option<&str>) -> Option<Vec<String>> {
     let Some(base) = base else {
-        return Some(vec![head_target(root)]);
+        let head = if ref_exists(root, "HEAD") { "HEAD" } else { "--cached" };
+        return Some(vec![head.to_string()]);
     };
-    if !ref_exists(root, base) {
-        return None;
-    }
-    let merged = git_output(root, &["merge-base", "HEAD", base]);
-    Some(vec![
-        merged.map_or_else(|| base.to_string(), |value| value.trim().to_string()),
-    ])
+    ref_exists(root, base).then(|| {
+        let merged = git_output(root, &["merge-base", "HEAD", base]);
+        vec![merged.map_or_else(|| base.to_string(), |v| v.trim().to_string())]
+    })
 }
 
 pub fn changed_files(directory: &Path, base: Option<&str>) -> Option<Vec<PathBuf>> {
     let root = repository_root(directory)?;
     let target = resolve_diff_target(&root, base)?;
-    let mut arguments: Vec<&str> = vec!["diff"];
-    arguments.extend(CHANGED_DIFF_OPTIONS);
-    arguments.extend(target.iter().map(String::as_str));
-    arguments.push("--");
-    let output = git_output(&root, &arguments)?;
-    let mut names: BTreeSet<String> = output
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut args: Vec<&str> = ["diff"].into_iter().chain(CHANGED_DIFF_OPTIONS).collect();
+    args.extend(target.iter().map(String::as_str).chain(["--"]));
+    let output = git_output(&root, &args)?;
+    let mut names: BTreeSet<String> = output.split('\0').map(str::to_string).collect();
+    names.remove("");
     names.extend(ls_files(&root, &["--others", "--exclude-standard"])?);
     Some(
         names
             .into_iter()
-            .map(|name| root.join(name))
-            .filter(|path| path.is_file())
+            .filter_map(|n| Some(root.join(n)).filter(|p| p.is_file()))
             .collect(),
     )
 }
@@ -126,10 +154,10 @@ pub(super) fn record_diff_file(root: &Path, line: &str, files: &mut Vec<(PathBuf
 }
 
 pub(super) fn line_arguments(target: &[String]) -> Vec<&str> {
-    let mut arguments: Vec<&str> = LINE_DIFF_OPTIONS.to_vec();
-    arguments.extend(target.iter().map(String::as_str));
-    arguments.push("--");
-    arguments
+    let mut args = LINE_DIFF_OPTIONS.to_vec();
+    args.extend(target.iter().map(String::as_str));
+    args.push("--");
+    args
 }
 
 pub fn unescape_git_path(quoted: &str) -> String {
@@ -157,26 +185,13 @@ fn escaped_at(bytes: &[u8], index: usize) -> Option<(u8, usize)> {
 
 fn unescape_octal(bytes: &[u8], index: usize) -> Option<(u8, usize)> {
     let digits = bytes.get(index + 1..index + 4)?;
-    if !digits.iter().all(|digit| (b'0'..b'8').contains(digit)) {
-        return None;
-    }
-    let value = digits
-        .iter()
-        .fold(0u32, |value, digit| value * OCTAL_BASE + u32::from(digit - b'0'));
-    Some((value as u8, index + 4))
+    digits.iter().all(|d| (b'0'..b'8').contains(d)).then(|| {
+        let value = digits.iter().fold(0u32, |v, d| v * OCTAL_BASE + u32::from(d - b'0'));
+        (value as u8, index + 4)
+    })
 }
 
 fn escape_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'a' => Some(0x07),
-        b'b' => Some(0x08),
-        b'f' => Some(0x0c),
-        b'n' => Some(0x0a),
-        b'r' => Some(0x0d),
-        b't' => Some(0x09),
-        b'v' => Some(0x0b),
-        b'\\' => Some(b'\\'),
-        b'"' => Some(b'"'),
-        _ => None,
-    }
+    let index = b"abfnrtv\\\"".iter().position(|&key| key == byte)?;
+    Some(b"\x07\x08\x0c\x0a\x0d\x09\x0b\\\""[index])
 }

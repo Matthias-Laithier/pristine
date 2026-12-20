@@ -1,3 +1,4 @@
+mod assemble;
 pub mod files;
 pub mod graph;
 pub mod imported_symbols;

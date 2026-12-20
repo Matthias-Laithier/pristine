@@ -3,17 +3,20 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use self::index::build_csr_index;
-use self::splat::normalized_python_splat_bytes;
+use self::{csr::compute_line_starts, splat::normalized_python_splat_bytes};
 
 pub mod calls;
 pub mod constants;
+mod csr;
 pub mod index;
 pub mod parsing;
 pub mod python_calls;
 pub mod python_scopes;
 pub mod python_strings;
 pub mod python_tests;
+pub mod rust_semantics;
+pub mod rust_test_scope;
+pub mod script_semantics;
 pub mod splat;
 
 pub use constants::{
@@ -23,6 +26,7 @@ pub use constants::{
 };
 pub use index::{CommentText, FunctionSpan, NodeRef, ParsedFile};
 pub use parsing::{is_first_docstring, normalized_script_bytes, parse_file};
+pub use rust_test_scope::{is_in_rust_test_scope, is_rust_cfg_test_attribute, is_rust_test_attribute};
 pub(crate) use splat::{children_by_field, named_children, named_subtree};
 
 #[cfg(test)]
@@ -70,14 +74,6 @@ pub fn parse_tree(language: Language, bytes: &[u8]) -> Option<Tree> {
 impl ParsedFile {
     pub(crate) fn from_tree(path: String, language: Language, text: String, is_test: bool, tree: Tree) -> Self {
         let line_starts = compute_line_starts(text.as_bytes());
-        let kind_count = tree.language().node_kind_count();
-        let (kind_offsets, flat_refs) = if tree.root_node().has_error() {
-            (vec![0u32; kind_count + 1], Vec::new())
-        } else {
-            let mut cursor = tree.walk();
-            build_csr_index(&mut cursor, kind_count)
-        };
-        let total_named = flat_refs.len();
         Self {
             path,
             language,
@@ -85,9 +81,13 @@ impl ParsedFile {
             is_test,
             tree,
             line_starts,
-            total_named,
-            kind_offsets,
-            flat_refs,
+            csr: std::sync::OnceLock::new(),
+            rust_test_scopes: std::sync::OnceLock::new(),
+            import_bindings: std::sync::OnceLock::new(),
+            imported_names: std::sync::OnceLock::new(),
+            python_parameter_names: std::sync::OnceLock::new(),
+            rust_semantics: std::sync::OnceLock::new(),
+            script_test_semantics: std::sync::OnceLock::new(),
         }
     }
 
@@ -182,18 +182,4 @@ pub fn node_text<'a>(text: &'a str, node: Node<'_>) -> &'a str {
 #[inline]
 pub fn line_of(node: Node<'_>) -> usize {
     node.start_position().row + 1
-}
-
-fn compute_line_starts(bytes: &[u8]) -> Vec<usize> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let mut starts = Vec::with_capacity(bytes.len() / 32 + 1);
-    starts.push(0);
-    for position in memchr::memchr_iter(b'\n', bytes) {
-        if position + 1 < bytes.len() {
-            starts.push(position + 1);
-        }
-    }
-    starts
 }

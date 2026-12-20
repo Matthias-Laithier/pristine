@@ -103,7 +103,8 @@ pub fn is_pure_barrel(path: &str, text: &str) -> bool {
 }
 
 pub fn is_pure_barrel_source(source: &SourceFile) -> bool {
-    is_pure_barrel(&source.path, source.text())
+    let name = basename(&source.path);
+    SCRIPT_INDEX_NAMES.contains(&name) || (name == PACKAGE_INIT && is_python_barrel(source.text()))
 }
 
 pub fn pure_barrels(sources: &FxHashMap<String, SourceFile>) -> FxHashSet<String> {

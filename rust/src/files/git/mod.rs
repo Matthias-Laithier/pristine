@@ -15,6 +15,9 @@ pub use self::process::{
     LsFilesCacheGuard, cache_ls_files, content_edited, git_output, ls_files, ls_files_with_paths, repository_root,
     tracked_files,
 };
+pub(crate) use self::process::{
+    SharedLsFilesCache, attach_ls_files_cache, current_ls_files_cache, ls_files_cached_arc,
+};
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]

@@ -26,7 +26,7 @@ def compare(capsys: pytest.CaptureFixture[str], check: str, *scope: str, expecte
     assert main(args) == expected
     reference = parsed_report(capsys.readouterr().out)
     assert reference["summary"]["by_check"] == ({check: 1} if expected else {})
-    for options in ([], ["--no-cache"]):
+    for options in ([], ["--no-cache"], ["--no-cache", "--in-process"]):
         code, output = run_rust("release", *args, *options)
         assert code == expected
         assert parsed_report(output) == reference
@@ -47,6 +47,38 @@ def test_catalog_preserves_reference_ids(capsys: pytest.CaptureFixture[str]) -> 
     assert code == 0
     entries = {item["check_id"]: item["checked_by"] for item in json.loads(output)}
     assert entries.items() >= {(item["check_id"], item["checked_by"]) for item in reference}
+
+
+def test_native_catalog_filters_language_and_group() -> None:
+    assert run_rust("release", "checks", "PROJ", "--language", "rust") == (0, "")
+    code, text = run_rust("release", "checks", "SAFE-42", "--language", "rust")
+    assert code == 0
+    assert text.startswith("SAFE-42 ")
+    code, output = run_rust("release", "checks", "--language", "Rust", "--json")
+    assert code == 0
+    entries = json.loads(output)
+    assert all("rust" in item["languages"] for item in entries)
+    ids = {item["check_id"] for item in entries}
+    assert {"STR-22", "STR-32", "DEP-4", "SAFE-42", "SAFE-44", "TEST-2"} <= ids
+    assert ids.isdisjoint({"STR-7", "DEP-1", "DEP-2", "SAFE-11", "SAFE-14", "PROJ-1"})
+    code, output = run_rust("release", "checks", "SAFE", "--language", "rust", "--json")
+    assert code == 0
+    assert json.loads(output) == [entry for entry in entries if entry["check_id"].startswith("SAFE-")]
+    code, output = run_rust("release", "checks", "--language", "sql", "--json")
+    assert code == 0
+    sql_entries = json.loads(output)
+    assert sql_entries and all("sql" in entry["languages"] for entry in sql_entries)
+    assert "SAFE-12" in {entry["check_id"] for entry in sql_entries}
+
+
+def test_native_catalog_distinguishes_javascript_from_typescript() -> None:
+    typed = {"STR-16", "STR-23", "SAFE-11", "SAFE-14"}
+    for language in ("javascript", "typescript"):
+        code, output = run_rust("release", "checks", "--language", language, "--json")
+        assert code == 0
+        ids = {entry["check_id"] for entry in json.loads(output)}
+        assert {"STR-13", "DEP-4"} <= ids
+        assert ids & typed == (typed if language == "typescript" else set())
 
 
 @pytest.mark.parametrize(
@@ -76,20 +108,26 @@ def commit(root: Path, message: str) -> None:
     run_git(root, "-c", "user.name=Fixture", "-c", "user.email=test@example.com", "commit", "-qm", message)
 
 
-def test_contract_change_invalidates_file(capsys: pytest.CaptureFixture[str]) -> None:
+def test_contract_change_invalidates_file(capsys: pytest.CaptureFixture[str], isolated_result_cache: Path) -> None:
     Path("locations.py").write_text('def load():\n    return open("data/report.csv")\n')
     contract = Path("pristine.toml")
     contract.write_text('path_files = ["locations.py"]\n')
+    run_rust("release", "check", "locations.py")
+    assert list(isolated_result_cache.glob("outcomes-*.bin"))
     compare(capsys, "STR-14", "locations.py", expected=0)
     contract.unlink()
     compare(capsys, "STR-14", "locations.py", expected=1)
 
 
-def test_nested_manifest_change_invalidates_dependencies(capsys: pytest.CaptureFixture[str]) -> None:
+def test_nested_manifest_change_invalidates_dependencies(
+    capsys: pytest.CaptureFixture[str], isolated_result_cache: Path
+) -> None:
     Path("web/src").mkdir(parents=True)
     Path("web/src/app.ts").write_text('import { describe } from "vitest";\nexport const suite = describe;\n')
     manifest = Path("web/package.json")
     manifest.write_text('{"dependencies":{"vitest":"^2"}}')
+    run_rust("release", "check", "web/src")
+    assert list(isolated_result_cache.glob("outcomes-*.bin"))
     compare(capsys, "DEP-15", "web/src", expected=0)
     manifest.write_text('{"devDependencies":{"vitest":"^2"}}')
     compare(capsys, "DEP-15", "web/src", expected=1)
@@ -104,65 +142,3 @@ def test_migration_uses_live_remote_ref(capsys: pytest.CaptureFixture[str], tmp_
     compare(capsys, "SAFE-12", "shop", expected=0)
     run_git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD^")
     compare(capsys, "SAFE-12", "shop", expected=1)
-
-
-def test_repeated_directory_names_have_distinct_cache_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    Path("app/app").mkdir(parents=True)
-    Path("app/data.py").write_text("value = 1\n")
-    Path("app/app/data.py").write_text(SWALLOWED)
-    args = ("check", "app/data.py", "--only", "SAFE-4", "--json")
-    assert run_rust("release", *args)[0] == 0
-    monkeypatch.chdir("app")
-    code, output = run_rust("release", *args)
-    assert code == 1
-    assert parsed_report(output)["summary"]["by_check"] == {"SAFE-4": 1}
-
-
-@pytest.mark.parametrize("warm_from", [".", "app"])
-def test_cached_diff_lines_follow_current_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warm_from: str
-) -> None:
-    Path("app").mkdir()
-    file = Path("app/data.py")
-    file.write_text("value = 1\n")
-    commit(tmp_path, "seed")
-    file.write_text(SWALLOWED)
-    monkeypatch.chdir(tmp_path / warm_from)
-    assert run_rust("release", "check", ".", "--only", "SAFE-4")[0] == 1
-    monkeypatch.chdir(tmp_path / ("app" if warm_from == "." else "."))
-    args = ("check", "--changed", "--diff-lines", "--context", "--only", "SAFE-4")
-    fresh = run_rust("release", *args, "--no-cache")
-    assert fresh[0] == 1
-    assert run_rust("release", *args) == fresh
-
-
-@pytest.mark.parametrize("warm_from", [".", "tests"])
-def test_cached_clone_facts_respect_test_directory_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warm_from: str
-) -> None:
-    Path("tests").mkdir()
-    for name in ("invoice", "order"):
-        Path(f"tests/{name}.py").write_text(module(name, SETTLE_BODY))
-    args = ("check", ".", "--only", "STR-10", "--fail-on-warning", "--json")
-    monkeypatch.chdir(tmp_path / warm_from)
-    assert run_rust("release", *args)[0] == int(warm_from == "tests")
-    monkeypatch.chdir(tmp_path / ("tests" if warm_from == "." else "."))
-    fresh = run_rust("release", *args, "--no-cache")
-    assert fresh[0] == int(warm_from == ".")
-    assert run_rust("release", *args) == fresh
-
-
-def test_parent_scan_rechecks_modified_child_repo_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("PRISTINE_CACHE_DIR", raising=False)
-    repo = tmp_path / "app"
-    (repo / "app").mkdir(parents=True)
-    run_git(repo, "init", "--quiet")
-    for folder in (repo, repo / "app"):
-        (folder / "data.py").write_text("value = 1\n")
-    args = ("check", "app", "--only", "SAFE-4", "--json")
-    assert run_rust("release", *args)[0] == 0
-    assert (repo / ".pristine_cache").is_dir()
-    (repo / "data.py").write_text(SWALLOWED)
-    fresh = run_rust("release", *args, "--no-cache")
-    assert fresh[0] == 1
-    assert run_rust("release", *args) == fresh

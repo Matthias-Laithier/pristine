@@ -1,3 +1,10 @@
+macro_rules! fixtures {
+    ($($path:literal => $source:expr),* $(,)?) => {
+        &[$(($path, $source)),*]
+    };
+}
+pub(crate) use fixtures;
+
 use crate::checks::core::placement::test_support::{
     TempRepo as PlacementTempRepo, context as path_context, no_outcomes,
 };
@@ -85,7 +92,7 @@ pub fn check_contract_tree<S: AsRef<str>, T: AsRef<str>>(
 ) -> Vec<Finding> {
     let repo = TempRepo::new(label);
     write_tree(repo.path(), files);
-    check_repo_paths(&repo, paths, super::contract_boundaries::check_contract_boundaries)
+    check_repo_paths(&repo, paths, crate::checks::rules::dep_7_contract_boundaries::CHECK.run)
 }
 pub fn expect_scoped(findings: &[Finding], check_id: &str, expected: &[(&str, Severity)]) {
     let actual: Vec<_> = findings

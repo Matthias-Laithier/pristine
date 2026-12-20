@@ -24,9 +24,10 @@ The distributed CLI is the Cargo binary in `rust/src/main.rs`. Use `src/pristine
 
 ## Changing checks
 
-1. Define the check and its precise descriptor together, then register it explicitly in ID order. Metadata names actual languages, patterns, and exemptions; it does not claim whole-field coverage.
-2. Test observable behavior and boundaries through `run_pristine` in `tests/conftest.py`. `tests/checks/` mirrors implementation concerns; catalog tests verify executable metadata and CLI behavior. Keep tests deterministic, with independent expected results.
-3. For new detection behavior, run it on several real repositories and inspect every finding. Favor precision over recall; uncertain cases remain unverified rather than becoming false positives.
+1. For native file, path and project checks, read [docs/extending-checks.md](docs/extending-checks.md). Each rule lives in `rust/src/checks/rules/<group>_<number>_<name>/mod.rs`. Keep `CHECK`, `RUST_COVERAGE`, and behavioral tests in that module. Cargo discovers it automatically. Run `make format` to include discovered modules.
+2. For Python reference checks, define the check and its precise descriptor together, then register it explicitly in ID order. Metadata names actual languages, patterns, and exemptions; it does not claim whole-field coverage.
+3. Test observable behavior and boundaries through `run_pristine` in `tests/conftest.py` (Python reference) and colocated unit tests plus `RUST_COVERAGE` (Rust). Keep tests deterministic, with independent expected results.
+4. For new detection behavior, run it on several real repositories and inspect every finding. Favor precision over recall; uncertain cases remain unverified rather than becoming false positives.
 
 ## Quality gate and pins
 

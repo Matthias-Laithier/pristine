@@ -4,7 +4,8 @@ use std::path::Path;
 
 use rustc_hash::FxHashMap;
 
-use crate::catalog::check_listing::{matches_selector, select_entries};
+use crate::catalog::check_listing::{finding_scope, matches_selector, select_entries};
+use crate::checks::definitions::FindingScope;
 use crate::cli::architecture::CliOutput;
 use crate::cli::rendering::{render_text, write_json};
 use crate::files::path_roles::is_test_path;
@@ -15,16 +16,11 @@ use crate::syntax::{FunctionSpan, Language, ParsedFile};
 
 pub type LineRanges = BTreeMap<String, Option<BTreeSet<u32>>>;
 
-const WHOLE_FILE_DIFF_CHECKS: &[&str] = &[
-    "STR-1", "STR-7", "STR-9", "STR-12", "STR-15", "STR-19", "SAFE-12", "TEST-9", "DEP-3", "DEP-6", "DEP-7", "DEP-8",
-    "DEP-9", "DEP-10", "DEP-12", "DEP-13", "DEP-14", "DEP-15",
-];
-const FUNCTION_ANCHORED_CHECKS: &[&str] = &["STR-2", "STR-3", "TEST-7"];
-
 pub const EXIT_CLEAN: i32 = 0;
 pub const EXIT_ERRORS_FOUND: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_INCOMPLETE_VERIFICATION: i32 = 3;
+const STDOUT_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct RenderOptions<'a> {
@@ -60,7 +56,7 @@ pub fn validate_selectors(selectors: &[String]) -> bool {
 }
 
 pub fn print_rendered(rendered: &str) {
-    let mut output = BufWriter::new(std::io::stdout().lock());
+    let mut output = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, std::io::stdout().lock());
     let _ = writeln!(output, "{rendered}");
     let _ = output.flush();
 }
@@ -77,7 +73,7 @@ pub fn emit_cli_output(out: CliOutput) -> i32 {
 
 pub fn print_report(report: Report, options: RenderOptions<'_>) -> i32 {
     let filtered = filter_by_selectors(report, options.only);
-    let mut output = BufWriter::new(std::io::stdout().lock());
+    let mut output = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, std::io::stdout().lock());
     if options.json {
         let _ = write_json(
             &mut output,
@@ -134,15 +130,16 @@ fn keep_diff_finding(
     let Some(allowed) = allowed else {
         return true;
     };
-    if u32::try_from(finding.line).is_ok_and(|line| allowed.contains(&line))
-        || WHOLE_FILE_DIFF_CHECKS.contains(&finding.check_id.as_str())
-    {
+    if u32::try_from(finding.line).is_ok_and(|line| allowed.contains(&line)) {
         return true;
     }
-    FUNCTION_ANCHORED_CHECKS.contains(&finding.check_id.as_str())
-        && cached_spans(spans, &finding.path)
+    match finding_scope(&finding.check_id) {
+        FindingScope::Line | FindingScope::FileOnFirstLine => false,
+        FindingScope::File | FindingScope::FileWithLine => true,
+        scope @ (FindingScope::Function | FindingScope::EnclosingFunction) => cached_spans(spans, &finding.path)
             .iter()
-            .any(|span| span_covers(span, finding) && touches_allowed_line(span, allowed))
+            .any(|span| span_covers(span, finding, scope) && touches_allowed_line(span, allowed)),
+    }
 }
 
 fn cached_spans<'a>(spans: &'a mut FxHashMap<String, Vec<FunctionSpan>>, path: &str) -> &'a [FunctionSpan] {
@@ -160,8 +157,8 @@ fn function_spans(path: &str) -> Vec<FunctionSpan> {
         .unwrap_or_default()
 }
 
-fn span_covers(span: &FunctionSpan, finding: &Finding) -> bool {
-    if finding.check_id == "STR-3" {
+fn span_covers(span: &FunctionSpan, finding: &Finding, scope: FindingScope) -> bool {
+    if scope == FindingScope::EnclosingFunction {
         span.start_line <= finding.line && finding.line <= span.end_line
     } else {
         span.start_line == finding.line
@@ -172,4 +169,32 @@ fn touches_allowed_line(span: &FunctionSpan, allowed: &BTreeSet<u32>) -> bool {
     allowed
         .iter()
         .any(|&line| span.start_line <= line as usize && line as usize <= span.end_line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_lines_respect_finding_anchors() {
+        let path = "app.rs";
+        let lines = LineRanges::from([(path.into(), Some(BTreeSet::from([5])))]);
+        let span = FunctionSpan {
+            name: "app".into(),
+            start_line: 2,
+            end_line: 7,
+        };
+        let mut spans = FxHashMap::default();
+        spans.insert(path.into(), vec![span]);
+        let mut keep = |id, line| {
+            let finding = Finding::code(path, line, id, Severity::Error, "example");
+            keep_diff_finding(&finding, &lines, &mut spans)
+        };
+        assert!(keep("STR-1", 1) && keep("DEP-14", 1));
+        assert!(keep("STR-2", 2) && !keep("STR-2", 3));
+        assert!(keep("STR-3", 3) && !keep("STR-3", 8));
+        assert!(keep("STR-4", 5) && !keep("STR-4", 2));
+        let gap = Finding::verification("other.rs", 1, "DEP-3", Severity::Warning, "gap");
+        assert!(keep_diff_finding(&gap, &lines, &mut spans));
+    }
 }

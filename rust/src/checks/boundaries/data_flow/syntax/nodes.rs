@@ -56,34 +56,6 @@ pub fn spread_children<'tree>(
         .collect()
 }
 
-pub fn has_test_attribute(parsed: &ParsedFile, item: Node<'_>, is_test: fn(&str) -> bool) -> bool {
-    let mut sibling = item.prev_named_sibling();
-    while let Some(attribute) = sibling {
-        if attribute.kind() == "attribute_item" && is_test(parsed.node_text(attribute)) {
-            return true;
-        }
-        if !matches!(attribute.kind(), "attribute_item" | "line_comment" | "block_comment") {
-            return false;
-        }
-        sibling = attribute.prev_named_sibling();
-    }
-    false
-}
-
-pub fn in_rust_test_scope(parsed: &ParsedFile, node: Node<'_>, is_test: fn(&str) -> bool) -> bool {
-    if parsed.is_test {
-        return true;
-    }
-    let mut current = Some(node);
-    while let Some(item) = current {
-        if matches!(item.kind(), "mod_item" | "function_item") && has_test_attribute(parsed, item, is_test) {
-            return true;
-        }
-        current = item.parent();
-    }
-    false
-}
-
 pub fn first_named_child(node: Node<'_>) -> Option<Node<'_>> {
     node.named_child(0)
 }

@@ -154,3 +154,21 @@ fn hunk_maps_keep_first_appearance_order() {
         map[&temp.path().join("second.py")].iter().copied().collect()
     );
 }
+
+#[test]
+fn overflowing_hunk_numbers_are_rejected_without_fabricating_lines() {
+    let temp = TempDir::new("hunks-overflow");
+    let patch = concat!(
+        "diff --git a/overflow.py b/overflow.py\n",
+        "--- a/overflow.py\n",
+        "+++ b/overflow.py\n",
+        "@@ -1,999999999999999999999999 +1,2 @@\n",
+        "@@ -1,1 +999999999999999999999999,1 @@\n",
+        "@@ -1,1 +5,999999999999999999999999 @@\n",
+        "@@ -1,1 +3,2 @@\n",
+        "+ok\n",
+        "+ok2\n",
+    );
+    let map = parse_unified_hunks_map(temp.path(), patch);
+    assert_eq!(map[&temp.path().join("overflow.py")], FxHashSet::from_iter([3, 4]));
+}

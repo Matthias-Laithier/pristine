@@ -23,7 +23,7 @@ fn javascript_lockfile_paths_and_conflicts_are_classified() {
             project.write(name, "");
         }
         assert_eq!(
-            messages(&project, CHECKS),
+            messages(&project, check_lockfiles),
             vec![(
                 Severity::Error,
                 format!("conflicting JavaScript lockfiles ({expected}); keep a single package manager lockfile")
@@ -39,7 +39,7 @@ fn distinct_directories_and_test_fixtures_do_not_conflict() {
         ("tests/fixtures/sample/package-lock.json", ""),
         ("tests/fixtures/sample/yarn.lock", ""),
     ]);
-    assert!(messages(&project, CHECKS).is_empty());
+    assert!(messages(&project, check_lockfiles).is_empty());
 }
 #[test]
 fn cargo_lockfiles_are_expected_for_binaries() {
@@ -86,13 +86,13 @@ fn cargo_container_verification_depends_on_binary_presence() {
         "[package]\nname = \"library\"\n[lib]\npath = \"src/lib.rs\"\n",
     );
     project.write("src/lib.rs", "");
-    assert!(messages(&project, CHECKS).is_empty());
+    assert!(messages(&project, check_lockfiles).is_empty());
     let project = TempProject::with_files(&[
         ("Dockerfile", "FROM rust\n"),
         ("Cargo.toml", "[package]\nname = \"app\"\n"),
         ("src/main.rs", "fn main() {}\n"),
     ]);
-    let findings = messages(&project, CHECKS);
+    let findings = messages(&project, check_lockfiles);
     assert_eq!(findings.len(), 1);
     assert!(findings[0].1.contains("cannot verify that the lockfile is committed"));
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -35,7 +35,7 @@ pub struct TypeRecord {
 type Features = FxHashMap<String, Option<String>>;
 type Checked = FxHashSet<String>;
 
-pub(super) fn suffix_ecosystem(path: &str) -> Option<Ecosystem> {
+pub(crate) fn suffix_ecosystem(path: &str) -> Option<Ecosystem> {
     let lowered = path.to_ascii_lowercase();
     if DECLARATION_ENDINGS.iter().any(|ending| lowered.ends_with(ending)) || lowered.contains(".stories.") {
         return None;
@@ -54,7 +54,7 @@ fn is_exempt_name(name: &str) -> bool {
         || EXEMPT_SUFFIXES.split(' ').any(|suffix| lowered.ends_with(suffix))
 }
 
-pub(super) fn raw_records(path: &str, ecosystem: Ecosystem, raw: Vec<ExtractedType>) -> Vec<TypeRecord> {
+pub(crate) fn raw_records(path: &str, ecosystem: Ecosystem, raw: Vec<ExtractedType>) -> Vec<TypeRecord> {
     raw.into_iter()
         .filter(|record| !is_exempt_name(&record.name))
         .map(|record| TypeRecord {
@@ -69,26 +69,31 @@ pub(super) fn raw_records(path: &str, ecosystem: Ecosystem, raw: Vec<ExtractedTy
         .collect()
 }
 
+fn find_root(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
 fn union_find_groups(count: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
     let mut parent: Vec<usize> = (0..count).collect();
-    for (left, right) in edges {
-        let mut left_root = *left;
-        while parent[left_root] != left_root {
-            left_root = parent[left_root];
+    let mut rank = vec![0u8; count];
+    for &(left, right) in edges {
+        let (mut a, mut b) = (find_root(&mut parent, left), find_root(&mut parent, right));
+        if a == b {
+            continue;
         }
-        let mut right_root = *right;
-        while parent[right_root] != right_root {
-            right_root = parent[right_root];
+        if rank[a] < rank[b] {
+            std::mem::swap(&mut a, &mut b);
         }
-        parent[right_root] = left_root;
+        parent[b] = a;
+        rank[a] = rank[a].saturating_add(u8::from(rank[a] == rank[b]));
     }
-    let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut buckets: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for index in 0..count {
-        let mut root = index;
-        while parent[root] != root {
-            root = parent[root];
-        }
-        buckets.entry(root).or_default().push(index);
+        buckets.entry(find_root(&mut parent, index)).or_default().push(index);
     }
     buckets.into_values().filter(|members| members.len() > 1).collect()
 }
@@ -109,51 +114,52 @@ fn is_duplicate_pair(left: &TypeRecord, right: &TypeRecord, features: &Features,
     union > 0.0 && intersection / union >= JACCARD_THRESHOLD
 }
 
-fn duplicate_edges<K>(
-    records: &[TypeRecord],
-    buckets: &BTreeMap<K, Vec<usize>>,
-    features: &Features,
+fn bucket_pairs<'a>(
+    records: &'a [TypeRecord],
+    bucket: &'a [usize],
+    features: &'a Features,
     exact: bool,
-) -> Vec<(usize, usize)> {
-    let duplicates = |bucket: &[usize], position: usize| {
-        bucket[position + 1..]
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    bucket.iter().enumerate().flat_map(move |(pos, &left)| {
+        bucket[pos + 1..]
             .iter()
-            .filter(|right| is_duplicate_pair(&records[bucket[position]], &records[**right], features, exact))
-            .map(|right| (bucket[position], *right))
-            .collect::<Vec<_>>()
-    };
-    let mut edges = Vec::new();
-    for bucket in buckets.values().filter(|bucket| bucket.len() > 1) {
-        edges.extend((0..bucket.len()).flat_map(|position| duplicates(bucket, position)));
-    }
-    edges
+            .copied()
+            .filter(move |&right| is_duplicate_pair(&records[left], &records[right], features, exact))
+            .map(move |right| (left, right))
+    })
+}
+
+fn sorted_group(records: &[TypeRecord], members: Vec<usize>) -> Vec<TypeRecord> {
+    let mut group: Vec<TypeRecord> = members.into_iter().map(|index| records[index].clone()).collect();
+    group.sort_by(|left, right| (&left.path, left.line, &left.name).cmp(&(&right.path, right.line, &right.name)));
+    group
 }
 
 fn duplicate_groups(records: &[TypeRecord], features: &Features) -> Vec<Vec<TypeRecord>> {
-    let mut names: BTreeMap<(Ecosystem, String, String), Vec<usize>> = BTreeMap::new();
-    let mut fields: BTreeMap<(Ecosystem, String, BTreeSet<String>), Vec<usize>> = BTreeMap::new();
+    let mut names: FxHashMap<(Ecosystem, &str, String), Vec<usize>> = FxHashMap::default();
+    let mut fields: FxHashMap<(Ecosystem, &str, &BTreeSet<String>), Vec<usize>> = FxHashMap::default();
     for (index, record) in records.iter().enumerate() {
-        let root = record.root.clone();
         names
-            .entry((record.ecosystem, root.clone(), record.name.to_lowercase()))
+            .entry((record.ecosystem, record.root.as_str(), record.name.to_lowercase()))
             .or_default()
             .push(index);
         if record.fields.len() >= MIN_RENAMED_FIELDS {
             fields
-                .entry((record.ecosystem, root, record.fields.clone()))
+                .entry((record.ecosystem, record.root.as_str(), &record.fields))
                 .or_default()
                 .push(index);
         }
     }
-    let mut edges = duplicate_edges(records, &names, features, false);
-    edges.extend(duplicate_edges(records, &fields, features, true));
+    let mut edges = Vec::new();
+    for bucket in names.values().filter(|bucket| bucket.len() > 1) {
+        edges.extend(bucket_pairs(records, bucket, features, false));
+    }
+    for bucket in fields.values().filter(|bucket| bucket.len() > 1) {
+        edges.extend(bucket_pairs(records, bucket, features, true));
+    }
     union_find_groups(records.len(), &edges)
         .into_iter()
-        .map(|members| {
-            let mut group: Vec<TypeRecord> = members.into_iter().map(|index| records[index].clone()).collect();
-            group.sort_by_key(|record| (record.path.clone(), record.line, record.name.clone()));
-            group
-        })
+        .map(|members| sorted_group(records, members))
         .collect()
 }
 
@@ -178,16 +184,12 @@ fn group_finding(group: &[TypeRecord], checked: &Checked) -> Option<Finding> {
 }
 
 fn finding_key(finding: &Finding) -> (&str, usize, &str, &str) {
-    (
-        &finding.path,
-        finding.line,
-        finding.check_id.as_str(),
-        finding.message.as_str(),
-    )
+    (&finding.path, finding.line, &finding.check_id, &finding.message)
 }
 
-pub(super) fn findings_for_records(records: Vec<TypeRecord>, paths: &[String], checked: &Checked) -> Vec<Finding> {
-    let record_paths = records.iter().map(|record| record.path.clone()).collect::<Vec<_>>();
+pub(crate) fn findings_for_records(records: Vec<TypeRecord>, paths: &[String], checked: &Checked) -> Vec<Finding> {
+    let unique: FxHashSet<&str> = records.iter().map(|record| record.path.as_str()).collect();
+    let record_paths: Vec<String> = unique.into_iter().map(str::to_string).collect();
     let features = super::super::contract_features::isolated_features(paths, &record_paths);
     let mut findings: Vec<Finding> = duplicate_groups(&records, &features)
         .iter()

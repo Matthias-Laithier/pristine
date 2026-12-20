@@ -118,8 +118,8 @@ fn decode_python_import(item: &Value) -> Option<PythonImport> {
         .map(|name| name.as_str().map(str::to_string))
         .collect::<Option<Vec<_>>>()?;
     Some(PythonImport {
-        line: line.as_u64()? as usize,
-        level: level.as_u64()? as usize,
+        line: usize::try_from(line.as_u64()?).ok()?,
+        level: usize::try_from(level.as_u64()?).ok()?,
         module: module.as_str()?.to_string(),
         names,
     })
@@ -144,7 +144,7 @@ pub fn decode_script_specifiers(raw: &Value) -> Option<Vec<ScriptSpec>> {
     }
     pairs
         .iter()
-        .map(|pair| Some((pair[0].as_str()?.to_string(), pair[1].as_u64()? as usize)))
+        .map(|pair| Some((pair[0].as_str()?.to_string(), usize::try_from(pair[1].as_u64()?).ok()?)))
         .collect()
 }
 

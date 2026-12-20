@@ -58,24 +58,23 @@ pub fn args(values: &[&str]) -> Vec<String> {
 pub fn loaded(project: &TempProject) -> Project {
     load_project(&project.path())
 }
-pub fn findings(project: &TempProject, checks: &[fn(&Project) -> Vec<Finding>]) -> Vec<Finding> {
-    let loaded = loaded(project);
-    checks.iter().flat_map(|check| check(&loaded)).collect()
+pub fn findings(project: &TempProject, check: fn(&Project) -> Vec<Finding>) -> Vec<Finding> {
+    check(&loaded(project))
 }
-pub fn messages(project: &TempProject, checks: &[fn(&Project) -> Vec<Finding>]) -> Vec<String> {
-    findings(project, checks)
+pub fn messages(project: &TempProject, check: fn(&Project) -> Vec<Finding>) -> Vec<String> {
+    findings(project, check)
         .into_iter()
         .map(|finding| finding.message)
         .collect()
 }
-pub fn severity_messages(project: &TempProject, checks: &[fn(&Project) -> Vec<Finding>]) -> Vec<(Severity, String)> {
-    findings(project, checks)
+pub fn severity_messages(project: &TempProject, check: fn(&Project) -> Vec<Finding>) -> Vec<(Severity, String)> {
+    findings(project, check)
         .into_iter()
         .map(|finding| (finding.severity, finding.message))
         .collect()
 }
-pub fn summaries(project: &TempProject, checks: &[fn(&Project) -> Vec<Finding>]) -> Vec<(Severity, String, usize)> {
-    findings(project, checks)
+pub fn summaries(project: &TempProject, check: fn(&Project) -> Vec<Finding>) -> Vec<(Severity, String, usize)> {
+    findings(project, check)
         .into_iter()
         .map(|finding| (finding.severity, finding.message, finding.line))
         .collect()

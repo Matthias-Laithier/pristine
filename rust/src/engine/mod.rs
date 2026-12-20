@@ -2,6 +2,7 @@ mod facts;
 mod inspect;
 mod plan;
 mod process;
+mod scheduling;
 mod workers;
 
 use std::path::Path;
@@ -13,9 +14,10 @@ use crate::reports::outcomes::Outcome;
 use crate::services::outcome_cache::OutcomeCache;
 
 pub use self::inspect::inspect_file;
-pub use self::plan::{GRAPH_CONTEXT_CHECKS, default_jobs};
-use self::plan::{import_edges, selected_path_checks, sort_lpt};
+pub use self::plan::{default_jobs, needs_repository_graph};
+use self::plan::{import_edges, selected_path_checks};
 pub use self::process::worker_main;
+use self::scheduling::sort_lpt;
 use self::workers::PathRun;
 
 pub struct ExecutionResult {
@@ -24,12 +26,19 @@ pub struct ExecutionResult {
     pub edges: Option<Vec<crate::reports::triage::DependencyEdge>>,
 }
 
+pub struct Workers {
+    pub jobs: usize,
+    pub in_process: bool,
+}
+
 struct Execution<'a> {
     files: &'a [String],
     only: &'a [String],
     need_edges: bool,
     graph_files: Option<&'a [String]>,
     jobs: usize,
+    in_process: bool,
+    cache_root: Option<&'a Path>,
     cache: Option<OutcomeCache>,
     outcomes: FxHashMap<String, Outcome>,
 }
@@ -40,6 +49,7 @@ fn open_cache(cache_root: Option<&Path>) -> Option<OutcomeCache> {
     cache_root.map(OutcomeCache::open)
 }
 
+#[cfg(test)]
 fn lookup(cache: &Option<OutcomeCache>, files: &[String], need_facts: bool) -> Lookup {
     match cache.as_ref() {
         Some(store) if need_facts => store.lookup_fast_batch(files),
@@ -48,22 +58,42 @@ fn lookup(cache: &Option<OutcomeCache>, files: &[String], need_facts: bool) -> L
     }
 }
 
+fn lookup_for_execution(
+    cache: &mut Option<OutcomeCache>,
+    files: &[String],
+    need_facts: bool,
+    may_save: bool,
+) -> Lookup {
+    match cache.as_mut() {
+        Some(store) => store.take_fast_batch(files, need_facts, may_save),
+        None => (FxHashMap::default(), files.to_vec()),
+    }
+}
+
 impl Execution<'_> {
+    fn writes_complete_cache(&self) -> bool {
+        self.cache.is_some() && self.only.is_empty()
+    }
+
     fn inspect_pending(&mut self, mut unchecked: Vec<String>) {
         if unchecked.is_empty() {
             return;
         }
         sort_lpt(&mut unchecked);
-        let only = if self.cache.is_some() { &[] } else { self.only };
-        let fresh = process::inspect_files(&unchecked, self.jobs, only, self.need_edges);
-        for (path, outcome, digest) in fresh {
-            if let (Some(store), Some(hash)) = (self.cache.as_mut(), digest) {
-                store.insert_digest(&path, hash, outcome.clone());
-            }
-            self.outcomes.insert(path, outcome);
-        }
-        if let Some(store) = self.cache.as_mut() {
+        let write_cache = self.writes_complete_cache();
+        let inspected_at_ns = OutcomeCache::now_ns();
+        let fresh = process::inspect_files(&unchecked, self.jobs, self.only, self.need_edges, self.in_process);
+        if write_cache && let Some(store) = self.cache.as_mut() {
+            let batch: Vec<(&str, [u8; 32], &Outcome)> = fresh
+                .iter()
+                .filter_map(|(path, outcome, digest)| Some((path.as_str(), (*digest)?, outcome)))
+                .collect();
+            store.insert_digests_batch(&batch, inspected_at_ns);
             let _ = store.save();
+        }
+        self.outcomes.reserve(fresh.len());
+        for (path, outcome, _) in fresh {
+            self.outcomes.insert(path, outcome);
         }
     }
 
@@ -83,13 +113,16 @@ impl Execution<'_> {
         if selected.is_empty() && !self.need_edges {
             return self.result(Vec::new(), None);
         }
-        let _graph_session = workers::seed_graph(&self.outcomes);
-        let mut findings = workers::run_live_path_checks_serially(PathRun {
-            checks: &selected,
-            files: self.files,
-            graph_files: self.graph_files,
-            outcomes: &self.outcomes,
-        });
+        let _graph_session = workers::seed_graph(&self.outcomes, self.cache_root);
+        let mut findings = workers::run_live_path_checks(
+            PathRun {
+                checks: &selected,
+                files: self.files,
+                graph_files: self.graph_files,
+                outcomes: &self.outcomes,
+            },
+            self.jobs,
+        );
         workers::filter_graph_findings(self.files, self.graph_files, &mut findings);
         let edges = import_edges(self.files, self.graph_files, self.need_edges);
         self.result(findings, edges)
@@ -98,23 +131,25 @@ impl Execution<'_> {
 
 pub fn execute_checks(
     files: &[String],
-    jobs: usize,
+    workers: Workers,
     cache_root: Option<&Path>,
     only: &[String],
     need_edges: bool,
     graph_files: Option<&[String]>,
 ) -> ExecutionResult {
     let selected = selected_path_checks(only);
-    let need_facts = !selected.is_empty() || need_edges;
-    let cache = open_cache(cache_root);
-    let (outcomes, unchecked) = lookup(&cache, files, need_facts);
-    let jobs = jobs.max(1);
+    let need_facts = need_edges || selected.iter().any(|check| !check.facts.is_empty());
+    let mut cache = open_cache(cache_root);
+    let (outcomes, unchecked) = lookup_for_execution(&mut cache, files, need_facts, only.is_empty());
+    let jobs = workers.jobs.max(1);
     let mut execution = Execution {
         files,
         only,
         need_edges,
         graph_files,
         jobs,
+        in_process: workers.in_process,
+        cache_root,
         cache,
         outcomes,
     };
@@ -123,74 +158,29 @@ pub fn execute_checks(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use crate::reports::findings::{Finding, Severity};
-    use crate::reports::outcomes::{CheckedOutcome, Outcome};
-    use crate::services::outcome_cache::OutcomeCache;
-
-    use super::lookup;
-
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-    fn with_temp_root(operation: impl FnOnce(&Path)) {
-        let root = std::env::temp_dir().join(format!(
-            "pristine-engine-cache-lookup-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        operation(&root);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn seed_cached_app(root: &Path) -> Outcome {
-        fs::write(root.join("app.py"), "import os\n").unwrap();
-        let mut checked = CheckedOutcome::new(vec![Finding::code("app.py", 1, "STR-1", Severity::Warning, "long")]);
-        checked.py_imports.push((1, 0, "os".to_string(), Vec::new()));
-        let expected = Outcome::checked(checked);
-        let mut cache = OutcomeCache::with_cwd_and_fingerprint(root, root, root.join("cache"), "toolchain-a");
-        assert!(cache.insert("app.py", expected.clone()));
-        assert!(cache.save());
-        expected
-    }
-
-    fn opened(root: &Path) -> Option<OutcomeCache> {
-        Some(OutcomeCache::with_cwd_and_fingerprint(
-            root,
-            root,
-            root.join("cache"),
-            "toolchain-a",
-        ))
-    }
-
-    #[test]
-    fn lookup_loads_facts_when_path_checks_need_them_and_misses_on_corrupt_store() {
-        with_temp_root(|root| {
-            let expected = seed_cached_app(root);
-            let reopened = opened(root);
-            let files = vec!["app.py".to_string()];
-
-            let (full_hits, full_misses) = lookup(&reopened, &files, true);
-            assert!(full_misses.is_empty());
-            assert_eq!(full_hits.get("app.py"), Some(&expected));
-
-            let (light_hits, light_misses) = lookup(&reopened, &files, false);
-            assert!(light_misses.is_empty());
-            let Outcome::Checked(checked) = light_hits.get("app.py").unwrap() else {
-                panic!("expected checked light hit");
-            };
-            assert!(checked.py_imports.is_empty());
-
-            let store_path = reopened.as_ref().unwrap().store_path().to_path_buf();
-            fs::write(&store_path, b"corrupt").unwrap();
-            let (hits, misses) = lookup(&opened(root), &files, true);
-            assert!(hits.is_empty());
-            assert_eq!(misses, files);
-        });
-    }
+pub(crate) fn run_path_fixture(files: &[String], check: &crate::checks::definitions::PathCheck) -> Vec<Finding> {
+    let mut plan = plan::FilePlan::default();
+    plan.select(vec![check.check_id.to_string()], false);
+    let needs = plan::FactNeeds::from_facts(check.facts, false);
+    let outcomes = files
+        .iter()
+        .map(|path| {
+            let (outcome, _) = inspect::inspect_file_impl(path, &mut plan, needs);
+            assert!(!matches!(outcome, Outcome::Unchecked(_)), "{path}: {outcome:?}");
+            (path.clone(), outcome)
+        })
+        .collect();
+    let _session = workers::seed_graph(&outcomes, None);
+    workers::run_live_path_checks(
+        PathRun {
+            checks: &[check],
+            files,
+            graph_files: None,
+            outcomes: &outcomes,
+        },
+        1,
+    )
 }
+
+#[cfg(test)]
+mod tests;

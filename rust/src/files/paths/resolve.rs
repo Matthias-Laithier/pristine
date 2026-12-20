@@ -61,7 +61,13 @@ fn resolve_name(path: &mut String, name: String, rest: &mut Vec<Part>, seen: &mu
     resolve_link(path, newpath, rest, seen);
 }
 
-pub fn realpath(filename: &str) -> String {
+fn canonical_string(path: std::path::PathBuf) -> String {
+    path.into_os_string()
+        .into_string()
+        .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+}
+
+fn realpath_walk(filename: &str) -> String {
     let mut rest: Vec<Part> = filename
         .trim_end_matches('/')
         .split('/')
@@ -83,6 +89,15 @@ pub fn realpath(filename: &str) -> String {
         }
     }
     path
+}
+
+pub fn realpath(filename: &str) -> String {
+    if !filename.is_empty()
+        && let Ok(resolved) = fs::canonicalize(filename)
+    {
+        return canonical_string(resolved);
+    }
+    realpath_walk(filename)
 }
 
 fn resolve_child(directory: &str, name: &str) -> String {
@@ -169,7 +184,7 @@ impl PathResolver {
         real
     }
 
-    pub(super) fn candidate(&self, location: &str) -> String {
+    pub(crate) fn candidate(&self, location: &str) -> String {
         let (directory, separator, name) = rpartition(location, '/');
         let base = self.resolve_dir(if directory.is_empty() { separator } else { directory });
         if base == directory && directory != separator {

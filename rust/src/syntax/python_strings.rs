@@ -34,8 +34,26 @@ pub fn interpolations<'a>(node: Node<'a>) -> Vec<Node<'a>> {
         .collect()
 }
 
+fn has_interpolation(node: Node<'_>) -> bool {
+    match node.kind() {
+        "concatenated_string" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor).any(has_interpolation)
+        }
+        "string" => {
+            if node.named_child_count() == 0 {
+                return false;
+            }
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .any(|child| child.child_by_field_name("expression").is_some())
+        }
+        _ => false,
+    }
+}
+
 pub fn is_constant_string(node: Node<'_>) -> bool {
-    STRING_KINDS.contains(&node.kind()) && interpolations(node).is_empty()
+    STRING_KINDS.contains(&node.kind()) && !has_interpolation(node)
 }
 
 pub fn interpolated_string<'a>(node: Node<'a>) -> Option<BuiltString<'a>> {

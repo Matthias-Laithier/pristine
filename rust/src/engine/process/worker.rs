@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -6,42 +6,34 @@ use std::time::{Duration, Instant};
 
 use crate::reports::outcomes::Outcome;
 
-use super::super::inspect::inspect_file_impl;
-use super::super::plan::FactNeeds;
+pub(super) use super::codec::Reply;
+pub use super::codec::worker_main;
+use super::codec::{Protocol, encode_binary_request, read_reply};
+#[cfg(test)]
+use super::codec::{WORKER_BIN_ENV, encode_json_request};
 
-pub(super) type Reply = (Outcome, Option<[u8; 32]>);
 pub(super) type Fresh = (String, Outcome, Option<[u8; 32]>);
 
-const MAX_REPLY: u64 = 64 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(70);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const UNSTARTABLE_WORKER_REASON: &str = "the worker could not start";
 pub(super) const LOST_FILE_REASON: &str = "the parser crashed or timed out on this file";
-
-pub fn worker_main() -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let (path, only, edges): (String, Vec<String>, bool) = serde_json::from_str(&line?)?;
-        let needs = FactNeeds::for_selectors(&only, edges);
-        let reply = inspect_file_impl(&path, &only, needs);
-        serde_json::to_writer(&mut output, &reply)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
-    }
-    Ok(())
-}
 
 pub(super) struct Worker {
     pub(super) child: Child,
     input: Option<Sender<Vec<u8>>>,
     replies: Receiver<Reply>,
     reader: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    protocol: Protocol,
+    configured: Option<(Vec<String>, bool)>,
     healthy: bool,
 }
 
 pub(super) fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    let mut pause = Duration::from_millis(1);
+    let mut spins = 0u8;
+    let mut pause = Duration::from_micros(250);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
@@ -51,6 +43,11 @@ pub(super) fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
+        if spins < 32 {
+            spins += 1;
+            thread::yield_now();
+            continue;
+        }
         thread::sleep(pause.min(remaining));
         pause = (pause * 2).min(Duration::from_millis(10));
     }
@@ -68,21 +65,19 @@ impl Drop for Worker {
     }
 }
 
-fn read_reply(reader: &mut impl BufRead) -> Option<Reply> {
-    let mut line = Vec::new();
-    reader.take(MAX_REPLY).read_until(b'\n', &mut line).ok()?;
-    if line.last() != Some(&b'\n') {
-        return None;
-    }
-    serde_json::from_slice(&line).ok()
-}
-
-fn exchange(mut stdin: impl Write, mut output: impl BufRead, requests: Receiver<Vec<u8>>, sender: Sender<Reply>) {
+fn exchange(
+    protocol: Protocol,
+    mut stdin: impl Write,
+    mut output: impl BufRead,
+    requests: Receiver<Vec<u8>>,
+    sender: Sender<Reply>,
+) {
+    let mut buf = Vec::new();
     for request in requests {
         if stdin.write_all(&request).is_err() {
             break;
         }
-        let Some(reply) = read_reply(&mut output) else {
+        let Some(reply) = read_reply(protocol, &mut output, &mut buf) else {
             break;
         };
         if sender.send(reply).is_err() {
@@ -93,6 +88,7 @@ fn exchange(mut stdin: impl Write, mut output: impl BufRead, requests: Receiver<
 
 fn spawn_exchange(
     child: &mut Child,
+    protocol: Protocol,
     requests: Receiver<Vec<u8>>,
     sender: Sender<Reply>,
 ) -> io::Result<thread::JoinHandle<()>> {
@@ -105,11 +101,11 @@ fn spawn_exchange(
         .take()
         .ok_or_else(|| io::Error::other("missing worker stdout"))?;
     let output = BufReader::new(stdout);
-    thread::Builder::new().spawn(move || exchange(stdin, output, requests, sender))
+    thread::Builder::new().spawn(move || exchange(protocol, stdin, output, requests, sender))
 }
 
 impl Worker {
-    pub(super) fn start(command: &mut Command) -> io::Result<Self> {
+    fn start_with(command: &mut Command, protocol: Protocol) -> io::Result<Self> {
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -122,16 +118,44 @@ impl Worker {
             input: Some(input),
             replies,
             reader: None,
+            #[cfg(test)]
+            protocol,
+            configured: None,
             healthy: false,
         };
-        worker.reader = Some(spawn_exchange(&mut worker.child, requests, sender)?);
+        worker.reader = Some(spawn_exchange(&mut worker.child, protocol, requests, sender)?);
         worker.healthy = true;
         Ok(worker)
     }
 
+    #[cfg(test)]
+    pub(super) fn start(command: &mut Command) -> io::Result<Self> {
+        command.env_remove(WORKER_BIN_ENV);
+        Self::start_with(command, Protocol::JsonLines)
+    }
+
+    pub(super) fn start_binary(command: &mut Command) -> io::Result<Self> {
+        Self::start_with(command, Protocol::Binary)
+    }
+
+    fn encode_request(&mut self, path: &str, only: &[String], edges: bool) -> io::Result<Vec<u8>> {
+        #[cfg(test)]
+        if matches!(self.protocol, Protocol::JsonLines) {
+            return encode_json_request(path, only, edges);
+        }
+        let unchanged = self
+            .configured
+            .as_ref()
+            .is_some_and(|(saved_only, saved_edges)| saved_only.as_slice() == only && *saved_edges == edges);
+        if unchanged {
+            return encode_binary_request(path, None);
+        }
+        self.configured = Some((only.to_vec(), edges));
+        encode_binary_request(path, Some((only, edges)))
+    }
+
     pub(super) fn request(&mut self, path: &str, only: &[String], edges: bool, timeout: Duration) -> io::Result<Reply> {
-        let mut request = serde_json::to_vec(&(path, only, edges))?;
-        request.push(b'\n');
+        let request = self.encode_request(path, only, edges)?;
         self.healthy = false;
         self.input
             .as_ref()

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::reports::findings::{Finding, Severity};
-use crate::reports::outcomes::{CheckedOutcome, Outcome};
+use crate::reports::outcomes::{CheckedOutcome, Outcome, RustBackendFacts};
 use crate::services::outcome_cache::OutcomeCache;
 use crate::services::test_support::TestDirectory;
 
@@ -55,6 +55,23 @@ fn light_and_full_batches_restore_from_the_single_atomic_store() {
     assert!(full_misses.is_empty());
     assert_eq!(full_hits.get("app.py"), Some(&outcome));
     assert_eq!(reopened.lookup("app.py"), Some(outcome));
+}
+
+#[test]
+fn backend_facts_round_trip_through_the_persistent_store() {
+    let directory = TestDirectory::new("pristine-backend-cache");
+    let root = directory.path();
+    fs::write(root.join("app.rs"), "fn main() { app.nest(prefix, router); }").unwrap();
+    let mut checked = CheckedOutcome::new(Vec::new());
+    checked.rust_backend = Some(RustBackendFacts {
+        has_unresolved_mount: true,
+        ..RustBackendFacts::default()
+    });
+    let outcome = Outcome::checked(checked);
+    let mut cache = opened(root, "toolchain-a");
+    assert!(cache.insert("app.rs", outcome.clone()));
+    assert!(cache.save());
+    assert_eq!(opened(root, "toolchain-a").lookup_fast("app.rs"), Some(outcome));
 }
 
 #[test]

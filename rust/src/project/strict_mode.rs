@@ -11,16 +11,17 @@ use crate::project::strictness::linting::typescript::eslint_shortfall;
 use crate::reports::findings::{Finding, Severity};
 
 const BROAD_EXCLUDES: &str = "* ** **/*.py **/*.rs **/*.ts **/*.tsx **/*.js src src/* src/** app app/* app/**";
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[
-    checks::strict_type_checking,
-    checks::typescript_strict_advisories,
-    contract_exclude_shortfall,
-    ruff_shortfall,
-    eslint_shortfall,
-    biome_shortfall,
-    cargo_shortfall,
-    python_annotations,
-];
+pub fn check_strict_mode(project: &Project) -> Vec<Finding> {
+    let mut findings = checks::strict_type_checking(project);
+    findings.extend(checks::typescript_strict_advisories(project));
+    findings.extend(contract_exclude_shortfall(project));
+    findings.extend(ruff_shortfall(project));
+    findings.extend(eslint_shortfall(project));
+    findings.extend(biome_shortfall(project));
+    findings.extend(cargo_shortfall(project));
+    findings.extend(python_annotations(project));
+    findings
+}
 fn contract_exclude_shortfall(project: &Project) -> Vec<Finding> {
     let Ok(contract) = load_contract(&project.root) else {
         return Vec::new();
@@ -63,7 +64,7 @@ mod tests {
             ("Cargo.toml", "[package]\nname = \"app\"\n"),
             ("Makefile", "check:\n\tcargo clippy\n"),
         ]);
-        let messages = messages(&project, CHECKS);
+        let messages = messages(&project, check_strict_mode);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("cargo clippy does not deny warnings"));
     }

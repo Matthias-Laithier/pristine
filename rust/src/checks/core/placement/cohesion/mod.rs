@@ -1,4 +1,3 @@
-pub(crate) mod feature;
 pub(crate) mod module;
 pub(crate) mod shared;
 

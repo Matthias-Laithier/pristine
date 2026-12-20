@@ -29,12 +29,6 @@ pub fn write_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, na
     }
 }
 
-pub fn pattern_shape<'a>(content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) -> String {
-    let mut out = String::new();
-    write_pattern(&mut out, content, node, names);
-    out
-}
-
 pub fn extract_params<'a>(content: &'a [u8], function: Node<'_>) -> (Vec<&'a str>, String) {
     let is_async = has_token(content, function, "async");
     let is_generator = function.kind().contains("generator") || has_token(content, function, "*");
@@ -45,22 +39,57 @@ pub fn extract_params<'a>(content: &'a [u8], function: Node<'_>) -> (Vec<&'a str
     let mut first = true;
     if let Some(formal) = function.child_by_field_name("parameters") {
         for_each_named_child(formal, |child| {
-            append_shape(&mut header, &mut first, pattern_shape(content, child, &mut names));
+            append_pattern(&mut header, &mut first, content, child, &mut names);
         });
     } else if let Some(single) = function.child_by_field_name("parameter") {
-        append_shape(&mut header, &mut first, pattern_shape(content, single, &mut names));
+        append_pattern(&mut header, &mut first, content, single, &mut names);
     }
     header.push(')');
     (names, header)
 }
 
-pub fn collect_pattern_names<'a>(content: &'a [u8], node: Option<Node<'_>>) -> FxHashSet<&'a str> {
+fn pattern_child_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "required_parameter" | "optional_parameter" => Some("pattern"),
+        "assignment_pattern" | "object_assignment_pattern" => Some("left"),
+        "pair_pattern" => Some("value"),
+        _ => None,
+    }
+}
+
+pub fn collect_pattern_names_into<'a>(content: &'a [u8], node: Option<Node<'_>>, out: &mut FxHashSet<&'a str>) {
     let Some(node) = node else {
-        return FxHashSet::default();
+        return;
     };
-    let mut names = Vec::new();
-    write_pattern(&mut String::new(), content, node, &mut names);
-    names.into_iter().collect()
+    let kind = node.kind();
+    if let Some(field) = pattern_child_field(kind) {
+        collect_pattern_names_into(content, node.child_by_field_name(field), out);
+        return;
+    }
+    match kind {
+        "identifier" => {
+            let text = node_str(content, node);
+            if text != "this" {
+                out.insert(text);
+            }
+        }
+        "shorthand_property_identifier_pattern" => {
+            out.insert(node_str(content, node));
+        }
+        "object_pattern" | "array_pattern" => {
+            for_each_named_child(node, |child| collect_pattern_names_into(content, Some(child), out));
+        }
+        "rest_pattern" if node.named_child_count() > 0 => {
+            collect_pattern_names_into(content, node.named_child(0), out);
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_pattern_names<'a>(content: &'a [u8], node: Option<Node<'_>>) -> FxHashSet<&'a str> {
+    let mut out = FxHashSet::default();
+    collect_pattern_names_into(content, node, &mut out);
+    out
 }
 
 fn write_identifier<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
@@ -124,13 +153,19 @@ fn write_rest_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, n
     }
 }
 
-fn append_shape(header: &mut String, first: &mut bool, shape: String) {
+fn append_pattern<'a>(
+    header: &mut String,
+    first: &mut bool,
+    content: &'a [u8],
+    node: Node<'_>,
+    names: &mut Vec<&'a str>,
+) {
     if *first {
         *first = false;
     } else {
         header.push(',');
     }
-    header.push_str(&shape);
+    write_pattern(header, content, node, names);
 }
 
 fn has_token(content: &[u8], node: Node<'_>, token: &str) -> bool {

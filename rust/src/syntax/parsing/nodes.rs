@@ -3,10 +3,8 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 
 use super::MODULE_WRAPPER_FIELDS;
-use crate::syntax::{
-    ASYNC_KINDS, COMMENT_KINDS, CommentText, DOCSTRING_CONTAINERS, FUNCTION_KINDS, Language, ParsedFile, line_of,
-    named_children, named_subtree, node_text,
-};
+use crate::syntax::splat::{KindSet, collect_named, next_bounded};
+use crate::syntax::{ASYNC_KINDS, FUNCTION_KINDS, ParsedFile, named_children, named_subtree, node_text};
 
 pub const MODULE_EXPRESSION_KIND: &str = "expression_statement";
 pub const ASYNC_KEYWORD: &str = "async";
@@ -28,10 +26,24 @@ pub fn typed_nodes<'a>(source: &'a ParsedFile, kinds: &[&str]) -> Vec<Node<'a>> 
 }
 
 pub fn typed_subtree_nodes<'a>(source: Node<'a>, kinds: &[&str]) -> Vec<Node<'a>> {
-    subtree_nodes(source)
-        .into_iter()
-        .filter(|node| kinds.contains(&node.kind()))
-        .collect()
+    if let &[kind] = kinds {
+        let target = source.language().id_for_node_kind(kind, true);
+        if target == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cursor = source.walk();
+        collect_named(&mut cursor, |id| id == target, &mut out);
+        return out;
+    }
+    let kind_set = KindSet::from_kinds(&source.language(), kinds);
+    if kind_set.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = source.walk();
+    collect_named(&mut cursor, |id| kind_set.contains(id), &mut out);
+    out
 }
 
 pub fn unwrapped(mut node: Node<'_>) -> Node<'_> {
@@ -65,8 +77,14 @@ pub fn top_level_statements(source: &ParsedFile) -> Vec<Node<'_>> {
 }
 
 pub fn compact_str(text: &str) -> Cow<'_, str> {
-    if text.bytes().any(|byte| matches!(byte, b' ' | b'\n' | b'\t' | b'\r')) {
-        Cow::Owned(text.split_whitespace().collect())
+    let bytes = text.as_bytes();
+    if bytes.iter().any(|&byte| byte <= b' ') && bytes.iter().any(|&byte| matches!(byte, b' ' | b'\n' | b'\t' | b'\r'))
+    {
+        let mut out = String::with_capacity(text.len());
+        for part in text.split_whitespace() {
+            out.push_str(part);
+        }
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(text)
     }
@@ -93,96 +111,55 @@ pub fn is_async(node: Node<'_>) -> bool {
         && (0..node.child_count().min(ASYNC_SCAN_LIMIT)).any(|index| node.child(index).is_some_and(has_async_keyword))
 }
 
-fn first_expression(container: Node<'_>) -> Option<Node<'_>> {
-    let first = container.named_child(0)?;
-    if first.kind() != MODULE_EXPRESSION_KIND {
-        return Some(first);
-    }
-    if first.named_child_count() != 1 {
-        return None;
-    }
-    first.named_child(0)
-}
-
-fn docstring_container(node: Node<'_>) -> Option<Node<'_>> {
-    if !matches!(node.kind(), "docstring" | "string") {
-        return None;
-    }
-    let parent = node.parent()?;
-    let container = if parent.kind() == MODULE_EXPRESSION_KIND {
-        parent.parent()?
-    } else {
-        parent
-    };
-    if !DOCSTRING_CONTAINERS.contains(&container.kind()) {
-        return None;
-    }
-    (first_expression(container) == Some(node)).then_some(container)
-}
-
-pub fn is_first_docstring(node: Node<'_>) -> bool {
-    docstring_container(node).is_some()
-}
-
-pub fn is_docstring(node: Node<'_>) -> bool {
-    docstring_container(node).is_some()
-}
-
 pub fn owned_nodes<'a>(scope: Node<'a>, stop_kinds: &[&str]) -> Vec<Node<'a>> {
-    let mut pending = named_children(scope);
-    pending.reverse();
     let mut output = Vec::new();
-    while let Some(node) = pending.pop() {
-        if stop_kinds.contains(&node.kind()) {
+    let mut cursor = scope.walk();
+    if !cursor.goto_first_child() {
+        return output;
+    }
+    let stops = KindSet::from_kinds(&scope.language(), stop_kinds);
+    let mut depth = 1usize;
+    loop {
+        let node = cursor.node();
+        let keep = node.is_named() && !stops.contains(node.kind_id());
+        if keep {
+            output.push(node);
+        }
+        if keep && cursor.goto_first_child() {
+            depth += 1;
             continue;
         }
-        output.push(node);
-        pending.extend(named_children(node).into_iter().rev());
+        if !next_bounded(&mut cursor, &mut depth, 1) {
+            return output;
+        }
     }
-    output
 }
 
 pub fn returns_jsx(function: Node<'_>) -> bool {
     let Some(body) = function.child_by_field_name("body") else {
         return false;
     };
-    let mut pending = vec![body];
-    while let Some(current) = pending.pop() {
-        if JSX_KINDS.contains(&current.kind()) {
+    let language = body.language();
+    let jsx = KindSet::from_kinds(&language, JSX_KINDS);
+    if jsx.is_empty() {
+        return false;
+    }
+    let nested = KindSet::from_kinds(&language, FUNCTION_KINDS);
+    let mut cursor = body.walk();
+    let mut depth = 0usize;
+    loop {
+        let node = cursor.node();
+        let id = node.kind_id();
+        if node.is_named() && jsx.contains(id) {
             return true;
         }
-        if (current == body || !FUNCTION_KINDS.contains(&current.kind())) && current.named_child_count() > 0 {
-            pending.extend(named_children(current));
+        let descend = node.is_named() && (depth == 0 || !nested.contains(id));
+        if descend && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        if !next_bounded(&mut cursor, &mut depth, 0) {
+            return false;
         }
     }
-    false
-}
-
-fn docstring_comments(parsed: &ParsedFile) -> Vec<CommentText> {
-    if parsed.language != Language::Python {
-        return Vec::new();
-    }
-    parsed
-        .nodes_of(DOCSTRING_CONTAINERS)
-        .into_iter()
-        .filter_map(|container| first_expression(container).filter(|node| is_docstring(*node)))
-        .map(|candidate| CommentText {
-            line: line_of(candidate),
-            text: parsed.node_text(candidate).to_string(),
-            is_documentation: true,
-        })
-        .collect()
-}
-
-pub fn comments(parsed: &ParsedFile) -> Vec<CommentText> {
-    let mut items: Vec<CommentText> = parsed
-        .nodes_of(COMMENT_KINDS)
-        .into_iter()
-        .map(|node| super::comment_text(&parsed.text, node))
-        .collect();
-    items.extend(docstring_comments(parsed));
-    if items.len() > 1 {
-        items.sort_by_key(|comment| comment.line);
-    }
-    items
 }

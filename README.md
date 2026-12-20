@@ -37,6 +37,8 @@ pristine check --changed --context  # check git-modified files with source lines
 pristine project .                  # check Makefile, lint/type config, and lockfiles
 pristine guide                      # print the 7-line guide for coding agents
 pristine checks                     # list the checks and their scope
+pristine checks --language rust     # list checks applicable to Rust
+pristine checks SAFE --language rust --json
 ```
 
 To use Pristine with an AI coding agent, add this to `AGENTS.md` or `CLAUDE.md`:
@@ -47,6 +49,8 @@ Before coding, run `pristine guide`. Run `pristine check` on touched directories
 
 ## What it checks
 
+`pristine checks --json` includes `scope` (`file`, `path`, or `project`) and a `languages` array for each check. Use `--language` with `rust`, `python`, `javascript` (including JSX), `typescript` (including TSX), or `sql` (migration paths only). An empty array marks language-independent checks such as asset placement and project tooling. The filter applies to the catalog; `pristine check` selects checks from the files it discovers.
+
 Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, and `.rs`. Run Pristine alongside your formatter, linter, type checker, and test suite.
 
 - **Structure (`STR`)** - file and function size, nesting depth, comments, exact and structural (renamed-variable) function clones, directory layout, and module cohesion.
@@ -56,6 +60,10 @@ Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`
 - **Project (`PROJ`, `audit`)** - Makefile targets, verification gates, strict formatter/lint/type-checker config, lockfiles, and optional `pristine audit` checks via OSV-Scanner.
 
 Run `pristine checks [ID|GROUP]` to print exact coverage and exemptions.
+
+To add a native file, path or project check, put its descriptor, implementation and tests in `rust/src/checks/rules/<group>_<number>_<name>/mod.rs`. Cargo discovers the rule on the next build. See `docs/extending-checks.md` in the source checkout for examples and `benchmarks/README.md` for comparing two CLI builds.
+
+For Rust, `pristine checks SAFE --language rust` lists patterns such as discarded I/O errors, detached Tokio tasks, synchronous lock guards held across `.await`, and unbounded queues. `pristine checks TEST --language rust` covers inline tests and separate test files. Pristine uses syntax and local bindings to recognize these patterns. It does not expand arbitrary macros, resolve all receiver types, or follow values through other functions. Run `cargo clippy` and `cargo test` alongside it.
 
 ## Common flags
 
@@ -90,7 +98,11 @@ reason = "centralize filesystem paths"
 
 ## Performance
 
-Pristine inspects files in isolated worker processes. `--jobs N` limits concurrency to N workers and defaults to half the CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Repository checks run on every scan, including when files are cached. Pass `--no-cache` to recheck every selected file.
+Pristine inspects files in isolated worker processes by default. `--jobs N` limits concurrency to N file workers and defaults to half the CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Repository checks run on every scan, including when files are cached. Pass `--no-cache` to recheck every selected file.
+
+For trusted local sources, `pristine check --in-process --jobs 4 .` runs file checks on threads and avoids worker startup and JSON transfer. Rust panics that unwind leave the affected file unchecked. Threads share a process: a native crash or stack overflow can terminate the scan, and a blocked read or parser has no per-file timeout. Use the default workers when you need fault isolation.
+
+`--only` reuses complete cached results where available. On a miss it runs just the selected rules and their required analysis, leaving the full file cache untouched. Full scans save small edits in a bounded delta and periodically compact the cache. The import graph reuses resolved edges when the import records and resolution inputs still match. Pass `--no-cache` to bypass both stores.
 
 | Repository | Language | Files | Lines | First run | Repeat run |
 | --- | --- | ---: | ---: | ---: | ---: |

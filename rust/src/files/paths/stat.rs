@@ -1,21 +1,20 @@
-use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::Path;
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::ops::is_symlink;
 use super::resolve::{PathResolver, realpath};
+use super::{has_fresh_stats, record_discovered_file_stat, record_discovered_file_stats};
+
+const PARALLEL_STAT_THRESHOLD: usize = 256;
 
 pub const S_IFMT: u32 = 0o170_000;
 pub const S_IFREG: u32 = 0o100_000;
 pub const S_IFDIR: u32 = 0o040_000;
 pub const S_IFLNK: u32 = 0o120_000;
-
-thread_local! {
-    static FRESH_STATS: RefCell<Option<FxHashMap<String, FileStat>>> = const { RefCell::new(None) };
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStat {
@@ -97,34 +96,6 @@ pub fn stat(path: impl AsRef<Path>) -> io::Result<FileStat> {
     fs::metadata(path).map(|metadata| FileStat::from_metadata(&metadata))
 }
 
-pub(crate) fn replace_fresh_stats() -> Option<FxHashMap<String, FileStat>> {
-    FRESH_STATS.with(|cell| cell.borrow_mut().replace(FxHashMap::default()))
-}
-
-pub(crate) fn restore_fresh_stats(stats: Option<FxHashMap<String, FileStat>>) {
-    FRESH_STATS.with(|cell| *cell.borrow_mut() = stats);
-}
-
-pub fn discovered_file_stat(path: &str) -> Option<FileStat> {
-    FRESH_STATS.with(|cell| cell.borrow().as_ref().and_then(|stats| stats.get(path).copied()))
-}
-
-pub fn discovered_file_stats() -> Option<FxHashMap<String, FileStat>> {
-    FRESH_STATS.with(|cell| cell.borrow().clone())
-}
-
-pub(crate) fn with_discovered_file_stats<R>(read: impl FnOnce(Option<&FxHashMap<String, FileStat>>) -> R) -> R {
-    FRESH_STATS.with(|cell| read(cell.borrow().as_ref()))
-}
-
-pub fn record_discovered_file_stat(path: &str, stat: FileStat) {
-    FRESH_STATS.with(|cell| {
-        if let Some(stats) = cell.borrow_mut().as_mut() {
-            stats.insert(path.to_string(), stat);
-        }
-    });
-}
-
 fn store_regular(path: &str, stat: FileStat, stats: &mut FxHashMap<String, FileStat>) {
     if stat.is_file() {
         stats.insert(path.to_string(), stat);
@@ -156,6 +127,16 @@ fn finish_resolution(candidate: String, symlink: bool) -> String {
     if symlink { realpath(&candidate) } else { candidate }
 }
 
+fn stat_candidate(candidate: String) -> (String, Option<FileStat>) {
+    let Ok(stat) = lstat(&candidate) else {
+        return (candidate, None);
+    };
+    if stat.is_symlink() {
+        return (realpath(&candidate), None);
+    }
+    (candidate, stat.is_file().then_some(stat))
+}
+
 impl PathResolver {
     pub fn resolve(
         &self,
@@ -172,5 +153,26 @@ impl PathResolver {
         let candidate = self.candidate(location);
         let symlink = recorded_link(&candidate);
         finish_resolution(candidate, symlink)
+    }
+
+    pub fn resolve_recorded_batch(&self, candidates: Vec<String>) -> Vec<String> {
+        let entries: Vec<(String, Option<FileStat>)> = if candidates.len() >= PARALLEL_STAT_THRESHOLD {
+            candidates.into_par_iter().map(stat_candidate).collect()
+        } else {
+            candidates.into_iter().map(stat_candidate).collect()
+        };
+        if !has_fresh_stats() {
+            return entries.into_iter().map(|(path, _)| path).collect();
+        }
+        let mut paths = Vec::with_capacity(entries.len());
+        let mut recorded = Vec::with_capacity(entries.len());
+        for (path, stat) in entries {
+            if let Some(stat) = stat {
+                recorded.push((path.clone(), stat));
+            }
+            paths.push(path);
+        }
+        record_discovered_file_stats(recorded);
+        paths
     }
 }

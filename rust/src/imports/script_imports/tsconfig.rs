@@ -5,13 +5,14 @@ use rustc_hash::FxHashMap;
 pub use super::tsconfig_loader::alias_targets;
 use crate::imports::edges::{cwd_realpath, realpath};
 use crate::imports::paths::{dirname, needs_normalization};
-use crate::imports::script_imports::tsconfig_loader::{TsPathConfig, dir_ts_config};
+use crate::imports::script_imports::tsconfig_loader::{TsConfigProbeRecorder, TsPathConfig, dir_ts_config_recorded};
 
 #[derive(Debug, Default)]
 pub struct TsConfigLookup {
     cache: FxHashMap<String, Option<TsPathConfig>>,
     resolved: FxHashMap<String, String>,
     git_roots: Option<FxHashMap<String, Option<String>>>,
+    recorder: Option<TsConfigProbeRecorder>,
 }
 
 thread_local! {
@@ -30,6 +31,17 @@ impl TsConfigLookup {
             git_roots,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_recorder() -> Self {
+        Self {
+            recorder: Some(TsConfigProbeRecorder::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn into_recorder(self) -> Option<TsConfigProbeRecorder> {
+        self.recorder
     }
 
     fn cache_resolved(&mut self, path: &str, resolved: String) -> String {
@@ -70,7 +82,7 @@ impl TsConfigLookup {
         self.resolve_uncached(path)
     }
 
-    fn resolve_dir(&mut self, directory: &str, base_dir: Option<&str>) -> String {
+    pub(crate) fn resolve_dir(&mut self, directory: &str, base_dir: Option<&str>) -> String {
         if directory.is_empty() || directory == "." {
             let resolved = base_dir.map(str::to_string).unwrap_or_else(cwd_realpath);
             self.resolved.insert(resolved.clone(), resolved.clone());
@@ -89,17 +101,21 @@ impl TsConfigLookup {
         self.resolve_abs(&candidate)
     }
 
-    fn has_git(&self, candidate: &str) -> bool {
-        match &self.git_roots {
+    fn has_git(&mut self, candidate: &str) -> bool {
+        let exists = match &self.git_roots {
             Some(roots) => roots.get(candidate).map_or_else(
                 || std::path::Path::new(candidate).join(".git").exists(),
                 |root| root.as_deref() == Some(candidate),
             ),
             None => std::path::Path::new(candidate).join(".git").exists(),
+        };
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record_git(candidate, exists);
         }
+        exists
     }
 
-    fn next_candidate(&self, candidate: &str) -> Option<String> {
+    fn next_candidate(&mut self, candidate: &str) -> Option<String> {
         if self.has_git(candidate) {
             return None;
         }
@@ -115,7 +131,7 @@ impl TsConfigLookup {
                 break cached.clone();
             }
             visited.push(candidate.clone());
-            if let Some(config) = dir_ts_config(std::path::Path::new(&candidate)) {
+            if let Some(config) = dir_ts_config_recorded(std::path::Path::new(&candidate), self.recorder.as_mut()) {
                 break Some(config);
             }
             let Some(parent) = self.next_candidate(&candidate) else {
@@ -131,6 +147,9 @@ impl TsConfigLookup {
 
     pub fn find(&mut self, directory: &str, base_dir: Option<&str>) -> Option<TsPathConfig> {
         let start = self.resolve_dir(directory, base_dir);
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record_dir(directory, &start);
+        }
         self.walk_config(&start)
     }
 }

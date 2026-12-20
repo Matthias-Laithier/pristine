@@ -26,10 +26,14 @@ const LOCKFILES: &[(&str, &[&str])] = &[
     ("package.json", JS_LOCKFILES),
     ("Cargo.toml", &["Cargo.lock"]),
 ];
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[uncommitted_lockfiles, conflicting_lockfiles];
 static TEST_FILE_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(?:test_.+\.py|.+_test\.(?:py|[cm]?[jt]sx?)|.+\.(?:test|spec|cy)\.[cm]?[jt]sx?)$").ok()
 });
+pub fn check_lockfiles(project: &Project) -> Vec<Finding> {
+    let mut findings = uncommitted_lockfiles(project);
+    findings.extend(conflicting_lockfiles(project));
+    findings
+}
 pub(crate) fn is_test_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let name = parts.last().copied().unwrap_or(path);

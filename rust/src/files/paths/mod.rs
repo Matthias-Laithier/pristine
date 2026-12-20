@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use rustc_hash::FxHashMap;
 
@@ -11,30 +12,40 @@ pub use ops::{
     pure_path_string, pure_posix_parts, python_name, python_suffix, rpartition, rsplit_once,
 };
 pub use resolve::{PathResolver, realpath};
-pub(crate) use stat::with_discovered_file_stats;
-pub use stat::{
-    FileStat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, discovered_file_stat, discovered_file_stats, lstat,
-    record_discovered_file_stat, stat,
-};
+pub use stat::{FileStat, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, lstat, stat};
+
+pub(crate) type SharedFileStats = Arc<RwLock<FxHashMap<String, FileStat>>>;
 
 thread_local! {
+    static FRESH_STATS: RefCell<Option<SharedFileStats>> = const { RefCell::new(None) };
     static RESOLVER: RefCell<Option<(String, PathResolver)>> = const { RefCell::new(None) };
 }
 
 pub struct FreshFileStatsGuard {
-    previous_stats: Option<FxHashMap<String, FileStat>>,
+    previous_stats: Option<SharedFileStats>,
     previous_resolver: Option<(String, PathResolver)>,
 }
 
 impl Drop for FreshFileStatsGuard {
     fn drop(&mut self) {
-        stat::restore_fresh_stats(self.previous_stats.take());
+        FRESH_STATS.with(|cell| *cell.borrow_mut() = self.previous_stats.take());
         RESOLVER.with(|cell| *cell.borrow_mut() = self.previous_resolver.take());
     }
 }
 
+pub(crate) struct FreshStatsScopeGuard {
+    previous: Option<SharedFileStats>,
+}
+
+impl Drop for FreshStatsScopeGuard {
+    fn drop(&mut self) {
+        FRESH_STATS.with(|cell| *cell.borrow_mut() = self.previous.take());
+    }
+}
+
 pub fn fresh_file_stats() -> FreshFileStatsGuard {
-    let previous_stats = stat::replace_fresh_stats();
+    let fresh = Arc::new(RwLock::new(FxHashMap::default()));
+    let previous_stats = FRESH_STATS.with(|cell| cell.borrow_mut().replace(fresh));
     let cwd = current_dir();
     let previous_resolver =
         RESOLVER.with(|cell| cell.borrow_mut().replace((cwd.clone(), PathResolver::canonical(&cwd))));
@@ -42,6 +53,67 @@ pub fn fresh_file_stats() -> FreshFileStatsGuard {
         previous_stats,
         previous_resolver,
     }
+}
+
+pub(crate) fn current_fresh_stats() -> Option<SharedFileStats> {
+    FRESH_STATS.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) fn attach_fresh_stats(stats: Option<SharedFileStats>) -> FreshStatsScopeGuard {
+    let previous = FRESH_STATS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), stats));
+    FreshStatsScopeGuard { previous }
+}
+
+pub fn discovered_file_stat(path: &str) -> Option<FileStat> {
+    FRESH_STATS.with(|cell| {
+        let guard = cell.borrow();
+        let stats = guard.as_ref()?.read().unwrap_or_else(PoisonError::into_inner);
+        stats.get(path).copied()
+    })
+}
+
+pub fn discovered_file_stats() -> Option<FxHashMap<String, FileStat>> {
+    FRESH_STATS.with(|cell| {
+        let guard = cell.borrow();
+        let stats = guard.as_ref()?.read().unwrap_or_else(PoisonError::into_inner);
+        Some(stats.clone())
+    })
+}
+
+pub(crate) fn with_discovered_file_stats<R>(read: impl FnOnce(Option<&FxHashMap<String, FileStat>>) -> R) -> R {
+    FRESH_STATS.with(|cell| {
+        let guard = cell.borrow();
+        match guard.as_ref() {
+            Some(shared) => {
+                let stats = shared.read().unwrap_or_else(PoisonError::into_inner);
+                read(Some(&stats))
+            }
+            None => read(None),
+        }
+    })
+}
+
+pub fn record_discovered_file_stat(path: &str, stat: FileStat) {
+    FRESH_STATS.with(|cell| {
+        if let Some(shared) = cell.borrow().as_ref() {
+            shared
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(path.to_string(), stat);
+        }
+    });
+}
+
+pub(crate) fn has_fresh_stats() -> bool {
+    FRESH_STATS.with(|cell| cell.borrow().is_some())
+}
+
+pub(crate) fn record_discovered_file_stats(entries: impl IntoIterator<Item = (String, FileStat)>) {
+    FRESH_STATS.with(|cell| {
+        if let Some(shared) = cell.borrow().as_ref() {
+            shared.write().unwrap_or_else(PoisonError::into_inner).extend(entries);
+        }
+    });
 }
 
 pub fn discovery_resolver(cwd: &str) -> PathResolver {

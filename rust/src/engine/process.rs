@@ -1,3 +1,5 @@
+mod codec;
+mod threaded;
 mod worker;
 
 use std::io;
@@ -8,6 +10,7 @@ use std::thread;
 
 use crate::reports::outcomes::Outcome;
 
+use self::codec::WORKER_BIN_ENV;
 pub use self::worker::worker_main;
 use self::worker::{Fresh, UNSTARTABLE_WORKER_REASON, Worker, inspect};
 #[cfg(all(test, unix))]
@@ -47,18 +50,35 @@ impl<F: Fn() -> io::Result<Worker> + Sync> WorkQueue<'_, F> {
     }
 }
 
-fn start_workers<F: Fn() -> io::Result<Worker>>(count: usize, start_worker: &F) -> Vec<Worker> {
-    let mut workers = Vec::with_capacity(count);
-    for _ in 0..count {
-        let Ok(worker) = start_worker() else {
-            if workers.len() > 1 {
-                workers.pop();
-            }
-            break;
-        };
-        workers.push(worker);
+fn collect_started(results: Vec<io::Result<Worker>>) -> Vec<Worker> {
+    let mut workers = Vec::with_capacity(results.len());
+    let mut had_error = false;
+    for result in results {
+        match result {
+            Ok(worker) => workers.push(worker),
+            Err(_) => had_error = true,
+        }
+    }
+    if had_error && workers.len() > 1 {
+        workers.pop();
     }
     workers
+}
+
+fn start_workers<F: Fn() -> io::Result<Worker> + Sync>(count: usize, start_worker: &F) -> Vec<Worker> {
+    if count <= 1 {
+        return start_worker().into_iter().collect();
+    }
+    let results = thread::scope(|scope| {
+        let handles: Vec<_> = (1..count)
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, start_worker).ok())
+            .collect();
+        let mut started = Vec::with_capacity(handles.len() + 1);
+        started.push(start_worker());
+        started.extend(handles.into_iter().filter_map(|handle| handle.join().ok()));
+        started
+    });
+    collect_started(results)
 }
 
 fn unstartable_results(paths: &[String]) -> Vec<Fresh> {
@@ -128,12 +148,21 @@ where
     results
 }
 
-pub(super) fn inspect_files(paths: &[String], jobs: usize, only: &[String], edges: bool) -> Vec<Fresh> {
+pub(super) fn inspect_files(
+    paths: &[String],
+    jobs: usize,
+    only: &[String],
+    edges: bool,
+    in_process: bool,
+) -> Vec<Fresh> {
+    if in_process && !paths.is_empty() {
+        return threaded::inspect_files(paths, jobs, only, edges);
+    }
     let Ok(exe) = std::env::current_exe() else {
         return unstartable_results(paths);
     };
     inspect_files_with(paths, jobs, only, edges, || {
-        Worker::start(Command::new(&exe).arg("--inspect-worker"))
+        Worker::start_binary(Command::new(&exe).arg("--inspect-worker").env(WORKER_BIN_ENV, "1"))
     })
 }
 

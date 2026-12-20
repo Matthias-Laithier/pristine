@@ -1,13 +1,13 @@
-use std::borrow::Cow;
-
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::checks::core::placement::cohesion::shared::Set;
 use crate::checks::definitions::PathCheckContext;
 use crate::imports::edges::SourceFile;
 use crate::imports::python_statements::{PythonImport, python_imports};
-use crate::imports::script_imports::specifiers::{MAX_NAMED_IMPORT_LINES, raw_script_specifiers, script_named_at};
-use crate::reports::outcomes::{CheckedOutcome, Outcome};
+use crate::imports::script_imports::specifiers::{
+    MAX_NAMED_IMPORT_LINES, encode_script_named_imports, script_named_at,
+};
+use crate::reports::outcomes::Outcome;
 
 pub(crate) fn cohesion_import_names(table: &str, line: usize, symbols: &Set) -> Option<Vec<String>> {
     let needle = format!("\n{line}:");
@@ -29,17 +29,12 @@ pub(crate) fn cohesion_import_names(table: &str, line: usize, symbols: &Set) -> 
     })
 }
 
-fn statement_names(statement: &PythonImport, symbols: &Set, stem: &str) -> Option<Vec<String>> {
-    let matched: Vec<String> = statement
-        .names
-        .iter()
-        .filter(|name| symbols.contains(*name))
-        .cloned()
-        .collect();
+fn matched_names(names: &[String], symbols: &Set, stem: &str) -> Option<Vec<String>> {
+    let matched: Vec<String> = names.iter().filter(|name| symbols.contains(*name)).cloned().collect();
     if !matched.is_empty() {
         return Some(matched);
     }
-    if statement.names.is_empty() || statement.names.iter().any(|name| name == stem) {
+    if names.is_empty() || names.iter().any(|name| name == stem) {
         return None;
     }
     Some(Vec::new())
@@ -48,30 +43,24 @@ fn statement_names(statement: &PythonImport, symbols: &Set, stem: &str) -> Optio
 fn python_names_at(statements: &[PythonImport], line: usize, symbols: &Set, stem: &str) -> Option<Vec<String>> {
     let mut imported = Vec::new();
     for statement in statements.iter().filter(|statement| statement.line == line) {
-        let matched = statement_names(statement, symbols, stem)?;
+        let matched = matched_names(&statement.names, symbols, stem)?;
         imported.extend(matched);
     }
     Some(imported)
 }
 
-fn outcome_imports(outcome: &CheckedOutcome) -> Vec<PythonImport> {
-    outcome
-        .py_imports
-        .iter()
-        .map(|(line, level, module, names)| PythonImport {
-            line: *line,
-            level: *level,
-            module: module.clone(),
-            names: names.clone(),
-        })
-        .collect()
-}
-
-fn load_python(ctx: &PathCheckContext, source: &SourceFile) -> Vec<PythonImport> {
-    match ctx.outcomes.get(&source.path) {
-        Some(Outcome::Checked(outcome)) => outcome_imports(outcome),
-        _ => python_imports(source.text()),
+fn python_outcome_names_at(
+    statements: &[(usize, usize, String, Vec<String>)],
+    line: usize,
+    symbols: &Set,
+    stem: &str,
+) -> Option<Vec<String>> {
+    let mut imported = Vec::new();
+    for (_, _, _, names) in statements.iter().filter(|(stmt_line, _, _, _)| *stmt_line == line) {
+        let matched = matched_names(names, symbols, stem)?;
+        imported.extend(matched);
     }
+    Some(imported)
 }
 
 pub(crate) struct SymbolCache<'ctx, 'a> {
@@ -94,11 +83,13 @@ impl<'ctx, 'a> SymbolCache<'ctx, 'a> {
         symbols: &Set,
         stem: &str,
     ) -> Option<Vec<String>> {
-        let ctx = self.ctx;
+        if let Some(Outcome::Checked(outcome)) = self.ctx.outcomes.get(&source.path) {
+            return python_outcome_names_at(&outcome.py_imports, line, symbols, stem);
+        }
         let statements = self
             .python
             .entry(source.path.clone())
-            .or_insert_with(|| load_python(ctx, source));
+            .or_insert_with(|| python_imports(source.text()));
         python_names_at(statements, line, symbols, stem)
     }
 
@@ -159,29 +150,6 @@ pub(crate) fn named_imports_at(text: &str, line: usize) -> Option<Vec<String>> {
     names_at(&mut Cursor::new(text), line)
 }
 
-fn import_row(cursor: &mut Cursor<'_>, line: usize) -> Option<String> {
-    Some(format!("{line}:{}", names_at(cursor, line)?.join(",")))
-}
-
 pub(crate) fn encoded_script_imports(text: &str, specs: Option<&[(String, usize)]>) -> String {
-    let found = specs.map_or_else(|| Cow::Owned(raw_script_specifiers(text)), Cow::Borrowed);
-    if found.is_empty() {
-        return String::new();
-    }
-    let mut cursor = Cursor::new(text);
-    let mut seen = FxHashSet::default();
-    let mut rows = Vec::new();
-    for (_, line) in found.iter() {
-        if !seen.insert(*line) {
-            continue;
-        }
-        if let Some(row) = import_row(&mut cursor, *line) {
-            rows.push(row);
-        }
-    }
-    if rows.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}\n", rows.join("\n"))
-    }
+    encode_script_named_imports(text, specs)
 }

@@ -152,7 +152,13 @@ impl ImportCache {
     }
 
     fn write_entries(&self, kept: Entries) {
-        let payload = serde_json::to_vec(&Value::Object(kept)).unwrap_or_default();
+        let payload = match serde_json::to_vec(&Value::Object(kept)) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("pristine: cannot serialize import cache: {error}");
+                return;
+            }
+        };
         let mut data = seal(&self.secret, &payload).into_bytes();
         data.push(SEAL_SEPARATOR);
         data.extend_from_slice(&payload);

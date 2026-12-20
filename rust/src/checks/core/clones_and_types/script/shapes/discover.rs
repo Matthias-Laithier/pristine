@@ -52,7 +52,7 @@ pub fn for_each_named_child<'a>(node: Node<'a>, mut visit: impl FnMut(Node<'a>))
 }
 
 pub fn long_script_functions<'a>(parsed: &'a ParsedFile, table: &ShapeTable) -> Vec<(Node<'a>, Node<'a>)> {
-    if parsed.total_named == 0 {
+    if parsed.total_named() == 0 {
         return long_script_functions_in_tree(parsed.root(), table);
     }
     parsed

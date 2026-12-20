@@ -15,7 +15,7 @@ fn project(recipe: &str, extra: Option<(&str, &str)>, cargo: bool) -> TempProjec
 }
 fn assert_install(project: &TempProject, unfrozen: &str, frozen: &str) {
     assert_eq!(
-        install_messages(project, CHECKS),
+        install_messages(project, unfrozen_installs),
         vec![(
             Severity::Error,
             format!("'{unfrozen}' can rewrite the lockfile; install in frozen mode with '{frozen}'")
@@ -23,7 +23,7 @@ fn assert_install(project: &TempProject, unfrozen: &str, frozen: &str) {
     );
 }
 fn assert_clean(project: &TempProject, recipe: &str) {
-    assert!(install_messages(project, CHECKS).is_empty(), "{recipe}");
+    assert!(install_messages(project, unfrozen_installs).is_empty(), "{recipe}");
 }
 #[test]
 fn unfrozen_installs_are_errors() {

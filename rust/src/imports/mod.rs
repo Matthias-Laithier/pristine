@@ -1,6 +1,7 @@
 pub mod barrels;
 pub mod cycles;
 pub mod edges;
+pub mod graph_cache;
 pub mod import_cache;
 pub mod paths;
 pub mod python_imports;

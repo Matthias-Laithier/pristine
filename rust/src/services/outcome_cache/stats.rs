@@ -1,18 +1,35 @@
 use std::borrow::Cow;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::files::classification::BINARY_SNIFF_BYTES;
-use crate::files::paths::{FileStat, realpath};
+use crate::files::paths::{FileStat, realpath, with_discovered_file_stats};
 
 use super::entries::StatSignature;
+use super::store::PARALLEL_MINIMUM;
+
+pub(super) enum StatLookup {
+    Regular(StatSignature),
+    Symlink(StatSignature),
+}
+
+impl StatLookup {
+    pub(super) fn signature(&self) -> StatSignature {
+        match *self {
+            Self::Regular(signature) | Self::Symlink(signature) => signature,
+        }
+    }
+}
 
 pub(super) fn is_valid_key(path: &str) -> bool {
     if path.is_empty() || path.contains('\0') {
         return false;
+    }
+    #[cfg(unix)]
+    if !path.contains("..") {
+        return true;
     }
     let parsed = Path::new(path);
     if parsed.is_absolute() {
@@ -58,16 +75,69 @@ fn cached_stat<'a>(
     stats.get(location.to_string_lossy().as_ref())
 }
 
-fn existing_stat<'a>(
-    cached_stats: Option<&'a FxHashMap<String, FileStat>>,
+pub(super) fn is_discovered_file(path: &str, base: &Path, cached_stats: Option<&FxHashMap<String, FileStat>>) -> bool {
+    let parsed = Path::new(path);
+    let location = stat_location(parsed, base);
+    cached_stat(cached_stats, parsed, location.as_ref()).is_some_and(FileStat::is_file)
+}
+
+fn cached_stat_lookup(stats: &FxHashMap<String, FileStat>, path: &Path, location: &Path) -> Option<StatLookup> {
+    if let Some(stat) = cached_stat(Some(stats), path, location) {
+        return stat
+            .is_file()
+            .then(|| StatLookup::Regular(StatSignature::from_file_stat(stat)));
+    }
+    let resolved = realpath(location.to_string_lossy().as_ref());
+    stats
+        .get(&resolved)
+        .filter(|stat| stat.is_file())
+        .map(|stat| StatLookup::Symlink(StatSignature::from_file_stat(stat)))
+}
+
+pub(super) fn file_stat_lookup(
     path: &Path,
     location: &Path,
-) -> Option<&'a FileStat> {
-    let stats = cached_stats.filter(|stats| !stats.is_empty())?;
-    cached_stat(Some(stats), path, location).or_else(|| {
-        let resolved = realpath(location.to_string_lossy().as_ref());
-        stats.get(&resolved)
-    })
+    cached_stats: Option<&FxHashMap<String, FileStat>>,
+) -> Option<StatLookup> {
+    if let Some(stats) = cached_stats.filter(|stats| !stats.is_empty())
+        && let Some(lookup) = cached_stat_lookup(stats, path, location)
+    {
+        return Some(lookup);
+    }
+    let metadata = fs::symlink_metadata(location).ok()?;
+    if metadata.is_file() {
+        return Some(StatLookup::Regular(StatSignature::from_metadata(&metadata)));
+    }
+    if metadata.file_type().is_symlink() {
+        let target = fs::metadata(location).ok()?;
+        return target
+            .is_file()
+            .then(|| StatLookup::Symlink(StatSignature::from_metadata(&target)));
+    }
+    None
+}
+
+pub(super) fn find_deleted_paths<'a>(base: &Path, paths: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let to_check: Vec<String> = with_discovered_file_stats(|cached_stats| {
+        paths
+            .filter(|path| !is_discovered_file(path, base, cached_stats))
+            .cloned()
+            .collect()
+    });
+    if to_check.is_empty() {
+        return Vec::new();
+    }
+    if to_check.len() >= PARALLEL_MINIMUM {
+        to_check
+            .into_par_iter()
+            .filter(|path| !resolve_path(base, path).is_file())
+            .collect()
+    } else {
+        to_check
+            .into_iter()
+            .filter(|path| !resolve_path(base, path).is_file())
+            .collect()
+    }
 }
 
 pub(super) fn file_stat_signature(
@@ -76,68 +146,5 @@ pub(super) fn file_stat_signature(
     cached_stats: Option<&FxHashMap<String, FileStat>>,
 ) -> Option<StatSignature> {
     let location = stat_location(path, base);
-    match existing_stat(cached_stats, path, location.as_ref()) {
-        Some(stat) => stat.is_file().then(|| StatSignature::from_file_stat(stat)),
-        None => fs::metadata(location.as_ref())
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| StatSignature::from_metadata(&metadata)),
-    }
-}
-
-fn read_head(file: &mut fs::File, head: &mut [u8]) -> Option<usize> {
-    let mut filled = 0;
-    while filled < head.len() {
-        match file.read(&mut head[filled..]) {
-            Ok(0) => break,
-            Ok(count) => filled += count,
-            Err(_) => return None,
-        }
-    }
-    Some(filled)
-}
-
-fn finish_hash(file: &mut fs::File, hasher: &mut blake3::Hasher) -> Option<[u8; 32]> {
-    let mut buffer = [0u8; 65_536];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => return Some(hasher.finalize().into()),
-            Ok(count) => {
-                hasher.update(&buffer[..count]);
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-pub(super) fn hash_file(file: &mut fs::File) -> Option<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    finish_hash(file, &mut hasher)
-}
-
-pub(super) fn matches_content_hash(location: &Path, expected: &[u8; 32], allow_head: bool) -> bool {
-    let Ok(mut file) = fs::File::open(location) else {
-        return false;
-    };
-    let mut head = [0u8; BINARY_SNIFF_BYTES];
-    let Some(filled) = read_head(&mut file, &mut head) else {
-        return false;
-    };
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&head[..filled]);
-    if (allow_head || filled < head.len()) && hasher.finalize().as_bytes() == expected {
-        return true;
-    }
-    if filled < head.len() {
-        return false;
-    }
-    finish_hash(&mut file, &mut hasher).is_some_and(|digest| &digest == expected)
-}
-
-pub(super) fn hash_stat(hasher: &mut blake3::Hasher, signature: StatSignature) {
-    hasher.update(&signature.dev.to_le_bytes());
-    hasher.update(&signature.ino.to_le_bytes());
-    hasher.update(&signature.size.to_le_bytes());
-    hasher.update(&signature.mtime_ns.to_le_bytes());
-    hasher.update(&signature.ctime_ns.to_le_bytes());
+    file_stat_lookup(path, location.as_ref(), cached_stats).map(|lookup| lookup.signature())
 }

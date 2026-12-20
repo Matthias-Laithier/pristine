@@ -89,6 +89,13 @@ fn imported_names_and_qualified_callees_cover_dotted_forms() {
     let import = parsed.nodes_of(IMPORT_KINDS)[0];
     let name = children_by_field(import, "name")[0];
     assert_eq!(local_name(&parsed.text, name), "urllib");
+
+    let unicode = parse(Language::Python, "from asyncio import create_task as task_é\n");
+    let unicode_bindings = import_bindings(&unicode);
+    assert_eq!(
+        qualified_callee("task_é", &unicode_bindings).as_deref(),
+        Some("asyncio.create_task")
+    );
 }
 
 #[test]

@@ -30,6 +30,8 @@ fn deduplicates_touched_and_excludes_touched_from_dependents() {
 
 #[test]
 fn percentage_rounding_matches_python_ties_to_even() {
+    assert_eq!(round_one(0.05), 0.1);
+    assert_eq!(round_one(0.15), 0.1);
     assert_eq!(round_one(6.25), 6.2);
     assert_eq!(round_one(18.75), 18.8);
     assert_eq!(round_one(0.625), 0.6);
