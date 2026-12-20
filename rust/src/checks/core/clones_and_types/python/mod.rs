@@ -1,5 +1,5 @@
-pub(super) mod clone;
-pub(super) mod structural;
+pub(crate) mod clone;
+pub(crate) mod structural;
 
 use tree_sitter::Node;
 

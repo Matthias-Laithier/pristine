@@ -1,0 +1,102 @@
+async fn map_err_post_use(mutex: std::sync::Mutex<Vec<u8>>) -> Result<(), Err> {
+    let mut guard = mutex.lock().map_err(Err::from)?;
+    let item = fetch().await?;
+    guard.push(item);
+    Ok(())
+}
+
+async fn implicit_drop_lock(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let guard = mutex.lock()?;
+    let val = *guard;
+    send(val).await?;
+    Ok(())
+}
+
+async fn implicit_drop_no_unwrap(mutex: std::sync::Mutex<u8>) {
+    let guard = mutex.lock();
+    work().await;
+}
+
+async fn proven_use_on_generic_read(store: Store) {
+    let handle = store.read();
+    work().await;
+    use_handle(&handle);
+}
+
+async fn partial_branch_drop_still_held(mutex: std::sync::Mutex<u8>, cond: bool) -> Result<(), Err> {
+    let guard = mutex.lock()?;
+    if cond {
+        drop(guard);
+    }
+    work().await;
+    Ok(())
+}
+
+async fn drop_in_if_await_in_else(mutex: std::sync::Mutex<u8>, cond: bool) -> Result<(), Err> {
+    let guard = mutex.lock()?;
+    if cond {
+        drop(guard);
+    } else {
+        work().await;
+    }
+    Ok(())
+}
+
+async fn typed_rwlock_read_implicit_drop(store: std::sync::RwLock<u8>) -> Result<(), Err> {
+    let value = store.read()?;
+    work().await;
+    Ok(())
+}
+
+async fn same_block_alias_still_held(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let guard = mutex.lock()?;
+    let g2 = guard;
+    work().await;
+    Ok(())
+}
+
+async fn same_block_tuple_still_held(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let guard = mutex.lock()?;
+    let pair = (guard, 1);
+    work().await;
+    Ok(())
+}
+
+async fn same_block_struct_still_held(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let guard = mutex.lock()?;
+    let holder = Holder { guard };
+    work().await;
+    Ok(())
+}
+
+fn async_closure_holds_lock(mutex: std::sync::Mutex<u8>) {
+    let _ = async || {
+        let guard = mutex.lock()?;
+        work().await;
+        Ok::<(), Err>(())
+    };
+}
+
+async fn assigned_alias_still_held(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let g2;
+    let guard = mutex.lock()?;
+    g2 = guard;
+    work().await;
+    Ok(())
+}
+
+async fn assigned_tuple_still_held(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let pair;
+    let guard = mutex.lock()?;
+    pair = (guard, 1);
+    work().await;
+    Ok(())
+}
+
+async fn assigned_struct_still_held(mutex: std::sync::Mutex<u8>) -> Result<(), Err> {
+    let holder;
+    let guard = mutex.lock()?;
+    holder = Holder { guard };
+    work().await;
+    Ok(())
+}

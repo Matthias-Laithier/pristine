@@ -3,12 +3,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rustc_hash::FxHashMap;
 
-use crate::imports::edges::{ImportEdge, SourceFile};
-use crate::imports::python_imports::read_all_python_edges;
 use crate::imports::python_statements::PythonImport;
 use crate::imports::repository::session::ImportGraph;
 use crate::imports::rust_imports::RustImport;
-use crate::imports::script_imports::edges::read_script_edges;
 
 static SHARED_SESSION_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static SHARED_SESSION_ID: AtomicUsize = AtomicUsize::new(0);
@@ -17,7 +14,7 @@ static SESSION_TRANSITION: Mutex<()> = Mutex::new(());
 static SHARED_GRAPHS: OnceLock<Mutex<FxHashMap<GraphKey, SharedGraphCell>>> = OnceLock::new();
 static SHARED_WORKER_IMPORTS: OnceLock<Mutex<FxHashMap<SeedKey, Arc<SeededImports>>>> = OnceLock::new();
 
-type GraphKey = (usize, String, Vec<String>);
+type GraphKey = (usize, String, [u8; 32]);
 type SeedKey = (usize, String);
 type SharedGraphCell = Arc<OnceLock<Arc<ImportGraph>>>;
 
@@ -78,6 +75,8 @@ fn transition() -> MutexGuard<'static, ()> {
 fn prune_finished(retain_from: usize) {
     shared_graphs().retain(|(session, _, _), _| *session >= retain_from);
     shared_worker_seeds().retain(|(session, _), _| *session >= retain_from);
+    crate::imports::graph_cache::prune_session_cache_roots(retain_from);
+    crate::checks::core::clones_and_types::io::source::clear_text_cache();
 }
 
 pub fn enter_shared_graph_session() -> SharedGraphSession {
@@ -95,11 +94,20 @@ impl Drop for SharedGraphSession {
         let _transition = transition();
         if SHARED_SESSION_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
             SHARED_SESSION_ID.store(0, Ordering::Release);
+            crate::checks::core::clones_and_types::io::source::clear_text_cache();
         }
     }
 }
 
-fn seed_imports(
+fn merge_map<V>(target: &mut FxHashMap<String, V>, incoming: FxHashMap<String, V>) {
+    if target.is_empty() {
+        *target = incoming;
+    } else {
+        target.extend(incoming);
+    }
+}
+
+pub(crate) fn seed_all_worker_imports(
     python: FxHashMap<String, Vec<PythonImport>>,
     scripts: FxHashMap<String, Vec<(String, usize)>>,
     rust: FxHashMap<String, Vec<RustImport>>,
@@ -110,20 +118,20 @@ fn seed_imports(
     let key = (session, crate::imports::edges::cwd_realpath());
     let mut seeds = shared_worker_seeds();
     let seeds = Arc::make_mut(seeds.entry(key).or_default());
-    seeds.python.extend(python);
-    seeds.scripts.extend(scripts);
-    seeds.rust.extend(rust);
+    merge_map(&mut seeds.python, python);
+    merge_map(&mut seeds.scripts, scripts);
+    merge_map(&mut seeds.rust, rust);
 }
 
 pub fn seed_worker_imports(
     python: FxHashMap<String, Vec<PythonImport>>,
     scripts: FxHashMap<String, Vec<(String, usize)>>,
 ) {
-    seed_imports(python, scripts, FxHashMap::default());
+    seed_all_worker_imports(python, scripts, FxHashMap::default());
 }
 
 pub fn seed_worker_rust_imports(rust: FxHashMap<String, Vec<RustImport>>) {
-    seed_imports(FxHashMap::default(), FxHashMap::default(), rust);
+    seed_all_worker_imports(FxHashMap::default(), FxHashMap::default(), rust);
 }
 
 pub(crate) fn worker_imports(root: &str) -> Option<Arc<SeededImports>> {
@@ -132,19 +140,35 @@ pub(crate) fn worker_imports(root: &str) -> Option<Arc<SeededImports>> {
     (!entry.is_empty()).then(|| Arc::clone(entry))
 }
 
-pub(crate) fn all_files_seeded(expanded: &[String], base: Option<&str>) -> bool {
+pub(crate) fn all_seeded_imports(expanded: &[String], base: Option<&str>) -> Option<Arc<SeededImports>> {
     let root = base.map_or_else(crate::imports::edges::cwd_realpath, str::to_string);
-    let Some(seeds) = worker_imports(&root) else {
-        return false;
-    };
-    expanded.iter().all(|path| seeds.contains(path))
+    let seeds = worker_imports(&root)?;
+    expanded.iter().all(|path| seeds.contains(path)).then_some(seeds)
 }
 
-pub(crate) fn sorted_paths(paths: &[String]) -> Vec<String> {
-    let mut sorted = paths.to_vec();
+pub(crate) fn all_files_seeded(expanded: &[String], base: Option<&str>) -> bool {
+    all_seeded_imports(expanded, base).is_some()
+}
+
+fn hash_paths<'a>(paths: impl Iterator<Item = &'a str>, count: usize) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(count as u64).to_le_bytes());
+    for path in paths {
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().into()
+}
+
+pub(crate) fn path_set_digest(paths: &[String]) -> [u8; 32] {
+    if paths.windows(2).all(|pair| pair[0] < pair[1]) {
+        return hash_paths(paths.iter().map(String::as_str), paths.len());
+    }
+    let mut sorted: Vec<&str> = paths.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     sorted.dedup();
-    sorted
+    hash_paths(sorted.iter().copied(), sorted.len())
 }
 
 fn graph_cell(key: GraphKey) -> SharedGraphCell {
@@ -152,49 +176,7 @@ fn graph_cell(key: GraphKey) -> SharedGraphCell {
     Arc::clone(graphs.entry(key).or_default())
 }
 
-fn build_in_thread(build: impl FnOnce() -> ImportGraph + Send) -> ImportGraph {
-    std::thread::scope(|scope| match scope.spawn(build).join() {
-        Ok(graph) => graph,
-        Err(payload) => std::panic::resume_unwind(payload),
-    })
-}
-
-pub(crate) fn shared_graph(key: GraphKey, build: impl FnOnce() -> ImportGraph + Send) -> Arc<ImportGraph> {
+pub(crate) fn shared_graph(key: GraphKey, build: impl FnOnce() -> ImportGraph) -> Arc<ImportGraph> {
     let cell = graph_cell(key);
-    Arc::clone(cell.get_or_init(|| Arc::new(build_in_thread(build))))
-}
-
-pub(crate) fn into_graph(graph: Arc<ImportGraph>) -> ImportGraph {
-    Arc::try_unwrap(graph).unwrap_or_else(|shared| (*shared).clone())
-}
-
-pub(crate) fn edge_files<'a>(
-    paths: impl Iterator<Item = &'a String>,
-    source_map: &FxHashMap<String, SourceFile>,
-) -> Vec<SourceFile> {
-    paths
-        .filter(|path| source_map.contains_key(*path))
-        .map(|path| SourceFile::lazy(path.clone()))
-        .collect()
-}
-
-pub(crate) fn source_map(sources: FxHashMap<String, Option<SourceFile>>) -> FxHashMap<String, SourceFile> {
-    sources
-        .into_iter()
-        .filter_map(|(path, source)| Some((path, source?)))
-        .collect()
-}
-
-pub(crate) fn read_python(files: &[SourceFile], imports: &FxHashMap<String, Vec<PythonImport>>) -> Vec<ImportEdge> {
-    if files.is_empty() {
-        return Vec::new();
-    }
-    read_all_python_edges(files, Some(imports))
-}
-
-pub(crate) fn read_scripts(files: &[SourceFile], imports: &FxHashMap<String, Vec<(String, usize)>>) -> Vec<ImportEdge> {
-    if files.is_empty() {
-        return Vec::new();
-    }
-    read_script_edges(files, Some(imports))
+    Arc::clone(cell.get_or_init(|| Arc::new(build())))
 }

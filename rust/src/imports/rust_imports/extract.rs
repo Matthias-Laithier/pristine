@@ -1,23 +1,29 @@
 use tree_sitter::{Node, Tree};
 
-use super::declarations::{attribute_mentions_test, preceded_by_path_attribute, previous_attributes, record_include};
+use super::declarations::{attribute_mentions_test, record_include, record_pending_attribute};
 use super::macros::record_macro_mods;
+use super::signals::{FileSignals, ImportKinds, import_kinds};
+use super::use_tree::record_use;
+use crate::files::RUST_TEST_SUPPORT_FILES;
 use crate::imports::paths::basename;
 use crate::reports::outcomes::RustImport;
 use crate::syntax::node_text;
 
 const INTERNAL_CRATES: &[&str] = &["crate", "self", "super", "std", "core", "alloc", "proc_macro", "test"];
-const RUST_TEST_SUPPORT_FILES: &[&str] = &["tests.rs", "tests_support.rs", "test_support.rs"];
-const ITEM_CONTAINERS: &[&str] = &[
-    "source_file",
-    "declaration_list",
-    "block",
-    "function_item",
-    "impl_item",
-    "trait_item",
-    "foreign_mod_item",
-    "expression_statement",
-];
+
+#[derive(Clone, Copy)]
+struct WalkScope {
+    in_test: bool,
+    in_module: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ExtractCtx<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    signals: FileSignals,
+    kinds: &'static ImportKinds,
+}
 
 pub fn external_crates_in_imports(imports: &[RustImport]) -> Vec<(usize, String)> {
     let mut crates: Vec<(usize, String)> = imports
@@ -38,139 +44,114 @@ pub fn is_rust_test_support(path: &str) -> bool {
 }
 
 pub fn extract_rust_imports(text: &str, tree: &Tree) -> Vec<RustImport> {
+    let bytes = text.as_bytes();
+    let signals = FileSignals::from_bytes(bytes);
+    if !signals.has_use && !signals.has_mod && !signals.has_include {
+        return Vec::new();
+    }
+    let ctx = ExtractCtx {
+        text,
+        bytes,
+        signals,
+        kinds: import_kinds(),
+    };
     let mut imports = Vec::new();
-    collect_items(tree.root_node(), text, false, &mut imports);
+    let root_scope = WalkScope {
+        in_test: false,
+        in_module: true,
+    };
+    collect_items(tree.root_node(), ctx, root_scope, &mut imports);
     imports
 }
 
-fn collect_items(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {
+fn collect_items(node: Node<'_>, ctx: ExtractCtx<'_>, scope: WalkScope, out: &mut Vec<RustImport>) {
+    let k = ctx.kinds;
     let mut cursor = node.walk();
-    let mut scope_test = in_test;
+    let (mut scope_test, mut pending_test, mut pending_path) = (scope.in_test, false, None);
     for child in node.named_children(&mut cursor) {
-        let kind = child.kind();
-        if kind == "inner_attribute_item" {
-            scope_test |= attribute_mentions_test(node_text(text, child));
+        let id = child.kind_id();
+        if id == k.inner_attr {
+            scope_test = scope_test || attribute_mentions_test(node_text(ctx.text, child));
             continue;
         }
-        let item_test = scope_test || preceded_by_test_attribute(child, text);
-        match kind {
-            "mod_item" => record_mod(child, text, item_test, out),
-            "use_declaration" => record_use(child, text, item_test, out),
-            "macro_invocation" => {
-                record_include(child, text, item_test, out);
-                record_macro_mods(child, text, item_test, out);
-            }
-            kind if ITEM_CONTAINERS.contains(&kind) => collect_items(child, text, item_test, out),
-            _ => {}
+        if id == k.attr {
+            let (text, has_mod) = (ctx.text, ctx.signals.has_mod);
+            record_pending_attribute(child, text, scope_test, has_mod, &mut pending_test, &mut pending_path);
+            continue;
         }
+        if k.comments.contains(id) {
+            continue;
+        }
+        let item_scope = WalkScope {
+            in_test: scope_test || pending_test,
+            in_module: scope.in_module,
+        };
+        pending_test = false;
+        dispatch_item(child, id, ctx, item_scope, pending_path.take(), out);
     }
 }
 
-fn preceded_by_test_attribute(node: Node<'_>, text: &str) -> bool {
-    previous_attributes(node).any(|previous| attribute_mentions_test(node_text(text, previous)))
+fn dispatch_macro(child: Node<'_>, ctx: ExtractCtx<'_>, scope: WalkScope, out: &mut Vec<RustImport>) {
+    if ctx.signals.has_include {
+        record_include(child, ctx.text, scope.in_test, out);
+    }
+    if scope.in_module && ctx.signals.has_macro_mod {
+        record_macro_mods(child, ctx.text, scope.in_test, out);
+    }
 }
 
-fn record_mod(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {
+fn dispatch_item(
+    child: Node<'_>,
+    id: u16,
+    ctx: ExtractCtx<'_>,
+    scope: WalkScope,
+    item_path: Option<String>,
+    out: &mut Vec<RustImport>,
+) {
+    let k = ctx.kinds;
+    if id == k.mod_item {
+        record_mod(child, ctx, scope, item_path, out);
+    } else if id == k.use_decl {
+        record_use(child, ctx.text, scope.in_test, out);
+    } else if id == k.macro_inv {
+        dispatch_macro(child, ctx, scope, out);
+    } else if k.containers.contains(id)
+        && ctx
+            .signals
+            .slice_may_match(&ctx.bytes[child.start_byte()..child.end_byte()])
+    {
+        let next = WalkScope {
+            in_test: scope.in_test,
+            in_module: scope.in_module && k.module_containers.contains(id),
+        };
+        collect_items(child, ctx, next, out);
+    }
+}
+
+fn record_mod(
+    node: Node<'_>,
+    ctx: ExtractCtx<'_>,
+    scope: WalkScope,
+    attr_path: Option<String>,
+    out: &mut Vec<RustImport>,
+) {
     let Some(name) = node.child_by_field_name("name") else {
         return;
     };
     let Some(body) = node.child_by_field_name("body") else {
-        let path = preceded_by_path_attribute(node, text)
-            .unwrap_or_else(|| node_text(text, name).trim_start_matches("r#").to_string());
+        let path = attr_path.unwrap_or_else(|| node_text(ctx.text, name).trim_start_matches("r#").to_string());
         out.push(RustImport {
             line: node.start_position().row + 1,
             path,
             is_mod_decl: true,
-            in_test,
+            in_test: scope.in_test,
         });
         return;
     };
-    collect_items(body, text, in_test, out);
-}
-
-fn record_use(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {
-    let Some(argument) = node.child_by_field_name("argument") else {
-        return;
-    };
-    let line = node.start_position().row + 1;
-    let mut prefix = Vec::new();
-    let mut paths = Vec::new();
-    flatten_use(argument, text, &mut prefix, &mut paths);
-    for path in paths.into_iter().filter(|path| !path.is_empty()) {
-        out.push(RustImport {
-            line,
-            path,
-            is_mod_decl: false,
-            in_test,
-        });
+    if ctx
+        .signals
+        .slice_may_match(&ctx.bytes[body.start_byte()..body.end_byte()])
+    {
+        collect_items(body, ctx, scope, out);
     }
-}
-
-fn flatten_children(node: Node<'_>, text: &str, prefix: &mut Vec<String>, out: &mut Vec<String>) {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        flatten_use(child, text, prefix, out);
-    }
-}
-
-fn flatten_scoped(node: Node<'_>, text: &str, prefix: &mut Vec<String>, out: &mut Vec<String>) {
-    if let Some(path) = node.child_by_field_name("path") {
-        push_segments(path, text, prefix);
-    }
-    if let Some(list) = node.child_by_field_name("list") {
-        flatten_use(list, text, prefix, out);
-    }
-}
-
-fn flatten_aliased(node: Node<'_>, text: &str, prefix: &mut Vec<String>, out: &mut Vec<String>) {
-    if let Some(path) = node.child_by_field_name("path") {
-        flatten_use(path, text, prefix, out);
-    }
-}
-
-fn flatten_wildcard(node: Node<'_>, text: &str, prefix: &mut Vec<String>, out: &mut Vec<String>) {
-    let mut cursor = node.walk();
-    if let Some(path) = node.named_children(&mut cursor).next() {
-        push_segments(path, text, prefix);
-    }
-    out.push(prefix.join("::"));
-}
-
-fn flatten_use(node: Node<'_>, text: &str, prefix: &mut Vec<String>, out: &mut Vec<String>) {
-    let base = prefix.len();
-    match node.kind() {
-        "use_list" => flatten_children(node, text, prefix, out),
-        "scoped_use_list" => flatten_scoped(node, text, prefix, out),
-        "use_as_clause" => flatten_aliased(node, text, prefix, out),
-        "use_wildcard" => flatten_wildcard(node, text, prefix, out),
-        _ => {
-            push_segments(node, text, prefix);
-            out.push(prefix.join("::"));
-        }
-    }
-    prefix.truncate(base);
-}
-
-fn push_segments(node: Node<'_>, text: &str, segments: &mut Vec<String>) {
-    if node.kind() == "scoped_identifier" {
-        if let Some(path) = node.child_by_field_name("path") {
-            push_segments(path, text, segments);
-        }
-        if let Some(name) = node.child_by_field_name("name") {
-            push_segments(name, text, segments);
-        }
-        return;
-    }
-    let segment = node_text(text, node).trim_start_matches("r#");
-    if is_path_segment(segment) {
-        segments.push(segment.to_string());
-    }
-}
-
-fn is_path_segment(segment: &str) -> bool {
-    segment
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_alphabetic() || first == '_')
-        && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
 }

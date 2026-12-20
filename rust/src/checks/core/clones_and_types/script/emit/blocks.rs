@@ -1,5 +1,5 @@
 use rustc_hash::FxHashMap;
-use tree_sitter::Node;
+use tree_sitter::{Node, TreeCursor};
 
 use super::super::node_str;
 use super::super::patterns::{
@@ -10,39 +10,53 @@ use super::super::shapes::{KIND_IDENTIFIER, KIND_IGNORED};
 use super::ScriptEmitter;
 
 impl<'a> ScriptEmitter<'a> {
-    pub(super) fn emit_jsx(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
-        let name = node.child_by_field_name("name");
+    pub(super) fn emit_jsx(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+        let node = cursor.node();
+        let name_id = node.child_by_field_name("name").map(|name| name.id());
         self.out.pieces(&["(", self.table.kind_name(node.kind_id())]);
-        let mut cursor = node.walk();
-        let mut advanced = cursor.goto_first_child();
-        while advanced {
-            self.emit_jsx_child(cursor.node(), name, scope, depth);
-            advanced = cursor.goto_next_sibling();
+        if !cursor.goto_first_child() {
+            self.out.push(")");
+            return;
         }
+        loop {
+            self.emit_jsx_child(cursor, name_id, scope, depth);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
         self.out.push(")");
     }
 
-    fn emit_jsx_child(&mut self, child: Node<'_>, name: Option<Node<'_>>, scope: Option<usize>, depth: usize) {
+    fn emit_jsx_child(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        name_id: Option<usize>,
+        scope: Option<usize>,
+        depth: usize,
+    ) {
+        let child = cursor.node();
         if self.table.flags(child.kind_id()) & KIND_IGNORED != 0 {
             return;
         }
-        if name.is_some_and(|name| name.id() == child.id()) {
+        if name_id == Some(child.id()) {
             let tag = node_str(self.content, child);
             self.out.pieces(&["(jsx_tag:", tag, ")"]);
             return;
         }
-        self.emit(child, scope, false, depth + 1);
+        self.emit_at(cursor, scope, false, depth + 1);
     }
 
-    pub(super) fn emit_catch(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
-        let bound = collect_pattern_names(self.content, node.child_by_field_name("parameter"));
+    pub(super) fn emit_catch(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+        let bound = collect_pattern_names(self.content, cursor.node().child_by_field_name("parameter"));
         let child = self.push_scope(FxHashMap::default(), bound, scope);
         self.out.push("(catch_clause");
-        self.emit_children(node, Some(child), depth);
+        self.emit_children(cursor, Some(child), depth);
         self.out.push(")");
     }
 
-    pub(super) fn emit_for_loop(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
+    pub(super) fn emit_for_loop(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+        let node = cursor.node();
         let bound = collect_for_loop_locals(self.content, node, self.table);
         let loop_scope = if bound.is_empty() {
             scope
@@ -50,7 +64,7 @@ impl<'a> ScriptEmitter<'a> {
             Some(self.push_scope(FxHashMap::default(), bound, scope))
         };
         self.out.pieces(&["(", self.table.kind_name(node.kind_id())]);
-        self.emit_children(node, loop_scope, depth);
+        self.emit_children(cursor, loop_scope, depth);
         self.out.push(")");
     }
 
@@ -80,69 +94,79 @@ impl<'a> ScriptEmitter<'a> {
         self.out.push(")");
     }
 
-    pub(super) fn emit_class(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
+    pub(super) fn emit_class(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+        let node = cursor.node();
         self.out.pieces(&["(", self.table.kind_name(node.kind_id())]);
         let name = node.child_by_field_name("name");
         if let Some(name) = name.filter(|name| self.table.flags(name.kind_id()) & KIND_IDENTIFIER != 0) {
             self.emit_identifier(name, scope);
         }
-        let mut cursor = node.walk();
-        let mut advanced = cursor.goto_first_child();
-        while advanced {
-            let child = cursor.node();
-            let named = name.is_some_and(|name| name.id() == child.id());
-            if !named && self.table.flags(child.kind_id()) & KIND_IGNORED == 0 {
-                self.emit(child, None, false, depth + 1);
-            }
-            advanced = cursor.goto_next_sibling();
+        let name_id = name.map(|name| name.id());
+        if !cursor.goto_first_child() {
+            self.out.push(")");
+            return;
         }
+        loop {
+            self.emit_class_child(cursor, name_id, depth);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
         self.out.push(")");
     }
 
-    pub(super) fn emit_generic(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
+    fn emit_class_child(&mut self, cursor: &mut TreeCursor<'_>, name_id: Option<usize>, depth: usize) {
+        let child = cursor.node();
+        if name_id != Some(child.id()) && self.table.flags(child.kind_id()) & KIND_IGNORED == 0 {
+            self.emit_at(cursor, None, false, depth + 1);
+        }
+    }
+
+    pub(super) fn emit_generic(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+        let node = cursor.node();
         let kind = self.table.kind_name(node.kind_id());
-        if !self.has_content(node) {
+        if node.child_count() == 0 {
             self.out.pieces(&["(", kind, ":", node_str(self.content, node), ")"]);
             return;
         }
+        let mark = self.out.mark();
         self.out.pieces(&["(", kind]);
-        self.emit_children(node, scope, depth);
-        self.out.push(")");
-    }
-
-    fn has_content(&self, node: Node<'_>) -> bool {
-        let mut cursor = node.walk();
-        let mut advanced = cursor.goto_first_child();
-        while advanced {
-            if self.table.flags(cursor.node().kind_id()) & KIND_IGNORED == 0 {
-                return true;
-            }
-            advanced = cursor.goto_next_sibling();
+        if self.emit_children(cursor, scope, depth) {
+            self.out.push(")");
+            return;
         }
-        false
+        self.out.rollback(mark);
+        self.out.pieces(&["(", kind, ":", node_str(self.content, node), ")"]);
     }
 
-    pub(super) fn emit_block(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
-        let locals = collect_block_lexical_locals(self.content, node, self.table);
+    pub(super) fn emit_block(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+        let locals = collect_block_lexical_locals(self.content, cursor.node(), self.table);
         let block_scope = if locals.is_empty() {
             scope
         } else {
             Some(self.push_scope(FxHashMap::default(), locals, scope))
         };
         self.out.push("(statement_block");
-        self.emit_children(node, block_scope, depth);
+        self.emit_children(cursor, block_scope, depth);
         self.out.push(")");
     }
 
-    pub(super) fn emit_children(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize) {
-        let mut cursor = node.walk();
-        let mut advanced = cursor.goto_first_child();
-        while advanced {
-            let child = cursor.node();
-            if self.table.flags(child.kind_id()) & KIND_IGNORED == 0 {
-                self.emit(child, scope, false, depth + 1);
-            }
-            advanced = cursor.goto_next_sibling();
+    pub(super) fn emit_children(&mut self, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) -> bool {
+        if !cursor.goto_first_child() {
+            return false;
         }
+        let mut emitted = false;
+        loop {
+            if self.table.flags(cursor.node().kind_id()) & KIND_IGNORED == 0 {
+                emitted = true;
+                self.emit_at(cursor, scope, false, depth + 1);
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+        cursor.goto_parent();
+        emitted
     }
 }

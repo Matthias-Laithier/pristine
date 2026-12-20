@@ -1,51 +1,59 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
-use crate::checks::registry::file_checks_for;
 use crate::files::classification::{BINARY_SNIFF_BYTES, is_generated, is_minified, skip_reason};
 use crate::files::path_roles::is_test_path;
 use crate::reports::outcomes::{CheckedOutcome, Outcome};
 use crate::syntax::{Language, ParsedFile};
 
 use super::facts::extract_facts;
-use super::plan::{FactNeeds, is_selected};
+use super::plan::{FactNeeds, FilePlan};
 
-type Inspection = (Outcome, Option<Vec<u8>>);
+type Inspection = (Outcome, Option<[u8; 32]>);
 
 fn read_head_stack(path: &Path, buf: &mut [u8; BINARY_SNIFF_BYTES]) -> std::io::Result<usize> {
     let mut file = File::open(path)?;
     file.read(buf)
 }
 
-fn head_outcome(path: &Path, head: &[u8], keep_bytes: bool) -> Inspection {
-    let saved = keep_bytes.then(|| head.to_vec());
+fn head_outcome(path: &Path, head: &[u8]) -> Inspection {
     let outcome = match skip_reason(path, head) {
         Some(reason) => Outcome::Skipped(reason.to_string()),
         None => Outcome::Unsupported("no grammar for this file type".to_string()),
     };
-    (outcome, saved)
+    (outcome, Some(blake3::hash(head).into()))
 }
 
-fn inspect_head(path: &Path, keep_bytes: bool) -> Inspection {
+fn read_error_reason(err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return "could not read the file: Permission denied".to_string();
+    }
+    let message = err.to_string();
+    let reason = message
+        .rsplit_once(" (os error ")
+        .filter(|(_, tail)| tail.ends_with(')'))
+        .map_or(message.as_str(), |(head, _)| head);
+    format!("could not read the file: {reason}")
+}
+
+fn inspect_head(path: &Path) -> Inspection {
     let mut head = [0u8; BINARY_SNIFF_BYTES];
     match read_head_stack(path, &mut head) {
-        Ok(count) => head_outcome(path, &head[..count], keep_bytes),
-        Err(err) => (Outcome::Unchecked(format!("could not read the file: {err}")), None),
+        Ok(count) => head_outcome(path, &head[..count]),
+        Err(err) => (Outcome::Unchecked(read_error_reason(&err)), None),
     }
 }
 
 fn read_content(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|err| format!("could not read the file: {err}"))
+    fs::read(path).map_err(|err| read_error_reason(&err))
 }
 
-fn decode_content(content: Vec<u8>, keep_bytes: bool) -> (String, Option<Vec<u8>>) {
-    let saved = keep_bytes.then(|| content.clone());
-    let text = match String::from_utf8(content) {
+fn decode_content(content: Vec<u8>) -> String {
+    match String::from_utf8(content) {
         Ok(text) => text,
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    };
-    (text, saved)
+    }
 }
 
 fn parse_source(shown_path: &str, language: Language, text: String) -> Result<ParsedFile, String> {
@@ -60,32 +68,34 @@ fn parse_source(shown_path: &str, language: Language, text: String) -> Result<Pa
     Ok(parsed)
 }
 
-fn checked_file(parsed: &ParsedFile, only: &[String]) -> CheckedOutcome {
-    let findings = file_checks_for(parsed.language)
+fn checked_file(parsed: &ParsedFile, plan: &mut FilePlan) -> CheckedOutcome {
+    let language_plan = plan.plan(parsed.language);
+    let mut findings: Vec<_> = language_plan
+        .direct
         .iter()
-        .filter(|check| is_selected(check.check_id, only))
         .flat_map(|check| (check.run)(parsed))
         .collect();
+    language_plan.visitors.run(parsed, &mut findings);
     CheckedOutcome::new(findings)
 }
 
 fn finish_inspection(
     shown_path: &str,
     parsed: ParsedFile,
-    saved_bytes: Option<Vec<u8>>,
-    only: &[String],
+    digest: [u8; 32],
+    plan: &mut FilePlan,
     needs: FactNeeds,
 ) -> Inspection {
-    let mut checked = checked_file(&parsed, only);
+    let mut checked = checked_file(&parsed, plan);
     extract_facts(shown_path, &parsed, needs, &mut checked);
-    (Outcome::checked(checked), saved_bytes)
+    (Outcome::checked(checked), Some(digest))
 }
 
-pub(super) fn inspect_file_impl(shown_path: &str, keep_bytes: bool, only: &[String], needs: FactNeeds) -> Inspection {
+pub(super) fn inspect_file_impl(shown_path: &str, plan: &mut FilePlan, needs: FactNeeds) -> Inspection {
     let path = Path::new(shown_path);
     let language = Language::from_path(path);
     if language.is_none() || skip_reason(path, b"").is_some() {
-        return inspect_head(path, keep_bytes);
+        return inspect_head(path);
     }
     let Some(language) = language else {
         return (Outcome::Unsupported("no grammar for this file type".to_string()), None);
@@ -94,20 +104,78 @@ pub(super) fn inspect_file_impl(shown_path: &str, keep_bytes: bool, only: &[Stri
         Ok(content) => content,
         Err(error) => return (Outcome::Unchecked(error), None),
     };
+    let digest = blake3::hash(&content).into();
     if let Some(reason) = skip_reason(path, &content) {
-        return (Outcome::Skipped(reason.to_string()), keep_bytes.then_some(content));
+        return (Outcome::Skipped(reason.to_string()), Some(digest));
     }
-    let (text, saved_bytes) = decode_content(content, keep_bytes);
+    let text = decode_content(content);
     if is_generated(&text) || is_minified(path, &text) {
-        return (Outcome::Skipped("generated file".to_string()), saved_bytes);
+        return (Outcome::Skipped("generated file".to_string()), Some(digest));
     }
     let parsed = match parse_source(shown_path, language, text) {
         Ok(parsed) => parsed,
         Err(error) => return (Outcome::Unchecked(error), None),
     };
-    finish_inspection(shown_path, parsed, saved_bytes, only, needs)
+    finish_inspection(shown_path, parsed, digest, plan, needs)
 }
 
 pub fn inspect_file(shown_path: &str) -> Outcome {
-    inspect_file_impl(shown_path, false, &[], FactNeeds::all()).0
+    inspect_file_impl(shown_path, &mut FilePlan::default(), FactNeeds::all()).0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::read_error_reason;
+
+    #[test]
+    fn permission_denied_error_matches_python_suffix() {
+        let synthetic = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            read_error_reason(&synthetic),
+            "could not read the file: Permission denied"
+        );
+        let with_os_suffix = io::Error::other("No such file or directory (os error 2)");
+        assert_eq!(
+            read_error_reason(&with_os_suffix),
+            "could not read the file: No such file or directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_report_python_permission_denied_reason() {
+        use std::fs::{self, File};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::inspect_file;
+        use crate::reports::outcomes::Outcome;
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pristine-inspect-perm-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let locked_py = dir.join("locked.py");
+        let locked_unknown = dir.join("locked.unknownlang");
+        fs::write(&locked_py, "value = 1\n").unwrap();
+        fs::write(&locked_unknown, "raw\n").unwrap();
+        fs::set_permissions(&locked_py, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked_unknown, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let unreadable = File::open(&locked_py).is_err();
+        let py_outcome = inspect_file(locked_py.to_str().unwrap());
+        let unknown_outcome = inspect_file(locked_unknown.to_str().unwrap());
+
+        fs::set_permissions(&locked_py, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&locked_unknown, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        if unreadable {
+            let expected = Outcome::Unchecked("could not read the file: Permission denied".into());
+            assert_eq!(py_outcome, expected);
+            assert_eq!(unknown_outcome, expected);
+        }
+    }
 }

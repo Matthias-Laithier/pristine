@@ -44,6 +44,12 @@ fn barrel_tables() {
     ] {
         assert_eq!(is_pure_barrel(path, text), expected, "{path}");
     }
+    let lazy_rust = SourceFile::lazy("src/lib.rs");
+    assert!(!crate::imports::barrels::is_pure_barrel_source(&lazy_rust));
+    assert!(!lazy_rust.is_loaded());
+    let lazy_index = SourceFile::lazy("src/index.ts");
+    assert!(crate::imports::barrels::is_pure_barrel_source(&lazy_index));
+    assert!(!lazy_index.is_loaded());
 }
 
 fn dependency(edges: &[(&str, &str)]) -> DependencyGraph {

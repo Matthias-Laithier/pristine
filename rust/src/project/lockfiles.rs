@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use rustc_hash::FxHashSet;
 
+use crate::files::git::tracked_files;
 use crate::files::path_roles::holds_test_material;
 use crate::project::repository::loading::Project;
 use crate::project::repository::manifests::{Manifest, array, table};
-use crate::project::repository::paths::{basename, dirname, git_stdout, join};
+use crate::project::repository::paths::{basename, dirname, join};
 use crate::project::repository::tools::Ecosystem;
 use crate::reports::findings::{Finding, Severity};
 
@@ -26,10 +26,14 @@ const LOCKFILES: &[(&str, &[&str])] = &[
     ("package.json", JS_LOCKFILES),
     ("Cargo.toml", &["Cargo.lock"]),
 ];
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[uncommitted_lockfiles, conflicting_lockfiles];
 static TEST_FILE_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(?:test_.+\.py|.+_test\.(?:py|[cm]?[jt]sx?)|.+\.(?:test|spec|cy)\.[cm]?[jt]sx?)$").ok()
 });
+pub fn check_lockfiles(project: &Project) -> Vec<Finding> {
+    let mut findings = uncommitted_lockfiles(project);
+    findings.extend(conflicting_lockfiles(project));
+    findings
+}
 pub(crate) fn is_test_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let name = parts.last().copied().unwrap_or(path);
@@ -119,15 +123,6 @@ pub(crate) fn cargo_lockfile_expected(project: &Project) -> bool {
         && manifests
             .iter()
             .any(|manifest| cargo_manifest_has_binary(project, manifest))
-}
-pub(crate) fn tracked_files(root: &Path) -> Option<FxHashSet<String>> {
-    let text = git_stdout(root, &["ls-files", "--cached", "-z"])?;
-    Some(
-        text.split('\0')
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect(),
-    )
 }
 fn deployable_manifests(project: &Project) -> Vec<&'static str> {
     LOCKFILES

@@ -4,7 +4,10 @@ use crate::syntax::{Language, ParsedFile};
 
 mod test_calls;
 mod test_lazy_imports;
+mod test_rust_test_scope;
+mod test_rust_test_scope_parity;
 mod test_scopes;
+mod test_semantics;
 mod test_traversal;
 
 fn parse(language: Language, source: &str) -> ParsedFile {

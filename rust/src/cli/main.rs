@@ -5,7 +5,7 @@ use clap::Parser;
 use crate::audit::render::{
     audit_exit_code, evaluate_scanner, render_json as render_audit_json, render_text as render_audit_text,
 };
-use crate::catalog::check_listing::{render_checks_json, render_checks_text, select_entries};
+use crate::catalog::check_listing::{render_checks_text, select_entries};
 use crate::catalog::guide::GUIDE;
 use crate::cli::architecture::{
     ArchitectureBackend, ImpactOptions, ImportEdge, ImportGraph, InitOptions, MapOptions,
@@ -65,7 +65,13 @@ pub fn run_project(args: ProjectArgs) -> i32 {
 pub fn run_audit(args: AuditArgs) -> i32 {
     let report = evaluate_scanner(&scan_lockfile(&args.path));
     let rendered = if args.json {
-        render_audit_json(&report, args.max)
+        match render_audit_json(&report, args.max) {
+            Ok(json) => json,
+            Err(error) => {
+                eprintln!("pristine: cannot serialize audit report: {error}");
+                return EXIT_INCOMPLETE_VERIFICATION;
+            }
+        }
     } else {
         render_audit_text(&report, args.max)
     };
@@ -79,14 +85,24 @@ pub fn run_guide() -> i32 {
 }
 
 pub fn run_checks(args: ChecksArgs) -> i32 {
-    let (entries, unknown) = select_entries(&args.filters);
+    let (mut entries, unknown) = select_entries(&args.filters);
     if !unknown.is_empty() {
         eprintln!("pristine: unknown check selector: {}", unknown.join(", "));
         return EXIT_USAGE;
     }
+    if let Some(language) = args.language {
+        let name = language.to_ascii_lowercase();
+        entries.retain(|entry| entry.languages.contains(&name.as_str()));
+    }
     if args.json {
-        println!("{}", render_checks_json(&entries));
-    } else {
+        match serde_json::to_string_pretty(&entries) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("pristine: cannot serialize checks: {error}");
+                return EXIT_INCOMPLETE_VERIFICATION;
+            }
+        }
+    } else if !entries.is_empty() {
         println!("{}", render_checks_text(&entries));
     }
     EXIT_CLEAN
@@ -149,4 +165,21 @@ pub fn run_init(args: InitArgs) -> i32 {
         force: args.force,
     };
     emit_cli_output(run_init_report(&options, &LiveArchitectureBackend))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_distinguishes_unknown_selectors_from_empty_catalog_intersections() {
+        let invoke = |args: &[&str]| run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            invoke(&["pristine", "checks", "PROJ", "--language", "rust"]),
+            EXIT_CLEAN
+        );
+        assert_eq!(invoke(&["pristine", "checks", "unknown"]), EXIT_USAGE);
+        assert_eq!(invoke(&["pristine", "check", "--diff-lines", "src"]), EXIT_USAGE);
+        assert_eq!(invoke(&["pristine", "check", "--only", "unknown", "src"]), EXIT_USAGE);
+    }
 }

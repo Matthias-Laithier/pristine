@@ -66,10 +66,11 @@ fn split_count(part: &str) -> Option<(&str, &str)> {
     (digits(head) && (count.is_empty() || digits(count))).then_some((head, count))
 }
 
-fn count_or_default<T: FromStr>(count: &str, default: T) -> T {
-    match count.is_empty() {
-        true => default,
-        false => count.parse().unwrap_or(default),
+fn parse_count<T: FromStr>(count: &str, default: T) -> Option<T> {
+    if count.is_empty() {
+        Some(default)
+    } else {
+        count.parse().ok()
     }
 }
 
@@ -83,9 +84,9 @@ fn parse_hunk_header(line: &str) -> Option<Hunk> {
     let (_, old_count) = split_count(old_part)?;
     let (start, new_count) = split_count(new_part)?;
     Some(Hunk {
-        old_count: count_or_default(old_count, 1),
-        start: start.parse().unwrap_or(0),
-        new_count: count_or_default(new_count, 1),
+        old_count: parse_count(old_count, 1)?,
+        start: start.parse().ok()?,
+        new_count: parse_count(new_count, 1)?,
     })
 }
 

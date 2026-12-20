@@ -90,40 +90,38 @@ fn escape(bytes: &[u8], index: usize) -> (usize, bool) {
     (6, replaced)
 }
 
-fn push_escape(output: &mut Vec<u8>, bytes: &[u8], index: usize) -> (usize, bool) {
-    let (width, replaced) = escape(bytes, index);
-    if replaced {
-        output.extend_from_slice(b"\\u0001");
-        return (width, true);
+fn append_replacement(output: &mut String, input: &str, chunk_start: usize, index: usize) {
+    if output.is_empty() {
+        output.reserve(input.len());
     }
-    let end = (index + width).min(bytes.len());
-    output.extend_from_slice(&bytes[index..end]);
-    (width, false)
+    output.push_str(&input[chunk_start..index]);
+    output.push_str("\\u0001");
 }
 
 fn sanitize_surrogates(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
+    let mut output = String::new();
+    let mut chunk_start = 0;
     let mut index = 0;
     let mut in_string = false;
-    let mut changed = false;
     while index < bytes.len() {
-        if in_string && bytes[index] == b'\\' {
-            let (width, replaced) = push_escape(&mut output, bytes, index);
-            changed |= replaced;
-            index += width;
+        if !in_string || bytes[index] != b'\\' {
+            in_string ^= bytes[index] == b'"';
+            index += 1;
             continue;
         }
-        output.push(bytes[index]);
-        if bytes[index] == b'"' {
-            in_string = !in_string;
+        let (width, replaced) = escape(bytes, index);
+        if replaced {
+            append_replacement(&mut output, input, chunk_start, index);
+            chunk_start = index + width;
         }
-        index += 1;
+        index += width;
     }
-    if !changed {
+    if chunk_start == 0 {
         return Cow::Borrowed(input);
     }
-    Cow::Owned(String::from_utf8(output).unwrap_or_else(|_| input.to_string()))
+    output.push_str(&input[chunk_start..]);
+    Cow::Owned(output)
 }
 
 fn delimiter(byte: u8) -> bool {

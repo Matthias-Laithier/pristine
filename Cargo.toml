@@ -2,9 +2,20 @@
 name = "pristine"
 version = "0.25.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
+build = "rust/build.rs"
 description = "Predictable code structure and defect checks for AI coding agents."
 license = "MIT"
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+    "/rust/**",
+    "/src/pristine/reports/outcome_lines.py",
+    "/tests/fixtures/audit/clean.json",
+    "/tests/fixtures/audit/vulnerable.json",
+]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -43,4 +54,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+
+[target."cfg(unix)".dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+rustix = { version = "1.1.6", features = ["process"] }

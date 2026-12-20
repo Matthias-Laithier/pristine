@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9,7 +11,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::files::paths::realpath;
 
 use super::consts::{GIT_ENTRY, GIT_TIMEOUT_SECONDS, UNCHANGED_LINE_COUNTS};
-use super::listing::native_ls_files;
 
 fn read_all(mut source: impl Read) -> Vec<u8> {
     let mut buffer = Vec::new();
@@ -17,28 +18,48 @@ fn read_all(mut source: impl Read) -> Vec<u8> {
     buffer
 }
 
-fn abandon(mut child: Child, reader: std::thread::JoinHandle<Vec<u8>>) -> Option<String> {
+fn decode_utf8(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn abandon(mut child: Child, reader: std::thread::JoinHandle<()>) -> Option<String> {
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader.join();
     None
 }
 
-fn await_git(mut child: Child, reader: std::thread::JoinHandle<Vec<u8>>) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(GIT_TIMEOUT_SECONDS);
-    let status = loop {
+fn wait_status(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    let mut spins = 0u8;
+    loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => return Some(status),
             Ok(None) => {}
-            Err(_) => return abandon(child, reader),
+            Err(_) => return None,
         }
         if Instant::now() >= deadline {
-            return abandon(child, reader);
+            return None;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if spins < 32 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn await_git(mut child: Child, reader: std::thread::JoinHandle<()>, output_rx: Receiver<Vec<u8>>) -> Option<String> {
+    let timeout = Duration::from_secs(GIT_TIMEOUT_SECONDS);
+    let deadline = Instant::now() + timeout;
+    let Ok(output) = output_rx.recv_timeout(timeout) else {
+        return abandon(child, reader);
     };
-    let output = reader.join().ok()?;
-    status.success().then(|| String::from_utf8_lossy(&output).into_owned())
+    let Some(status) = wait_status(&mut child, deadline) else {
+        return abandon(child, reader);
+    };
+    let _ = reader.join();
+    status.success().then(|| decode_utf8(output))
 }
 
 pub fn git_output(directory: &Path, arguments: &[&str]) -> Option<String> {
@@ -52,8 +73,11 @@ pub fn git_output(directory: &Path, arguments: &[&str]) -> Option<String> {
         .stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || read_all(stdout));
-    await_git(child, reader)
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(read_all(stdout));
+    });
+    await_git(child, reader, rx)
 }
 
 pub fn repository_root(directory: &Path) -> Option<PathBuf> {
@@ -95,14 +119,14 @@ pub(crate) fn spawned_ls_files(directory: &Path, options: &[&str], paths: &[Stri
 }
 
 type LsFilesKey = (PathBuf, Vec<String>, Vec<String>);
+pub(crate) type SharedLsFilesCache = Arc<Mutex<FxHashMap<LsFilesKey, Option<Arc<Vec<String>>>>>>;
 
 thread_local! {
-    static LS_FILES_CACHE: RefCell<Option<FxHashMap<LsFilesKey, Option<Vec<String>>>>> =
-        const { RefCell::new(None) };
+    static LS_FILES_CACHE: RefCell<Option<SharedLsFilesCache>> = const { RefCell::new(None) };
 }
 
 pub struct LsFilesCacheGuard {
-    previous: Option<FxHashMap<LsFilesKey, Option<Vec<String>>>>,
+    previous: Option<SharedLsFilesCache>,
 }
 
 impl Drop for LsFilesCacheGuard {
@@ -113,43 +137,49 @@ impl Drop for LsFilesCacheGuard {
 }
 
 pub fn cache_ls_files() -> LsFilesCacheGuard {
-    let previous = LS_FILES_CACHE.with(|cell| cell.borrow_mut().replace(FxHashMap::default()));
+    let shared = Arc::new(Mutex::new(FxHashMap::default()));
+    attach_ls_files_cache(Some(shared))
+}
+
+pub(crate) fn current_ls_files_cache() -> Option<SharedLsFilesCache> {
+    LS_FILES_CACHE.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) fn attach_ls_files_cache(cache: Option<SharedLsFilesCache>) -> LsFilesCacheGuard {
+    let previous = LS_FILES_CACHE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), cache));
     LsFilesCacheGuard { previous }
 }
 
-fn cache_key(directory: &Path, options: &[&str], paths: &[String]) -> Option<LsFilesKey> {
-    let active = LS_FILES_CACHE.with(|cell| cell.borrow().is_some());
-    active.then(|| {
-        (
-            PathBuf::from(realpath(&directory.to_string_lossy())),
-            options.iter().map(|option| (*option).to_string()).collect(),
-            paths.to_vec(),
-        )
-    })
+fn cache_key(directory: &Path, options: &[&str], paths: &[String]) -> Option<(SharedLsFilesCache, LsFilesKey)> {
+    let cache = current_ls_files_cache()?;
+    let key = (
+        PathBuf::from(realpath(&directory.to_string_lossy())),
+        options.iter().map(|option| (*option).to_string()).collect(),
+        paths.to_vec(),
+    );
+    Some((cache, key))
 }
 
-fn cached_listing(key: &LsFilesKey) -> Option<Option<Vec<String>>> {
-    LS_FILES_CACHE.with(|cell| cell.borrow().as_ref().and_then(|cache| cache.get(key).cloned()))
-}
-
-fn store_listing(key: LsFilesKey, result: &Option<Vec<String>>) {
-    LS_FILES_CACHE.with(|cell| {
-        if let Some(cache) = cell.borrow_mut().as_mut() {
-            cache.insert(key, result.clone());
+pub(crate) fn ls_files_cached_arc(directory: &Path, options: &[&str], paths: &[String]) -> Option<Arc<Vec<String>>> {
+    let active = cache_key(directory, options, paths);
+    if let Some((cache, key)) = active.as_ref() {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = guard.get(key) {
+            return cached.clone();
         }
-    });
+    }
+    let result = spawned_ls_files(directory, options, paths).map(Arc::new);
+    if let Some((cache, key)) = active {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, result.clone());
+    }
+    result
 }
 
 pub(crate) fn ls_files_cached(directory: &Path, options: &[&str], paths: &[String]) -> Option<Vec<String>> {
-    let key = cache_key(directory, options, paths);
-    if let Some(cached) = key.as_ref().and_then(cached_listing) {
-        return cached;
-    }
-    let result = native_ls_files(directory, options, paths).or_else(|| spawned_ls_files(directory, options, paths));
-    if let Some(key) = key {
-        store_listing(key, &result);
-    }
-    result
+    ls_files_cached_arc(directory, options, paths).map(|names| (*names).clone())
 }
 
 pub fn ls_files(directory: &Path, options: &[&str]) -> Option<Vec<String>> {

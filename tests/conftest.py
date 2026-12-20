@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,20 @@ def run_cli(*arguments: str) -> tuple[int, str, str]:
         "from pristine.cli.main import main; raise SystemExit(main())"
     )
     return run_python(program, *arguments)
+
+
+def run_rust(profile: str, *arguments: str) -> tuple[int, str]:
+    binary = Path(__file__).parents[1] / "target" / profile / ("pristine.exe" if os.name == "nt" else "pristine")
+    result = subprocess.run(
+        [str(binary), *arguments],
+        capture_output=True,
+        text=True,
+        timeout=EXTERNAL_CALL_TIMEOUT_SECONDS,
+        check=False,
+        env={**os.environ, "RAYON_NUM_THREADS": "2"},
+    )
+    assert result.returncode in (0, 1, 3), result.stderr
+    return result.returncode, result.stdout
 
 
 def json_object(value: object) -> dict[str, object]:

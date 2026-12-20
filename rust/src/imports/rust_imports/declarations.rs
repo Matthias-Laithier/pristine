@@ -1,13 +1,25 @@
+use std::sync::LazyLock;
+
 use tree_sitter::Node;
 
 use crate::reports::outcomes::RustImport;
-use crate::syntax::node_text;
+use crate::syntax::{Language, is_rust_test_attribute, kind_id_for, node_text};
 
-const NON_TEST_ATTRIBUTES: &[&str] = &["cfg_attr(", "doc(", "allow(", "warn(", "deny(", "expect("];
+struct DeclKinds {
+    token_tree: u16,
+    string_literal: u16,
+    raw_string_literal: u16,
+    scoped_identifier: u16,
+}
 
-pub(super) fn previous_attributes<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
-    std::iter::successors(node.prev_named_sibling(), |previous| previous.prev_named_sibling())
-        .take_while(|previous| matches!(previous.kind(), "attribute_item" | "inner_attribute_item"))
+fn decl_kinds() -> &'static DeclKinds {
+    static KINDS: LazyLock<DeclKinds> = LazyLock::new(|| DeclKinds {
+        token_tree: kind_id_for(Language::Rust, "token_tree"),
+        string_literal: kind_id_for(Language::Rust, "string_literal"),
+        raw_string_literal: kind_id_for(Language::Rust, "raw_string_literal"),
+        scoped_identifier: kind_id_for(Language::Rust, "scoped_identifier"),
+    });
+    &KINDS
 }
 
 fn path_literal(raw: &str) -> Option<String> {
@@ -68,49 +80,72 @@ pub(super) fn path_attribute(node: Node<'_>, text: &str) -> Option<String> {
     path_literal(value)
 }
 
-pub(super) fn preceded_by_path_attribute(node: Node<'_>, text: &str) -> Option<String> {
-    previous_attributes(node).find_map(|previous| path_attribute(previous, text))
+pub(super) fn record_pending_attribute(
+    node: Node<'_>,
+    text: &str,
+    skip_test: bool,
+    want_path: bool,
+    pending_test: &mut bool,
+    pending_path: &mut Option<String>,
+) {
+    let raw = node_text(text, node);
+    if !skip_test && !*pending_test {
+        *pending_test = attribute_mentions_test(raw);
+    }
+    if want_path
+        && raw.contains("path")
+        && let Some(path) = path_attribute(node, text)
+    {
+        *pending_path = Some(path);
+    }
 }
 
 pub(super) fn attribute_mentions_test(attribute: &str) -> bool {
-    let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let inner = compact
-        .strip_prefix("#![")
-        .or_else(|| compact.strip_prefix("#["))
-        .or_else(|| compact.strip_prefix('['))
-        .unwrap_or(&compact);
-    if compact.contains("not(test)") || NON_TEST_ATTRIBUTES.iter().any(|prefix| inner.starts_with(prefix)) {
-        return false;
+    let trimmed = attribute.trim();
+    if trimmed.starts_with('[') {
+        return is_rust_test_attribute(&format!("#{trimmed}"));
     }
-    let mut word = String::new();
-    let mut quoted = false;
-    for ch in attribute.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                word.clear();
-            }
-            _ if quoted => {}
-            _ if ch.is_alphanumeric() || ch == '_' => word.push(ch),
-            _ if std::mem::take(&mut word) == "test" => return true,
-            _ => {}
-        }
-    }
-    word == "test"
+    is_rust_test_attribute(trimmed)
 }
 
 pub(super) fn macro_arguments(node: Node<'_>) -> Option<Node<'_>> {
+    let token_tree = decl_kinds().token_tree;
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
-        .find(|child| child.kind() == "token_tree")
+        .find(|child| child.kind_id() == token_tree)
 }
 
 fn include_literal(node: Node<'_>) -> Option<Node<'_>> {
+    let kinds = decl_kinds();
     let arguments = macro_arguments(node)?;
     let mut cursor = arguments.walk();
     arguments
         .named_children(&mut cursor)
-        .find(|child| matches!(child.kind(), "string_literal" | "raw_string_literal"))
+        .find(|child| child.kind_id() == kinds.string_literal || child.kind_id() == kinds.raw_string_literal)
+}
+
+pub(super) fn push_segments<'a>(node: Node<'_>, text: &'a str, segments: &mut Vec<&'a str>) {
+    if node.kind_id() == decl_kinds().scoped_identifier {
+        if let Some(path) = node.child_by_field_name("path") {
+            push_segments(path, text, segments);
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            push_segments(name, text, segments);
+        }
+        return;
+    }
+    let segment = node_text(text, node).trim_start_matches("r#");
+    if is_path_segment(segment) {
+        segments.push(segment);
+    }
+}
+
+fn is_path_segment(segment: &str) -> bool {
+    segment
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 pub(super) fn record_include(node: Node<'_>, text: &str, in_test: bool, out: &mut Vec<RustImport>) {

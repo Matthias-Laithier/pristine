@@ -64,7 +64,10 @@ fn advance(
         return Err(unavailable(SIZE_LIMIT));
     }
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
-        let Some(location) = location.filter(|_| *redirects < MAX_REDIRECTS) else {
+        let Some(location) = location
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && *redirects < MAX_REDIRECTS)
+        else {
             return Err(unavailable(DOWNLOAD_FAILURE));
         };
         *current = redirect_url(current, &location);
@@ -77,28 +80,50 @@ fn advance(
     Err(unavailable(DOWNLOAD_FAILURE))
 }
 
-fn authority(url: &str) -> Option<&str> {
-    url.strip_prefix("https://")?
-        .split('/')
-        .next()
-        .filter(|authority| !authority.is_empty())
+fn has_uri_scheme(location: &str) -> bool {
+    let Some((scheme, _)) = location.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+fn split_authority_and_path(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    (!authority.is_empty()).then_some((authority, path))
 }
 
 fn redirect_url(current: &str, location: &str) -> String {
-    if location.starts_with("https://") {
+    if has_uri_scheme(location) {
         return location.to_string();
     }
-    let Some(authority) = authority(current) else {
-        return location.to_string();
-    };
     if location.starts_with("//") {
         return format!("https:{location}");
     }
+    let without_fragment = current.split_once('#').map_or(current, |(before, _)| before);
+    if location.starts_with('#') {
+        return format!("{without_fragment}{location}");
+    }
+    let without_query = without_fragment
+        .split_once('?')
+        .map_or(without_fragment, |(before, _)| before);
+    if location.starts_with('?') {
+        return format!("{without_query}{location}");
+    }
+    let Some((authority, path)) = split_authority_and_path(without_query) else {
+        return location.to_string();
+    };
     if location.starts_with('/') {
         return format!("https://{authority}{location}");
     }
-    let base = current.rsplit_once('/').map(|(base, _)| base).unwrap_or(current);
-    format!("{base}/{location}")
+    match path.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => format!("https://{authority}/{dir}/{location}"),
+        _ => format!("https://{authority}/{location}"),
+    }
 }
 
 pub fn download_with_transport(

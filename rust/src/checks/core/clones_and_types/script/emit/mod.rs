@@ -1,7 +1,7 @@
 mod blocks;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use tree_sitter::Node;
+use tree_sitter::{Node, TreeCursor};
 
 use super::super::structural::{Binding, Scopes, Slot, Tokens, slot_for};
 use super::node_str;
@@ -108,19 +108,37 @@ impl<'a> ScriptEmitter<'a> {
     }
 
     pub(super) fn emit(&mut self, node: Node<'_>, scope: Option<usize>, is_root_block: bool, depth: usize) {
+        let mut cursor = node.walk();
+        self.emit_at(&mut cursor, scope, is_root_block, depth);
+    }
+
+    pub(super) fn emit_at(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        scope: Option<usize>,
+        is_root_block: bool,
+        depth: usize,
+    ) {
         if depth > MAX_DEPTH {
             self.out.push("...");
             return;
         }
-        if self.emit_special(node, scope, is_root_block, depth) {
+        if self.emit_special(cursor, scope, is_root_block, depth) {
             return;
         }
-        self.emit_generic(node, scope, depth);
+        self.emit_generic(cursor, scope, depth);
     }
 
-    fn emit_special(&mut self, node: Node<'_>, scope: Option<usize>, is_root_block: bool, depth: usize) -> bool {
+    fn emit_special(
+        &mut self,
+        cursor: &mut TreeCursor<'_>,
+        scope: Option<usize>,
+        is_root_block: bool,
+        depth: usize,
+    ) -> bool {
+        let node = cursor.node();
         let flags = self.table.flags(node.kind_id());
-        self.emit_leaf(node, scope, flags) || self.emit_compound(node, scope, is_root_block, depth, flags)
+        self.emit_leaf(node, scope, flags) || self.emit_compound(cursor, scope, is_root_block, depth, flags)
     }
 
     fn emit_leaf(&mut self, node: Node<'_>, scope: Option<usize>, flags: u32) -> bool {
@@ -142,24 +160,24 @@ impl<'a> ScriptEmitter<'a> {
 
     fn emit_compound(
         &mut self,
-        node: Node<'_>,
+        cursor: &mut TreeCursor<'_>,
         scope: Option<usize>,
         is_root_block: bool,
         depth: usize,
         flags: u32,
     ) -> bool {
         if flags & KIND_JSX_ELEMENT != 0 {
-            self.emit_jsx(node, scope, depth);
+            self.emit_jsx(cursor, scope, depth);
         } else if flags & KIND_CATCH != 0 {
-            self.emit_catch(node, scope, depth);
+            self.emit_catch(cursor, scope, depth);
         } else if flags & KIND_FOR_LOOP != 0 {
-            self.emit_for_loop(node, scope, depth);
+            self.emit_for_loop(cursor, scope, depth);
         } else if flags & KIND_FUNCTION != 0 {
-            self.emit_nested_function(node, scope, depth);
+            self.emit_nested_function(cursor.node(), scope, depth);
         } else if flags & KIND_CLASS != 0 {
-            self.emit_class(node, scope, depth);
+            self.emit_class(cursor, scope, depth);
         } else if flags & KIND_BLOCK != 0 && !is_root_block && scope.is_some() {
-            self.emit_block(node, scope, depth);
+            self.emit_block(cursor, scope, depth);
         } else {
             return false;
         }

@@ -1,0 +1,172 @@
+use std::cell::RefCell;
+
+use tree_sitter::{Node, Tree, TreeCursor};
+
+const CURSOR_STACK_LIMIT: usize = 128;
+
+thread_local! {
+    static REF_SCRATCH: RefCell<Vec<NodeRef>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NodeRef {
+    pub start: u32,
+    pub end: u32,
+    pub id: usize,
+    pub preorder: u32,
+}
+
+#[inline]
+fn resolve_node_ref<'a>(root: Node<'a>, reference: NodeRef) -> Option<Node<'a>> {
+    let mut current = root.named_descendant_for_byte_range(reference.start as usize, reference.end as usize)?;
+    loop {
+        if current.id() == reference.id {
+            return Some(current);
+        }
+        current = current.parent()?;
+    }
+}
+
+#[inline]
+fn node_contains_ref(node: Node<'_>, reference: NodeRef) -> bool {
+    node.start_byte() <= reference.start as usize && node.end_byte() >= reference.end as usize
+}
+
+fn climb_past_ended<'a>(
+    cursor: &mut TreeCursor<'a>,
+    end_stack: &[usize; CURSOR_STACK_LIMIT],
+    depth: &mut usize,
+    current: Node<'a>,
+    target_end: usize,
+) -> Option<Node<'a>> {
+    let mut moved = false;
+    while *depth >= 2 && end_stack[*depth - 2] < target_end {
+        if !cursor.goto_parent() {
+            return None;
+        }
+        *depth -= 1;
+        moved = true;
+    }
+    Some(if moved { cursor.node() } else { current })
+}
+
+fn climb_to_container<'a>(
+    cursor: &mut TreeCursor<'a>,
+    end_stack: &mut [usize; CURSOR_STACK_LIMIT],
+    depth: &mut usize,
+    current: Node<'a>,
+    reference: NodeRef,
+) -> Option<Node<'a>> {
+    let mut current = climb_past_ended(cursor, end_stack, depth, current, reference.end as usize)?;
+    while !node_contains_ref(current, reference) {
+        if cursor.goto_next_sibling() {
+            current = cursor.node();
+            continue;
+        }
+        if !cursor.goto_parent() {
+            return None;
+        }
+        *depth -= 1;
+        current = cursor.node();
+    }
+    end_stack[*depth - 1] = current.end_byte();
+    Some(current)
+}
+
+fn advance_to_containing_sibling<'a>(cursor: &mut TreeCursor<'a>, reference: NodeRef) -> Option<Node<'a>> {
+    let mut current = cursor.node();
+    while !node_contains_ref(current, reference) {
+        if !cursor.goto_next_sibling() {
+            return None;
+        }
+        current = cursor.node();
+    }
+    Some(current)
+}
+
+fn descend_to_ref<'a>(
+    cursor: &mut TreeCursor<'a>,
+    end_stack: &mut [usize; CURSOR_STACK_LIMIT],
+    depth: &mut usize,
+    mut current: Node<'a>,
+    reference: NodeRef,
+) -> Option<Node<'a>> {
+    let target_start = reference.start as usize;
+    while current.id() != reference.id {
+        cursor.goto_first_child_for_byte(target_start)?;
+        current = advance_to_containing_sibling(cursor, reference)?;
+        if *depth >= CURSOR_STACK_LIMIT {
+            return None;
+        }
+        end_stack[*depth] = current.end_byte();
+        *depth += 1;
+    }
+    Some(current)
+}
+
+fn move_cursor_to_ref<'a>(
+    cursor: &mut TreeCursor<'a>,
+    end_stack: &mut [usize; CURSOR_STACK_LIMIT],
+    depth: &mut usize,
+    mut current: Node<'a>,
+    reference: NodeRef,
+) -> Option<Node<'a>> {
+    if !node_contains_ref(current, reference) {
+        current = climb_to_container(cursor, end_stack, depth, current, reference)?;
+    }
+    descend_to_ref(cursor, end_stack, depth, current, reference)
+}
+
+fn resolve_small_refs<'a>(root: Node<'a>, refs: &[NodeRef]) -> Option<Vec<Node<'a>>> {
+    let mut out = Vec::with_capacity(refs.len());
+    for &reference in refs {
+        out.push(resolve_node_ref(root, reference)?);
+    }
+    Some(out)
+}
+
+pub(crate) fn resolve_preorder_refs<'a>(tree: &'a Tree, refs: &[NodeRef]) -> Option<Vec<Node<'a>>> {
+    if refs.is_empty() {
+        return Some(Vec::new());
+    }
+    let root = tree.root_node();
+    if refs.len() <= 2 {
+        return resolve_small_refs(root, refs);
+    }
+    let mut cursor = tree.walk();
+    let mut end_stack = [0usize; CURSOR_STACK_LIMIT];
+    end_stack[0] = root.end_byte();
+    let mut depth = 1usize;
+    let mut current = root;
+    let mut out = Vec::with_capacity(refs.len());
+    for &reference in refs {
+        if let Some(found) = move_cursor_to_ref(&mut cursor, &mut end_stack, &mut depth, current, reference) {
+            current = found;
+            out.push(found);
+            continue;
+        }
+        out.push(resolve_node_ref(root, reference)?);
+        cursor.reset(root);
+        current = root;
+        end_stack[0] = root.end_byte();
+        depth = 1;
+    }
+    Some(out)
+}
+
+pub(crate) fn resolve_merged_refs<'a, 'b>(
+    tree: &'a Tree,
+    slices: impl IntoIterator<Item = &'b [NodeRef]>,
+    capacity: usize,
+) -> Option<Vec<Node<'a>>> {
+    REF_SCRATCH.with(|cell| {
+        let mut refs = cell.borrow_mut();
+        refs.clear();
+        refs.reserve(capacity);
+        for slice in slices {
+            refs.extend_from_slice(slice);
+        }
+        refs.sort_unstable_by_key(|reference| reference.preorder);
+        resolve_preorder_refs(tree, &refs)
+    })
+}

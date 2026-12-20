@@ -122,5 +122,11 @@ fn affected_features(touched: &[String], transitive: &[String]) -> Vec<String> {
 }
 
 pub(super) fn round_one(value: f64) -> f64 {
-    format!("{value:.1}").parse().unwrap_or(value)
+    match format!("{value:.1}").parse() {
+        Ok(rounded) => rounded,
+        Err(error) => {
+            eprintln!("pristine: cannot round impact percentage: {error}");
+            value
+        }
+    }
 }

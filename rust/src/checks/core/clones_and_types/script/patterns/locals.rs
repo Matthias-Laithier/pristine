@@ -8,20 +8,30 @@ use super::super::shapes::{
     KIND_IDENTIFIER, KIND_LEXICAL, KIND_SCOPE_STOP, KIND_STATEMENT, KIND_VARIABLE_DECLARATION,
     KIND_VARIABLE_DECLARATOR, ShapeTable, Walk, for_each_named_child, walk_named,
 };
-use super::collect_pattern_names;
+use super::collect_pattern_names_into;
+
+const DECL_FLAGS: u32 =
+    KIND_LEXICAL | KIND_VARIABLE_DECLARATION | KIND_FOR_IN | KIND_CLASS_DECLARATION | KIND_FUNCTION_DECLARATION;
+
+fn is_nested_lexical(node: Node<'_>, flags: u32, block_id: i32, body_id: usize) -> bool {
+    flags & KIND_LEXICAL != 0
+        && node
+            .parent()
+            .is_some_and(|parent| i32::from(parent.kind_id()) == block_id && parent.id() != body_id)
+}
 
 pub fn collect_function_locals<'a>(content: &'a [u8], body: Node<'_>, table: &ShapeTable) -> FxHashSet<&'a str> {
     let mut found = FxHashSet::default();
     let block_id = i32::from(body.kind_id());
+    let body_id = body.id();
     walk_named(body, |node| {
         let flags = table.flags(node.kind_id());
-        let nested = node
-            .parent()
-            .is_some_and(|parent| i32::from(parent.kind_id()) == block_id && parent.id() != body.id());
-        if flags & KIND_LEXICAL != 0 && nested {
+        if is_nested_lexical(node, flags, block_id, body_id) {
             return Walk::Skip;
         }
-        found.extend(decl_names(content, node, table, false));
+        if flags & DECL_FLAGS != 0 {
+            collect_decl_names(content, node, table, false, &mut found);
+        }
         if flags & (KIND_SCOPE_STOP | KIND_CATCH) != 0 {
             return Walk::Skip;
         }
@@ -60,57 +70,69 @@ pub fn collect_block_lexical_locals<'a>(content: &'a [u8], block: Node<'_>, tabl
     for_each_named_child(block, |child| {
         let flags = table.flags(child.kind_id());
         if flags & (KIND_LEXICAL | KIND_CLASS_DECLARATION) != 0 {
-            found.extend(decl_names(content, child, table, true));
+            collect_decl_names(content, child, table, true, &mut found);
         }
     });
     found
 }
 
 pub fn collect_for_loop_locals<'a>(content: &'a [u8], node: Node<'_>, table: &ShapeTable) -> FxHashSet<&'a str> {
+    let mut found = FxHashSet::default();
     if table.flags(node.kind_id()) & KIND_FOR_IN != 0 {
-        return decl_names(content, node, table, true);
+        collect_decl_names(content, node, table, true, &mut found);
     }
-    FxHashSet::default()
+    found
 }
 
-fn declarator_names<'a>(content: &'a [u8], declaration: Node<'_>, table: &ShapeTable) -> FxHashSet<&'a str> {
-    let mut names = FxHashSet::default();
+fn collect_declarator_names<'a>(
+    content: &'a [u8],
+    declaration: Node<'_>,
+    table: &ShapeTable,
+    out: &mut FxHashSet<&'a str>,
+) {
     for_each_named_child(declaration, |child| {
         if table.flags(child.kind_id()) & KIND_VARIABLE_DECLARATOR != 0 {
-            names.extend(collect_pattern_names(content, child.child_by_field_name("name")));
+            collect_pattern_names_into(content, child.child_by_field_name("name"), out);
         }
     });
-    names
 }
 
-fn decl_names<'a>(content: &'a [u8], node: Node<'_>, table: &ShapeTable, lexical_only: bool) -> FxHashSet<&'a str> {
+fn collect_decl_names<'a>(
+    content: &'a [u8],
+    node: Node<'_>,
+    table: &ShapeTable,
+    lexical_only: bool,
+    out: &mut FxHashSet<&'a str>,
+) {
     let flags = table.flags(node.kind_id());
     if flags & KIND_LEXICAL != 0 || (!lexical_only && flags & KIND_VARIABLE_DECLARATION != 0) {
-        return declarator_names(content, node, table);
+        collect_declarator_names(content, node, table, out);
+        return;
     }
     if flags & KIND_FOR_IN != 0 {
         let lexical = node
             .child_by_field_name("kind")
             .is_some_and(|kind| !lexical_only || node_str(content, kind) != "var");
-        return if lexical {
-            collect_pattern_names(content, node.child_by_field_name("left"))
-        } else {
-            FxHashSet::default()
-        };
+        if lexical {
+            collect_pattern_names_into(content, node.child_by_field_name("left"), out);
+        }
+        return;
     }
     if flags & KIND_CLASS_DECLARATION != 0 || (!lexical_only && flags & KIND_FUNCTION_DECLARATION != 0) {
-        return declared_identifier(content, node, table);
+        collect_declared_identifier(content, node, table, out);
     }
-    FxHashSet::default()
 }
 
-fn declared_identifier<'a>(content: &'a [u8], node: Node<'_>, table: &ShapeTable) -> FxHashSet<&'a str> {
-    let mut names = FxHashSet::default();
+fn collect_declared_identifier<'a>(
+    content: &'a [u8],
+    node: Node<'_>,
+    table: &ShapeTable,
+    out: &mut FxHashSet<&'a str>,
+) {
     if let Some(name) = node
         .child_by_field_name("name")
         .filter(|name| table.flags(name.kind_id()) & KIND_IDENTIFIER != 0)
     {
-        names.insert(node_str(content, name));
+        out.insert(node_str(content, name));
     }
-    names
 }

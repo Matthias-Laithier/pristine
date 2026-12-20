@@ -8,7 +8,7 @@ use self::statements::{
     emit_as_pattern, emit_assignment, emit_attribute, emit_augmented_assignment, emit_binding, emit_case_clause,
     emit_keyword_argument, emit_scope_statement,
 };
-use super::super::super::python_dump::{has_token, string_token, text_of, unwrap_decorated};
+use super::super::super::python_dump::{has_token, push_string_token, text_of, unwrap_decorated};
 use super::emitter::{MAX_DEPTH, PyEmitter};
 
 const COMMENT_KIND: &str = "comment";
@@ -81,10 +81,10 @@ impl PyEmitter<'_> {
     }
 
     fn emit_string(&mut self, node: Node<'_>) -> bool {
-        let Some(token) = string_token(self.text, node) else {
+        if !push_string_token(self.text, node, &mut self.str_buf) {
             return false;
-        };
-        self.out.push(&token);
+        }
+        self.out.push(&self.str_buf);
         true
     }
 
@@ -112,6 +112,10 @@ impl PyEmitter<'_> {
 
     fn emit_generic(&mut self, node: Node<'_>, scope: Option<usize>, depth: usize, kind: &str) {
         let marker = operator_marker(node, kind);
+        if node.child_count() == 0 && marker.is_none() {
+            self.out.pieces(&["(", kind, ":", text_of(self.text, node), ")"]);
+            return;
+        }
         let mark = self.out.mark();
         self.out.pieces(&["(", kind]);
         if let Some(marker) = marker {

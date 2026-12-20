@@ -5,6 +5,19 @@ fn strings(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn entrypoint_patterns_reuse_matchers_without_matching_nested_helpers() {
+    let direct = "rules/*.rs";
+    let nested = "rules/*/mod.rs";
+    for (path, expected) in [
+        ("rules/one.rs", true),
+        ("rules/two/mod.rs", true),
+        ("rules/two/helper.rs", false),
+    ] {
+        assert_eq!(matches_glob(path, direct) || matches_glob(path, nested), expected);
+    }
+}
+
+#[test]
 fn glob_matching_includes_descendants_and_respects_separators() {
     assert!(matches_glob("a/b.py", "a/*.py"));
     assert!(!matches_glob("a/b.py", "*.py"));

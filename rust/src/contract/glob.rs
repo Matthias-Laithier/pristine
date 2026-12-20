@@ -1,4 +1,4 @@
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use globset::GlobBuilder;
 use rustc_hash::FxHashMap;
@@ -6,8 +6,8 @@ use rustc_hash::FxHashMap;
 use super::cache::lock_cache;
 use super::paths::{current_dir, path_text, realpath, relative_to};
 
-const MAX_CACHE_ENTRIES: usize = 4096;
-static CACHE: LazyLock<Mutex<FxHashMap<(String, String), bool>>> = LazyLock::new(|| Mutex::new(FxHashMap::default()));
+const MAX_CACHE_ENTRIES: usize = 128;
+static CACHE: LazyLock<Mutex<FxHashMap<String, Arc<Pattern>>>> = LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 fn translate_class(translated: &mut String, characters: &[char], start: usize) -> usize {
     let mut end = start + 1;
@@ -93,35 +93,51 @@ fn root_candidate_matches(candidate: &str, pattern: &str) -> bool {
         .all(|part| part == "**")
 }
 
-fn matches_glob_uncached(path: &str, pattern: &str) -> bool {
-    let cleaned = pattern.trim_end_matches('/');
-    if cleaned.is_empty() {
-        return false;
-    }
-    let candidate = normalize_candidate(path);
-    let normalized_pattern = normalize_candidate(cleaned);
-    if normalized_pattern.is_empty() {
-        return true;
-    }
-    if candidate.is_empty() || candidate == "/" || candidate == "//" {
-        return root_candidate_matches(&candidate, &normalized_pattern);
-    }
-    compile_glob(&normalized_pattern).is_some_and(|matcher| matcher.is_match(&candidate))
-        || compile_glob(&format!("{normalized_pattern}/**")).is_some_and(|matcher| matcher.is_match(&candidate))
+struct Pattern {
+    normalized: String,
+    exact: Option<globset::GlobMatcher>,
+    descendants: Option<globset::GlobMatcher>,
 }
 
-pub fn matches_glob(path: &str, pattern: &str) -> bool {
-    let key = (path.to_string(), pattern.to_string());
-    if let Some(result) = lock_cache(&CACHE).get(&key).copied() {
-        return result;
+fn cached_pattern(cleaned: &str) -> Arc<Pattern> {
+    if let Some(pattern) = lock_cache(&CACHE).get(cleaned) {
+        return Arc::clone(pattern);
     }
-    let result = matches_glob_uncached(path, pattern);
+    let normalized = normalize_candidate(cleaned);
+    let pattern = Arc::new(Pattern {
+        exact: compile_glob(&normalized),
+        descendants: compile_glob(&format!("{normalized}/**")),
+        normalized,
+    });
     let mut cache = lock_cache(&CACHE);
     if cache.len() >= MAX_CACHE_ENTRIES {
         cache.clear();
     }
-    cache.insert(key, result);
-    result
+    cache.insert(cleaned.to_string(), Arc::clone(&pattern));
+    pattern
+}
+
+pub fn matches_glob(path: &str, pattern: &str) -> bool {
+    let cleaned = pattern.trim_end_matches('/');
+    if cleaned.is_empty() {
+        return false;
+    }
+    let pattern = cached_pattern(cleaned);
+    if pattern.normalized.is_empty() {
+        return true;
+    }
+    let candidate = normalize_candidate(path);
+    if candidate.is_empty() || candidate == "/" || candidate == "//" {
+        return root_candidate_matches(&candidate, &pattern.normalized);
+    }
+    pattern
+        .exact
+        .as_ref()
+        .is_some_and(|matcher| matcher.is_match(&candidate))
+        || pattern
+            .descendants
+            .as_ref()
+            .is_some_and(|matcher| matcher.is_match(&candidate))
 }
 
 fn cwd_exclude_patterns_at(patterns: &[String], root_dir: Option<&str>, cwd: &str) -> Vec<String> {

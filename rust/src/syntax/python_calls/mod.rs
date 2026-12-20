@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
-use tree_sitter::Node;
-
+use super::ParsedFile;
 use super::calls::{BoundedCall, UNKNOWN_ARGUMENT_KINDS};
-use super::parsing::typed_subtree_nodes;
-use super::{ParsedFile, children_by_field, node_text};
 use crate::reports::findings::Severity;
 
 mod arguments;
+mod imports;
 
 pub use arguments::{has_bound, keyword_arguments, keyword_values, positional_arguments};
+pub use imports::{
+    import_binding, import_bindings, import_bindings_in, import_bindings_ref, imported_names, imported_names_in,
+    imported_names_ref, local_name,
+};
 
 pub const KEYWORD_ARGUMENT_KIND: &str = "keyword_argument";
 pub const IMPORT_KINDS: &[&str] = &["import_statement", "import_from_statement"];
@@ -89,94 +91,16 @@ pub fn external_call(callee: &str) -> Option<BoundedCall> {
         .find_map(|(name, call)| (*name == callee).then_some(*call))
 }
 
-fn add_import_names(bindings: &mut HashMap<String, String>, text: &str, names: &[Node<'_>], prefix: &str) {
-    for &name in names {
-        let (local, resolved) = import_binding(text, name, prefix);
-        bindings.insert(local, resolved);
-    }
-}
-
-fn compute_import_bindings(text: &str, imports: Vec<Node<'_>>) -> HashMap<String, String> {
-    let mut bindings = HashMap::new();
-    for node in imports {
-        let names = children_by_field(node, "name");
-        if node.kind() == "import_statement" {
-            add_import_names(&mut bindings, text, &names, "");
-            continue;
-        }
-        if let Some(module) = node.child_by_field_name("module_name")
-            && module.kind() == "dotted_name"
-        {
-            let prefix = format!("{}.", node_text(text, module));
-            add_import_names(&mut bindings, text, &names, &prefix);
-        }
-    }
-    bindings
-}
-
-pub fn import_bindings(source: &ParsedFile) -> HashMap<String, String> {
-    compute_import_bindings(&source.text, source.nodes_of(IMPORT_KINDS))
-}
-
-pub fn import_bindings_in<'a>(text: &str, source: Node<'a>) -> HashMap<String, String> {
-    compute_import_bindings(text, typed_subtree_nodes(source, IMPORT_KINDS))
-}
-
-pub fn import_binding(text: &str, name: Node<'_>, prefix: &str) -> (String, String) {
-    let alias = name.child_by_field_name("alias").map(|node| node_text(text, node));
-    let imported = name
-        .child_by_field_name("name")
-        .map(|node| node_text(text, node))
-        .unwrap_or_else(|| node_text(text, name));
-    let local = alias.unwrap_or_else(|| {
-        if prefix.is_empty() {
-            imported.split('.').next().unwrap_or("")
-        } else {
-            imported
-        }
-    });
-    let resolved = if !prefix.is_empty() || alias.is_some() {
-        imported
-    } else {
-        local
-    };
-    (local.to_string(), format!("{prefix}{resolved}"))
-}
-
-fn compute_imported_names(text: &str, imports: Vec<Node<'_>>) -> HashSet<String> {
-    imports
-        .into_iter()
-        .flat_map(|node| children_by_field(node, "name"))
-        .map(|name| local_name(text, name))
-        .collect()
-}
-
-pub fn imported_names(source: &ParsedFile) -> HashSet<String> {
-    compute_imported_names(&source.text, source.nodes_of(IMPORT_KINDS))
-}
-
-pub fn imported_names_in(text: &str, source: Node<'_>) -> HashSet<String> {
-    compute_imported_names(text, typed_subtree_nodes(source, IMPORT_KINDS))
-}
-
-pub fn local_name(text: &str, name: Node<'_>) -> String {
-    let bound = name
-        .child_by_field_name("alias")
-        .or_else(|| name.child_by_field_name("name"))
-        .unwrap_or(name);
-    node_text(text, bound).split('.').next().unwrap_or("").to_string()
-}
-
 pub fn qualified_callee(callee: &str, bindings: &HashMap<String, String>) -> Option<String> {
-    let (head, rest) = callee.split_once('.').unwrap_or((callee, ""));
+    let (head, dot, rest) = match callee.split_once('.') {
+        Some((head, rest)) => (head, ".", rest),
+        None => (callee, "", ""),
+    };
     let base = bindings.get(head)?;
-    if !callee.contains('.') && is_ascii_identifier(head) {
+    if dot.is_empty() && is_ascii_identifier(head) {
         return Some(base.clone());
     }
-    if !DOTTED_CALLEE.is_match(callee) {
-        return None;
-    }
-    Some(format!("{base}.{rest}"))
+    DOTTED_CALLEE.is_match(callee).then(|| format!("{base}{dot}{rest}"))
 }
 
 fn is_ascii_identifier(name: &str) -> bool {
@@ -187,12 +111,71 @@ fn is_ascii_identifier(name: &str) -> bool {
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
+pub(super) fn collect_import_nodes<'a>(text: &str, root: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
+    let bytes = text.as_bytes();
+    let finder = memchr::memmem::Finder::new(b"import");
+    let slice = bytes.get(root.start_byte()..root.end_byte()).unwrap_or(&[]);
+    if finder.find(slice).is_none() {
+        return Vec::new();
+    }
+    let language = root.language();
+    let import_id = language.id_for_node_kind("import_statement", true);
+    let from_id = language.id_for_node_kind("import_from_statement", true);
+    walk_import_nodes(bytes, &finder, root, import_id, from_id)
+}
+
+fn advance_cursor(cursor: &mut tree_sitter::TreeCursor<'_>) -> bool {
+    if cursor.goto_next_sibling() {
+        return true;
+    }
+    while cursor.goto_parent() {
+        if cursor.goto_next_sibling() {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_import_nodes<'a>(
+    bytes: &[u8],
+    finder: &memchr::memmem::Finder<'_>,
+    root: tree_sitter::Node<'a>,
+    import_id: u16,
+    from_id: u16,
+) -> Vec<tree_sitter::Node<'a>> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        let kind = node.kind_id();
+        let is_import = kind == import_id || kind == from_id;
+        if is_import {
+            out.push(node);
+        }
+        let slice = bytes.get(node.start_byte()..node.end_byte()).unwrap_or(&[]);
+        if !is_import && finder.find(slice).is_some() && cursor.goto_first_child() {
+            continue;
+        }
+        if !advance_cursor(&mut cursor) {
+            return out;
+        }
+    }
+}
+
 impl ParsedFile {
     pub fn import_bindings(&self) -> HashMap<String, String> {
         import_bindings(self)
     }
 
+    pub fn import_bindings_ref(&self) -> &HashMap<String, String> {
+        import_bindings_ref(self)
+    }
+
     pub fn imported_names(&self) -> HashSet<String> {
         imported_names(self)
+    }
+
+    pub fn imported_names_ref(&self) -> &HashSet<String> {
+        imported_names_ref(self)
     }
 }

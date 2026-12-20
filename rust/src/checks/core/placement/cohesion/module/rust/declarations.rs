@@ -1,108 +1,149 @@
+use std::sync::LazyLock;
+
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use crate::checks::core::placement::common::is_cfg_test_attribute;
 use crate::syntax::parsing::compact_str;
-use crate::syntax::{named_children, named_subtree, node_text};
+use crate::syntax::splat::KindSet;
+use crate::syntax::{Language, kind_id_for, node_text};
 
-pub(super) const NAMED_KINDS: &[&str] = &[
-    "function_item",
-    "struct_item",
-    "enum_item",
-    "trait_item",
-    "const_item",
-    "static_item",
-    "type_item",
-];
-const VALUE_KINDS: &[&str] = &["const_item", "static_item", "type_item"];
-const IGNORED_KINDS: &[&str] = &[
-    "attribute_item",
-    "inner_attribute_item",
-    "line_comment",
-    "block_comment",
-];
-const ATTRIBUTE_KINDS: &[&str] = &["attribute_item", "inner_attribute_item"];
+struct CohesionKinds {
+    inner_attr: u16,
+    attr: u16,
+    comments: KindSet,
+    mod_item: u16,
+    use_decl: u16,
+    impl_item: u16,
+    visibility: u16,
+    named: KindSet,
+    values: KindSet,
+}
+
+fn cohesion_kinds() -> &'static CohesionKinds {
+    static KINDS: LazyLock<CohesionKinds> = LazyLock::new(|| {
+        let lang = Language::Rust.ts_language();
+        CohesionKinds {
+            inner_attr: kind_id_for(Language::Rust, "inner_attribute_item"),
+            attr: kind_id_for(Language::Rust, "attribute_item"),
+            comments: KindSet::from_kinds(&lang, &["line_comment", "block_comment"]),
+            mod_item: kind_id_for(Language::Rust, "mod_item"),
+            use_decl: kind_id_for(Language::Rust, "use_declaration"),
+            impl_item: kind_id_for(Language::Rust, "impl_item"),
+            visibility: kind_id_for(Language::Rust, "visibility_modifier"),
+            named: KindSet::from_kinds(
+                &lang,
+                &[
+                    "function_item",
+                    "struct_item",
+                    "enum_item",
+                    "trait_item",
+                    "const_item",
+                    "static_item",
+                    "type_item",
+                ],
+            ),
+            values: KindSet::from_kinds(&lang, &["const_item", "static_item", "type_item"]),
+        }
+    });
+    &KINDS
+}
+
+pub(super) struct ActiveItem<'tree> {
+    pub(super) node: Node<'tree>,
+    pub(super) attrs: Vec<Node<'tree>>,
+}
 
 pub(super) struct Declarations<'tree, 'text> {
-    pub(super) items: Vec<(Node<'tree>, Option<&'text str>)>,
+    pub(super) items: Vec<(ActiveItem<'tree>, Option<&'text str>)>,
     pub(super) public: FxHashSet<&'text str>,
 }
 
-fn previous_attributes<'a>(node: Node<'a>) -> impl Iterator<Item = Node<'a>> {
-    std::iter::successors(node.prev_named_sibling(), |previous| previous.prev_named_sibling())
-        .take_while(|previous| ATTRIBUTE_KINDS.contains(&previous.kind()) || IGNORED_KINDS.contains(&previous.kind()))
-        .filter(|previous| ATTRIBUTE_KINDS.contains(&previous.kind()))
-}
-
 fn test_attribute(text: &str, node: Node<'_>) -> bool {
-    let raw = node_text(text, node);
-    if is_cfg_test_attribute(raw) {
-        return true;
+    crate::syntax::is_rust_test_attribute(node_text(text, node))
+}
+
+pub(super) fn active_items<'tree>(text: &str, root: Node<'tree>) -> Option<Vec<ActiveItem<'tree>>> {
+    let k = cohesion_kinds();
+    let mut cursor = root.walk();
+    let mut items = Vec::new();
+    let mut attrs = Vec::new();
+    let mut is_test = false;
+    for child in root.named_children(&mut cursor) {
+        let id = child.kind_id();
+        if id == k.inner_attr && is_cfg_test_attribute(node_text(text, child)) {
+            return None;
+        }
+        if id == k.attr || id == k.inner_attr {
+            is_test = is_test || test_attribute(text, child);
+            attrs.push(child);
+            continue;
+        }
+        if k.comments.contains(id) {
+            continue;
+        }
+        push_active_item(child, &mut attrs, &mut is_test, &mut items);
     }
-    let compact = compact_str(raw);
-    let name = compact.trim_start_matches("#[").trim_end_matches(']');
-    name == "test" || name.ends_with("::test") || name.starts_with("test_case")
+    Some(items)
 }
 
-fn test_item(text: &str, node: Node<'_>) -> bool {
-    previous_attributes(node).any(|attribute| test_attribute(text, attribute))
-}
-
-pub(super) fn active_items<'tree>(text: &str, root: Node<'tree>) -> Option<Vec<Node<'tree>>> {
-    let children = named_children(root);
-    if children
-        .iter()
-        .any(|node| node.kind() == "inner_attribute_item" && is_cfg_test_attribute(node_text(text, *node)))
-    {
-        return None;
+fn push_active_item<'tree>(
+    node: Node<'tree>,
+    attrs: &mut Vec<Node<'tree>>,
+    is_test: &mut bool,
+    items: &mut Vec<ActiveItem<'tree>>,
+) {
+    if !*is_test {
+        items.push(ActiveItem {
+            node,
+            attrs: std::mem::take(attrs),
+        });
+    } else {
+        attrs.clear();
     }
-    Some(
-        children
-            .into_iter()
-            .filter(|node| !IGNORED_KINDS.contains(&node.kind()) && !test_item(text, *node))
-            .collect(),
-    )
+    *is_test = false;
 }
 
-fn bodyless_mod(node: &Node<'_>) -> bool {
-    node.kind() == "mod_item" && node.child_by_field_name("body").is_none()
+fn barrel_item(item: &ActiveItem<'_>, k: &CohesionKinds) -> bool {
+    let id = item.node.kind_id();
+    id == k.use_decl || (id == k.mod_item && item.node.child_by_field_name("body").is_none())
 }
 
-fn barrel_item(node: &Node<'_>) -> bool {
-    node.kind() == "use_declaration" || bodyless_mod(node)
+pub(super) fn pure_barrel(items: &[ActiveItem<'_>]) -> bool {
+    let k = cohesion_kinds();
+    items.iter().any(|item| item.node.kind_id() == k.use_decl) && items.iter().all(|item| barrel_item(item, k))
 }
 
-pub(super) fn pure_barrel(items: &[Node<'_>]) -> bool {
-    items.iter().any(|node| node.kind() == "use_declaration") && items.iter().all(barrel_item)
-}
-
-pub(super) fn exempt_content(items: &[Node<'_>]) -> bool {
-    let values = items.iter().any(|node| VALUE_KINDS.contains(&node.kind()));
+pub(super) fn exempt_content(items: &[ActiveItem<'_>]) -> bool {
+    let k = cohesion_kinds();
+    let values = items.iter().any(|item| k.values.contains(item.node.kind_id()));
     let only_values = values
         && items
             .iter()
-            .all(|node| VALUE_KINDS.contains(&node.kind()) || barrel_item(node));
+            .all(|item| k.values.contains(item.node.kind_id()) || barrel_item(item, k));
     only_values || pure_barrel(items)
 }
 
-pub(super) fn supported_context(items: &[Node<'_>]) -> bool {
-    items
-        .iter()
-        .all(|node| NAMED_KINDS.contains(&node.kind()) || node.kind() == "impl_item" || barrel_item(node))
+pub(super) fn supported_context(items: &[ActiveItem<'_>]) -> bool {
+    let k = cohesion_kinds();
+    items.iter().all(|item| {
+        let id = item.node.kind_id();
+        k.named.contains(id) || id == k.impl_item || barrel_item(item, k)
+    })
 }
 
-fn item_name<'a>(text: &'a str, node: Node<'_>) -> Option<&'a str> {
-    if !NAMED_KINDS.contains(&node.kind()) {
+fn item_name<'a>(text: &'a str, node: Node<'_>, k: &CohesionKinds) -> Option<&'a str> {
+    if !k.named.contains(node.kind_id()) {
         return None;
     }
     let name = node_text(text, node.child_by_field_name("name")?).trim_start_matches("r#");
     (!name.is_empty()).then_some(name)
 }
 
-fn public_item(text: &str, node: Node<'_>) -> bool {
-    named_children(node)
-        .into_iter()
-        .find(|child| child.kind() == "visibility_modifier")
+fn public_item(text: &str, node: Node<'_>, k: &CohesionKinds) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind_id() == k.visibility)
         .is_some_and(|visibility| {
             matches!(
                 compact_str(node_text(text, visibility)).as_ref(),
@@ -111,39 +152,30 @@ fn public_item(text: &str, node: Node<'_>) -> bool {
         })
 }
 
-fn declaration_item<'tree, 'text>(text: &'text str, node: Node<'tree>) -> Option<(Node<'tree>, Option<&'text str>)> {
-    if node.kind() == "impl_item" {
-        return Some((node, None));
+fn declaration_item<'tree, 'text>(
+    text: &'text str,
+    item: ActiveItem<'tree>,
+    k: &CohesionKinds,
+) -> Option<(ActiveItem<'tree>, Option<&'text str>)> {
+    if item.node.kind_id() == k.impl_item {
+        return Some((item, None));
     }
-    item_name(text, node).map(|name| (node, Some(name)))
+    item_name(text, item.node, k).map(|name| (item, Some(name)))
 }
 
-pub(super) fn declarations<'tree, 'text>(text: &'text str, items: &[Node<'tree>]) -> Declarations<'tree, 'text> {
+pub(super) fn declarations<'tree, 'text>(
+    text: &'text str,
+    items: Vec<ActiveItem<'tree>>,
+) -> Declarations<'tree, 'text> {
+    let k = cohesion_kinds();
     let public = items
         .iter()
-        .filter(|node| public_item(text, **node))
-        .filter_map(|node| item_name(text, *node))
+        .filter(|item| public_item(text, item.node, k))
+        .filter_map(|item| item_name(text, item.node, k))
         .collect();
-    let items = items.iter().filter_map(|node| declaration_item(text, *node)).collect();
-    Declarations { items, public }
-}
-
-fn reference_name<'a>(text: &'a str, node: Node<'_>, declared: &FxHashSet<&'a str>) -> Option<&'a str> {
-    if !matches!(node.kind(), "identifier" | "type_identifier") {
-        return None;
-    }
-    let name = node_text(text, node).trim_start_matches("r#");
-    declared.contains(name).then_some(name)
-}
-
-pub(super) fn references<'a>(text: &'a str, node: Node<'_>, declared: &FxHashSet<&'a str>) -> Vec<&'a str> {
-    let mut seen = FxHashSet::default();
-    let mut nodes = vec![node];
-    nodes.extend(previous_attributes(node));
-    nodes
+    let items = items
         .into_iter()
-        .flat_map(named_subtree)
-        .filter_map(|candidate| reference_name(text, candidate, declared))
-        .filter(|name| seen.insert(*name))
-        .collect()
+        .filter_map(|item| declaration_item(text, item, k))
+        .collect();
+    Declarations { items, public }
 }

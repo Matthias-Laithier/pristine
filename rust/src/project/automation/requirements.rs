@@ -23,7 +23,6 @@ const REQUIREMENTS: &[Requirement] = &[
     Requirement::new(Ecosystem::Python, Role::Architecture, TYPESCRIPT),
     Requirement::new(Ecosystem::JavaScript, Role::Architecture, TYPESCRIPT),
 ];
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[automated_quality_checks];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Applies {
     EveryProject,
@@ -157,7 +156,7 @@ fn unmet(project: &Project, requirement: &Requirement, gate: Option<&FastGate>) 
         vec![gate_shortfall(project, gate, requirement, &configured)]
     })
 }
-fn automated_quality_checks(project: &Project) -> Vec<Finding> {
+pub fn automated_quality_checks(project: &Project) -> Vec<Finding> {
     let gate = fast_gate(project);
     REQUIREMENTS
         .iter()

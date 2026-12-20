@@ -55,14 +55,7 @@ pub fn download_artifact(url: &str) -> Result<Vec<u8>, NativeToolUnavailable> {
     )
 }
 
-fn place_executable(root: &Path, expected: &str, payload: &[u8]) -> Result<(), NativeToolUnavailable> {
-    if payload.is_empty() || payload.len() > ARTIFACT_LIMIT_IN_BYTES || digest(payload) != expected {
-        return Err(unavailable(
-            "native tool release checksum failed; retry from the official release",
-        ));
-    }
-    let identifier = TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".download-{:08x}{:024x}", std::process::id(), identifier);
+fn create_staging_file(temp_path: &Path) -> Result<fs::File, NativeToolUnavailable> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -70,18 +63,40 @@ fn place_executable(root: &Path, expected: &str, payload: &[u8]) -> Result<(), N
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(PRIVATE_MODE);
     }
-    let result = (|| {
-        let mut file = options.open(root.join(&name)).map_err(|_| cache_failure())?;
-        file.write_all(payload).map_err(|_| cache_failure())?;
-        file.sync_all().map_err(|_| cache_failure())?;
-        match fs::hard_link(root.join(&name), root.join(expected)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(_) => Err(cache_failure()),
-        }
-    })();
-    let _ = fs::remove_file(root.join(name));
-    result
+    options.open(temp_path).map_err(|_| cache_failure())
+}
+
+fn write_and_link(
+    mut file: fs::File,
+    temp_path: &Path,
+    target_path: &Path,
+    payload: &[u8],
+) -> Result<(), NativeToolUnavailable> {
+    file.write_all(payload).map_err(|_| cache_failure())?;
+    file.sync_all().map_err(|_| cache_failure())?;
+    match fs::hard_link(temp_path, target_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(cache_failure()),
+    }
+}
+
+fn place_executable(root: &Path, expected: &str, payload: &[u8]) -> Result<(), NativeToolUnavailable> {
+    if payload.is_empty() || payload.len() > ARTIFACT_LIMIT_IN_BYTES || digest(payload) != expected {
+        return Err(unavailable(
+            "native tool release checksum failed; retry from the official release",
+        ));
+    }
+    let identifier = TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
+    let temp_path = root.join(format!(".download-{:08x}{:024x}", std::process::id(), identifier));
+    let file = create_staging_file(&temp_path)?;
+    let result = write_and_link(file, &temp_path, &root.join(expected), payload);
+    match (result, fs::remove_file(&temp_path)) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        (Ok(()), Err(_)) => Err(cache_failure()),
+        (Err(error), _) => Err(error),
+    }
 }
 
 fn validate_pin(artifact: &ReleaseArtifact) -> Result<(), NativeToolUnavailable> {

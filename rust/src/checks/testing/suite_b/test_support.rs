@@ -19,18 +19,18 @@ const EXEMPT_SCRIPT: &[&str] = &[
     "web/vite.config.ts",
 ];
 
-pub(super) fn parse(path: &str, source: &str, language: Language) -> ParsedFile {
+pub(crate) fn parse(path: &str, source: &str, language: Language) -> ParsedFile {
     ParsedFile::parse(path.to_string(), language, source.to_string(), is_test_path(path)).expect("test source parses")
 }
 
-pub(super) fn lines(findings: &[Finding]) -> Vec<(usize, &'static str)> {
+pub(crate) fn lines(findings: &[Finding]) -> Vec<(usize, &'static str)> {
     findings
         .iter()
         .map(|finding| (finding.line, finding.severity.as_str()))
         .collect()
 }
 
-pub(super) fn python_body(prefix: &str) -> String {
+pub(crate) fn python_body(prefix: &str) -> String {
     let mut body = String::new();
     for index in 0..10 {
         body.push_str(&format!("def {prefix}_{index}() -> int:\n    return {index}\n"));
@@ -38,7 +38,7 @@ pub(super) fn python_body(prefix: &str) -> String {
     body
 }
 
-pub(super) fn script_body(prefix: &str) -> String {
+pub(crate) fn script_body(prefix: &str) -> String {
     let mut body = String::new();
     for index in 0..7 {
         body.push_str(&format!(
@@ -48,7 +48,7 @@ pub(super) fn script_body(prefix: &str) -> String {
     body
 }
 
-pub(super) fn rust_body(prefix: &str) -> String {
+pub(crate) fn rust_body(prefix: &str) -> String {
     let mut body = String::new();
     for index in 0..10 {
         body.push_str(&format!("pub fn {prefix}_{index}() -> i32 {{\n    {index}\n}}\n"));
@@ -56,14 +56,14 @@ pub(super) fn rust_body(prefix: &str) -> String {
     body
 }
 
-pub(super) fn inline_rust_body() -> String {
+pub(crate) fn inline_rust_body() -> String {
     format!(
         "#[cfg(test)]\nmod tests {{\n    use super::*;\n}}\n{}",
         rust_body("inline")
     )
 }
 
-pub(super) fn graph(files: &[(&str, &str)], edges: &[(&str, &str)]) -> ImportGraph {
+pub(crate) fn graph(files: &[(&str, &str)], edges: &[(&str, &str)]) -> ImportGraph {
     let mut sources = rustc_hash::FxHashMap::default();
     let mut paths = Vec::new();
     for (path, text) in files {
@@ -81,7 +81,7 @@ pub(super) fn graph(files: &[(&str, &str)], edges: &[(&str, &str)]) -> ImportGra
     }
 }
 
-pub(super) fn graph_paths(files: &[(&str, &str)]) -> Vec<String> {
+pub(crate) fn graph_paths(files: &[(&str, &str)]) -> Vec<String> {
     let mut paths = Vec::new();
     for (path, _) in files {
         paths.push((*path).to_string());
@@ -89,7 +89,7 @@ pub(super) fn graph_paths(files: &[(&str, &str)]) -> Vec<String> {
     paths
 }
 
-pub(super) fn exempt_files() -> Vec<(&'static str, String)> {
+pub(crate) fn exempt_files() -> Vec<(&'static str, String)> {
     let large = python_body("x");
     let script = script_body("s");
     let mut files: Vec<(&'static str, String)> = vec![

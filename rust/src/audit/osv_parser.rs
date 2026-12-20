@@ -39,10 +39,10 @@ impl ResultParser {
 
     pub(super) fn parse(&mut self, document: &Map<String, Value>) {
         self.inspect(document, "root", "native output");
-        if let Some(config) = document.get("experimental_config") {
-            if let Err(error) = self.analysis_config_record(config) {
-                self.problems.push(error.0);
-            }
+        if let Some(config) = document.get("experimental_config")
+            && let Err(error) = self.analysis_config_record(config)
+        {
+            self.problems.push(error.0);
         }
         let results = match schema::array(document.get("results"), "native results") {
             Ok(results) => results,

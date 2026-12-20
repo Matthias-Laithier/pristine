@@ -9,7 +9,8 @@ use crate::files::paths::{
 };
 
 use super::glob::exclude_matcher;
-use super::listing::{listed_file_strings, walked_file_strings, walked_files};
+use super::listing::listed_file_strings;
+use super::walk::{walked_file_strings, walked_files};
 
 const PARALLEL_SORT_THRESHOLD: usize = 4096;
 
@@ -30,13 +31,11 @@ pub fn display_path(path: &Path) -> String {
 }
 
 pub(crate) fn resolve_paths<S: AsRef<Path>>(files: &[S], current: &str, resolver: &PathResolver) -> Vec<String> {
-    files
+    let candidates: Vec<String> = files
         .iter()
-        .map(|file| {
-            let location = join_path(current, &file.as_ref().to_string_lossy());
-            resolver.resolve_recorded(&location)
-        })
-        .collect()
+        .map(|file| resolver.candidate(&join_path(current, &file.as_ref().to_string_lossy())))
+        .collect();
+    resolver.resolve_recorded_batch(candidates)
 }
 
 pub fn display_paths<S: AsRef<Path>>(files: &[S]) -> Vec<String> {

@@ -29,3 +29,19 @@ pub fn parse(path: &str, language: Language, source: &str) -> ParsedFile {
     let is_test = crate::files::path_roles::is_test_path(path);
     ParsedFile::parse(path.to_string(), language, source.to_string(), is_test).expect("parse fixture")
 }
+
+pub fn run_python(run: fn(&ParsedFile) -> Vec<Finding>, path: &str, source: &str) -> Vec<Finding> {
+    run(&parse(path, Language::Python, source))
+}
+
+pub fn run_rust(run: fn(&ParsedFile) -> Vec<Finding>, path: &str, source: &str) -> Vec<Finding> {
+    run(&parse(path, Language::Rust, source))
+}
+
+pub fn run_script(run: fn(&ParsedFile) -> Vec<Finding>, stem: &str, extension: &str, source: &str) -> Vec<Finding> {
+    run(&parse(
+        &format!("{stem}.{extension}"),
+        script_language(extension),
+        source,
+    ))
+}

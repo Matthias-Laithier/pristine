@@ -89,7 +89,7 @@ pub fn candidate_imports(text: &str) -> Vec<PythonImport> {
     found
 }
 
-fn append_module_edges(
+pub(crate) fn append_module_edges(
     module: &PythonModule,
     statements: &[PythonImport],
     index: &ModuleIndex,

@@ -1,83 +1,17 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
-use tree_sitter::{Node, Tree, TreeCursor};
+use tree_sitter::{Node, Tree};
 
 use super::constants::{Language, kind_id_for};
-use super::splat::{advance, collect_matching_ids, named_subtree};
+pub use super::csr::NodeRef;
+use super::csr::{build_csr_index, resolve_merged_refs, resolve_preorder_refs};
+use super::rust_semantics::RustFileSemantics;
+use super::script_semantics::ScriptTestSemantics;
+use super::splat::{collect_matching_ids, named_subtree};
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NodeRef {
-    pub start: u32,
-    pub end: u32,
-    pub id: usize,
-    pub preorder: u32,
-}
-
-thread_local! {
-    static WALK_SCRATCH: RefCell<Vec<(u16, NodeRef)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn build_csr_index(cursor: &mut TreeCursor<'_>, kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
-    WALK_SCRATCH.with(|cell| {
-        let mut entries = cell.borrow_mut();
-        entries.clear();
-        collect_entries(cursor, &mut entries);
-        group_by_kind(&entries, kind_count)
-    })
-}
-
-fn collect_entries(cursor: &mut TreeCursor<'_>, entries: &mut Vec<(u16, NodeRef)>) {
-    let mut preorder = 0u32;
-    loop {
-        let node = cursor.node();
-        if node.is_named() {
-            entries.push((node.kind_id(), entry(node, preorder)));
-            preorder += 1;
-        }
-        if !advance(cursor) {
-            return;
-        }
-    }
-}
-
-fn entry(node: Node<'_>, preorder: u32) -> NodeRef {
-    NodeRef {
-        start: node.start_byte() as u32,
-        end: node.end_byte() as u32,
-        id: node.id(),
-        preorder,
-    }
-}
-
-fn group_by_kind(entries: &[(u16, NodeRef)], kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
-    let mut offsets = vec![0u32; kind_count + 1];
-    for &(kind, _) in entries {
-        offsets[kind as usize + 1] += 1;
-    }
-    for index in 1..=kind_count {
-        offsets[index] += offsets[index - 1];
-    }
-    let mut next = offsets.clone();
-    let mut flat = vec![NodeRef::default(); entries.len()];
-    for &(kind, node) in entries {
-        let slot = &mut next[kind as usize];
-        flat[*slot as usize] = node;
-        *slot += 1;
-    }
-    (offsets, flat)
-}
-
-#[inline]
-pub(crate) fn resolve_node_ref<'a>(root: Node<'a>, reference: NodeRef) -> Option<Node<'a>> {
-    let mut current = root.named_descendant_for_byte_range(reference.start as usize, reference.end as usize)?;
-    loop {
-        if current.id() == reference.id {
-            return Some(current);
-        }
-        current = current.parent()?;
-    }
-}
+const INDEX_WALK_RATIO: usize = 6;
+const STACK_KIND_LIMIT: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSpan {
@@ -93,6 +27,11 @@ pub struct CommentText {
     pub is_documentation: bool,
 }
 
+pub(crate) struct CsrIndex {
+    pub(crate) kind_offsets: Vec<u32>,
+    pub(crate) flat_refs: Vec<NodeRef>,
+}
+
 pub struct ParsedFile {
     pub path: String,
     pub language: Language,
@@ -100,21 +39,50 @@ pub struct ParsedFile {
     pub is_test: bool,
     pub tree: Tree,
     pub line_starts: Vec<usize>,
-    pub total_named: usize,
-    pub(crate) kind_offsets: Vec<u32>,
-    pub(crate) flat_refs: Vec<NodeRef>,
+    pub(crate) csr: OnceLock<CsrIndex>,
+    pub(crate) rust_test_scopes: OnceLock<Vec<(usize, usize, usize)>>,
+    pub(crate) import_bindings: OnceLock<HashMap<String, String>>,
+    pub(crate) imported_names: OnceLock<HashSet<String>>,
+    pub(crate) python_parameter_names: OnceLock<Vec<String>>,
+    pub(crate) rust_semantics: OnceLock<RustFileSemantics>,
+    pub(crate) script_test_semantics: OnceLock<ScriptTestSemantics>,
 }
 
 impl ParsedFile {
+    fn csr(&self) -> &CsrIndex {
+        self.csr.get_or_init(|| {
+            let kind_count = self.tree.language().node_kind_count();
+            if self.tree.root_node().has_error() {
+                CsrIndex {
+                    kind_offsets: vec![0u32; kind_count + 1],
+                    flat_refs: Vec::new(),
+                }
+            } else {
+                let mut cursor = self.tree.walk();
+                let (kind_offsets, flat_refs) = build_csr_index(&mut cursor, kind_count);
+                CsrIndex {
+                    kind_offsets,
+                    flat_refs,
+                }
+            }
+        })
+    }
+
+    #[inline]
+    pub fn total_named(&self) -> usize {
+        self.csr().flat_refs.len()
+    }
+
     #[inline]
     fn refs_for_id(&self, id: u16) -> &[NodeRef] {
+        let csr = self.csr();
         let index = id as usize;
-        if index + 1 >= self.kind_offsets.len() {
+        if index + 1 >= csr.kind_offsets.len() {
             return &[];
         }
-        let start = self.kind_offsets[index] as usize;
-        let end = self.kind_offsets[index + 1] as usize;
-        &self.flat_refs[start..end]
+        let start = csr.kind_offsets[index] as usize;
+        let end = csr.kind_offsets[index + 1] as usize;
+        &csr.flat_refs[start..end]
     }
 
     #[inline]
@@ -136,11 +104,51 @@ impl ParsedFile {
     }
 
     pub fn nodes_of<'a>(&'a self, kinds: &[&str]) -> Vec<Node<'a>> {
+        if let &[kind] = kinds {
+            return self.nodes_of_single(kind);
+        }
+        if kinds.len() <= STACK_KIND_LIMIT {
+            let (buf, len) = self.stack_kind_ids(kinds);
+            return self.nodes_for_ids(&buf[..len]);
+        }
         let ids = self.kind_ids(kinds);
-        if ids.is_empty() {
+        self.nodes_for_ids(&ids)
+    }
+
+    fn nodes_of_single<'a>(&'a self, kind: &str) -> Vec<Node<'a>> {
+        let id = kind_id_for(self.language, kind);
+        let refs = if id == 0 { &[] } else { self.refs_for_id(id) };
+        if refs.is_empty() {
             return Vec::new();
         }
-        self.indexed_nodes(&ids).unwrap_or_else(|| self.walked_nodes(&ids))
+        if (refs.len() <= 2 || refs.len() * INDEX_WALK_RATIO <= self.total_named())
+            && let Some(nodes) = resolve_preorder_refs(&self.tree, refs)
+        {
+            return nodes;
+        }
+        self.walked_nodes(&[id], refs.len())
+    }
+
+    fn stack_kind_ids(&self, kinds: &[&str]) -> ([u16; STACK_KIND_LIMIT], usize) {
+        let mut buf = [0u16; STACK_KIND_LIMIT];
+        let mut len = 0usize;
+        for &kind in kinds {
+            let id = kind_id_for(self.language, kind);
+            if id > 0 && !self.refs_for_id(id).is_empty() && !buf[..len].contains(&id) {
+                buf[len] = id;
+                len += 1;
+            }
+        }
+        (buf, len)
+    }
+
+    pub(crate) fn nodes_for_ids<'a>(&'a self, ids: &[u16]) -> Vec<Node<'a>> {
+        let capacity: usize = ids.iter().map(|&id| self.refs_for_id(id).len()).sum();
+        if capacity == 0 {
+            return Vec::new();
+        }
+        self.indexed_nodes(ids, capacity)
+            .unwrap_or_else(|| self.walked_nodes(ids, capacity))
     }
 
     fn kind_ids(&self, kinds: &[&str]) -> Vec<u16> {
@@ -154,24 +162,18 @@ impl ParsedFile {
         ids
     }
 
-    fn indexed_nodes<'a>(&'a self, ids: &[u16]) -> Option<Vec<Node<'a>>> {
-        let capacity: usize = ids.iter().map(|&id| self.refs_for_id(id).len()).sum();
-        if capacity * 12 > self.total_named {
+    fn indexed_nodes<'a>(&'a self, ids: &[u16], capacity: usize) -> Option<Vec<Node<'a>>> {
+        if capacity > 2 && capacity * INDEX_WALK_RATIO > self.total_named() {
             return None;
         }
-        let root = self.tree.root_node();
-        let mut indexed: Vec<(u32, Node<'a>)> = Vec::with_capacity(capacity);
-        for &id in ids {
-            for &reference in self.refs_for_id(id) {
-                indexed.push((reference.preorder, resolve_node_ref(root, reference)?));
-            }
+        if let &[id] = ids {
+            return resolve_preorder_refs(&self.tree, self.refs_for_id(id));
         }
-        indexed.sort_unstable_by_key(|(preorder, _)| *preorder);
-        Some(indexed.into_iter().map(|(_, node)| node).collect())
+        resolve_merged_refs(&self.tree, ids.iter().map(|&id| self.refs_for_id(id)), capacity)
     }
 
-    fn walked_nodes<'a>(&'a self, ids: &[u16]) -> Vec<Node<'a>> {
-        let mut out = Vec::new();
+    fn walked_nodes<'a>(&'a self, ids: &[u16], capacity: usize) -> Vec<Node<'a>> {
+        let mut out = Vec::with_capacity(capacity);
         let mut cursor = self.tree.walk();
         collect_matching_ids(&mut cursor, ids, &mut out);
         out

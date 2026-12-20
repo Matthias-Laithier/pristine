@@ -8,8 +8,8 @@ mod text;
 pub use crate::syntax::parsing::compact_str as compact;
 pub use nodes::{
     PY_COMMENT, SCRIPT_COMMENT_KINDS, assignment_statement, dotted_name, first_named_child, first_non_comment_child,
-    has_test_attribute, has_unnamed_operator, in_rust_test_scope, non_comment_children, py_first_non_comment,
-    py_non_comment_children, spread_children, unwrap_nodes, unwrap_parens,
+    has_unnamed_operator, non_comment_children, py_first_non_comment, py_non_comment_children, spread_children,
+    unwrap_nodes, unwrap_parens,
 };
 pub use strings::{mentions, node_text_or, py_string_literal, regex_matches, script_string_literal, split_tail};
 pub use text::{matching_outer_parens, split_top_level, strip_outer_pairs};

@@ -10,7 +10,7 @@ use crate::project::repository::tools::{Ecosystem, Role, TOOLS, tool};
 
 mod requirements;
 
-pub use requirements::{CHECK_ID, CHECKS, declares, is_configured, is_typescript};
+pub use requirements::{CHECK_ID, automated_quality_checks, declares, is_configured, is_typescript};
 
 pub type Invocation = (String, Role);
 #[derive(Debug, Clone)]
@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn configured_tools_must_run_in_make_check() {
         let project = TempProject::with_files(&[("pyproject.toml", PYPROJECT), ("Makefile", MAKEFILE)]);
-        assert!(messages(&project, CHECKS).is_empty());
+        assert!(messages(&project, automated_quality_checks).is_empty());
         let project = TempProject::new();
         project.write("pyproject.toml", PYPROJECT);
         project.write(
@@ -85,7 +85,7 @@ mod tests {
             "dev:\n\t./run\ncheck:\n\truff check .\n\truff format .\n\tmypy --strict .\ncheck-all: check\n",
         );
         assert_eq!(
-            messages(&project, CHECKS),
+            messages(&project, automated_quality_checks),
             vec![
                 "make check does not run the formatter in check mode, verifying formatting without rewriting files (configured: ruff)"
             ]
@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn projects_without_tools_report_missing_configuration() {
         let project = TempProject::with_files(&[("pyproject.toml", "[project]\nname = \"app\"\n")]);
-        let messages: Vec<String> = messages(&project, CHECKS)
+        let messages: Vec<String> = messages(&project, automated_quality_checks)
             .iter()
             .map(|message| message.split(';').next().unwrap_or("").to_string())
             .collect();
@@ -114,7 +114,7 @@ mod tests {
             ("Makefile", "check:\n\tcargo fmt\n"),
         ]);
         assert_eq!(
-            messages(&project, CHECKS),
+            messages(&project, automated_quality_checks),
             vec![
                 "make check does not run the formatter in check mode, verifying formatting without rewriting files (configured: cargo)",
                 "make check does not run the linter (configured: cargo)"
@@ -125,6 +125,6 @@ mod tests {
             "Makefile",
             "check:\n\tcargo fmt --check\n\tcargo clippy -- -D warnings\n",
         );
-        assert!(messages(&project, CHECKS).is_empty());
+        assert!(messages(&project, automated_quality_checks).is_empty());
     }
 }

@@ -9,6 +9,9 @@ pub use classification::roles::{
     TEST_SUPPORT_FOLDERS, VENDORED_DIRECTORIES, holds_test_material, is_cache, is_test_file, is_test_folder,
     is_test_path, is_vendored,
 };
+pub use classification::rust_targets::{
+    RUST_TEST_SUPPORT_FILES, is_non_production_rust_or_test_support_target, is_non_production_rust_target,
+};
 pub use classification::{
     BINARY_SNIFF_BYTES, GENERATED_MARKER_LINES, SKIP_BINARY_FILE, SKIP_GENERATED, SKIP_LOCKFILE, SKIP_PROSE_OR_DATA,
     is_generated, is_minified, skip_reason,
@@ -18,8 +21,6 @@ pub use discovery::{
     display_path, display_paths, exclude_matcher, expand, glob_translate, is_excluded, missing_paths, relative_to,
     walked_files,
 };
-pub use git::ignore as ignore_rules;
-pub use git::index as git_index;
 pub use git::{
     GIT_ENTRY, UNIGNORED_FILES, cache_ls_files, changed_files, changed_line_ranges, default_branch,
     edited_since_default_branch, git_output, ls_files, ls_files_with_paths, parse_unified_hunks,
@@ -32,4 +33,4 @@ pub use paths::{
 };
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;

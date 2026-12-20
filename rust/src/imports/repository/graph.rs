@@ -1,55 +1,26 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
-
+use super::assemble::{assemble_graph, assemble_seeded_graph, into_graph};
 pub use super::shared::{
     SeededImports, SharedGraphSession, enter_shared_graph_session, seed_worker_imports, seed_worker_rust_imports,
     shared_graph_session_active,
 };
-use super::shared::{all_files_seeded, edge_files, into_graph, read_python, read_scripts, sorted_paths, source_map};
-pub(crate) use super::shared::{current_session, shared_graph};
-use crate::imports::edges::{ImportEdge, SourceFile, cwd_realpath};
+use super::shared::{all_files_seeded, all_seeded_imports, path_set_digest};
+pub(crate) use super::shared::{current_session, seed_all_worker_imports, shared_graph};
+use crate::imports::edges::{ImportEdge, cwd_realpath};
+use crate::imports::graph_cache::set_session_cache_root;
 use crate::imports::import_cache::ImportCache;
-use crate::imports::python_statements::PythonImport;
 use crate::imports::repository::files::{
     expand_repository_files, expand_repository_files_with, expand_repository_files_with_current,
 };
 use crate::imports::repository::session::{GraphSession, ImportGraph, StatMap};
 use crate::imports::repository::sources::{GraphSources, graph_sources, graph_sources_at};
-use crate::imports::rust_imports::{RustImport, read_rust_split_edges};
 use crate::imports::script_imports::targets::SCRIPT_SUFFIXES;
 
-type SplitEdges = (Vec<ImportEdge>, Vec<ImportEdge>);
-
-fn read_rust(files: &[SourceFile], imports: &FxHashMap<String, Vec<RustImport>>) -> SplitEdges {
-    if files.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    read_rust_split_edges(files, imports)
-}
-
-fn assemble_graph(
-    sources: FxHashMap<String, Option<SourceFile>>,
-    python: &FxHashMap<String, Vec<PythonImport>>,
-    scripts: &FxHashMap<String, Vec<(String, usize)>>,
-    rust: &FxHashMap<String, Vec<RustImport>>,
-) -> ImportGraph {
-    let sources = source_map(sources);
-    let python_files = edge_files(python.keys(), &sources);
-    let script_files = edge_files(scripts.keys(), &sources);
-    let rust_files = edge_files(rust.keys(), &sources);
-    let (python_edges, (script_edges, (use_edges, mod_edges))) = rayon::join(
-        || read_python(&python_files, python),
-        || rayon::join(|| read_scripts(&script_files, scripts), || read_rust(&rust_files, rust)),
-    );
-    let mut edges = python_edges;
-    edges.extend(script_edges);
-    edges.extend(use_edges);
-    ImportGraph {
-        sources,
-        edges,
-        rust_mod_edges: mod_edges,
+pub fn seed_graph_cache_root(cache_root: &Path) {
+    if let Some(session) = current_session() {
+        set_session_cache_root(session, cache_root);
     }
 }
 
@@ -72,7 +43,7 @@ fn finish_graph(
     if let Some(session) = session.as_deref_mut() {
         session.remember_sources(sources.clone());
     }
-    let graph = assemble_graph(sources, &python, &scripts, &rust);
+    let graph = assemble_graph(sources, &python, &scripts, &rust, base);
     if let Some(session) = session {
         session.remember_imports(python, scripts);
         session.remember_rust_imports(rust);
@@ -84,7 +55,7 @@ pub fn build_import_graph_arc_at(paths: &[String], base: &str) -> Arc<ImportGrap
     let Some(session) = current_session() else {
         return Arc::new(build_graph_at(paths, base, None).0);
     };
-    let key = (session, base.to_string(), sorted_paths(paths));
+    let key = (session, base.to_string(), path_set_digest(paths));
     shared_graph(key, || build_graph_at(paths, base, None).0)
 }
 
@@ -102,11 +73,9 @@ pub fn build_import_graph_at(paths: &[String], current: &str, cache: Option<&mut
 fn build_graph_at(paths: &[String], current: &str, cache: Option<&mut ImportCache>) -> (ImportGraph, bool) {
     let suffixes = graph_suffixes_for(paths);
     let (expanded, stats) = expand_repository_files_with_current(paths, true, Some(&suffixes), current);
-    let cache = if cache.is_some() && all_files_seeded(&expanded, Some(current)) {
-        None
-    } else {
-        cache
-    };
+    if let Some(seeds) = all_seeded_imports(&expanded, Some(current)) {
+        return (assemble_seeded_graph(expanded, &seeds, Some(current)), false);
+    }
     let cache_used = cache.is_some();
     let graph = finish_graph(None, cache, expanded, stats, Some(current));
     (graph, cache_used)

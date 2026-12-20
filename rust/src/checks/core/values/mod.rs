@@ -1,25 +1,12 @@
-pub mod global_mutation;
-pub mod model_settings_literals;
-pub mod naive_datetimes;
-pub mod type_escapes;
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod test_support;
 
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use crate::checks::definitions::FileCheck;
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::{ParsedFile, node_text};
-
-pub const FILE_CHECKS: &[FileCheck] = &[
-    global_mutation::CHECK,
-    model_settings_literals::CHECK,
-    type_escapes::CHECK,
-    naive_datetimes::CHECK,
-];
 
 pub fn finding(
     parsed: &ParsedFile,

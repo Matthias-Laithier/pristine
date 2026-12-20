@@ -1,13 +1,17 @@
-use rustc_hash::FxHashMap;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Tree;
 
 use crate::checks::core::placement::cohesion::shared::script_clusters;
-use crate::checks::core::placement::common::{base_name, dir_of, is_test_directory, is_test_name};
+use crate::checks::core::placement::common::{
+    base_name, dir_of, is_cfg_test_attribute, is_test_directory, is_test_name,
+};
 use crate::checks::definitions::PathCheckContext;
 use crate::imports::barrels::{SCRIPT_INDEX_NAMES, is_pure_barrel_source};
 use crate::imports::edges::{ImportEdge, SourceFile};
 use crate::imports::script_imports::targets::SCRIPT_SUFFIXES;
 use crate::reports::outcomes::{CohesionFacts, Outcome};
+use crate::syntax::{is_rust_test_attribute, node_text};
 
 use super::findings::Facts;
 use super::python::{python_clusters, python_clusters_with_tree};
@@ -18,40 +22,95 @@ pub(crate) type Incoming<'a> = FxHashMap<&'a str, Vec<&'a ImportEdge>>;
 pub(crate) type Directories<'a> = FxHashMap<&'a str, &'a str>;
 
 const MIN_PUBLIC: usize = 4;
+const PARALLEL_BARREL_THRESHOLD: usize = 8;
 
-fn source_allowed<'a>(
-    source: &'a str,
-    sources: &FxHashMap<String, SourceFile>,
-    eligible: &mut FxHashMap<&'a str, bool>,
-) -> bool {
-    *eligible.entry(source).or_insert_with(|| {
-        !excluded(source)
-            && sources.get(source).is_some_and(|source| {
-                !is_pure_barrel_source(source) && (!source.path.ends_with(".rs") || !pure_rust_barrel(source.text()))
-            })
+pub(crate) fn is_pure_rust_barrel_with_tree(text: &str, tree: &Tree) -> bool {
+    if !text.contains("use") || tree.root_node().has_error() {
+        return false;
+    }
+    let mut cursor = tree.root_node().walk();
+    let (mut is_test, mut has_use) = (false, false);
+    for child in tree.root_node().named_children(&mut cursor) {
+        let kind = child.kind();
+        if kind == "inner_attribute_item" && is_cfg_test_attribute(node_text(text, child)) {
+            return false;
+        }
+        if matches!(kind, "attribute_item" | "inner_attribute_item") {
+            is_test |= is_rust_test_attribute(node_text(text, child));
+            continue;
+        }
+        if matches!(kind, "line_comment" | "block_comment") || std::mem::replace(&mut is_test, false) {
+            continue;
+        }
+        if kind == "use_declaration" {
+            has_use = true;
+        } else if !(kind == "mod_item" && child.child_by_field_name("body").is_none()) {
+            return false;
+        }
+    }
+    has_use
+}
+
+fn cached_pure_rust_barrel(outcomes: &FxHashMap<String, Outcome>, path: &str) -> Option<bool> {
+    let Outcome::Checked(outcome) = outcomes.get(path)? else {
+        return None;
+    };
+    outcome.rust_pure_barrel.or_else(|| {
+        outcome
+            .cohesion_facts
+            .as_ref()
+            .is_some_and(|(c, _)| !c.is_empty())
+            .then_some(false)
     })
 }
 
-pub(crate) fn incoming_edges<'a>(
+fn is_pure_rust_barrel(source: &SourceFile, outcomes: &FxHashMap<String, Outcome>) -> bool {
+    source.path.ends_with(".rs")
+        && cached_pure_rust_barrel(outcomes, &source.path).unwrap_or_else(|| pure_rust_barrel(source.text()))
+}
+
+fn source_is_allowed(source: &SourceFile, outcomes: &FxHashMap<String, Outcome>) -> bool {
+    !is_pure_barrel_source(source) && !is_pure_rust_barrel(source, outcomes)
+}
+
+pub(crate) fn allowed_sources<'a>(
+    paths: FxHashSet<&'a str>,
+    sources: &'a FxHashMap<String, SourceFile>,
+    outcomes: &FxHashMap<String, Outcome>,
+) -> FxHashSet<&'a str> {
+    let list: Vec<&'a str> = paths.into_iter().collect();
+    let keep = |path: &&'a str| sources.get(*path).is_some_and(|s| source_is_allowed(s, outcomes));
+    if list.len() >= PARALLEL_BARREL_THRESHOLD {
+        return list.into_par_iter().filter(keep).collect();
+    }
+    list.into_iter().filter(keep).collect()
+}
+
+pub(crate) fn raw_incoming_edges<'a>(
     sources: &'a FxHashMap<String, SourceFile>,
     edges: &'a [ImportEdge],
-    outcomes: &FxHashMap<String, Outcome>,
+    targets: &FxHashSet<&str>,
 ) -> Incoming<'a> {
-    let mut eligible = FxHashMap::default();
+    let mut non_excluded = FxHashMap::default();
     let mut incoming = Incoming::default();
     for edge in edges {
-        if edge.source == edge.target || skip_target(edge, outcomes) {
+        let target = edge.target.as_str();
+        if edge.source == edge.target || !targets.contains(target) {
             continue;
         }
-        if source_allowed(edge.source.as_str(), sources, &mut eligible) {
-            incoming.entry(edge.target.as_str()).or_default().push(edge);
+        let source = edge.source.as_str();
+        let kept = *non_excluded
+            .entry(source)
+            .or_insert_with(|| !excluded(source) && sources.contains_key(source));
+        if kept {
+            incoming.entry(target).or_default().push(edge);
         }
     }
     incoming
 }
 
-fn skip_target(edge: &ImportEdge, outcomes: &FxHashMap<String, Outcome>) -> bool {
-    match outcomes.get(edge.target.as_str()) {
+pub(crate) fn skip_target_path(path: &str, outcomes: &FxHashMap<String, Outcome>) -> bool {
+    match outcomes.get(path) {
         Some(Outcome::Checked(outcome)) => outcome
             .cohesion_facts
             .as_ref()
@@ -60,11 +119,24 @@ fn skip_target(edge: &ImportEdge, outcomes: &FxHashMap<String, Outcome>) -> bool
     }
 }
 
-pub(crate) fn one_directory(edges: &[&ImportEdge], dirs: &Directories<'_>) -> bool {
-    let Some(first) = edges.first().and_then(|edge| dirs.get(edge.source.as_str())) else {
-        return true;
+pub(crate) fn cached_facts<'a>(ctx: &'a PathCheckContext, path: &str) -> Option<Facts<'a>> {
+    let Outcome::Checked(outcome) = ctx.outcomes.get(path)? else {
+        return None;
     };
-    edges.iter().all(|edge| dirs.get(edge.source.as_str()) == Some(first))
+    outcome.cohesion_facts.as_ref().map(std::borrow::Cow::Borrowed)
+}
+
+pub(crate) fn extract_missing_facts<'ctx, 'graph>(
+    ctx: &'ctx PathCheckContext,
+    uncached: Vec<(&'graph str, &'graph SourceFile)>,
+) -> Vec<(&'graph str, Facts<'ctx>)> {
+    let to_entry = |(path, source): (&'graph str, &'graph SourceFile)| {
+        facts_for_path(ctx, path, source).map(|file_facts| (path, file_facts))
+    };
+    if uncached.len() >= 4 {
+        return uncached.into_par_iter().filter_map(to_entry).collect();
+    }
+    uncached.into_iter().filter_map(to_entry).collect()
 }
 
 pub(crate) fn facts_for_path<'a>(ctx: &'a PathCheckContext, path: &str, source: &SourceFile) -> Option<Facts<'a>> {
@@ -121,8 +193,6 @@ pub fn extract_cohesion_facts_with_script_specs(
 }
 
 pub fn extract_cohesion_facts_with_tree(path: &str, text: &str, tree: &Tree) -> Option<CohesionFacts> {
-    if SCRIPT_SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) {
-        return worker_facts_with_optional_tree(path, text, None, None);
-    }
-    worker_facts_with_optional_tree(path, text, None, Some(tree))
+    let passed = (!SCRIPT_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))).then_some(tree);
+    worker_facts_with_optional_tree(path, text, None, passed)
 }

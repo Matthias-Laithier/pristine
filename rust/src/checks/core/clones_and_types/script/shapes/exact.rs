@@ -1,40 +1,25 @@
 use std::cell::RefCell;
 
-use sha2::{Digest, Sha256};
 use tree_sitter::{Node, TreeCursor};
 
 use super::super::super::structural::hex_digest;
 use super::build::{ShapeTable, TagRef};
 use super::len_tag;
 
-struct Frame<'a> {
-    node: Node<'a>,
-    cursor: TreeCursor<'a>,
-    mark: usize,
-    started: bool,
-}
-
-impl<'a> Frame<'a> {
-    fn new(node: Node<'a>, mark: usize) -> Self {
-        Self {
-            node,
-            cursor: node.walk(),
-            mark,
-            started: false,
-        }
-    }
-}
-
 type SpanKey = ((u32, u32), String);
 
 thread_local! {
     static EXACT_KEYS: RefCell<Option<(usize, u64, Vec<SpanKey>)>> = const { RefCell::new(None) };
+    static SERIALIZE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn serialize_body_key(body: Node<'_>, content: &[u8], table: &ShapeTable) -> String {
-    let mut hasher = Sha256::new();
-    serialize_into(&mut hasher, body, content, table);
-    hex_digest(&hasher.finalize())
+    SERIALIZE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        serialize_into(&mut buf, body, content, table);
+        hex_digest(blake3::hash(&buf).as_bytes())
+    })
 }
 
 pub fn content_fingerprint(content: &[u8]) -> u64 {
@@ -72,66 +57,89 @@ pub fn exact_body_key(body: Node<'_>, content: &[u8], table: &ShapeTable, finger
     cached.unwrap_or_else(|| serialize_body_key(body, content, table))
 }
 
-fn serialize_into(sink: &mut Sha256, body: Node<'_>, content: &[u8], table: &ShapeTable) -> usize {
-    let mut written = 0usize;
-    put(sink, &mut written, table.statement_tag());
-    let mut frames = vec![Frame::new(body, written)];
-    while !frames.is_empty() {
-        step(sink, &mut written, &mut frames, content, table);
-    }
-    written
-}
-
-fn step(sink: &mut Sha256, written: &mut usize, frames: &mut Vec<Frame<'_>>, content: &[u8], table: &ShapeTable) {
-    let Some(last) = frames.len().checked_sub(1) else {
-        return;
-    };
-    if !advance(&mut frames[last]) {
-        close(sink, written, frames, content);
+fn serialize_into(buf: &mut Vec<u8>, body: Node<'_>, content: &[u8], table: &ShapeTable) {
+    buf.extend_from_slice(table.statement_tag());
+    let root_mark = buf.len();
+    let mut cursor = body.walk();
+    if !cursor.goto_first_child() {
+        append_raw(buf, body, content);
+        buf.push(b')');
         return;
     }
-    let child = frames[last].cursor.node();
-    let Some(reference) = table.child_tag(child.kind_id() as usize) else {
-        return;
-    };
-    put(sink, written, table.tag(reference));
-    match reference {
-        TagRef::Fixed(_) => {}
-        TagRef::Leaf(_) => {
-            append_raw(sink, written, child, content);
-            put(sink, written, b")");
+    let mut marks = vec![root_mark];
+    loop {
+        if visit_child(&mut cursor, &mut marks, buf, content, table) {
+            continue;
         }
-        TagRef::Branch(_) => frames.push(Frame::new(child, *written)),
+        if !advance_or_close(&mut cursor, &mut marks, buf, content) {
+            return;
+        }
     }
 }
 
-fn advance(frame: &mut Frame<'_>) -> bool {
-    if frame.started {
-        return frame.cursor.goto_next_sibling();
-    }
-    frame.started = true;
-    frame.cursor.goto_first_child()
-}
-
-fn close(sink: &mut Sha256, written: &mut usize, frames: &mut Vec<Frame<'_>>, content: &[u8]) {
-    let Some(done) = frames.pop() else {
-        return;
+fn visit_child(
+    cursor: &mut TreeCursor<'_>,
+    marks: &mut Vec<usize>,
+    buf: &mut Vec<u8>,
+    content: &[u8],
+    table: &ShapeTable,
+) -> bool {
+    let child = cursor.node();
+    let Some(reference) = table.child_tag(child.kind_id() as usize) else {
+        return false;
     };
-    if *written == done.mark {
-        append_raw(sink, written, done.node, content);
+    buf.extend_from_slice(table.tag(reference));
+    match reference {
+        TagRef::Fixed(_) => false,
+        TagRef::Leaf(_) => {
+            append_raw(buf, child, content);
+            buf.push(b')');
+            false
+        }
+        TagRef::Branch(_) => enter_branch(cursor, marks, buf, content, child),
     }
-    put(sink, written, b")");
 }
 
-fn put(sink: &mut Sha256, written: &mut usize, bytes: &[u8]) {
-    sink.update(bytes);
-    *written += bytes.len();
+fn enter_branch(
+    cursor: &mut TreeCursor<'_>,
+    marks: &mut Vec<usize>,
+    buf: &mut Vec<u8>,
+    content: &[u8],
+    node: Node<'_>,
+) -> bool {
+    let mark = buf.len();
+    if cursor.goto_first_child() {
+        marks.push(mark);
+        return true;
+    }
+    append_raw(buf, node, content);
+    buf.push(b')');
+    false
 }
 
-fn append_raw(sink: &mut Sha256, written: &mut usize, node: Node<'_>, content: &[u8]) {
+fn advance_or_close(cursor: &mut TreeCursor<'_>, marks: &mut Vec<usize>, buf: &mut Vec<u8>, content: &[u8]) -> bool {
+    loop {
+        if cursor.goto_next_sibling() {
+            return true;
+        }
+        let Some(mark) = marks.pop() else {
+            return false;
+        };
+        cursor.goto_parent();
+        if buf.len() == mark {
+            append_raw(buf, cursor.node(), content);
+        }
+        buf.push(b')');
+        if marks.is_empty() {
+            return false;
+        }
+    }
+}
+
+fn append_raw(buf: &mut Vec<u8>, node: Node<'_>, content: &[u8]) {
     let length = node.end_byte().saturating_sub(node.start_byte());
-    put(sink, written, &len_tag(length));
+    buf.extend_from_slice(&len_tag(length));
     if let Some(slice) = content.get(node.byte_range()) {
-        put(sink, written, slice);
+        buf.extend_from_slice(slice);
     }
 }

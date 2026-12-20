@@ -13,7 +13,7 @@ use crate::imports::repository::roots::{RootCaches, project_scope_root_str_with}
 use crate::reports::outcomes::Outcome;
 use crate::syntax::{Language, parse_tree};
 
-use super::super::python_dump::{named_children, text_of};
+use super::super::python_dump::text_of;
 use super::compare::{Ecosystem, suffix_ecosystem};
 use super::is_skipped;
 use super::{ExtractedType, MIN_FIELDS};
@@ -26,31 +26,7 @@ const TEST_MODULES: &[&str] = &["test", "tests"];
 static RUST_STRUCT: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("struct"));
 
 fn is_cfg_test(text: &str, node: Node<'_>) -> bool {
-    let compact: String = text_of(text, node)
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    matches!(
-        compact.as_str(),
-        "#[cfg(test)]" | "#![cfg(test)]" | "#[cfg(all(test))]" | "#![cfg(all(test))]"
-    ) || compact.starts_with("#[cfg(all(test,")
-        || compact.starts_with("#![cfg(all(test,")
-}
-
-fn previous_cfg_state(text: &str, node: Node<'_>) -> Option<bool> {
-    match node.kind() {
-        ATTRIBUTE_ITEM if is_cfg_test(text, node) => Some(true),
-        ATTRIBUTE_ITEM => None,
-        kind if COMMENT_KINDS.contains(&kind) => None,
-        _ => Some(false),
-    }
-}
-
-fn cfg_test_before(text: &str, children: &[Node<'_>], index: usize) -> bool {
-    (0..index)
-        .rev()
-        .find_map(|position| previous_cfg_state(text, children[position]))
-        .unwrap_or(false)
+    crate::syntax::is_rust_cfg_test_attribute(text_of(text, node))
 }
 
 fn is_test_module(text: &str, node: Node<'_>) -> bool {
@@ -60,13 +36,23 @@ fn is_test_module(text: &str, node: Node<'_>) -> bool {
             .is_some_and(|name| TEST_MODULES.contains(&text_of(text, name)))
 }
 
+fn has_inner_cfg_test(text: &str, node: Node<'_>) -> bool {
+    if !matches!(node.kind(), "source_file" | "declaration_list" | "block") {
+        return false;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| child.kind() == "inner_attribute_item" && is_cfg_test(text, child))
+}
+
 fn rust_struct(text: &str, item: Node<'_>) -> Option<ExtractedType> {
     let body = item.child_by_field_name("body")?;
     if body.kind() != "field_declaration_list" {
         return None;
     }
-    let fields: BTreeSet<String> = named_children(body)
-        .into_iter()
+    let mut cursor = body.walk();
+    let fields: BTreeSet<String> = body
+        .named_children(&mut cursor)
         .filter(|field| field.kind() == "field_declaration")
         .filter_map(|field| field.child_by_field_name("name"))
         .map(|name| text_of(text, name).to_string())
@@ -82,14 +68,38 @@ fn rust_struct(text: &str, item: Node<'_>) -> Option<ExtractedType> {
     })
 }
 
-fn push_children<'a>(text: &str, node: Node<'a>, in_tests: bool, pending: &mut Vec<(Node<'a>, bool)>) {
-    let children = named_children(node);
-    let module_test = children
-        .iter()
-        .any(|child| child.kind() == "inner_attribute_item" && is_cfg_test(text, *child));
-    for (index, child) in children.iter().enumerate().rev() {
-        let tested = in_tests || module_test || is_test_module(text, *child) || cfg_test_before(text, &children, index);
-        pending.push((*child, tested));
+fn visit_child(text: &str, child: Node<'_>, kind: &str, has_inner: bool, extracted: &mut Vec<ExtractedType>) {
+    if kind == STRUCT_ITEM {
+        if let Some(record) = rust_struct(text, child) {
+            extracted.push(record);
+        }
+        return;
+    }
+    if child.named_child_count() > 0 && RUST_STRUCT.find(text[child.byte_range()].as_bytes()).is_some() {
+        collect_structs(text, child, has_inner, extracted);
+    }
+}
+
+fn collect_structs(text: &str, node: Node<'_>, has_inner: bool, extracted: &mut Vec<ExtractedType>) {
+    if has_inner && has_inner_cfg_test(text, node) {
+        return;
+    }
+    let mut cursor = node.walk();
+    let mut pending_cfg_test = false;
+    for child in node.named_children(&mut cursor) {
+        let kind = child.kind();
+        if kind == ATTRIBUTE_ITEM {
+            pending_cfg_test |= is_cfg_test(text, child);
+            continue;
+        }
+        if COMMENT_KINDS.contains(&kind) {
+            continue;
+        }
+        let tested = pending_cfg_test;
+        pending_cfg_test = false;
+        if !tested && !is_test_module(text, child) {
+            visit_child(text, child, kind, has_inner, extracted);
+        }
     }
 }
 
@@ -98,16 +108,7 @@ pub(super) fn extract_rust_tree(text: &str, tree: &Tree) -> Vec<ExtractedType> {
         return Vec::new();
     }
     let mut extracted = Vec::new();
-    let mut pending = vec![(tree.root_node(), false)];
-    while let Some((node, in_tests)) = pending.pop() {
-        if node.kind() == STRUCT_ITEM
-            && !in_tests
-            && let Some(record) = rust_struct(text, node)
-        {
-            extracted.push(record);
-        }
-        push_children(text, node, in_tests, &mut pending);
-    }
+    collect_structs(text, tree.root_node(), text.contains("#!["), &mut extracted);
     extracted
 }
 
@@ -121,7 +122,7 @@ pub fn extract_rust_types(text: &str) -> Vec<ExtractedType> {
     extract_rust_tree(text, &tree)
 }
 
-pub(super) fn rust_candidates(paths: &[String], outcomes: &FxHashMap<String, Outcome>) -> Vec<String> {
+pub(crate) fn rust_candidates(paths: &[String], outcomes: &FxHashMap<String, Outcome>) -> Vec<String> {
     let rust_paths: Vec<&String> = paths
         .iter()
         .filter(|path| suffix_ecosystem(path) == Some(Ecosystem::Rust) && !is_skipped(outcomes, path))

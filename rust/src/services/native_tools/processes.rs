@@ -1,8 +1,8 @@
-#[cfg(unix)]
-use std::io::Read;
 use std::path::Path;
 #[cfg(unix)]
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::thread;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
@@ -11,11 +11,16 @@ use std::time::Instant;
 use std::os::unix::process::CommandExt;
 
 #[cfg(unix)]
+use rustix::io::Errno;
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid};
+
+#[cfg(unix)]
 #[path = "capture.rs"]
 mod capture;
 
 #[cfg(unix)]
-use capture::{capture, wait_until};
+use capture::capture;
 
 pub const PROCESS_TIMEOUT_IN_SECONDS: f64 = 300.0;
 pub const PROCESS_REAP_TIMEOUT_IN_SECONDS: f64 = 5.0;
@@ -78,63 +83,73 @@ impl ProcessRunner for SystemProcessRunner {
 }
 
 #[cfg(unix)]
-#[derive(Debug)]
-enum GroupSignalError {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupSignalError {
     Absent,
+    Denied,
     Failed,
 }
 
 #[cfg(unix)]
-fn wait_for_signal(child: &mut Child) -> Result<ExitStatus, GroupSignalError> {
-    match wait_until(child, Instant::now() + Duration::from_secs(1)) {
-        Ok(Some(status)) => Ok(status),
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(GroupSignalError::Failed)
+fn process_group_pid(process_group: u32) -> Option<Pid> {
+    let raw = i32::try_from(process_group).ok()?;
+    let pid = Pid::from_raw(raw)?;
+    (!pid.is_init()).then_some(pid)
+}
+
+#[cfg(unix)]
+fn classify_signal_error(error: Errno) -> GroupSignalError {
+    match error {
+        Errno::SRCH => GroupSignalError::Absent,
+        Errno::PERM => GroupSignalError::Denied,
+        _ => GroupSignalError::Failed,
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn kill_group(process_group: u32) -> Result<(), GroupSignalError> {
+    let pid = process_group_pid(process_group).ok_or(GroupSignalError::Failed)?;
+    kill_process_group(pid, Signal::KILL).map_err(classify_signal_error)
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_group(process_group: u32) -> Result<(), GroupSignalError> {
+    let pid = process_group_pid(process_group).ok_or(GroupSignalError::Failed)?;
+    test_kill_process_group(pid).map_err(classify_signal_error)
+}
+
+#[cfg(unix)]
+pub(crate) fn group_absent(process_group: u32) -> bool {
+    matches!(probe_group(process_group), Err(GroupSignalError::Absent))
+}
+
+#[cfg(unix)]
+fn poll_exit_once(target: Pid) -> Result<bool, &'static str> {
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    loop {
+        match waitid(WaitId::Pid(target), options) {
+            Ok(status) => return Ok(status.is_some()),
+            Err(Errno::INTR) => continue,
+            Err(_) => return Err("native tool output could not be read"),
         }
-        Err(_) => Err(GroupSignalError::Failed),
     }
 }
 
 #[cfg(unix)]
-fn diagnostic(child: &mut Child) -> String {
-    let mut diagnostic = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut diagnostic);
+pub(crate) fn observe_exit(pid: u32, deadline: Instant) -> Result<(), &'static str> {
+    let Some(target) = process_group_pid(pid) else {
+        return Err("native tool output could not be read");
+    };
+    loop {
+        if poll_exit_once(target)? {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("native tool timed out");
+        }
+        thread::sleep(PROCESS_STATUS_INTERVAL.min(remaining));
     }
-    diagnostic.to_lowercase()
-}
-
-#[cfg(unix)]
-fn signal_group(process_group: u32, signal: i32) -> Result<(), GroupSignalError> {
-    let mut child = Command::new("/bin/kill")
-        .arg("-s")
-        .arg(if signal == 9 { "KILL" } else { "0" })
-        .arg(format!("-{process_group}"))
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| GroupSignalError::Failed)?;
-    if wait_for_signal(&mut child)?.success() {
-        return Ok(());
-    }
-    match diagnostic(&mut child).contains("no such process") {
-        true => Err(GroupSignalError::Absent),
-        false => Err(GroupSignalError::Failed),
-    }
-}
-
-#[cfg(unix)]
-fn stop_group(process_group: u32) -> bool {
-    !matches!(signal_group(process_group, 9), Ok(()) | Err(GroupSignalError::Absent))
-}
-
-#[cfg(unix)]
-fn group_absent(process_group: u32) -> bool {
-    matches!(signal_group(process_group, 0), Err(GroupSignalError::Absent))
 }
 
 fn failure(problem: &str) -> ProcessResult {

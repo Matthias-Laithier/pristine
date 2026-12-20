@@ -49,18 +49,18 @@ fn push_ascii(output: &mut String, character: char, in_string: bool, escaped: bo
     }
 }
 
-fn ascii_json<T: Serialize>(value: &T) -> String {
-    let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+fn ascii_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let json = serde_json::to_string_pretty(value)?;
     let mut output = String::with_capacity(json.len());
     let mut in_string = false;
     let mut escaped = false;
     for character in json.chars() {
         (in_string, escaped) = push_ascii(&mut output, character, in_string, escaped);
     }
-    output
+    Ok(output)
 }
 
-pub fn render_json(report: &AuditReport, limit: Option<usize>) -> String {
+pub fn render_json(report: &AuditReport, limit: Option<usize>) -> Result<String, serde_json::Error> {
     let stop = limit.unwrap_or(report.findings.len()).min(report.findings.len());
     let counts = report.counts();
     let document = JsonDocument {
@@ -115,5 +115,25 @@ pub fn audit_exit_code(report: &AuditReport) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ascii_json;
+    use serde::{Serialize, Serializer};
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("serialization failure"))
+        }
+    }
+
+    #[test]
+    fn ascii_json_propagates_serialization_errors() {
+        let error = ascii_json(&FailingSerialize).unwrap_err();
+        assert!(error.to_string().contains("serialization failure"));
     }
 }

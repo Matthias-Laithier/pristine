@@ -5,7 +5,9 @@ use tree_sitter::Node;
 
 use crate::reports::outcomes::CloneBlockRecord;
 
-use super::super::super::python_dump::{dump_statements, parameter_names, signature_header, text_of};
+use super::super::super::python_dump::{
+    dump_statements, dump_statements_into, parameter_names, signature_header, text_of,
+};
 use super::super::super::structural::{Binding, Scopes, Slot, Tokens, encode_record, sha256_hex, slot_for};
 use super::qualify::{collect_statements, qualifies_complexity};
 use super::scope::collect_scope_bindings;
@@ -25,6 +27,7 @@ pub struct PyEmitter<'a> {
     pub symbols: Symbols,
     pub scopes: Vec<Scope<'a>>,
     pub out: Tokens,
+    pub str_buf: String,
     pub used: Vec<&'a str>,
     pub seen: FxHashSet<Slot>,
 }
@@ -56,6 +59,7 @@ impl<'a> PyEmitter<'a> {
             symbols,
             scopes: Vec::new(),
             out: Tokens::default(),
+            str_buf: String::new(),
             used: Vec::new(),
             seen: FxHashSet::default(),
         }
@@ -157,6 +161,32 @@ impl<'a> PyEmitter<'a> {
             name,
             &self.used,
         ))
+    }
+
+    pub fn record_prepared(
+        &mut self,
+        definition: Node<'_>,
+        name: &str,
+        line: usize,
+        statements: &[Node<'_>],
+        exact_hash: Option<&str>,
+        dump_buf: &mut String,
+    ) -> CloneBlockRecord {
+        let scope = self.begin_body(definition, statements);
+        for statement in statements {
+            self.emit(*statement, Some(scope), 0);
+        }
+        let owned_exact;
+        let exact = match exact_hash {
+            Some(hash) => hash,
+            None => {
+                dump_buf.clear();
+                dump_statements_into(self.text, statements, dump_buf);
+                owned_exact = sha256_hex(dump_buf.as_bytes());
+                &owned_exact
+            }
+        };
+        encode_record(line, &self.out.hash(), exact, name, &self.used)
     }
 }
 

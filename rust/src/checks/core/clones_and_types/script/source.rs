@@ -10,7 +10,7 @@ use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::Outcome;
 use crate::syntax::{Language, parse_file, parse_tree};
 
-use super::super::io;
+use super::super::io::source as io;
 use super::shapes::{ShapeTable, table_for};
 
 pub const SYNTAX_RECOVERY_REASON: &str = "clone extraction could not parse JS/TS without syntax recovery";

@@ -128,3 +128,71 @@ fn jsx_return_detection_does_not_enter_nested_functions() {
     assert!(!returns_jsx(first(&functions, "function_declaration")));
     assert!(returns_jsx(first(&functions, "arrow_function")));
 }
+
+fn walk_ids(parsed: &ParsedFile, kinds: &[&str]) -> Vec<usize> {
+    parsed
+        .all_named_nodes()
+        .into_iter()
+        .filter(|node| kinds.contains(&node.kind()))
+        .map(|node| node.id())
+        .collect()
+}
+
+fn assert_indexed_matches_walk(parsed: &ParsedFile, calls: &[usize], multi: &[usize]) {
+    let actual_calls: Vec<_> = parsed.nodes_of(&["call"]).into_iter().map(|n| n.id()).collect();
+    assert_eq!(actual_calls, calls);
+    let actual_multi: Vec<_> = parsed
+        .nodes_of(&["call", "function_definition", "return_statement"])
+        .into_iter()
+        .map(|n| n.id())
+        .collect();
+    assert_eq!(actual_multi, multi);
+}
+
+#[test]
+fn concurrent_index_and_import_bindings_match_tree_walk() {
+    let source = concat!(
+        "import os as operating_system\n",
+        "from pathlib import Path as FilePath\n",
+        "def outer(a, b):\n",
+        "    x = f(g(a), h(b))\n",
+        "    for item in items:\n",
+        "        if check(item):\n",
+        "            emit(wrap(item))\n",
+        "    return finish(x)\n",
+        "def second():\n",
+        "    return ping(pong())\n",
+    );
+    let parsed = parse(Language::Python, source);
+    let calls = walk_ids(&parsed, &["call"]);
+    let multi = walk_ids(&parsed, &["call", "function_definition", "return_statement"]);
+    let bindings = parsed.import_bindings();
+    std::thread::scope(|scope| {
+        let check = || {
+            assert_indexed_matches_walk(&parsed, &calls, &multi);
+            assert_eq!(parsed.import_bindings(), bindings);
+        };
+        for _ in 0..4 {
+            scope.spawn(check);
+        }
+    });
+}
+
+#[test]
+fn comments_inside_anonymous_python_operators_are_indexed() {
+    let text = "x = (a not  # type: ignore\n in b)\ny = (a is  # pyright: ignore\n not b)\n";
+    let parsed = parse(Language::Python, text);
+    assert!(!parsed.root().has_error());
+    let comments = parsed.nodes_of(&["comment"]);
+    assert_eq!(comments.len(), 2);
+    assert_eq!(typed_subtree_nodes(parsed.root(), &["comment"]), comments);
+    assert_eq!(subtree_nodes(comments[0].parent().unwrap()), [comments[0]]);
+}
+
+#[test]
+fn syntax_error_trees_preserve_empty_index() {
+    let broken = parse(Language::Python, "def broken(:\n    call()\n");
+    assert!(broken.root().has_error());
+    assert!(broken.nodes_of(&["call"]).is_empty());
+    assert!(broken.import_bindings().is_empty());
+}

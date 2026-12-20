@@ -8,8 +8,7 @@ use super::super::script::clone::extract_script_clone_blocks;
 use super::super::script::shapes::{long_script_functions_in_tree, serialize_body_key, table_for};
 use super::super::script::structural::extract_script_structural_blocks;
 use super::super::structural::{StructuralBody, decode_records};
-use super::super::structural_clones::CHECK;
-use super::support::{INVOICE_FN, ORDER_ARROW, READ_ONE, READ_TWO, SETTLE_BODY, SHORT_BODY, check_files, module, only};
+use super::support::{INVOICE_FN, ORDER_ARROW, SETTLE_BODY, SHORT_BODY, module};
 use crate::syntax::{Language, ParsedFile, parse_tree};
 
 const BODY: &str =
@@ -176,25 +175,4 @@ fn rust_test_modules_are_exempt_and_structural_blocks_need_control_flow() {
     assert_eq!(invoice[0].4, 6);
     assert_eq!(invoice[0].2, order[0].2);
     assert_ne!(invoice[0].3, order[0].3);
-}
-
-#[test]
-fn script_functions_and_arrows_match_structurally() {
-    for suffix in ["js", "ts", "tsx", "mjs", "mts"] {
-        let first = format!("invoice.{suffix}");
-        let second = format!("orders.{suffix}");
-        let findings = check_files(&CHECK, "str22-script", &[(&first, INVOICE_FN), (&second, ORDER_ARROW)]);
-        let found = only(&findings, "STR-22");
-        assert_eq!(found.path, first, "{suffix}");
-        assert!(found.message.contains(&format!("settleOrder at {second}:1")));
-        assert!(
-            found
-                .message
-                .contains("renamed: total->subtotal, line->item, invoice->order")
-        );
-    }
-    let findings = check_files(&CHECK, "script-catch", &[("a.ts", READ_ONE), ("b.ts", READ_TWO)]);
-    let found = only(&findings, "STR-22");
-    assert!(found.message.contains("error->err"));
-    assert!(found.message.contains("filePath->targetPath"));
 }

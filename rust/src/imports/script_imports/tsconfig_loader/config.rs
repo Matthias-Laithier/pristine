@@ -1,6 +1,8 @@
+use std::borrow::Cow;
+use std::hash::Hash;
+
 use rustc_hash::FxHashSet;
 use serde_json::{Map, Value};
-use std::hash::Hash;
 
 use crate::imports::edges::cwd_realpath;
 use crate::imports::paths::{join, normpath};
@@ -85,7 +87,10 @@ fn relative_to_cwd(resolved: &str, cwd: &str, prefix: &str) -> String {
 }
 
 pub fn alias_targets(specifier: &str, config: &TsPathConfig, current: Option<&str>) -> Vec<String> {
-    let cwd = current.map(str::to_string).unwrap_or_else(cwd_realpath);
+    let cwd: Cow<'_, str> = match current {
+        Some(value) => Cow::Borrowed(value),
+        None => Cow::Owned(cwd_realpath()),
+    };
     let prefix = format!("{}/", cwd.trim_end_matches('/'));
     let mut targets: Vec<String> = config
         .rules

@@ -1,38 +1,38 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use tree_sitter::Tree;
 
-use crate::imports::rust_imports::extract_rust_imports;
+use crate::imports::rust_imports::collect_non_test_use_leaves;
 
 type Rows<'a> = BTreeMap<usize, BTreeSet<&'a str>>;
 
-fn imported_name(path: &str) -> Option<&str> {
-    let name = path.rsplit("::").next()?.trim_start_matches("r#");
-    (!name.is_empty() && name != "self" && name != "*").then_some(name)
+fn append_row(out: &mut String, line: usize, names: BTreeSet<&str>) {
+    let _ = write!(out, "{line}:");
+    for (index, name) in names.into_iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(name);
+    }
 }
 
 fn encode(rows: Rows<'_>) -> String {
     if rows.is_empty() {
         return String::new();
     }
-    let rows = rows
-        .into_iter()
-        .map(|(line, names)| {
-            let names = names.into_iter().collect::<Vec<_>>().join(",");
-            format!("{line}:{names}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("\n{rows}\n")
+    let mut out = String::with_capacity(rows.len() * 24 + 2);
+    out.push('\n');
+    for (index, (line, names)) in rows.into_iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        append_row(&mut out, line, names);
+    }
+    out.push('\n');
+    out
 }
 
 pub(super) fn encoded_imports(text: &str, tree: &Tree) -> String {
-    let imports = extract_rust_imports(text, tree);
-    let mut rows = Rows::default();
-    for import in imports.iter().filter(|import| !import.is_mod_decl && !import.in_test) {
-        if let Some(name) = imported_name(&import.path) {
-            rows.entry(import.line).or_default().insert(name);
-        }
-    }
-    encode(rows)
+    encode(collect_non_test_use_leaves(text, tree))
 }

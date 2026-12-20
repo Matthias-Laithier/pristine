@@ -3,93 +3,35 @@ use tree_sitter::Node;
 
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
 
-mod bindings;
+pub(crate) use crate::syntax::script_semantics::script_imported_names as imported_names;
 
-pub(super) use bindings::{SCOPES, imported_names, scope_bindings};
-
-pub(super) const FRAMEWORKS: &[&str] = &["vitest", "@jest/globals"];
-pub(super) const TEST_NAMES: &[&str] = &["test", "it"];
-pub(super) const MODIFIERS: &[&str] = &["only", "skip", "todo", "concurrent", "sequential", "each", "for"];
+pub(crate) const FRAMEWORKS: &[&str] = &["vitest", "@jest/globals"];
+pub(crate) const TEST_NAMES: &[&str] = &["test", "it"];
+pub(crate) const MODIFIERS: &[&str] = &["only", "skip", "todo", "concurrent", "sequential", "each", "for"];
 const SCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
-pub(super) const GLOBALS: &[&str] = &[
-    "test",
-    "it",
-    "expect",
-    "vi",
-    "jest",
-    "describe",
-    "beforeEach",
-    "beforeAll",
-    "Math",
-    "setTimeout",
-    "Date",
-    "fit",
-    "fdescribe",
-    "xit",
-    "xtest",
-    "xdescribe",
-];
 
-pub(super) fn is_test_suffix(name: &str) -> bool {
+pub(crate) fn is_test_suffix(name: &str) -> bool {
     let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
     SCRIPT_EXTENSIONS.contains(&extension) && (stem.ends_with(".test") || stem.ends_with(".spec"))
 }
 
 #[derive(Default)]
-pub(super) struct ScriptResolution {
-    scopes: FxHashMap<usize, FxHashMap<String, Option<String>>>,
+pub(crate) struct ScriptResolution {
     calls: FxHashMap<usize, String>,
-    imports: Option<FxHashMap<String, String>>,
 }
 
 impl ScriptResolution {
-    fn may_resolve(&mut self, parsed: &ParsedFile, name: &str, names: &[&str]) -> bool {
-        names.contains(&name) || FRAMEWORKS.contains(&name) || self.imports(parsed).contains_key(name)
+    fn may_resolve(&self, parsed: &ParsedFile, name: &str, names: &[&str]) -> bool {
+        names.contains(&name)
+            || FRAMEWORKS.contains(&name)
+            || parsed.script_test_semantics().imports().contains_key(name)
     }
 
-    fn imports(&mut self, parsed: &ParsedFile) -> &mut FxHashMap<String, String> {
-        self.imports.get_or_insert_with(|| {
-            let mut imports = FxHashMap::default();
-            for statement in parsed.nodes_of(&["import_statement"]) {
-                imports.extend(imported_names(parsed, statement));
-            }
-            imports
-        })
-    }
-
-    fn binding(&mut self, parsed: &ParsedFile, scope: Node<'_>, name: &str) -> Option<Option<String>> {
-        self.scopes
-            .entry(scope.id())
-            .or_insert_with(|| scope_bindings(parsed, scope))
-            .get(name)
-            .cloned()
-    }
-
-    fn resolve(&mut self, parsed: &ParsedFile, name: &str, at: Node<'_>) -> Option<String> {
-        let mut current = at.parent();
-        while let Some(scope) = current {
-            if SCOPES.contains(&scope.kind())
-                && let Some(value) = self.binding(parsed, scope, name)
-            {
-                return value;
-            }
-            current = scope.parent();
-        }
-        GLOBALS.contains(&name).then(|| name.to_string())
-    }
-
-    pub(super) fn qualified(&mut self, parsed: &ParsedFile, call: Node<'_>) -> String {
+    pub(crate) fn qualified(&mut self, parsed: &ParsedFile, call: Node<'_>) -> String {
         if let Some(cached) = self.calls.get(&call.id()) {
             return cached.clone();
         }
-        let callee = parsed.callee_of(call);
-        let (head, separator, tail) = match callee.split_once('.') {
-            Some((head, tail)) => (head, ".", tail),
-            None => (callee.as_ref(), "", ""),
-        };
-        let value = self
-            .resolve(parsed, head, call)
-            .map_or_else(String::new, |binding| format!("{binding}{separator}{tail}"));
+        let value = parsed.script_test_semantics().qualified(parsed, call);
         self.calls.insert(call.id(), value.clone());
         value
     }
@@ -154,7 +96,7 @@ fn has_test_suffix(parsed: &ParsedFile) -> bool {
         .is_some_and(is_test_suffix)
 }
 
-pub(super) fn resolved_tests<'tree>(parsed: &'tree ParsedFile, calls: &[Node<'tree>]) -> Vec<Node<'tree>> {
+pub(crate) fn resolved_tests<'tree>(parsed: &'tree ParsedFile, calls: &[Node<'tree>]) -> Vec<Node<'tree>> {
     if !parsed.language.is_script() || !has_test_suffix(parsed) {
         return Vec::new();
     }
@@ -163,4 +105,46 @@ pub(super) fn resolved_tests<'tree>(parsed: &'tree ParsedFile, calls: &[Node<'tr
         .iter()
         .filter_map(|&call| callback(call).filter(|_| framework_call(parsed, call, TEST_NAMES, &mut resolution)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScriptResolution, resolved_tests};
+    use crate::syntax::{Language, ParsedFile};
+
+    fn parse(source: &str) -> ParsedFile {
+        ParsedFile::parse(
+            "tests/orders.test.ts".to_string(),
+            Language::TypeScript,
+            source.to_string(),
+            true,
+        )
+        .expect("fixture parses")
+    }
+
+    #[test]
+    fn catch_and_for_in_shadow_test_and_mock_globals_for_suite_b() {
+        let source = concat!(
+            "test(\"real\", () => {\n",
+            "  try { work(); } catch (test) { test(\"shadowed\", () => {}); }\n",
+            "  for (const vi of mocks) { vi.mock(\"./dep\"); }\n",
+            "  try { work(); } catch (vi) { vi.mock(\"./dep\"); }\n",
+            "  for (let test of runners) { test(\"looped\", () => {}); }\n",
+            "  vi.mock(\"./dep\");\n",
+            "});\n",
+        );
+        let parsed = parse(source);
+        let calls = parsed.nodes_of(&["call_expression"]);
+        let tests = resolved_tests(&parsed, &calls);
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].start_position().row, 0);
+
+        let mut resolution = ScriptResolution::default();
+        let mock_calls: Vec<String> = calls
+            .iter()
+            .filter(|call| parsed.node_text(**call).starts_with("vi.mock"))
+            .map(|call| resolution.qualified(&parsed, *call))
+            .collect();
+        assert_eq!(mock_calls, vec!["", "", "vi.mock"]);
+    }
 }

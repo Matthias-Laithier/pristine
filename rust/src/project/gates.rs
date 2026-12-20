@@ -16,13 +16,14 @@ const PRISTINE_CHECK_ARGUMENTS: &[&str] = &["check", "project"];
 const MISSING_PRISTINE_MESSAGE: &str =
     "make check does not run pristine; invoke 'pristine check' or 'pristine project' in make check";
 const SWALLOWED_GATE_MESSAGE: &str = "make check swallows a non-zero exit code (leading '-' or '|| true' / '|| :' / '|| exit 0'); let every gate check fail the build";
-pub const CHECKS: &[fn(&Project) -> Vec<Finding>] = &[
-    complete_gate_runs_fast_gate,
-    omitted_checks,
-    interactive_test_runners,
-    swallowed_gate_failures,
-    pristine_in_fast_gate,
-];
+pub fn check_gates(project: &Project) -> Vec<Finding> {
+    let mut findings = complete_gate_runs_fast_gate(project);
+    findings.extend(omitted_checks(project));
+    findings.extend(interactive_test_runners(project));
+    findings.extend(swallowed_gate_failures(project));
+    findings.extend(pristine_in_fast_gate(project));
+    findings
+}
 struct DeclaredChecks {
     path: String,
     line: usize,

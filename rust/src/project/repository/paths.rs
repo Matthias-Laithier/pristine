@@ -1,15 +1,5 @@
-use std::path::Path;
-use std::process::Command;
-
 pub(crate) fn contains_word(words: &str, word: &str) -> bool {
     words.split_whitespace().any(|candidate| candidate == word)
-}
-pub(crate) fn git_stdout(root: &Path, arguments: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("-C").arg(root).args(arguments).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 pub fn basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)

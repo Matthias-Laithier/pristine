@@ -169,28 +169,9 @@ macro_rules! check_finding {
 
 pub(crate) use check_finding;
 
-fn is_rust_test_attribute(text: &str) -> bool {
-    let compact: String = text.chars().filter(|character| !character.is_whitespace()).collect();
-    matches!(
-        compact.as_str(),
-        "#[cfg(test)]" | "#![cfg(test)]" | "#[test]" | "#[tokio::test]" | "#[async_std::test]" | "#[rstest]"
-    ) || compact.starts_with("#[cfg(all(test")
-        || compact.starts_with("#![cfg(all(test")
-}
-
-fn has_rust_test_attribute(parsed: &ParsedFile, item: Node<'_>) -> bool {
-    std::iter::successors(item.prev_named_sibling(), |node| node.prev_named_sibling())
-        .take_while(|node| matches!(node.kind(), "attribute_item" | "line_comment" | "block_comment"))
-        .any(|attribute| attribute.kind() == "attribute_item" && is_rust_test_attribute(parsed.node_text(attribute)))
-}
-
 pub fn rust_test_scope(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    if parsed.is_test {
-        return true;
-    }
-    std::iter::successors(Some(node), |item| item.parent())
-        .any(|item| matches!(item.kind(), "mod_item" | "function_item") && has_rust_test_attribute(parsed, item))
+    crate::syntax::is_in_rust_test_scope(parsed, node)
 }
 
 #[cfg(test)]
-pub use super::test_support::{assert_lines, line_numbers, lines, parse, script_language};
+pub use super::test_support::{assert_lines, line_numbers, lines, parse, run_python, run_rust, run_script};

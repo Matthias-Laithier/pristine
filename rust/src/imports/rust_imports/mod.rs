@@ -2,17 +2,48 @@ mod declarations;
 mod extract;
 mod macros;
 mod resolution;
+mod signals;
 #[cfg(test)]
 mod tests;
+mod use_tree;
 
 pub use crate::reports::outcomes::RustImport;
 pub use extract::{external_crates_in_imports, extract_rust_imports, is_rust_test_support};
+pub(crate) use use_tree::collect_non_test_use_leaves;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::imports::edges::{ImportEdge, SourceFile};
 use crate::imports::paths::{dirname, join, normpath};
-use resolution::{ModuleRecord, module_index, module_records, use_target};
+pub(crate) use resolution::{ModuleRecord, module_index, module_records_with_probes};
+use resolution::{module_records, use_target};
+
+pub(crate) fn resolve_record_edges(
+    record: &ModuleRecord,
+    imports: &[RustImport],
+    records: &[ModuleRecord],
+    index: &FxHashMap<String, Vec<usize>>,
+    paths: &FxHashSet<&str>,
+) -> (Vec<ImportEdge>, Vec<ImportEdge>) {
+    let mut use_edges = Vec::new();
+    let mut mod_edges = Vec::new();
+    for import in imports.iter().filter(|import| !import.in_test) {
+        let Some(edge) = import_edge(record, import, records, index, paths) else {
+            continue;
+        };
+        let target = if import.is_mod_decl {
+            &mut mod_edges
+        } else {
+            &mut use_edges
+        };
+        target.push(edge);
+    }
+    use_edges.sort_unstable();
+    use_edges.dedup();
+    mod_edges.sort_unstable();
+    mod_edges.dedup();
+    (use_edges, mod_edges)
+}
 
 pub fn read_rust_split_edges(
     files: &[SourceFile],
@@ -72,11 +103,14 @@ fn import_edge(
 }
 
 fn mod_target(source: &ModuleRecord, name: &str, paths: &FxHashSet<&str>) -> Option<String> {
-    [
-        normpath(&join(dirname(&source.path), name)),
-        join(&source.dir, &format!("{name}.rs")),
-        join(&source.dir, &join(name, "mod.rs")),
-    ]
-    .into_iter()
-    .find(|path| paths.contains(path.as_str()))
+    let direct = normpath(&join(dirname(&source.path), name));
+    if paths.contains(direct.as_str()) {
+        return Some(direct);
+    }
+    let sibling = join(&source.dir, &format!("{name}.rs"));
+    if paths.contains(sibling.as_str()) {
+        return Some(sibling);
+    }
+    let nested = join(&source.dir, &join(name, "mod.rs"));
+    paths.contains(nested.as_str()).then_some(nested)
 }

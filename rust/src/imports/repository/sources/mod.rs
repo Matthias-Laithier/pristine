@@ -13,7 +13,6 @@ use crate::imports::repository::shared::{SeededImports, worker_imports};
 use crate::imports::rust_imports::{RustImport, extract_rust_imports};
 use crate::imports::script_imports::specifiers::raw_script_specifiers;
 use crate::syntax::{Language, parse_tree};
-pub use cached::graph_sources_at;
 
 const PARALLEL_THRESHOLD: usize = 256;
 
@@ -51,9 +50,17 @@ fn worker_seeds(base: Option<&str>) -> Option<Arc<SeededImports>> {
     worker_imports(&root)
 }
 
-fn source_text(path: &str, base: Option<&str>) -> Option<String> {
-    let text = read_source_text(&read_path(path, base))?;
+fn source_text_from_disk(disk_path: &str) -> Option<String> {
+    let text = read_source_text(disk_path)?;
     (!is_generated(&text)).then_some(text)
+}
+
+fn source_text(path: &str, base: Option<&str>) -> Option<String> {
+    source_text_from_disk(&read_path(path, base))
+}
+
+fn may_have_rust_imports(text: &str) -> bool {
+    text.contains("use") || text.contains("mod") || text.contains("extern") || text.contains("include")
 }
 
 fn insert_loaded(out: &mut GraphSources, path: String, loaded: LoadedSource) {
@@ -105,17 +112,25 @@ fn load_script_source(path: &str, base: Option<&str>, seeds: Option<&SeededImpor
     load_text_source(path, base, raw_script_specifiers, LoadedSource::Script)
 }
 
+fn load_rust_from_disk(path: &str, disk_path: &str) -> LoadedSource {
+    let Some(text) = source_text_from_disk(disk_path) else {
+        return LoadedSource::Missing;
+    };
+    let imports = if may_have_rust_imports(&text) {
+        parse_tree(Language::Rust, text.as_bytes())
+            .map(|tree| extract_rust_imports(&text, &tree))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    LoadedSource::Rust(SourceFile::new(path, text), imports)
+}
+
 fn load_rust_source(path: &str, base: Option<&str>, seeds: Option<&SeededImports>) -> LoadedSource {
     if let Some(imports) = seeds.and_then(|seeds| seeds.rust.get(path)) {
         return LoadedSource::Rust(SourceFile::lazy(path), imports.clone());
     }
-    let Some(text) = source_text(path, base) else {
-        return LoadedSource::Missing;
-    };
-    let imports = parse_tree(Language::Rust, text.as_bytes())
-        .map(|tree| extract_rust_imports(&text, &tree))
-        .unwrap_or_default();
-    LoadedSource::Rust(SourceFile::new(path, text), imports)
+    load_rust_from_disk(path, &read_path(path, base))
 }
 
 fn load_source(path: &str, base: Option<&str>, seeds: Option<&SeededImports>) -> (String, LoadedSource) {
@@ -140,6 +155,19 @@ fn parallel_sources(expanded: &[String], base: Option<&str>, seeds: Option<&Seed
         insert_loaded(&mut out, path, loaded);
     }
     out
+}
+
+pub fn graph_sources_at(
+    expanded: &[String],
+    cache: Option<&mut ImportCache>,
+    stats: &StatMap,
+    base: Option<&str>,
+) -> GraphSources {
+    let seeds = worker_seeds(base);
+    let Some(cache) = cache else {
+        return parallel_sources(expanded, base, seeds.as_deref());
+    };
+    cached::load_cached_sources(expanded, cache, stats, base, seeds.as_deref())
 }
 
 pub fn graph_sources(expanded: &[String], cache: Option<&mut ImportCache>, stats: &StatMap) -> GraphSources {

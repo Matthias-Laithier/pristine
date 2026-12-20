@@ -1,4 +1,6 @@
+mod bindings;
 mod digest;
+mod extract;
 
 use std::collections::BTreeMap;
 
@@ -9,10 +11,13 @@ use crate::files::classification::is_generated;
 use crate::reports::outcomes::Outcome;
 use crate::syntax::{Language, ParsedFile};
 
-pub use digest::{extract_rust_clone_blocks, extract_rust_structural_blocks};
-
-use super::io;
+use super::io::source as io;
 use super::structural::{FunctionBody, SEPARATOR, StructuralBody};
+
+pub use extract::{extract_rust_blocks, extract_rust_clone_blocks, extract_rust_structural_blocks};
+
+pub type CloneRecord = (String, usize, String);
+pub type StructuralRecord = (String, usize, String, String, u32);
 
 pub fn clone_groups(paths: &[&str], outcomes: &FxHashMap<String, Outcome>) -> Vec<Vec<FunctionBody>> {
     if paths.is_empty() {

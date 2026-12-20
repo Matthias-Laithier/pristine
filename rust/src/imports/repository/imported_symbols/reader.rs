@@ -178,10 +178,10 @@ impl<'a> ImportedSymbolReader<'a> {
         if self.cache.is_none() {
             return compute(self.sources[path].text());
         }
-        if !self.entries.contains_key(path) {
-            if let Some(value) = self.fast_lookup(path, slot) {
-                return value;
-            }
+        if !self.entries.contains_key(path)
+            && let Some(value) = self.fast_lookup(path, slot)
+        {
+            return value;
         }
         let (mut row, signature) = self.entries.get(path).cloned().unwrap_or_else(|| self.entry_for(path));
         if let Some(value) = &row[slot] {

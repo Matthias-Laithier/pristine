@@ -9,9 +9,226 @@ on:
 permissions:
   contents: read
 
+env:
+  MATURIN_VERSION: v1.16.0
+  RUST_BUILDER_TOOLCHAIN: 1.98.1
+  RUST_MSRV_TOOLCHAIN: 1.90.0
+  QEMU_PYTHON_IMAGE: python:3.12-slim-bookworm
+
 jobs:
-  publish:
+  verify:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Verify commit is on origin/main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Verify Cargo.toml, pyproject.toml, and tag version parity
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          assert cargo == pyproject, f"version mismatch: Cargo.toml={cargo!r} pyproject.toml={pyproject!r}"
+
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/v"):
+              tag_version = ref.removeprefix("refs/tags/v")
+              assert tag_version == cargo, f"tag mismatch: tag={tag_version!r} manifest={cargo!r}"
+          print(f"Verified version parity: {cargo}")
+          PY
+      - name: Verify Rust MSRV
+        run: |
+          rustup toolchain install "${{ env.RUST_MSRV_TOOLCHAIN }}" --profile minimal
+          cargo +"${{ env.RUST_MSRV_TOOLCHAIN }}" check --locked --all-targets
+      - name: Exercise native process handling on Linux
+        run: cargo +"${{ env.RUST_MSRV_TOOLCHAIN }}" test --locked --lib services::native_tools::
+  wheels:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, platform: "2014", cross: false }
+          - { name: linux-aarch64, runner: ubuntu-latest, target: aarch64, platform: "2014", cross: true }
+          - { name: macos-universal2, runner: macos-latest, target: universal2, platform: auto, cross: false }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_BUILDER_TOOLCHAIN }}
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.platform }}
+          args: --release --locked --out dist
+      - name: Smoke test native wheel
+        if: ${{ !matrix.cross }}
+        run: |
+          python3 -m venv .smoke-venv
+          .smoke-venv/bin/pip install --no-index --no-deps dist/*.whl
+          if [ "${{ matrix.name }}" = "macos-universal2" ]; then
+            archs="$(lipo -archs .smoke-venv/bin/pristine)"
+            echo "macOS binary archs: $archs"
+            echo "$archs" | grep -qw x86_64
+            echo "$archs" | grep -qw arm64
+          fi
+          .smoke-venv/bin/python - <<'PY'
+          import importlib.metadata, json, pathlib, subprocess, tempfile
+
+          dist_version = importlib.metadata.version("pristine-cli")
+          bin_path = pathlib.Path(".smoke-venv/bin/pristine")
+          ver = subprocess.run([bin_path, "--version"], check=True, capture_output=True, text=True).stdout.strip()
+          assert ver == f"pristine {dist_version}", f"version mismatch: {ver!r} != {dist_version!r}"
+          subprocess.run([bin_path, "guide"], check=True, stdout=subprocess.DEVNULL)
+          checks = json.loads(
+              subprocess.run([bin_path, "checks", "--json"], check=True, capture_output=True, text=True).stdout
+          )
+          assert len(checks) > 0, "empty check catalog"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              (root / "smoke.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n")
+              (root / "smoke.rs").write_text("pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n")
+              (root / "smoke.js").write_text("export function add(a, b) {\n  return a + b;\n}\n")
+              (root / "smoke.ts").write_text(
+                  "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
+              )
+              (root / "smoke.tsx").write_text(
+                  "export function Badge({ label }: { label: string }) {\n  return <span>{label}</span>;\n}\n"
+              )
+              out = subprocess.run(
+                  [bin_path, "check", str(root), "--no-cache", "--json"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              report = json.loads(out)
+              summary = report["summary"]
+              assert report["verification_status"] == "complete", report
+              assert summary["checked_files"] == 5, summary
+              assert summary["unchecked_files"] == 0, summary
+              assert summary["unsupported_files"] == 0, summary
+              assert summary["skipped_files"] == 0, summary
+              assert summary["errors"] == 0, summary
+              assert summary["warnings"] == 0, summary
+              assert summary["verification_failures"] == 0, summary
+          PY
+          rm -rf .smoke-venv
+      - name: Set up QEMU for Linux aarch64 smoke test
+        if: ${{ matrix.cross }}
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Smoke test Linux aarch64 wheel
+        if: ${{ matrix.cross }}
+        run: |
+          docker run --rm -i --platform linux/arm64 \
+            -v "$PWD/dist:/dist:ro" \
+            "${{ env.QEMU_PYTHON_IMAGE }}" \
+            sh -eu <<'EOF'
+          pip install --no-index --no-deps /dist/*.whl
+          python3 - <<'PY'
+          import importlib.metadata, json, pathlib, subprocess, tempfile
+
+          dist_version = importlib.metadata.version("pristine-cli")
+          ver = subprocess.run(["pristine", "--version"], check=True, capture_output=True, text=True).stdout.strip()
+          assert ver == f"pristine {dist_version}", f"version mismatch: {ver!r} != {dist_version!r}"
+          subprocess.run(["pristine", "guide"], check=True, stdout=subprocess.DEVNULL)
+          checks = json.loads(
+              subprocess.run(["pristine", "checks", "--json"], check=True, capture_output=True, text=True).stdout
+          )
+          assert len(checks) > 0, "empty check catalog"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              (root / "smoke.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n")
+              (root / "smoke.rs").write_text("pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n")
+              (root / "smoke.js").write_text("export function add(a, b) {\n  return a + b;\n}\n")
+              (root / "smoke.ts").write_text(
+                  "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
+              )
+              (root / "smoke.tsx").write_text(
+                  "export function Badge({ label }: { label: string }) {\n  return <span>{label}</span>;\n}\n"
+              )
+              out = subprocess.run(
+                  ["pristine", "check", str(root), "--no-cache", "--json"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              report = json.loads(out)
+              summary = report["summary"]
+              assert report["verification_status"] == "complete", report
+              assert summary["checked_files"] == 5, summary
+              assert summary["unchecked_files"] == 0, summary
+              assert summary["unsupported_files"] == 0, summary
+              assert summary["skipped_files"] == 0, summary
+              assert summary["errors"] == 0, summary
+              assert summary["warnings"] == 0, summary
+              assert summary["verification_failures"] == 0, summary
+          PY
+          EOF
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+  sdist:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: UV_NO_ENV_FILE=1 uv build --sdist
+      - name: Verify trimmed sdist contents and buildability
+        run: |
+          python3 - <<'PY'
+          import glob, tarfile
+
+          paths = glob.glob("dist/*.tar.gz")
+          assert len(paths) == 1, paths
+          with tarfile.open(paths[0], "r:gz") as tf:
+              members = [m.split("/", 1)[1] for m in tf.getnames() if "/" in m]
+          allowed_exceptions = {
+              "src/pristine/reports/outcome_lines.py",
+              "tests/fixtures/audit/clean.json",
+              "tests/fixtures/audit/vulnerable.json",
+          }
+          required = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "pyproject.toml",
+              "LICENSE",
+              "README.md",
+              "rust/src/main.rs",
+              *allowed_exceptions,
+          }
+          for path in required:
+              assert path in members, f"missing {path}"
+          for member in members:
+              assert not member.startswith(("assets/", ".github/")), f"unexpected {member}"
+              if member.startswith(("src/", "tests/")):
+                  assert member in allowed_exceptions, f"unexpected {member}"
+          PY
+          rustup toolchain install "${{ env.RUST_BUILDER_TOOLCHAIN }}" --profile minimal
+          unpack_dir="$(mktemp -d)"
+          tar -xzf dist/*.tar.gz -C "$unpack_dir"
+          cargo +"${{ env.RUST_BUILDER_TOOLCHAIN }}" check --locked --all-targets --manifest-path "$unpack_dir"/*/Cargo.toml
+          rm -rf "$unpack_dir"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: [wheels, sdist]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -20,14 +237,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
         with:
-          fetch-depth: 0
-      - run: |
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor HEAD origin/main
-      - uses: astral-sh/setup-uv@v5
-      - run: uv build
+          path: dist
+          merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: false

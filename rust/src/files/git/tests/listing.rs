@@ -1,28 +1,35 @@
-use std::path::Path;
-
-use crate::files::git::UNIGNORED_FILES;
-use crate::files::git::listing::native_ls_files;
-use crate::files::git::process::spawned_ls_files;
+use crate::files::git::{UNIGNORED_FILES, ls_files, ls_files_with_paths};
 use crate::files::test_support::{TempDir, git};
 
-pub(super) fn assert_matches_git(directory: &Path) {
-    for options in [
-        UNIGNORED_FILES.as_slice(),
-        &["--cached"],
-        &["--others", "--exclude-standard"],
-    ] {
-        for paths in [Vec::new(), vec!["sub".to_string()], vec!["sub/nested.py".to_string()]] {
-            let spawned = spawned_ls_files(directory, options, &paths).expect("git ls-files");
-            let native = native_ls_files(directory, options, &paths).expect("native ls-files");
-            assert_eq!(
-                native,
-                spawned,
-                "options {options:?} paths {paths:?} in {}",
-                directory.display()
-            );
-        }
-    }
-}
+const EXPECTED_ROOT_ENTRIES: &[&str] = &[
+    ".gitignore",
+    "tracked.py",
+    "deleted.py",
+    "keep.log",
+    "sub/keep_nested.py",
+    "sub/dropped.log",
+    "sub/root-only.py",
+    "anchored/other.py",
+    ".hidden",
+    ".hidden_dir/inside.py",
+    "spaced name.py",
+    "untracked_dir/file.py",
+    "nested-repo/",
+];
+
+const EXCLUDED_ROOT_ENTRIES: &[&str] = &[
+    "sub/other.log",
+    "sub/nested.py",
+    "sub/deep.py",
+    "root-only.py",
+    "anchored/path.py",
+    "trailing",
+    "escaped file.py",
+    "wildcard/x.py",
+    "wild/x.py",
+    "ignored_dir/hidden.py",
+    "nested-repo/ignored.py",
+];
 
 fn write_ignore_rules(temp: &TempDir) {
     temp.write(
@@ -77,42 +84,58 @@ fn write_ignore_fixture(temp: &TempDir) {
     stage_tracked_files(temp);
 }
 
-fn assert_listing_members(temp: &TempDir) {
-    let names = native_ls_files(temp.path(), UNIGNORED_FILES.as_slice(), &[]).expect("native");
-    for name in [
-        "keep.log",
-        "sub/keep_nested.py",
-        ".hidden",
-        "sub/dropped.log",
-        "nested-repo/",
-        "deleted.py",
-    ] {
-        assert!(names.contains(&name.to_string()), "{name}");
+fn assert_root_listing_members(names: &[String]) {
+    for expected in EXPECTED_ROOT_ENTRIES {
+        assert!(names.contains(&(*expected).to_string()), "missing {expected}");
     }
-    for name in [
-        "sub/other.log",
-        "trailing",
-        "ignored_dir/hidden.py",
-        "nested-repo/ignored.py",
+    for excluded in EXCLUDED_ROOT_ENTRIES {
+        assert!(!names.contains(&(*excluded).to_string()), "unexpected {excluded}");
+    }
+}
+
+fn assert_sub_listing_members(names: &[String]) {
+    for expected in [
+        "tracked.py",
+        "dropped.log",
+        "keep.log",
+        "keep_nested.py",
+        "root-only.py",
     ] {
-        assert!(!names.contains(&name.to_string()), "{name}");
+        assert!(names.contains(&expected.to_string()), "missing sub/{expected}");
+    }
+    for excluded in ["nested.py", "other.log", "deep.py"] {
+        assert!(!names.contains(&excluded.to_string()), "unexpected sub/{excluded}");
     }
 }
 
 #[test]
-fn native_listing_matches_git_for_ignore_rules_and_nested_content() {
-    let Some(temp) = TempDir::repository("native-listing") else {
+fn listing_respects_ignore_rules_and_nested_repositories() {
+    let Some(temp) = TempDir::repository("git-listing") else {
         return;
     };
     write_ignore_fixture(&temp);
-    assert_matches_git(temp.path());
-    assert_matches_git(&temp.path().join("sub"));
-    assert_listing_members(&temp);
+    let root_names = ls_files(temp.path(), UNIGNORED_FILES.as_slice()).expect("root ls_files");
+    assert_root_listing_members(&root_names);
+
+    let sub_names = ls_files(&temp.path().join("sub"), UNIGNORED_FILES.as_slice()).expect("sub ls_files");
+    assert_sub_listing_members(&sub_names);
+
+    let cached = ls_files(temp.path(), &["--cached"]).expect("cached");
+    assert_eq!(
+        cached,
+        vec![
+            ".gitignore".to_string(),
+            "deleted.py".to_string(),
+            "sub/dropped.log".to_string(),
+            "sub/tracked.py".to_string(),
+            "tracked.py".to_string(),
+        ]
+    );
 }
 
 #[test]
-fn native_listing_matches_git_for_scoped_directories_and_pathspecs() {
-    let Some(temp) = TempDir::repository("native-scoped") else {
+fn listing_respects_scoped_directories_and_pathspecs() {
+    let Some(temp) = TempDir::repository("git-scoped") else {
         return;
     };
     temp.write(".gitignore", "*.tmp\n");
@@ -126,15 +149,14 @@ fn native_listing_matches_git_for_scoped_directories_and_pathspecs() {
         temp.write(name, "value = 1\n");
     }
     assert!(git(temp.path(), &["add", "top.py", "src/app.py"]));
-    assert_matches_git(temp.path());
-    assert_matches_git(&temp.path().join("src"));
-    assert_matches_git(&temp.path().join("src/deep"));
-    let scoped = native_ls_files(&temp.path().join("src"), UNIGNORED_FILES.as_slice(), &[]).expect("scoped");
+
+    let scoped = ls_files(&temp.path().join("src"), UNIGNORED_FILES.as_slice()).expect("scoped");
     assert_eq!(scoped, vec!["deep/lib.py".to_string(), "app.py".to_string()]);
-    assert!(!scoped.iter().any(|name| name.contains("scratch.tmp")));
+
+    let deep = ls_files(&temp.path().join("src/deep"), UNIGNORED_FILES.as_slice()).expect("deep");
+    assert_eq!(deep, vec!["lib.py".to_string()]);
+
     let targeted =
-        native_ls_files(temp.path(), UNIGNORED_FILES.as_slice(), &["src/deep".to_string()]).expect("targeted");
-    let spawned =
-        spawned_ls_files(temp.path(), UNIGNORED_FILES.as_slice(), &["src/deep".to_string()]).expect("git targeted");
-    assert_eq!(targeted, spawned);
+        ls_files_with_paths(temp.path(), UNIGNORED_FILES.as_slice(), &["src/deep".to_string()]).expect("targeted");
+    assert_eq!(targeted, vec!["src/deep/lib.py".to_string()]);
 }

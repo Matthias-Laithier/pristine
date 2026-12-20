@@ -1,42 +1,71 @@
-use tree_sitter::Node;
+use tree_sitter::{Node, TreeCursor};
 
 use super::COMMENT_KIND;
+use super::strings::{has_interpolation, push_raw_leaf, push_string};
 use super::{has_token, is_async_definition, text_of};
 
 const RAW_NAME_KINDS: &[&str] = &["dotted_name", "aliased_import", "relative_import", "wildcard_import"];
 
 pub enum DumpAction<'a> {
     Node(Node<'a>),
-    Token(String),
+    Token(&'static str),
+    Prefixed(&'static str, &'a str),
     Close,
 }
 
 pub fn dump_statements(text: &str, statements: &[Node<'_>]) -> String {
     let mut out = String::new();
-    for (index, statement) in statements.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        dump_node(text, *statement, &mut out);
-    }
+    dump_statements_into(text, statements, &mut out);
     out
 }
 
-pub fn dump_node(text: &str, root: Node<'_>, out: &mut String) {
-    let mut stack: Vec<DumpAction<'_>> = vec![DumpAction::Node(root)];
+pub fn dump_statements_into(text: &str, statements: &[Node<'_>], out: &mut String) {
+    let Some(&first) = statements.first() else {
+        return;
+    };
+    let mut cursor = first.walk();
+    let mut stack = Vec::new();
+    for (index, &statement) in statements.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        dump_node_with(text, statement, out, &mut cursor, &mut stack);
+    }
+}
+
+fn dump_node_with<'a>(
+    text: &'a str,
+    root: Node<'a>,
+    out: &mut String,
+    cursor: &mut TreeCursor<'a>,
+    stack: &mut Vec<DumpAction<'a>>,
+) {
+    stack.clear();
+    stack.push(DumpAction::Node(root));
     while let Some(action) = stack.pop() {
         match action {
             DumpAction::Token(token) => {
                 out.push(' ');
-                out.push_str(&token);
+                out.push_str(token);
+            }
+            DumpAction::Prefixed(prefix, value) => {
+                out.push(' ');
+                out.push_str(prefix);
+                out.push_str(value);
             }
             DumpAction::Close => out.push(')'),
-            DumpAction::Node(node) => dump_step(text, node, out, &mut stack),
+            DumpAction::Node(node) => dump_step(text, node, out, cursor, stack),
         }
     }
 }
 
-fn dump_step<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut Vec<DumpAction<'a>>) {
+fn dump_step<'a>(
+    text: &'a str,
+    node: Node<'a>,
+    out: &mut String,
+    cursor: &mut TreeCursor<'a>,
+    stack: &mut Vec<DumpAction<'a>>,
+) {
     match node.kind() {
         COMMENT_KIND => {}
         "parenthesized_expression" => match node.named_child(0) {
@@ -44,31 +73,15 @@ fn dump_step<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut Vec<D
             None => out.push_str("()"),
         },
         "identifier" => push_raw_leaf("id", text, node, out),
-        "attribute" => {
-            if !push_attribute(text, node, out, stack) {
-                push_branch(text, node, out, stack);
-            }
-        }
-        "keyword_argument" => {
-            if !push_keyword_argument(text, node, out, stack) {
-                push_branch(text, node, out, stack);
-            }
-        }
+        "attribute" if push_attribute(text, node, out, stack) => {}
+        "keyword_argument" if push_keyword_argument(text, node, out, stack) => {}
         kind if RAW_NAME_KINDS.contains(&kind) => push_raw_leaf(kind, text, node, out),
         "string" if !has_interpolation(node) => push_string(text, node, out),
-        _ => push_branch(text, node, out, stack),
+        _ => push_branch(text, node, out, cursor, stack),
     }
 }
 
-fn push_raw_leaf(kind: &str, text: &str, node: Node<'_>, out: &mut String) {
-    out.push('(');
-    out.push_str(kind);
-    out.push(':');
-    out.push_str(text_of(text, node));
-    out.push(')');
-}
-
-fn push_attribute<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut Vec<DumpAction<'a>>) -> bool {
+fn push_attribute<'a>(text: &'a str, node: Node<'a>, out: &mut String, stack: &mut Vec<DumpAction<'a>>) -> bool {
     let (Some(object), Some(name)) = (
         node.child_by_field_name("object"),
         node.child_by_field_name("attribute"),
@@ -77,28 +90,38 @@ fn push_attribute<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut 
     };
     out.push_str("(attribute");
     stack.push(DumpAction::Close);
-    stack.push(DumpAction::Token(format!("attr:{}", text_of(text, name))));
+    stack.push(DumpAction::Prefixed("attr:", text_of(text, name)));
     stack.push(DumpAction::Node(object));
     true
 }
 
-fn push_keyword_argument<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut Vec<DumpAction<'a>>) -> bool {
+fn push_keyword_argument<'a>(text: &'a str, node: Node<'a>, out: &mut String, stack: &mut Vec<DumpAction<'a>>) -> bool {
     let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else {
         return false;
     };
     out.push_str("(keyword_argument");
     stack.push(DumpAction::Close);
     stack.push(DumpAction::Node(value));
-    stack.push(DumpAction::Token(format!("name:{}", text_of(text, name))));
+    stack.push(DumpAction::Prefixed("name:", text_of(text, name)));
     true
 }
 
-fn push_branch<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut Vec<DumpAction<'a>>) {
+fn push_branch<'a>(
+    text: &'a str,
+    node: Node<'a>,
+    out: &mut String,
+    cursor: &mut TreeCursor<'a>,
+    stack: &mut Vec<DumpAction<'a>>,
+) {
     let kind = node.kind();
     let marker = marker_token(node, kind);
+    if node.child_count() == 0 && marker.is_none() {
+        push_raw_leaf(kind, text, node, out);
+        return;
+    }
     stack.push(DumpAction::Close);
     let actions_start = stack.len();
-    push_children(text, node, stack);
+    push_children(text, node, cursor, stack);
     if stack.len() == actions_start && marker.is_none() {
         stack.pop();
         push_raw_leaf(kind, text, node, out);
@@ -107,24 +130,35 @@ fn push_branch<'a>(text: &str, node: Node<'a>, out: &mut String, stack: &mut Vec
     out.push('(');
     out.push_str(kind);
     if let Some(marker) = marker {
-        stack.push(DumpAction::Token(marker.to_string()));
+        stack.push(DumpAction::Token(marker));
     }
 }
 
-fn push_children<'a>(text: &str, node: Node<'a>, stack: &mut Vec<DumpAction<'a>>) {
-    for index in (0..node.child_count()).rev() {
-        let Some(child) = node.child(index) else {
-            continue;
-        };
-        if matches!(child.kind(), COMMENT_KIND | ";") {
-            continue;
-        }
-        if child.is_named() {
-            stack.push(DumpAction::Node(child));
-        } else if node.field_name_for_child(index).is_some() {
-            stack.push(DumpAction::Token(format!("op:{}", text_of(text, child))));
+fn push_child_action<'a>(text: &'a str, cursor: &TreeCursor<'a>, stack: &mut Vec<DumpAction<'a>>) {
+    let child = cursor.node();
+    if matches!(child.kind(), COMMENT_KIND | ";") {
+        return;
+    }
+    if child.is_named() {
+        stack.push(DumpAction::Node(child));
+    } else if cursor.field_name().is_some() {
+        stack.push(DumpAction::Prefixed("op:", text_of(text, child)));
+    }
+}
+
+fn push_children<'a>(text: &'a str, node: Node<'a>, cursor: &mut TreeCursor<'a>, stack: &mut Vec<DumpAction<'a>>) {
+    cursor.reset(node);
+    if !cursor.goto_first_child() {
+        return;
+    }
+    let start = stack.len();
+    loop {
+        push_child_action(text, cursor, stack);
+        if !cursor.goto_next_sibling() {
+            break;
         }
     }
+    stack[start..].reverse();
 }
 
 fn marker_token(node: Node<'_>, kind: &str) -> Option<&'static str> {
@@ -139,49 +173,4 @@ fn marker_token(node: Node<'_>, kind: &str) -> Option<&'static str> {
         return Some("async");
     }
     None
-}
-
-fn has_interpolation(node: Node<'_>) -> bool {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .any(|child| matches!(child.kind(), "interpolation" | "format_expression"))
-}
-
-fn push_string(text: &str, node: Node<'_>, out: &mut String) {
-    match string_token(text, node) {
-        Some(token) => out.push_str(&token),
-        None => push_formatted_string(text, node, out),
-    }
-}
-
-fn push_formatted_string(text: &str, node: Node<'_>, out: &mut String) {
-    out.push('(');
-    out.push_str(node.kind());
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        dump_node(text, child, out);
-    }
-    out.push(')');
-}
-
-pub fn string_token(text: &str, node: Node<'_>) -> Option<String> {
-    if has_interpolation(node) {
-        return None;
-    }
-    let raw = text_of(text, node);
-    let Some(quote_at) = raw.find(['\'', '"']) else {
-        return Some(format!("(string:{raw})"));
-    };
-    let quote = raw.as_bytes()[quote_at];
-    let triple = raw.as_bytes().get(quote_at + 1) == Some(&quote) && raw.as_bytes().get(quote_at + 2) == Some(&quote);
-    let delimiter = if triple { 3 } else { 1 };
-    let prefix = raw[..quote_at].to_ascii_lowercase();
-    let end = raw.len().saturating_sub(delimiter);
-    let content = if end > quote_at + delimiter {
-        &raw[quote_at + delimiter..end]
-    } else {
-        ""
-    };
-    let marker = if prefix.contains('b') { "b" } else { "" };
-    Some(format!("(string:{marker}:{content})"))
 }

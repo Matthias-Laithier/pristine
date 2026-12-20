@@ -129,3 +129,26 @@ fn non_cfg_inner_attributes_mentioning_test_keep_production_mods() {
     );
     assert_eq!(extracted(source), vec![rust_import(3, "entry", true, false)]);
 }
+
+#[test]
+fn classifies_cfg_predicates_comments_and_test_macros_on_import_edges() {
+    let source = concat!(
+        "#[cfg(any(test, feature = \"test-utils\"))]\nuse crate::shared;\n",
+        "#[cfg(all(unix, test))]\n// comment before use\nuse crate::unix_fixture;\n",
+        "#[cfg(feature = \"testing\")]\nuse crate::feature_only;\n",
+        "#[cfg(not(test))]\nuse crate::prod_only;\n",
+        "#[cfg(not(not(test)))]\nuse crate::double_neg;\n",
+        "#[tokio::test]\nasync fn t() { use crate::async_fixture; }\n",
+    );
+    assert_eq!(
+        extracted(source),
+        vec![
+            rust_import(2, "crate::shared", false, false),
+            rust_import(5, "crate::unix_fixture", false, true),
+            rust_import(7, "crate::feature_only", false, false),
+            rust_import(9, "crate::prod_only", false, false),
+            rust_import(11, "crate::double_neg", false, true),
+            rust_import(13, "crate::async_fixture", false, true),
+        ]
+    );
+}

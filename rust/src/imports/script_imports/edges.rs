@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::imports::edges::{ImportEdge, SourceFile, cwd_realpath};
@@ -10,45 +12,33 @@ use crate::imports::script_imports::tsconfig_loader::TsPathConfig;
 struct DirState {
     directory: String,
     prefix: String,
-    aliases: Option<Option<AliasResolver>>,
 }
 
 impl DirState {
-    fn new(directory: String) -> Self {
+    fn new(directory: &str) -> Self {
         let prefix = if !directory.is_empty() && !directory.ends_with('/') {
             format!("{directory}/")
         } else {
-            directory.clone()
+            directory.to_string()
         };
         Self {
-            directory,
+            directory: directory.to_string(),
             prefix,
-            aliases: None,
         }
     }
 }
 
-fn alias_target(state: &mut DirState, resolver: &mut EdgeResolver, specifier: &str) -> Option<String> {
-    let aliases = state
-        .aliases
-        .get_or_insert_with(|| resolver.aliases_in(&state.directory));
-    if let Some(target) = aliases.as_ref()?.1.get(specifier) {
-        return target.clone();
-    }
-    resolver.resolve_alias(&state.directory, specifier)
-}
-
-fn file_target(state: &mut DirState, resolver: &mut EdgeResolver, specifier: &str) -> Option<String> {
+fn file_target(state: &DirState, resolver: &mut EdgeResolver, specifier: &str) -> Option<String> {
     if is_relative_specifier(specifier) {
         return resolver.relative_lookup(&state.directory, &state.prefix, specifier);
     }
-    alias_target(state, resolver, specifier)
+    resolver.resolve_alias(&state.directory, specifier)
 }
 
 fn append_file_edges(
     path: &str,
     specifiers: &[(String, usize)],
-    state: &mut DirState,
+    state: &DirState,
     resolver: &mut EdgeResolver,
     edges: &mut Vec<ImportEdge>,
 ) {
@@ -74,12 +64,22 @@ pub fn read_script_edges_with_current(
     read_script_edges_with_lookup(files, pre_extracted, current, TsConfigLookup::default())
 }
 
-fn state_for(state: &mut Option<DirState>, directory: String) -> &mut DirState {
-    let state = state.get_or_insert_with(|| DirState::new(directory.clone()));
-    if state.directory != directory {
-        *state = DirState::new(directory);
+fn state_for<'a>(state: &'a mut Option<DirState>, directory: &str) -> &'a DirState {
+    let current = state.get_or_insert_with(|| DirState::new(directory));
+    if current.directory != directory {
+        *current = DirState::new(directory);
     }
-    state
+    current
+}
+
+fn specs_for_file<'a>(
+    file: &SourceFile,
+    pre_extracted: Option<&'a FxHashMap<String, Vec<(String, usize)>>>,
+) -> Cow<'a, [(String, usize)]> {
+    match pre_extracted.and_then(|extracted| extracted.get(&file.path)) {
+        Some(found) => Cow::Borrowed(found.as_slice()),
+        None => Cow::Owned(raw_script_specifiers(file.text())),
+    }
 }
 
 pub fn read_script_edges_with_lookup(
@@ -94,14 +94,11 @@ pub fn read_script_edges_with_lookup(
     let mut edges = Vec::new();
     let mut state = None;
     for file in files {
-        let specs = pre_extracted
-            .and_then(|extracted| extracted.get(&file.path))
-            .cloned()
-            .unwrap_or_else(|| raw_script_specifiers(file.text()));
+        let specs = specs_for_file(file, pre_extracted);
         if specs.is_empty() {
             continue;
         }
-        let state = state_for(&mut state, dirname(&file.path).to_string());
+        let state = state_for(&mut state, dirname(&file.path));
         append_file_edges(&file.path, &specs, state, &mut resolver, &mut edges);
     }
     edges
@@ -136,16 +133,16 @@ fn known_candidate(target: &str, known_paths: &FxHashSet<String>) -> Option<Stri
         .find(|candidate| known_paths.contains(candidate))
 }
 
-pub(super) struct EdgeResolver {
+pub(crate) struct EdgeResolver {
     target_index: FxHashMap<String, String>,
     current: String,
-    lookup: TsConfigLookup,
+    pub(crate) lookup: TsConfigLookup,
     alias_resolvers: FxHashMap<String, Option<AliasResolver>>,
     relative: FxHashMap<String, AliasCache>,
 }
 
 impl EdgeResolver {
-    pub(super) fn new(known_paths: &FxHashSet<String>, current: &str, lookup: TsConfigLookup) -> Self {
+    pub(crate) fn new(known_paths: &FxHashSet<String>, current: &str, lookup: TsConfigLookup) -> Self {
         Self {
             target_index: build_target_index(known_paths),
             current: current.to_string(),
@@ -155,30 +152,39 @@ impl EdgeResolver {
         }
     }
 
-    pub(super) fn aliases_in(&mut self, directory: &str) -> Option<AliasResolver> {
-        if let Some(entry) = self.alias_resolvers.get(directory) {
-            return entry.clone();
+    pub(crate) fn resolve_file(&mut self, path: &str, specs: &[(String, usize)]) -> Vec<ImportEdge> {
+        let mut edges = Vec::new();
+        if !specs.is_empty() {
+            append_file_edges(path, specs, &DirState::new(dirname(path)), self, &mut edges);
         }
-        let config = self.lookup.find(directory, Some(&self.current));
-        let entry = config.map(|config| (config, AliasCache::default()));
-        self.alias_resolvers.insert(directory.to_string(), entry.clone());
-        entry
+        edges
     }
 
     pub(super) fn relative_lookup(&mut self, directory: &str, prefix: &str, specifier: &str) -> Option<String> {
-        let cache = self.relative.entry(directory.to_string()).or_default();
-        if let Some(value) = cache.get(specifier) {
-            return value.clone();
+        if let Some(cache) = self.relative.get_mut(directory) {
+            if let Some(value) = cache.get(specifier) {
+                return value.clone();
+            }
+            let target = normpath(&format!("{prefix}{specifier}"));
+            let resolved = self.target_index.get(&target).cloned();
+            cache.insert(specifier.to_string(), resolved.clone());
+            return resolved;
         }
         let target = normpath(&format!("{prefix}{specifier}"));
         let resolved = self.target_index.get(&target).cloned();
+        let mut cache = AliasCache::default();
         cache.insert(specifier.to_string(), resolved.clone());
+        self.relative.insert(directory.to_string(), cache);
         resolved
     }
 
     pub(super) fn resolve_alias(&mut self, directory: &str, specifier: &str) -> Option<String> {
-        let entry = self.alias_resolvers.get_mut(directory)?;
-        let (config, cache) = entry.as_mut()?;
+        if !self.alias_resolvers.contains_key(directory) {
+            let config = self.lookup.find(directory, Some(&self.current));
+            let entry = config.map(|config| (config, AliasCache::default()));
+            self.alias_resolvers.insert(directory.to_string(), entry);
+        }
+        let (config, cache) = self.alias_resolvers.get_mut(directory)?.as_mut()?;
         if let Some(value) = cache.get(specifier) {
             return value.clone();
         }

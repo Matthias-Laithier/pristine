@@ -5,42 +5,9 @@ use std::path::Path;
 use tree_sitter::Node;
 mod resolution;
 pub use resolution::ScriptResolution;
-pub const LEXICAL_SCOPES: &[&str] = &["statement_block", "catch_clause", "for_statement", "for_in_statement"];
 pub const TEST_NAMES: &[&str] = &["test", "it"];
 pub(super) const FRAMEWORKS: &[&str] = &["vitest", "@jest/globals"];
-pub(super) const GLOBALS: &[&str] = &[
-    "test",
-    "it",
-    "expect",
-    "vi",
-    "jest",
-    "describe",
-    "beforeEach",
-    "beforeAll",
-    "Math",
-    "setTimeout",
-    "Date",
-    "fit",
-    "fdescribe",
-    "xit",
-    "xtest",
-    "xdescribe",
-];
 pub(super) const MODIFIERS: &[&str] = &["only", "skip", "todo", "concurrent", "sequential", "each", "for"];
-pub(super) const SCOPES: &[&str] = &[
-    "function_definition",
-    "function_declaration",
-    "generator_function_declaration",
-    "method_definition",
-    "lambda",
-    "arrow_function",
-    "function_expression",
-    "statement_block",
-    "catch_clause",
-    "for_statement",
-    "for_in_statement",
-    "program",
-];
 pub fn has_script_test_suffix(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

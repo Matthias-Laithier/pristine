@@ -185,12 +185,10 @@ fn cached_contract(
 }
 
 pub(super) fn contract_in_directory(directory: &Path, current: &str) -> Result<Option<Contract>, ContractError> {
-    let root_dir = path_text(directory);
-    let dedicated = directory.join(CONTRACT_FILE);
-    let pyproject = directory.join(PYPROJECT_FILE);
-    for (file, is_pyproject) in [(&dedicated, false), (&pyproject, true)] {
-        if let Some(stamp) = file_stamp(file) {
-            return cached_contract(file, current, &root_dir, is_pyproject, stamp);
+    for name in [CONTRACT_FILE, PYPROJECT_FILE] {
+        let file = directory.join(name);
+        if let Some(stamp) = file_stamp(&file) {
+            return cached_contract(&file, current, &path_text(directory), name == PYPROJECT_FILE, stamp);
         }
     }
     Ok(None)

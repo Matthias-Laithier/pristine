@@ -1,3 +1,15 @@
+macro_rules! fixtures {
+    ($($path:literal => $source:expr),* $(,)?) => {
+        &[$(($path, $source)),*]
+    };
+}
+macro_rules! cases {
+    ($($label:literal => ($($value:expr),* $(,)?)),* $(,)?) => {
+        &[$(($label, $($value),*)),*]
+    };
+}
+pub(crate) use {cases, fixtures};
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,7 +93,7 @@ impl TempRepo {
 
     pub(crate) fn findings(&self) -> Vec<Finding> {
         let paths = self.all_paths();
-        super::super::declared_deps::run_at(&paths, &self.current)
+        crate::checks::rules::dep_15_declared_deps::run_at(&paths, &self.current)
     }
 
     pub(crate) fn messages(&self) -> Vec<String> {
@@ -114,7 +126,7 @@ pub(crate) fn rust_repo(label: &str, manifest: &str, files: &[(&str, &str)]) -> 
 
 pub(crate) fn run_dep14(repo: &TempRepo) -> Vec<Finding> {
     let paths = repo.code_paths();
-    super::super::fullstack_parity::run_at(&paths, &paths, &repo.current)
+    crate::checks::rules::dep_14_fullstack_parity::run_at(&paths, &paths, &repo.current)
 }
 
 pub(crate) fn git_repo(label: &str, files: &[(&str, &str)]) -> TempRepo {
@@ -148,7 +160,7 @@ pub(crate) fn assert_cached_parity(repo: &TempRepo, paths: &[String], exact: Vec
         })
         .collect();
     let run = |outcomes: &FxHashMap<String, Outcome>| {
-        super::super::declared_deps::run_at_with_outcomes(paths, &repo.current, outcomes)
+        crate::checks::rules::dep_15_declared_deps::run_at_with_outcomes(paths, &repo.current, outcomes)
     };
     assert_eq!(run(&outcomes), exact);
     let partial: FxHashMap<String, Outcome> = paths

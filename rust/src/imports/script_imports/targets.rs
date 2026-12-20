@@ -13,7 +13,7 @@ const COMPILED_TO_SOURCE_SUFFIXES: &[(&str, &[&str])] = &[
 ];
 
 type TargetIndex = FxHashMap<String, String>;
-type PathsByExtension<'a> = FxHashMap<&'a str, Vec<String>>;
+type PathsByExtension<'a> = FxHashMap<&'a str, Vec<&'a str>>;
 
 pub fn fast_norm(directory: &str, specifier: &str) -> String {
     normpath(&join(directory, specifier))
@@ -40,29 +40,32 @@ pub fn candidate_paths(target: &str) -> Vec<String> {
     candidates
 }
 
-fn barrel_key<'a>(path: &'a str, index_name: &str, with_slash: &str) -> Option<&'a str> {
-    if path == index_name {
+fn barrel_key<'a>(path: &'a str, extension: &str) -> Option<&'a str> {
+    let without_ext = path.strip_suffix(extension)?;
+    let before_index = without_ext.strip_suffix(INDEX_MODULE)?;
+    if before_index.is_empty() {
         return Some("");
     }
-    let stem = path.strip_suffix(with_slash)?;
+    let stem = before_index.strip_suffix('/')?;
     Some(if stem.is_empty() { "/" } else { stem })
 }
 
-fn index_ext_barrels(index: &mut TargetIndex, extension: &str, paths: &[String]) {
-    let index_name = format!("{INDEX_MODULE}{extension}");
-    let with_slash = format!("/{index_name}");
-    for path in paths {
-        let Some(key) = barrel_key(path, &index_name, &with_slash) else {
+fn index_ext_barrels(index: &mut TargetIndex, extension: &str, paths: &[&str]) {
+    for &path in paths {
+        let Some(key) = barrel_key(path, extension) else {
             continue;
         };
-        index.entry(key.to_string()).or_insert_with(|| path.clone());
+        index.entry(key.to_string()).or_insert_with(|| path.to_string());
     }
 }
 
 fn index_compiled_source(index: &mut TargetIndex, by_ext: &PathsByExtension<'_>, compiled: &str, source: &str) {
-    for path in &by_ext[source] {
+    for &path in &by_ext[source] {
         let stem = &path[..path.len().saturating_sub(source.len())];
-        index.entry(format!("{stem}{compiled}")).or_insert_with(|| path.clone());
+        let mut key = String::with_capacity(stem.len() + compiled.len());
+        key.push_str(stem);
+        key.push_str(compiled);
+        index.entry(key).or_insert_with(|| path.to_string());
     }
 }
 
@@ -74,28 +77,32 @@ fn index_compiled_sources(index: &mut TargetIndex, by_ext: &PathsByExtension<'_>
     }
 }
 
-fn collect_known_paths(known_paths: &FxHashSet<String>, index: &mut TargetIndex, by_ext: &mut PathsByExtension<'_>) {
-    let mut sorted: Vec<&String> = known_paths.iter().collect();
+fn collect_known_paths<'a>(
+    known_paths: &'a FxHashSet<String>,
+    index: &mut TargetIndex,
+    by_ext: &mut PathsByExtension<'a>,
+) {
+    let mut sorted: Vec<&str> = known_paths.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     for path in sorted {
         let Some(paths) = by_ext.get_mut(path_suffix(path)) else {
             continue;
         };
-        index.insert(path.clone(), path.clone());
-        paths.push(path.clone());
+        index.insert(path.to_string(), path.to_string());
+        paths.push(path);
     }
 }
 
-fn index_stems(index: &mut TargetIndex, extension: &str, paths: &[String]) {
-    for path in paths {
+fn index_stems(index: &mut TargetIndex, extension: &str, paths: &[&str]) {
+    for &path in paths {
         let stem = &path[..path.len().saturating_sub(extension.len())];
-        index.entry(stem.to_string()).or_insert_with(|| path.clone());
+        index.entry(stem.to_string()).or_insert_with(|| path.to_string());
     }
 }
 
 pub fn build_target_index(known_paths: &FxHashSet<String>) -> FxHashMap<String, String> {
-    let mut index = FxHashMap::default();
-    let mut by_ext: FxHashMap<&str, Vec<String>> = SCRIPT_SUFFIXES
+    let mut index = FxHashMap::with_capacity_and_hasher(known_paths.len() * 3, Default::default());
+    let mut by_ext: PathsByExtension<'_> = SCRIPT_SUFFIXES
         .iter()
         .map(|extension| (*extension, Vec::new()))
         .collect();
