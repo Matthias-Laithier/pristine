@@ -2,24 +2,13 @@ import json
 import os
 import shutil
 import subprocess
-import sys
-from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
-from pristine.cli.main import main
-from pristine.services.worker_process import WorkerProcess
 from tests.report_types import JsonReport, ReportedFinding, ReportedPath, ReportSummary
 
 EXTERNAL_CALL_TIMEOUT_SECONDS = 30
-
-
-type RunPristine = Callable[..., tuple[int, JsonReport]]
-
-
-def audit_recording(name: str) -> str:
-    return (Path(__file__).parent / "fixtures" / "audit" / f"{name}.json").read_text(encoding="utf-8")
 
 
 def run_git(directory: Path, *arguments: str) -> None:
@@ -30,31 +19,6 @@ def run_git(directory: Path, *arguments: str) -> None:
         check=True,
         timeout=EXTERNAL_CALL_TIMEOUT_SECONDS,
     )
-
-
-def run_python(program: str, *arguments: str) -> tuple[int, str, str]:
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            program,
-            *arguments,
-        ],
-        capture_output=True,
-        env={"PYTHONPATH": str(Path(__file__).parents[1] / "src")},
-        text=True,
-        timeout=EXTERNAL_CALL_TIMEOUT_SECONDS,
-        check=False,
-    )
-    return result.returncode, result.stdout, result.stderr
-
-
-def run_cli(*arguments: str) -> tuple[int, str, str]:
-    program = (
-        "import sys; sys.modules['tree_sitter'] = None; sys.modules['tree_sitter_language_pack'] = None; "
-        "from pristine.cli.main import main; raise SystemExit(main())"
-    )
-    return run_python(program, *arguments)
 
 
 def run_rust(profile: str, *arguments: str) -> tuple[int, str]:
@@ -145,36 +109,3 @@ def isolated_result_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch:
     location = tmp_path_factory.mktemp("result-cache")
     monkeypatch.setenv("PRISTINE_CACHE_DIR", str(location))
     return location
-
-
-@pytest.fixture
-def run_pristine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> RunPristine:
-    monkeypatch.chdir(tmp_path)
-
-    def run(files: dict[str, str], *options: str) -> tuple[int, JsonReport]:
-        for name, content in files.items():
-            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / name).write_text(content)
-        exit_code = main(["check", ".", "--json", *options])
-        return exit_code, parsed_report(capsys.readouterr().out)
-
-    return run
-
-
-@pytest.fixture
-def worker_process() -> Iterator[WorkerProcess]:
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(10)"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProcess(process)
-    try:
-        yield worker
-    finally:
-        worker.close()
-
-
-def rule_findings(report: JsonReport, check_id: str) -> list[tuple[int, str]]:
-    return [(finding["line"], finding["severity"]) for finding in report["findings"] if finding["check_id"] == check_id]

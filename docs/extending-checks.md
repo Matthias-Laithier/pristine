@@ -1,7 +1,7 @@
 # Add a check to the native CLI
 
-Create `rust/src/checks/rules/<group>_<number>_<name>/mod.rs`, for example
-`rust/src/checks/rules/str_99_placeholder/mod.rs` for `STR-99`. This single file is
+Create `src/checks/rules/<group>_<number>_<name>/mod.rs`, for example
+`src/checks/rules/str_99_placeholder/mod.rs` for `STR-99`. This single file is
 the entry point for the rule.
 Cargo discovers the file on the next build. Keep the descriptor, implementation,
 positive fixture and boundary tests together. The examples below are complete
@@ -76,7 +76,7 @@ mod tests {
 }
 ```
 
-Choose `CheckLanguages` in [definitions.rs](../rust/src/checks/definitions.rs).
+Choose `CheckLanguages` in [definitions.rs](../src/checks/definitions.rs).
 `ScriptOnly` includes JavaScript and TypeScript. JSX follows JavaScript; TSX follows
 TypeScript. File dispatch and `checks --language` use the same declaration.
 
@@ -84,8 +84,8 @@ TypeScript. File dispatch and `checks --language` use the same declaration.
 
 Start with `FileCheck`. When a rule visits specific syntax kinds, it can share a
 single traversal with other rules through `VisitorFileCheck`. See the
-[Python match rule](../rust/src/checks/rules/str_26_banned_match/mod.rs) for a
-stateless callback and [function size](../rust/src/checks/rules/str_2_function_size/mod.rs)
+[Python match rule](../src/checks/rules/str_26_banned_match/mod.rs) for a
+stateless callback and [function size](../src/checks/rules/str_2_function_size/mod.rs)
 for per-file state. Keep the standalone `run` function delegated to
 `CHECK.visitor.run(parsed)` so fixtures exercise the same callbacks. A prefilter
 may skip a file only when that file cannot contain a match. Test the rule both
@@ -101,7 +101,7 @@ test rules share `script_test_semantics()`.
 A `PathCheck` runs once per scan, including on cache hits. Its language list
 informs the catalog. Use `SOURCE_LANGUAGES` or a slice of lowercase names:
 `python`, `javascript`, `typescript`, `rust`, `sql`. The check itself selects relevant paths from `ctx.files`.
-Use `&[]` for language-independent checks, as in [asset placement](../rust/src/checks/rules/str_7_asset_placement/mod.rs).
+Use `&[]` for language-independent checks, as in [asset placement](../src/checks/rules/str_7_asset_placement/mod.rs).
 
 ```rust
 use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext};
@@ -159,7 +159,7 @@ For cross-file analysis, read `ctx.outcomes` and declare the facts you need.
 to repository targets and restricts code findings to changed paths. Unchanged
 files may have no outcome. Preserve verification failures. Other available facts
 are `Clones`, `Structural`, `Cohesion`, `Contracts`, `Types`, `Singletons` and
-`RustBackend` (routes, mounts and environment keys). See [CheckedOutcome](../rust/src/reports/outcomes.rs).
+`RustBackend` (routes, mounts and environment keys). See [CheckedOutcome](../src/reports/outcomes.rs).
 Adding a grammar or collecting a new kind of worker fact requires engine changes.
 
 ## A rule for project configuration
@@ -245,7 +245,7 @@ make check
 ```
 
 Run `make format` before `make check`. Cargo alone cannot format modules discovered
-by [the build script](../rust/build.rs). Put rule-specific helpers and tests beside
+by [the build script](../build.rs). Put rule-specific helpers and tests beside
 `mod.rs`. Keep genuinely shared analysis in `checks/core`, `checks/boundaries`,
 `checks/testing`, or `checks/composition`. Avoid importing one rule from another.
 The repository contract declares rule entry files so `DEP-12` can follow helpers
