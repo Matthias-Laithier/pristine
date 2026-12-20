@@ -47,7 +47,8 @@ jobs:
           rustup toolchain install "${{ env.RUST_MSRV_TOOLCHAIN }}" --profile minimal
           cargo +"${{ env.RUST_MSRV_TOOLCHAIN }}" check --locked --all-targets
       - name: Exercise native process handling on Linux
-        run: cargo +"${{ env.RUST_MSRV_TOOLCHAIN }}" test --locked --lib services::native_tools::
+        run: |
+          cargo +"${{ env.RUST_MSRV_TOOLCHAIN }}" test --locked --lib services::native_tools::
   wheels:
     needs: verify
     strategy:
