@@ -1,4 +1,4 @@
-use super as dead_modules;
+use super::run_at;
 use crate::checks::composition::architecture_b::tests::support::{
     Finding, RepoCase, Severity, TempRepo, assert_locations, cases, check_repo_cases, fixtures, git_repo, repo,
 };
@@ -66,7 +66,7 @@ static ROOT_CASES: &[RepoCase<'static>] = cases![
 
 fn run(repo: &TempRepo) -> Vec<Finding> {
     let paths = repo.code_paths();
-    dead_modules::run_at(&paths, &paths, &repo.current)
+    run_at(&paths, &paths, &repo.current)
 }
 
 #[test]
@@ -128,8 +128,8 @@ fn subset_scan_reports_only_checked_files() {
     );
     let paths = repo.code_paths();
     let checked = repo.paths(&["pkg/dead_one.py"]);
-    let findings = dead_modules::run_at(&paths, &checked, &repo.current);
+    let findings = run_at(&paths, &checked, &repo.current);
     assert_locations(&findings, &[("pkg/dead_one.py", 1, Severity::Warning)]);
     let checked = repo.paths(&["pkg/used.py"]);
-    assert!(dead_modules::run_at(&paths, &checked, &repo.current).is_empty());
+    assert!(run_at(&paths, &checked, &repo.current).is_empty());
 }

@@ -4,14 +4,14 @@ mod rust_dependencies;
 mod rust_manifests;
 mod scripts;
 
-use super as declared_deps;
+use super::run_at;
 use crate::checks::composition::architecture_b::tests::support::{
     Finding, RepoCase, Severity, TempRepo, assert_cached_parity, assert_locations, repo, rust_repo,
 };
 
 pub(super) fn run(repo: &TempRepo) -> Vec<Finding> {
     let paths = repo.code_paths();
-    declared_deps::run_at(&paths, &repo.current)
+    run_at(&paths, &repo.current)
 }
 
 pub(super) fn check_dep15_cases(cases: &[RepoCase<'_>]) {

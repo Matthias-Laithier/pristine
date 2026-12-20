@@ -1,6 +1,6 @@
 use rustc_hash::FxHashMap;
 
-use super as contract_strings;
+use super::{extract_contract_hits, run_at};
 use crate::checks::composition::architecture_b::tests::support::{
     Finding, RepoCase, Severity, TempRepo, assert_locations, cases, check_repo_cases, fixtures, git_repo, repo,
 };
@@ -60,7 +60,7 @@ static FAMILY_CASES: &[RepoCase<'static>] = cases![
 
 fn run(repo: &TempRepo) -> Vec<Finding> {
     let paths = repo.code_paths();
-    contract_strings::run_at(&paths, &repo.current, &FxHashMap::default())
+    run_at(&paths, &repo.current, &FxHashMap::default())
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn duplicate_families_and_language_keys() {
 
 #[test]
 fn extracts_literals_and_skips_comments_and_exemptions() {
-    let hits = contract_strings::extract_contract_hits("src/a.ts", EXTRACT_SOURCE);
+    let hits = extract_contract_hits("src/a.ts", EXTRACT_SOURCE);
     let simplified: Vec<(&str, &str, usize)> = hits
         .iter()
         .map(|(kind, value, line)| (kind.as_str(), value.as_str(), *line))
@@ -84,9 +84,9 @@ fn extracts_literals_and_skips_comments_and_exemptions() {
             ("event", "order.created", 4),
         ]
     );
-    assert!(contract_strings::extract_contract_hits("src/constants.ts", EXTRACT_SOURCE).is_empty());
-    assert!(contract_strings::extract_contract_hits("tests/a.test.ts", EXTRACT_SOURCE).is_empty());
-    assert!(contract_strings::extract_contract_hits("src/a.ts", "localStorage.getItem(\"abc\");").is_empty());
+    assert!(extract_contract_hits("src/constants.ts", EXTRACT_SOURCE).is_empty());
+    assert!(extract_contract_hits("tests/a.test.ts", EXTRACT_SOURCE).is_empty());
+    assert!(extract_contract_hits("src/a.ts", "localStorage.getItem(\"abc\");").is_empty());
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn subset_uses_repository_occurrences_and_cached_hits() {
         ],
     );
     let checked = repo.paths(&["src/a.ts"]);
-    let findings = contract_strings::run_at(&checked, &repo.current, &FxHashMap::default());
+    let findings = run_at(&checked, &repo.current, &FxHashMap::default());
     assert_locations(&findings, &[("src/a.ts", 1, Severity::Warning)]);
     assert!(findings[0].message.contains("hardcoded in 2 files"));
 }
@@ -131,7 +131,7 @@ fn cached_hits_match_full_reparse() {
         outcome.contract_hits = Some(vec![("storage".to_string(), "cached_key".to_string(), 7)]);
         outcomes.insert(path.clone(), Outcome::checked(outcome));
     }
-    let findings = contract_strings::run_at(&paths, &cached.current, &outcomes);
+    let findings = run_at(&paths, &cached.current, &outcomes);
     assert_locations(
         &findings,
         &[("src/a.ts", 7, Severity::Warning), ("src/b.ts", 7, Severity::Warning)],
