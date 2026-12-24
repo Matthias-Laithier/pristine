@@ -1,0 +1,14 @@
+namespace pristine.checks.rules.safe_16_boundary_parsing
+
+test "safe_16 detects unvalidated boundary parsing" {
+    provide { pristine.ts_ffi.TsC } {
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/p.ts", .TypeScript, "const data = JSON.parse(raw) as User\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let py_bad = pristine.syntax.ParsedFile.parse("src/r.py", .Python, "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/items')\ndef create(body: dict):\n    return body\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/routes.rs", .Rust, "use axum::Json;\nuse serde_json::Value;\nasync fn create(Json(body): Json<Value>) {\n    let _ = body;\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+    }
+}

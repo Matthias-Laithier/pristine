@@ -1,0 +1,865 @@
+/// Unvalidated Boundary Parsing (`SAFE-16`).
+namespace pristine.checks.rules.safe_16_boundary_parsing
+
+priv const CHECK_ID: str = "SAFE-16"
+priv const TITLE: str = "Unvalidated Boundary Parsing"
+priv const SUMMARY: str = "Unvalidated external data parsing: TypeScript type assertions (as T / <T>), direct typed assignments, or two-step casts on JSON.parse, *.json(), *.text(), *.formData(), web storage, searchParams, Object.fromEntries, router loader data, and history.state reads, plus z.any() and discarded Zod .parse()/.parseAsync() results (use an explicit Zod schema and assign its parsed output); Python route handlers accepting raw dict bodies (including Optional/Union/Annotated/list wrappers) or raw *.json() without Pydantic validation, and functions hand-parsing decoded JSON via chained .get().get() or 3+ manual key lookups (use Pydantic BaseModel); Rust web handlers accepting untyped Json<Value> or Query<Map> parameters or parsing HTTP input into serde_json::Value (use typed Deserialize structs). Tests and .d.ts are exempt."
+
+priv const DECL_SUFFIXES: [str; 3] = [".d.ts", ".d.mts", ".d.cts"]
+priv const HAND_PARSE_FIX: str = "parse external JSON with a Pydantic BaseModel (model_validate / model_validate_json) instead of hand-parsing dicts"
+priv const PYDANTIC_VALIDATORS: [str; 5] = [
+    "model_validate", "model_validate_json", "validate_python", "validate_json", "parse_obj",
+]
+priv const PY_SCOPE_BREAKS: [str; 2] = ["function_definition", "lambda"]
+priv const PY_JSON_DECODE_CALLS: [str; 4] = ["json.loads", "json.load", "orjson.loads", "ujson.loads"]
+priv const MIN_HAND_PARSED_KEYS: u64 = 3
+priv const PY_WEB_FRAMEWORKS: [str; 8] = [
+    "fastapi", "starlette", "flask", "litestar", "sanic", "quart", "aiohttp", "bottle",
+]
+priv const PY_ROUTE_METHODS: [str; 8] = ["get", "post", "put", "patch", "delete", "options", "head", "api_route"]
+priv const PY_ROUTE_RECEIVERS: [str; 3] = ["app", "router", "bp"]
+priv const PY_ROUTE_SUFFIXES: [str; 3] = ["_app", "_router", "_bp"]
+priv const PY_RAW_DICT_TYPES: [str; 4] = ["dict", "Dict", "Mapping", "MutableMapping"]
+priv const PY_CONTAINER_WRAPPERS: [str; 7] = ["Optional", "Union", "Annotated", "list", "List", "Sequence", "Iterable"]
+priv const PY_DEPENDENCY_CALLS: [str; 2] = ["Depends", "Security"]
+priv const PY_WRAPPER_KINDS: [str; 4] = ["type", "parenthesized_expression", "binary_operator", "union_type"]
+priv const ROUTE_DICT_FIX: str = "define a Pydantic BaseModel for the request body instead of accepting a raw dict"
+priv const ROUTE_JSON_FIX: str = "declare a Pydantic BaseModel parameter or validate with model_validate instead of raw request.json()"
+
+priv const UNVALIDATED_CALLEES: [str; 12] = [
+    "JSON.parse", "localStorage.getItem", "window.localStorage.getItem",
+    "globalThis.localStorage.getItem", "sessionStorage.getItem", "window.sessionStorage.getItem",
+    "globalThis.sessionStorage.getItem", "searchParams.get", "URLSearchParams.get",
+    "Object.fromEntries", "useLoaderData", "useRouteLoaderData",
+]
+priv const UNVALIDATED_PROPERTIES: [str; 3] = ["history.state", "window.history.state", "globalThis.history.state"]
+priv const UNVALIDATED_METHODS: [str; 3] = ["json", "text", "formData"]
+priv const SAFE_TARGETS: [str; 3] = ["unknown", "any", "const"]
+priv const ZOD_FIX: str = "parse external data through a Zod schema (Schema.parse(...)) instead of trusting its type"
+priv const ZOD_ANY_FIX: str = "replace 'z.any()' with an explicit Zod schema or 'z.unknown()' and narrow it"
+priv const ZOD_DISCARD_MSG: str = "discards Zod '.parse()' return value (which strips unknown keys and applies defaults/transforms); assign and use the parsed result"
+priv const SCRIPT_BOUNDARY_TOKENS: [str; 11] = [
+    "JSON", "json", "text", "formData", "Storage", "searchParams",
+    "URLSearchParams", "fromEntries", "useLoaderData", "useRouteLoaderData", "history",
+]
+
+priv const RUST_WEB_FRAMEWORKS: [str; 4] = ["axum", "actix_web", "rocket", "warp"]
+priv const RUST_ROUTE_METHODS: [str; 5] = ["get", "post", "put", "patch", "delete"]
+priv const RUST_HANDLER_PARAMS: [str; 7] = [
+    "State<", "Path<", "Query<", "HeaderMap", "Bytes", "HttpRequest", "Request<",
+]
+priv const RUST_JSON_METHODS: [str; 3] = ["from_str", "from_slice", "from_reader"]
+priv const RUST_PREFILTER: [str; 9] = [
+    "serde_json::Value", "Json<Value", "from_str::<Value", "from_slice::<Value",
+    "from_reader::<", "axum", "actix_web", "rocket", "warp",
+]
+priv const RUST_JSON_PARAM_MSG: str = "route parameter accepts untyped Json<Value>; define a typed Deserialize request struct instead"
+priv const RUST_QUERY_PARAM_MSG: str = "route parameter accepts an untyped query map; define a typed Deserialize query struct instead"
+priv const RUST_CALL_MSG: str = "handler parses HTTP input directly into serde_json::Value; deserialize into a typed request struct instead"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn error_at(parsed: pristine.syntax.ParsedFile, line: u64, msg: str) -> pristine.model.Finding {
+    pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Error, msg)
+}
+
+priv fn error_node(parsed: pristine.syntax.ParsedFile, node: u32, msg: str) -> pristine.model.Finding {
+    pristine.checks.boundaries.finding_at(parsed, node, CHECK_ID, .Error, msg)
+}
+
+priv fn py_contains_raw_dict(parsed: pristine.syntax.ParsedFile, type_node: Option<u32>) -> bool {
+    let .Some(root_t) = type_node else {
+        return false
+    }
+    let stack: Vec<u32> = [root_t]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(PY_WRAPPER_KINDS, kind) {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+            for i in 0..kids.len() { stack.push(kids[i]) }
+            continue
+        }
+        if kind == "generic_type" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+            if kids.len() > 0 {
+                let head = pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, kids[0]))
+                if pristine.syntax.contains_str(PY_RAW_DICT_TYPES, head) { return true }
+                if kids.len() > 1 {
+                    let args = pristine.syntax.ParsedFile.named_children(parsed, kids[1])
+                    if head == "Annotated" {
+                        if args.len() > 0 { stack.push(args[0]) }
+                    } else if pristine.syntax.contains_str(PY_CONTAINER_WRAPPERS, head) {
+                        for i in 0..args.len() { stack.push(args[i]) }
+                    }
+                }
+            }
+            continue
+        }
+        if kind == "subscript" {
+            let head = pristine.checks.boundaries.tail(pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, cur, "value")))
+            if pristine.syntax.contains_str(PY_RAW_DICT_TYPES, head) { return true }
+            let args = pristine.syntax.ParsedFile.children_by_field(parsed, cur, "subscript")
+            if head == "Annotated" {
+                if args.len() > 0 { stack.push(args[0]) }
+            } else if pristine.syntax.contains_str(PY_CONTAINER_WRAPPERS, head) {
+                for i in 0..args.len() { stack.push(args[i]) }
+            }
+            continue
+        }
+        let tail = pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, cur))
+        if pristine.syntax.contains_str(PY_RAW_DICT_TYPES, tail) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_dependency_call(parsed: pristine.syntax.ParsedFile, call: u32, bindings: Map<str, str>) -> bool {
+    let cname = pristine.syntax.callee_of(parsed, call)
+    if pristine.syntax.contains_str(PY_DEPENDENCY_CALLS, pristine.checks.boundaries.tail(cname)) {
+        return true
+    }
+    match pristine.checks.boundaries.qualified(cname, bindings) {
+        .Some(q) => pristine.syntax.contains_str(PY_DEPENDENCY_CALLS, pristine.checks.boundaries.tail(q)),
+        .None => false,
+    }
+}
+
+priv fn py_is_dependency_param(parsed: pristine.syntax.ParsedFile, param: u32, ann: Option<u32>, bindings: Map<str, str>) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, param) == "typed_default_parameter" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, param, "value") is .Some(def_val) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, def_val) == "call" && py_is_dependency_call(parsed, def_val, bindings) {
+                return true
+            }
+        }
+    }
+    if ann is .Some(a) {
+        let call_kinds: [str; 1] = ["call"]
+        let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, a, call_kinds)
+        for i in 0..calls.len() {
+            if py_is_dependency_call(parsed, calls[i], bindings) {
+                return true
+            }
+        }
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, a)
+        if txt.contains("Depends(") || txt.contains("Security(") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_route_decorated(parsed: pristine.syntax.ParsedFile, dec: u32, bindings: Map<str, str>, has_web: bool) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, dec)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "decorator" {
+            continue
+        }
+        if pristine.syntax.ParsedFile.first_named_child(parsed, kids[i]) is .Some(expr) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call" {
+                let cname = pristine.syntax.callee_of(parsed, expr)
+                if pristine.files.rsplit_once(cname, '.') is .Some((recv, method)) {
+                    if pristine.syntax.contains_str(PY_ROUTE_METHODS, method) {
+                        let bad_fw = match pristine.checks.boundaries.qualified(cname, bindings) {
+                            .Some(q) => {
+                                let dot = q.find(".") catch { NotFound { .. } => q.len() }
+                                let root = if dot < q.len() { q[0..dot].clone() } else { q }
+                                !pristine.syntax.contains_str(PY_WEB_FRAMEWORKS, root)
+                            }
+                            .None => false,
+                        }
+                        if !bad_fw {
+                            let rtail = pristine.checks.core.ascii_lower_str(pristine.checks.boundaries.tail(recv))
+                            if has_web || pristine.syntax.contains_str(PY_ROUTE_RECEIVERS, rtail) {
+                                return true
+                            }
+                            for j in 0..PY_ROUTE_SUFFIXES.len() {
+                                if rtail.ends_with(PY_ROUTE_SUFFIXES[j]) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn py_get_receiver(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" {
+        return .None
+    }
+    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute")) != "get" {
+        return .None
+    }
+    pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")
+}
+
+priv fn py_is_json_decode_call(parsed: pristine.syntax.ParsedFile, raw_node: Option<u32>, bindings: Map<str, str>) -> bool {
+    let cur = raw_node
+    while cur is .Some(n) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if k == "await" || k == "parenthesized_expression" {
+            cur = pristine.syntax.ParsedFile.first_named_child(parsed, n)
+        } else {
+            break
+        }
+    }
+    let .Some(node) = cur else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call" {
+        return false
+    }
+    let cname = pristine.syntax.callee_of(parsed, node)
+    if cname.ends_with(".json") {
+        return true
+    }
+    match pristine.checks.boundaries.qualified(cname, bindings) {
+        .Some(q) => pristine.syntax.contains_str(PY_JSON_DECODE_CALLS, q),
+        .None => false,
+    }
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if parsed.is_test || !pristine.syntax.ParsedFile.has_kind(parsed, "function_definition") {
+        return []
+    }
+    let decorated = pristine.syntax.ParsedFile.has_kind(parsed, "decorated_definition")
+    let has_dict_tok = text.contains("dict") || text.contains("Dict") || text.contains("Mapping")
+    let has_json_work = text.contains("json") && (pristine.syntax.ParsedFile.has_kind(parsed, "assignment") || decorated)
+    if !has_json_work && !(decorated && has_dict_tok) {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let has_web = false
+    if decorated {
+        let bkeys = bindings.keys_view()
+        for i in 0..bkeys.len() {
+            if bindings.lookup(bkeys[i]) is .Some(t) {
+                let dot = t.find(".") catch { NotFound { .. } => t.len() }
+                let root = if dot < t.len() { t[0..dot].clone() } else { t }
+                if pristine.syntax.contains_str(PY_WEB_FRAMEWORKS, root) {
+                    has_web = true
+                    break
+                }
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if decorated {
+        let decs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorated_definition")
+        for i in 0..decs.len() {
+            let dec = decs[i]
+            let .Some(fn_node) = pristine.syntax.ParsedFile.child_by_field(parsed, dec, "definition") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, fn_node) != "function_definition" {
+                continue
+            }
+            if !py_is_route_decorated(parsed, dec, bindings, has_web) {
+                continue
+            }
+            if pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "parameters") is .Some(params) {
+                let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+                for j in 0..pkids.len() {
+                    let p = pkids[j]
+                    let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+                    let pname = ""
+                    let ann: Option<u32> = .None
+                    if pk == "typed_parameter" {
+                        ann = pristine.syntax.ParsedFile.child_by_field(parsed, p, "type")
+                        let kids = pristine.syntax.ParsedFile.named_children(parsed, p)
+                        for k in 0..kids.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, kids[k]) == "identifier" {
+                                pname = pristine.syntax.ParsedFile.text_of(parsed, kids[k])
+                                break
+                            }
+                        }
+                    } else if pk == "typed_default_parameter" {
+                        pname = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "name"))
+                        ann = pristine.syntax.ParsedFile.child_by_field(parsed, p, "type")
+                    }
+                    if !pname.is_empty() && !py_is_dependency_param(parsed, p, ann, bindings) && py_contains_raw_dict(parsed, ann) {
+                        out.push(error_node(parsed, p, "route parameter '${pname}' accepts a raw dict; ${ROUTE_DICT_FIX}"))
+                    }
+                }
+            }
+            if text.contains("json") && pristine.syntax.ParsedFile.text_of(parsed, fn_node).contains("json") {
+                let own = pristine.syntax.own_nodes_in_scope(parsed, fn_node, PY_SCOPE_BREAKS, .None)
+                let validated = false
+                let jcalls: Vec<(u64, str)> = []
+                for j in 0..own.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, own[j]) == "call" {
+                        let cn = pristine.syntax.callee_of(parsed, own[j])
+                        if pristine.syntax.contains_str(PYDANTIC_VALIDATORS, pristine.checks.boundaries.tail(cn)) {
+                            validated = true
+                            break
+                        }
+                        if cn.ends_with(".json") {
+                            jcalls.push((pristine.syntax.ParsedFile.line_of(parsed, own[j]), cn))
+                        }
+                    }
+                }
+                if !validated {
+                    for j in 0..jcalls.len() {
+                        let (line, cn) = jcalls[j]
+                        out.push(error_at(parsed, line, "route reads '${cn}()' without Pydantic validation; ${ROUTE_JSON_FIX}"))
+                    }
+                }
+            }
+        }
+    }
+    if text.contains("json") && pristine.syntax.ParsedFile.has_kind(parsed, "call") {
+        let scope_order: Vec<u32> = []
+        let scope_decoded: Map<u32, Map<str, u64>> = Map.new()
+        let assigns = pristine.syntax.ParsedFile.nodes_of(parsed, "assignment")
+        for i in 0..assigns.len() {
+            let a = assigns[i]
+            if !py_is_json_decode_call(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, a, "right"), bindings) {
+                continue
+            }
+            let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" {
+                continue
+            }
+            let .Some(scope) = pristine.checks.core.scope_of(parsed, a, PY_SCOPE_BREAKS) else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, scope) != "function_definition" {
+                continue
+            }
+            let vname = pristine.syntax.ParsedFile.text_of(parsed, left)
+            let line = pristine.syntax.ParsedFile.line_of(parsed, a)
+            match scope_decoded.lookup(scope) {
+                .None => {
+                    scope_order.push(scope)
+                    let m: Map<str, u64> = Map.new()
+                    m.insert(move vname, line)
+                    scope_decoded.insert(scope, move m)
+                }
+                .Some(m) => {
+                    if !m.contains(vname) {
+                        m.insert(move vname, line)
+                    }
+                    scope_decoded.insert(scope, move m)
+                }
+            }
+        }
+        for i in 0..scope_order.len() {
+            let fn_node = scope_order[i]
+            let .Some(decoded) = scope_decoded.lookup(fn_node) else {
+                continue
+            }
+            let validated: Set<str> = Set.new()
+            let chained: Vec<(u64, str)> = []
+            let keys_by_var: Map<str, Set<str>> = Map.new()
+            let own = pristine.syntax.own_nodes_in_scope(parsed, fn_node, PY_SCOPE_BREAKS, .None)
+            for j in 0..own.len() {
+                let n = own[j]
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+                if nk == "call" {
+                    let cn = pristine.syntax.callee_of(parsed, n)
+                    if pristine.syntax.contains_str(PYDANTIC_VALIDATORS, pristine.checks.boundaries.tail(cn)) {
+                        let args = pristine.checks.boundaries.call_arguments(parsed, n)
+                        for k in 0..args.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, args[k]) == "identifier" {
+                                validated.insert(pristine.syntax.ParsedFile.text_of(parsed, args[k]))
+                            }
+                        }
+                    }
+                    if py_get_receiver(parsed, n) is .Some(inner) && pristine.syntax.ParsedFile.kind_of(parsed, inner) == "call" {
+                        if py_get_receiver(parsed, inner) is .Some(root_r) && pristine.syntax.ParsedFile.kind_of(parsed, root_r) == "identifier" {
+                            let rname = pristine.syntax.ParsedFile.text_of(parsed, root_r)
+                            if decoded.contains(rname) {
+                                chained.push((pristine.syntax.ParsedFile.line_of(parsed, n), rname))
+                            }
+                        }
+                    }
+                    if py_get_receiver(parsed, n) is .Some(obj) && pristine.syntax.ParsedFile.kind_of(parsed, obj) == "identifier" {
+                        let vname = pristine.syntax.ParsedFile.text_of(parsed, obj)
+                        if decoded.contains(vname) {
+                            let args = pristine.checks.boundaries.call_arguments(parsed, n)
+                            if args.len() > 0 && pristine.syntax.ParsedFile.kind_of(parsed, args[0]) == "string" {
+                                let ktxt = pristine.syntax.ParsedFile.text_of(parsed, args[0])
+                                let ks = keys_by_var.lookup(vname) ?? Set.new()
+                                ks.insert(ktxt)
+                                keys_by_var.insert(move vname, move ks)
+                            }
+                        }
+                    }
+                } else if nk == "subscript" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, n, "value") is .Some(obj) {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, n, "subscript") is .Some(sub) {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, obj) == "identifier" && pristine.syntax.ParsedFile.kind_of(parsed, sub) == "string" {
+                                let vname = pristine.syntax.ParsedFile.text_of(parsed, obj)
+                                if decoded.contains(vname) {
+                                    let ks = keys_by_var.lookup(vname) ?? Set.new()
+                                    ks.insert(pristine.syntax.ParsedFile.text_of(parsed, sub))
+                                    keys_by_var.insert(move vname, move ks)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let flagged: Set<str> = Set.new()
+            for j in 0..chained.len() {
+                let (line, vname) = chained[j]
+                if !validated.contains(vname) && flagged.insert(vname.clone()) {
+                    out.push(error_at(parsed, line, "chained '.get().get()' on decoded JSON '${vname}'; ${HAND_PARSE_FIX}"))
+                }
+            }
+            let kv_keys = keys_by_var.keys_view()
+            for j in 0..kv_keys.len() {
+                let vname = kv_keys[j]
+                if !validated.contains(vname) && !flagged.contains(vname) {
+                    if keys_by_var.lookup(vname) is .Some(ks) {
+                        if ks.len() >= MIN_HAND_PARSED_KEYS {
+                            if decoded.lookup(vname) is .Some(line) {
+                                out.push(error_at(parsed, line, "extracts ${ks.len()} keys manually from decoded JSON '${vname}'; ${HAND_PARSE_FIX}"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn unwrap_script_expr(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<u32> {
+    let cur = node
+    while cur is .Some(n) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if k == "parenthesized_expression" || k == "await_expression" || k == "as_expression" {
+            cur = pristine.syntax.ParsedFile.first_named_child(parsed, n)
+        } else if k == "type_assertion" {
+            cur = pristine.checks.core.last_named_child(parsed, n)
+        } else {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn script_boundary_source(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(expr) = unwrap_script_expr(parsed, node) else {
+        return .None
+    }
+    let ek = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+    if ek == "member_expression" {
+        let dotted = pristine.checks.boundaries.compact_node(parsed, expr)
+        return if pristine.syntax.contains_str(UNVALIDATED_PROPERTIES, dotted) { .Some(dotted) } else { .None }
+    }
+    if ek == "call_expression" {
+        let cn = pristine.syntax.callee_of(parsed, expr)
+        if pristine.syntax.contains_str(UNVALIDATED_CALLEES, cn) || cn.ends_with(".searchParams.get") {
+            return .Some(cn)
+        }
+        let method = pristine.checks.boundaries.tail(cn)
+        if cn.contains(".") && pristine.syntax.contains_str(UNVALIDATED_METHODS, method) {
+            let args = pristine.checks.boundaries.call_arguments(parsed, expr)
+            if args.len() == 0 {
+                return .Some(cn)
+            }
+        }
+    }
+    .None
+}
+
+priv fn usable_target(target: str) -> bool {
+    !target.is_empty() && !pristine.syntax.contains_str(SAFE_TARGETS, target)
+}
+
+priv fn script_scope_id(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    match pristine.checks.core.scope_of(parsed, node, pristine.checks.boundaries.EXEC_SCRIPT_FUNCTION_KINDS) {
+        .Some(s) => s,
+        .None => pristine.syntax.ParsedFile.root(parsed),
+    }
+}
+
+priv fn zod_chain_step(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "call_expression" {
+        unwrap_script_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "function"))
+    } else if k == "member_expression" {
+        unwrap_script_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "object"))
+    } else {
+        .None
+    }
+}
+
+priv fn is_zod_chain(
+    parsed: pristine.syntax.ParsedFile,
+    node: Option<u32>,
+    zod_vars: Set<str>,
+    aliases: Set<str>,
+) -> bool {
+    let .Some(cur_init) = unwrap_script_expr(parsed, node) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, cur_init) != "call_expression" {
+        return false
+    }
+    let cur = cur_init
+    while zod_chain_step(parsed, cur) is .Some(next) {
+        let name = if pristine.syntax.ParsedFile.kind_of(parsed, next) == "identifier" {
+            pristine.syntax.ParsedFile.text_of(parsed, next)
+        } else {
+            ""
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, cur) == "member_expression"
+            && (aliases.contains(name) || zod_vars.contains(name) || name.ends_with("Schema"))
+        {
+            return true
+        }
+        cur = next
+    }
+    false
+}
+
+priv fn is_zod_schema(
+    parsed: pristine.syntax.ParsedFile,
+    node: Option<u32>,
+    zod_vars: Set<str>,
+    aliases: Set<str>,
+) -> bool {
+    let .Some(expr) = unwrap_script_expr(parsed, node) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "identifier" {
+        let name = pristine.syntax.ParsedFile.text_of(parsed, expr)
+        return zod_vars.contains(name) || name.ends_with("Schema")
+    }
+    is_zod_chain(parsed, .Some(expr), zod_vars, aliases)
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    for i in 0..DECL_SUFFIXES.len() {
+        if parsed.path.ends_with(DECL_SUFFIXES[i]) {
+            return []
+        }
+    }
+    let text = parsed.text
+    let has_any = pristine.syntax.ParsedFile.has_kind(parsed, "call_expression")
+        && text.contains("any")
+        && (text.contains(".any") || text.contains("z.") || text.contains("zod"))
+    let has_assert_tok = for i in 0..SCRIPT_BOUNDARY_TOKENS.len() {
+        if text.contains(SCRIPT_BOUNDARY_TOKENS[i]) {
+            break true
+        }
+    } else { false }
+    let has_assertions = has_assert_tok
+        && (pristine.syntax.ParsedFile.has_kind(parsed, "as_expression")
+            || pristine.syntax.ParsedFile.has_kind(parsed, "type_assertion"))
+    let has_typed_json = pristine.syntax.ParsedFile.has_kind(parsed, "type_annotation")
+        && (text.contains("json") || text.contains("JSON"))
+    let has_parse = text.contains("parse")
+    let aliases: Set<str> = Set.new()
+    aliases.insert("z")
+    if (has_any || has_parse) && text.contains("zod") {
+        let bindings = pristine.clients.script_bindings(parsed)
+        let keys = bindings.keys_view()
+        for i in 0..keys.len() {
+            if bindings.lookup(keys[i]) is .Some(t) {
+                if t == "zod" || (t.starts_with("zod/") && (t.ends_with("/z") || t.ends_with("/default"))) {
+                    aliases.insert(keys[i].clone())
+                }
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if has_any {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") is .Some(f) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, f) == "member_expression"
+                    && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, f, "property")) == "any"
+                {
+                    let obj = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, f, "object"))
+                    if aliases.contains(obj) {
+                        out.push(error_node(parsed, call, "bypasses Zod validation with 'z.any()'; ${ZOD_ANY_FIX}"))
+                    }
+                }
+            }
+        }
+    }
+    let raw_vars: Map<str, (str, u32)> = Map.new()
+    let zod_vars: Set<str> = Set.new()
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let val = pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")
+        if has_parse {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") is .Some(nm) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, nm) == "identifier" {
+                    let vname = pristine.syntax.ParsedFile.text_of(parsed, nm)
+                    if is_zod_chain(parsed, val, zod_vars, aliases) {
+                        zod_vars.insert(vname)
+                    }
+                }
+            }
+        }
+        if has_assertions {
+            if script_boundary_source(parsed, val) is .Some(src) {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") is .Some(nm) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, nm) == "identifier" {
+                        let scope = script_scope_id(parsed, d)
+                        let key = "${scope}:${pristine.syntax.ParsedFile.text_of(parsed, nm)}"
+                        raw_vars.insert(move key, (src.clone(), pristine.syntax.ParsedFile.node(parsed, d).start_byte))
+                    }
+                }
+            }
+        }
+        if has_typed_json {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, d, "type") is .Some(tn) {
+                if script_boundary_source(parsed, val) is .Some(src) {
+                    if src == "JSON.parse" || src.ends_with(".json") {
+                        let raw_t = pristine.syntax.ParsedFile.text_of(parsed, tn).trim()
+                        let tgt = if raw_t.starts_with(":") { raw_t[1..raw_t.len()].trim() } else { raw_t }
+                        if usable_target(tgt) {
+                            out.push(error_node(parsed, d, "assigns unvalidated '${src}()' directly to typed '${tgt}'; ${ZOD_FIX}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if has_assertions {
+        let akinds: [str; 2] = ["as_expression", "type_assertion"]
+        let asserts = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+        for i in 0..asserts.len() {
+            let a = asserts[i]
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, a)
+            if kids.len() < 2 {
+                continue
+            }
+            let expr = if pristine.syntax.ParsedFile.kind_of(parsed, a) == "as_expression" { kids[0] } else { kids[kids.len() - 1] }
+            let tnode = if pristine.syntax.ParsedFile.kind_of(parsed, a) == "as_expression" { kids[kids.len() - 1] } else { kids[0] }
+            if pristine.syntax.ParsedFile.kind_of(parsed, tnode) == "type_arguments" {
+                tnode = pristine.syntax.ParsedFile.first_named_child(parsed, tnode) ?? tnode
+            }
+            let tgt = pristine.syntax.ParsedFile.text_of(parsed, tnode).trim()
+            if !usable_target(tgt) {
+                continue
+            }
+            let src_opt = script_boundary_source(parsed, .Some(expr))
+            if src_opt.is_none() {
+                if unwrap_script_expr(parsed, .Some(expr)) is .Some(u) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, u) == "identifier" {
+                        let scope = script_scope_id(parsed, a)
+                        let key = "${scope}:${pristine.syntax.ParsedFile.text_of(parsed, u)}"
+                        if raw_vars.lookup(key) is .Some((src, dstart)) {
+                            if dstart < pristine.syntax.ParsedFile.node(parsed, a).start_byte {
+                                src_opt = .Some(src)
+                            }
+                        }
+                    }
+                }
+            }
+            if src_opt is .Some(src) {
+                let label = if pristine.syntax.contains_str(UNVALIDATED_PROPERTIES, src) { src } else { "${src}()" }
+                out.push(error_node(parsed, a, "asserts type '${tgt}' on unvalidated '${label}'; ${ZOD_FIX}"))
+            }
+        }
+    }
+    if has_parse {
+        let stmts = pristine.syntax.ParsedFile.nodes_of(parsed, "expression_statement")
+        for i in 0..stmts.len() {
+            let st = stmts[i]
+            if unwrap_script_expr(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, st)) is .Some(call) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, call) == "call_expression" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") is .Some(callee) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, callee) == "member_expression" {
+                            let prop = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, callee, "property"))
+                            if prop == "parse" || prop == "parseAsync" {
+                                if is_zod_schema(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, callee, "object"), zod_vars, aliases) {
+                                    out.push(error_node(parsed, st, ZOD_DISCARD_MSG))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn rust_generic_args(text: str) -> Option<(str, str)> {
+    let lt = text.find("<") catch { NotFound { .. } => return .None }
+    if !text.ends_with(">") || lt + 1 >= text.len() {
+        return .None
+    }
+    let head = pristine.checks.boundaries.rust_path_tail(text[0..lt].clone())
+    let args = text[(lt + 1)..(text.len() - 1)].clone()
+    .Some((head, args))
+}
+
+priv fn rust_is_value_type(text: str) -> bool {
+    let norm = if text.starts_with("::") { text[2..text.len()].clone() } else { text.clone() }
+    norm == "Value" || norm == "serde_json::Value"
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let pre = for i in 0..RUST_PREFILTER.len() {
+        if parsed.text.contains(RUST_PREFILTER[i]) {
+            break true
+        }
+    } else { false }
+    if !pre {
+        return []
+    }
+    let has_web = false
+    let uses = pristine.syntax.ParsedFile.nodes_of(parsed, "use_declaration")
+    for i in 0..uses.len() {
+        let u = pristine.syntax.ParsedFile.text_of(parsed, uses[i]).trim()
+        let rest = if u.starts_with("use") { u[3..u.len()].trim() } else { "" }
+        let norm = if rest.starts_with("::") { rest[2..rest.len()].clone() } else { rest }
+        let colon = norm.find(":") catch { NotFound { .. } => norm.len() }
+        let root = if colon < norm.len() { norm[0..colon].trim() } else { norm.trim() }
+        if pristine.syntax.contains_str(RUST_WEB_FRAMEWORKS, root) {
+            has_web = true
+            break
+        }
+    }
+    let res = pristine.checks.boundaries.RustResolver.build(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    let fns = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    for i in 0..fns.len() {
+        let fn_node = fns[i]
+        if pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, fn_node) {
+            continue
+        }
+        let params_opt = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "parameters")
+        if has_web && params_opt is .Some(params) {
+            let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+            for j in 0..pkids.len() {
+                let p = pkids[j]
+                if pristine.syntax.ParsedFile.kind_of(parsed, p) != "parameter" {
+                    continue
+                }
+                let ty = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "type"))
+                if rust_generic_args(ty) is .Some((head, args)) {
+                    if head == "Json" && rust_is_value_type(args) {
+                        out.push(error_node(parsed, p, RUST_JSON_PARAM_MSG))
+                    } else if head == "Query" {
+                        if rust_generic_args(args) is .Some((qhead, _)) {
+                            if qhead == "HashMap" || qhead == "BTreeMap" {
+                                out.push(error_node(parsed, p, RUST_QUERY_PARAM_MSG))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_h = false
+        let sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, fn_node)
+        while sib is .Some(s) {
+            let sk = pristine.syntax.ParsedFile.kind_of(parsed, s)
+            if sk == "attribute_item" {
+                let atxt = pristine.checks.boundaries.compact_node(parsed, s)
+                if atxt.starts_with("#[") && atxt.ends_with("]") {
+                    let inner = atxt[2..(atxt.len() - 1)].clone()
+                    let lp = inner.find("(") catch { NotFound { .. } => inner.len() }
+                    if lp < inner.len() {
+                        let name = pristine.checks.boundaries.rust_path_tail(inner[0..lp].clone())
+                        if pristine.syntax.contains_str(RUST_ROUTE_METHODS, name) {
+                            is_h = true
+                            break
+                        }
+                    }
+                }
+            } else if sk != "line_comment" && sk != "block_comment" {
+                break
+            }
+            sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, s)
+        }
+        if !is_h && params_opt is .Some(params) {
+            let ptxt = pristine.checks.boundaries.compact_node(parsed, params)
+            for j in 0..RUST_HANDLER_PARAMS.len() {
+                if ptxt.contains(RUST_HANDLER_PARAMS[j]) {
+                    is_h = true
+                    break
+                }
+            }
+        }
+        if is_h {
+            let call_kinds: [str; 1] = ["call_expression"]
+            let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, fn_node, call_kinds)
+            for j in 0..calls.len() {
+                let c = calls[j]
+                let cname = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, c, "function"))
+                let norm = if cname.starts_with("::") { cname[2..cname.len()].clone() } else { cname }
+                let idx = norm.find("::<") catch { NotFound { .. } => norm.len() }
+                let (base, generic) = if idx < norm.len() {
+                    (norm[0..idx].clone(), norm[(idx + 3)..norm.len()].clone())
+                } else {
+                    (norm, "")
+                }
+                let method = pristine.checks.boundaries.rust_path_tail(base)
+                if pristine.syntax.contains_str(RUST_JSON_METHODS, method)
+                    && (base == method || base == "serde_json::${method}")
+                {
+                    let explicit_val = generic.ends_with(">") && rust_is_value_type(generic[0..(generic.len() - 1)].clone())
+                    let typed_let = false
+                    if generic.is_empty() {
+                        let cur = pristine.syntax.ParsedFile.parent_of(parsed, c)
+                        while cur is .Some(anc) {
+                            let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+                            if ak == "expression_statement" || ak == "function_item" { break }
+                            if ak == "let_declaration" {
+                                let lty = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "type"))
+                                typed_let = rust_is_value_type(lty)
+                                break
+                            }
+                            cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+                        }
+                    }
+                    if explicit_val || typed_let {
+                        out.push(error_node(parsed, c, RUST_CALL_MSG))
+                    }
+                }
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+        .Blood => []
+    }
+}
+

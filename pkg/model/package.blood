@@ -1,0 +1,20 @@
+Package {
+    name: "pristine_model"
+    version: "0.26.0"
+    src: "."
+    batches: [
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["pkg/model/tests/**"]
+        }
+        Batch {
+            name: "lib"
+            include: ["pkg/model/src/**"]
+        }
+    ]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

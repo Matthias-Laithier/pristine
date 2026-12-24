@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.safe_20_banned_use_effect
+
+test "safe_20 bans useEffect direct aliased and namespace calls" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "import React, { useEffect, useEffect as runEffect } from \"react\";\nexport function Panel() {\n  useEffect(() => {}, []);\n  runEffect(() => {}, []);\n  React.useEffect(() => {}, []);\n  return <div />;\n}\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("Panel.tsx", .Tsx, src, false))
+        assert(hits.len() == 3)
+        assert(hits[0].line == 3)
+        assert(hits[1].line == 4)
+        assert(hits[2].line == 5)
+    }
+}
+
+test "safe_20 ignores shadowed and non-react unqualified useEffect" {
+    provide { pristine.ts_ffi.TsC } {
+        let plain = "export function run(useEffect: () => void) {\n  useEffect();\n}\ndeclare function useLayoutEffect(fn: () => void): void;\nexport function plain() { useLayoutEffect(() => {}); }\n"
+        assert(run(pristine.syntax.ParsedFile.parse("plain.ts", .TypeScript, plain, false)).len() == 0)
+        let shadowed = "import { useEffect } from \"react\";\nexport function helper(useEffect: () => void) {\n  useEffect();\n}\nexport function Box() {\n  return <div />;\n}\n"
+        assert(run(pristine.syntax.ParsedFile.parse("Box.tsx", .Tsx, shadowed, false)).len() == 0)
+    }
+}

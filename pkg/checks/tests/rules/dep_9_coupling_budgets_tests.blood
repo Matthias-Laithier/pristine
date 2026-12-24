@@ -1,0 +1,34 @@
+namespace pristine.checks.rules.dep_9_coupling_budgets
+
+test "dep_9_flags_high_fan_out_warning_and_error" {
+    let files: Vec<str> = ["src/hub/orchestrator.rs"]
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..13 {
+        let target = "src/leaves/m${i}.rs"
+        files.push(target.clone())
+        edges.push(pristine.imports.ImportEdge { source: "src/hub/orchestrator.rs", target: target, line: i + 1 })
+    }
+    let found = detect_from_edges(files.view_of(), edges.view_of(), Set.new())
+    assert found.len() == 1
+    assert found[0].severity == .Warning
+    assert found[0].message.contains("imports 13 internal modules (target 12, hard limit 20)")
+}
+
+test "dep_9_flags_unstable_hub" {
+    let files: Vec<str> = ["src/core/hub.rs"]
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..8 {
+        let caller = "src/app/c${i}.rs"
+        files.push(caller.clone())
+        edges.push(pristine.imports.ImportEdge { source: caller, target: "src/core/hub.rs", line: 1 })
+    }
+    for i in 0..5 {
+        let dep = "src/sub/d${i}.rs"
+        files.push(dep.clone())
+        edges.push(pristine.imports.ImportEdge { source: "src/core/hub.rs", target: dep, line: i + 1 })
+    }
+    let found = detect_from_edges(files.view_of(), edges.view_of(), Set.new())
+    assert found.len() == 1
+    assert found[0].severity == .Warning
+    assert found[0].message.contains("unstable hub (8 importers, 5 internal imports)")
+}

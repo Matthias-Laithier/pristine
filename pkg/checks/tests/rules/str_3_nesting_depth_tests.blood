@@ -1,0 +1,26 @@
+namespace pristine.checks.rules.str_3_nesting_depth
+
+test "str_3_flat_blood_fn_and_else_if_pass" {
+    let src = "fn classify(x: u64) -> u64 {\n    if x == 1 {\n        if x > 0 { 1 } else { 0 }\n    } else if x == 2 {\n        2\n    } else if x == 3 {\n        3\n    } else {\n        4\n    }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_3_flags_deeply_nested_blood_fn" {
+    let src = "fn deeply_nested(a: bool, b: bool, c: bool, d: bool) {\n    if a { if b { if c { if d { let x = 1 } } } }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/deep.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 1
+    assert found[0].check_id == "STR-3"
+    assert found[0].severity == .Error
+    assert found[0].message.contains("function 'deeply_nested' nests 4 levels deep")
+}
+
+test "str_3_flags_blood_match_for_while_loop_try_nesting" {
+    let src = "fn nested_ctrl(items: [u64]) {\n    for i in 0..items.len() {\n        while i < 10 {\n            match i {\n                0 => { loop { break } }\n                _ => {}\n            }\n        }\n    }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ctrl.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 1
+    assert found[0].severity == .Error
+    assert found[0].message.contains("nests 4 levels deep")
+}

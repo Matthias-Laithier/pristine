@@ -1,0 +1,26 @@
+namespace pristine.checks.rules.safe_1_scattered_settings
+
+test "safe_1 detects scattered settings reads across python, script, rust, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/app.py", .Python, "import os\nk = os.getenv('APP_API_KEY')\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_cfg = pristine.syntax.ParsedFile.parse("src/config.py", .Python, "import os\nk = os.getenv('APP_API_KEY')\n", false)
+        assert(run(py_cfg).len() == 0)
+
+        let py_os = pristine.syntax.ParsedFile.parse("src/app.py", .Python, "import os\np = os.getenv('PATH')\n", false)
+        assert(run(py_os).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/app.ts", .TypeScript, "const k = process.env.APP_API_KEY\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/orders/handler.rs", .Rust, "pub fn read_key() -> Result<String, std::env::VarError> {\n    std::env::var(\"APP_API_KEY\")\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+    }
+
+    let b_bad = pristine.syntax.ParsedFile.parse_blood_pure("src/handler.blood", "namespace demo\npub fn key() -> Option<str> needs { std.sys.Env } {\n    std.sys.Env.var(\"APP_API_KEY\")\n}\n", false)
+    assert(run(b_bad).len() == 1)
+
+    let b_cfg = pristine.syntax.ParsedFile.parse_blood_pure("src/config.blood", "namespace demo\npub fn key() -> Option<str> needs { std.sys.Env } {\n    std.sys.Env.var(\"APP_API_KEY\")\n}\n", false)
+    assert(run(b_cfg).len() == 0)
+}

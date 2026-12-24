@@ -1,0 +1,16 @@
+namespace pristine.checks.rules.safe_25_hooks_rules
+
+test "safe_25 flags conditional post-return and nested hooks" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "import { useMemo, useState } from 'react';\nexport function Widget({ ready }: { ready: boolean }) {\n  if (ready) {\n    useState(0);\n  }\n  if (!ready) {\n    return null;\n  }\n  const value = useMemo(() => 1, []);\n  return <div>{value}</div>;\n}\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("Widget.tsx", .Tsx, src, false))
+        assert(hits.len() == 2)
+        assert(hits[0].line == 4)
+        assert(hits[0].message.contains("conditionally or in a loop"))
+        assert(hits[1].line == 9)
+        assert(hits[1].message.contains("after an early return or throw"))
+
+        let clean = "import { useEffect, useState } from 'react';\nexport function useCounter() {\n  const [count] = useState(0);\n  useEffect(() => {}, [count]);\n  return [count];\n}\nexport function helperFactory() {\n  return useState(1);\n}\n"
+        assert(run(pristine.syntax.ParsedFile.parse("counter.tsx", .Tsx, clean, false)).len() == 0)
+    }
+}

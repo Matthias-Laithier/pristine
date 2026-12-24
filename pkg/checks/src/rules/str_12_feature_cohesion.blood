@@ -1,0 +1,402 @@
+namespace pristine.checks.rules.str_12_feature_cohesion
+
+priv const CHECK_ID: str = "STR-12"
+priv const TITLE: str = "Mixed Features in Directory"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Non-exempt directories holding two or more disconnected multi-file import clusters (excluding pure barrel re-export files), proving separate features live flat in the same folder. Warning for 2 groups, error for 3 or more."
+priv const MIN_CLUSTER_SIZE: u64 = 2
+priv const MIN_CLUSTERS: u64 = 2
+priv const ERROR_CLUSTERS: u64 = 3
+priv const SCRIPT_INDEX_NAMES: [str; 8] = [
+    "index.js", "index.jsx", "index.mjs", "index.cjs",
+    "index.ts", "index.tsx", "index.mts", "index.cts",
+]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_cohesion_source_name(name: str) -> bool {
+    name.ends_with(".py")
+        || name.ends_with(".rs")
+        || name.ends_with(".blood")
+        || pristine.checks.core.is_script_path(name)
+}
+
+priv fn collect_barrels(
+    sources: Map<str, pristine.imports.SourceFile>,
+    edges: [pristine.imports.ImportEdge],
+) -> Set<str> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let barrels: Set<str> = Set.new()
+    let py_inits: Vec<str> = []
+    let skeys = sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        let name = pristine.checks.core.base_name(p)
+        if name == "__init__.py" {
+            py_inits.push(p.clone())
+        } else if str_in(SCRIPT_INDEX_NAMES, name) {
+            barrels.insert(p.clone())
+        }
+    }
+    if py_inits.len() > 0 {
+        let used: Set<str> = Set.new()
+        for e in 0..edges.len() {
+            let edge = edges[e]
+            if pristine.checks.core.base_name(edge.source) == "__init__.py" {
+                used.insert(edge.source.clone())
+            }
+            if pristine.checks.core.base_name(edge.target) == "__init__.py" {
+                used.insert(edge.target.clone())
+            }
+        }
+        let dir_counts: Map<str, u64> = Map.new()
+        for i in 0..skeys.len() {
+            let norm = pristine.checks.core.normalized(skeys[i])
+            let dir = pristine.checks.core.directory_of(norm)
+            let prev = dir_counts.lookup(dir) ?? 0
+            dir_counts.insert(dir, prev + 1)
+        }
+        for i in 0..py_inits.len() {
+            let p = py_inits[i]
+            let norm = pristine.checks.core.normalized(p)
+            let dir = pristine.checks.core.directory_of(norm)
+            let count = dir_counts.lookup(dir) ?? 0
+            if used.contains(p) || count >= MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+                if pristine.imports.read_source_text(p) is .Some(text) {
+                    if pristine.imports.is_pure_barrel(p, text) {
+                        barrels.insert(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    barrels
+}
+
+priv fn add_undirected(mut neighbors: Map<str, Set<str>>, a: str, b: str) {
+    let na = neighbors.lookup(a) ?? Set.new()
+    na.insert(b.clone())
+    neighbors.insert(a.clone(), move na)
+    let nb = neighbors.lookup(b) ?? Set.new()
+    nb.insert(a.clone())
+    neighbors.insert(b.clone(), move nb)
+}
+
+priv fn outgoing_graph(edges: [pristine.imports.ImportEdge], barrels: Set<str>) -> Map<str, Vec<str>> {
+    let outgoing: Map<str, Vec<str>> = Map.new()
+    let has_barrels = barrels.len() > 0
+    for e in 0..edges.len() {
+        let edge = edges[e]
+        if edge.source == edge.target {
+            continue
+        }
+        if has_barrels && (barrels.contains(edge.source) || barrels.contains(edge.target)) {
+            continue
+        }
+        let targets = outgoing.lookup(edge.source) ?? []
+        if targets.len() == 0 || targets[targets.len() - 1] != edge.target {
+            targets.push(edge.target.clone())
+        }
+        outgoing.insert(edge.source.clone(), move targets)
+    }
+    outgoing
+}
+
+priv fn bfs_sub(
+    mut pending: Vec<str>,
+    direct: Set<str>,
+    mut sub_seen: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+    prefix: str,
+) {
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => break }
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        for i in 0..targets.len() {
+            let candidate = targets[i]
+            if !direct.contains(candidate)
+                && (prefix.is_empty() || candidate.starts_with(prefix))
+                && !sub_seen.contains(candidate)
+            {
+                sub_seen.insert(candidate.clone())
+                pending.push(candidate.clone())
+            }
+        }
+    }
+}
+
+priv fn reverse_sub(
+    direct: Set<str>,
+    sub_seen: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    let local_in: Map<str, Vec<str>> = Map.new()
+    let sub_list = sub_seen.items_view()
+    for i in 0..sub_list.len() {
+        let node = sub_list[i]
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        let has_direct = false
+        for j in 0..targets.len() {
+            let target = targets[j]
+            if direct.contains(target) {
+                has_direct = true
+            }
+            if sub_seen.contains(target) {
+                let srcs = local_in.lookup(target) ?? []
+                srcs.push(node.clone())
+                local_in.insert(target.clone(), move srcs)
+            }
+        }
+        if has_direct && !seen.contains(node) {
+            seen.insert(node.clone())
+            pending.push(node.clone())
+        }
+    }
+    if pending.len() == 0 {
+        return Set.new()
+    }
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => break }
+        let .Some(srcs) = local_in.lookup(node) else { continue }
+        for i in 0..srcs.len() {
+            let candidate = srcs[i]
+            if !seen.contains(candidate) {
+                seen.insert(candidate.clone())
+                pending.push(candidate.clone())
+            }
+        }
+    }
+    seen
+}
+
+priv fn add_active_edges(
+    active_sub: Set<str>,
+    direct: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+    mut neighbors: Map<str, Set<str>>,
+) {
+    let dlist = direct.items_view()
+    for i in 0..dlist.len() {
+        let node = dlist[i]
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        for j in 0..targets.len() {
+            let target = targets[j]
+            if active_sub.contains(target) {
+                add_undirected(mut neighbors, node, target)
+            }
+        }
+    }
+    let alist = active_sub.items_view()
+    for i in 0..alist.len() {
+        let node = alist[i]
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        for j in 0..targets.len() {
+            let target = targets[j]
+            if direct.contains(target) || active_sub.contains(target) {
+                add_undirected(mut neighbors, node, target)
+            }
+        }
+    }
+}
+
+priv fn active_neighbors(
+    files: [str],
+    direct: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+    directory: str,
+) -> Map<str, Set<str>> {
+    let prefix = if directory == "." { "" } else { "${directory}/" }
+    let neighbors: Map<str, Set<str>> = Map.new()
+    let sub_seen: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        let .Some(targets) = outgoing.lookup(file) else { continue }
+        for j in 0..targets.len() {
+            let neighbor = targets[j]
+            if direct.contains(neighbor) {
+                add_undirected(mut neighbors, file, neighbor)
+            } else if (prefix.is_empty() || neighbor.starts_with(prefix)) && !sub_seen.contains(neighbor) {
+                sub_seen.insert(neighbor.clone())
+                pending.push(neighbor.clone())
+            }
+        }
+    }
+    if pending.len() == 0 {
+        return neighbors
+    }
+    bfs_sub(mut pending, direct, mut sub_seen, outgoing, prefix)
+    let active_sub = reverse_sub(direct, sub_seen, outgoing)
+    if active_sub.len() > 0 {
+        add_active_edges(active_sub, direct, outgoing, mut neighbors)
+    }
+    neighbors
+}
+
+priv fn group_names(cluster: [str]) -> str {
+    let names: Vec<str> = Vec.with_capacity(cluster.len())
+    for i in 0..cluster.len() {
+        names.push(pristine.checks.core.base_name(cluster[i]))
+    }
+    "(${std.text.join(names, ", ")})"
+}
+
+priv fn checked_outcomes_map(
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> Map<str, pristine.model.CheckedOutcome> {
+    let out: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    let keys = outcomes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if outcomes.lookup(k) is .Some(.Checked { checked }) {
+            out.insert(k.clone(), move checked)
+        }
+    }
+    out
+}
+
+priv fn evaluate_feature_cohesion(
+    checked: Set<str>,
+    graph: pristine.imports.ImportGraph,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if graph.edges.len() == 0 {
+        return []
+    }
+    let barrels = collect_barrels(graph.sources, graph.edges.view_of())
+    let by_dir: Map<str, Vec<str>> = Map.new()
+    let skeys = graph.sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        if barrels.contains(p) {
+            continue
+        }
+        let norm = pristine.checks.core.normalized(p)
+        let name = pristine.checks.core.base_name(norm)
+        if !is_cohesion_source_name(name) || name.ends_with(".d.ts") || name.contains(".stories.") || pristine.checks.core.is_fast_test_name(name) {
+            continue
+        }
+        let dir = pristine.checks.core.directory_of(norm)
+        let list = by_dir.lookup(dir) ?? []
+        list.push(p.clone())
+        by_dir.insert(dir, move list)
+    }
+
+    let dkeys_raw = by_dir.keys_view()
+    let dkeys: Vec<str> = Vec.with_capacity(dkeys_raw.len())
+    for i in 0..dkeys_raw.len() {
+        dkeys.push(dkeys_raw[i].clone())
+    }
+    dkeys.sort()
+    let outgoing = outgoing_graph(graph.edges.view_of(), barrels)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..dkeys.len() {
+        let dir = dkeys[i]
+        let .Some(files) = by_dir.lookup(dir) else {
+            continue
+        }
+        if files.len() < MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+            continue
+        }
+        let (_, sample) = pristine.checks.core.directory_status(dir)
+        if !sample {
+            continue
+        }
+        let direct: Set<str> = Set.new()
+        let has_checked = false
+        for j in 0..files.len() {
+            direct.insert(files[j].clone())
+            if checked.contains(files[j]) {
+                has_checked = true
+            }
+        }
+        if !has_checked {
+            continue
+        }
+        let neighbors = active_neighbors(files.view_of(), direct, outgoing, dir)
+        if neighbors.len() < MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+            continue
+        }
+        let connected: Set<str> = Set.new()
+        for j in 0..files.len() {
+            if neighbors.contains(files[j]) {
+                connected.insert(files[j].clone())
+            }
+        }
+        if connected.len() < MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+            continue
+        }
+        let raw_clusters = pristine.checks.core.components(connected, neighbors)
+        let clusters: Vec<Vec<str>> = []
+        for c in 0..raw_clusters.len() {
+            let comp = raw_clusters[c].clone()
+            if comp.len() >= MIN_CLUSTER_SIZE {
+                comp.sort()
+                clusters.push(move comp)
+            }
+        }
+        if clusters.len() < MIN_CLUSTERS {
+            continue
+        }
+        let groups: Vec<str> = []
+        for c in 0..clusters.len() {
+            groups.push(group_names(clusters[c].view_of()))
+        }
+        let sev: pristine.model.Severity = if clusters.len() >= ERROR_CLUSTERS { .Error } else { .Warning }
+        let report_path = ""
+        files.sort()
+        for j in 0..files.len() {
+            if checked.contains(files[j]) {
+                report_path = files[j].clone()
+                break
+            }
+        }
+        if !report_path.is_empty() {
+            out.push(pristine.model.Finding.code(
+                report_path,
+                1,
+                CHECK_ID,
+                sev,
+                "directory '${dir}' holds ${clusters.len()} disconnected feature groups ${std.text.join(groups, ", ")}; move each feature into its own subdirectory",
+            ))
+        }
+    }
+    out
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let checked: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        checked.insert(ctx.files[i].clone())
+    }
+    if ctx.graph is .Some(graph) {
+        return evaluate_feature_cohesion(checked, graph)
+    }
+    let source_list: Vec<pristine.imports.SourceFile> = []
+    for i in 0..ctx.files.len() {
+        source_list.push(pristine.imports.SourceFile.lazy(ctx.files[i]))
+    }
+    let checked_map = checked_outcomes_map(ctx.outcomes)
+    let graph = pristine.imports.repository_import_graph(source_list.view_of(), checked_map)
+    evaluate_feature_cohesion(checked, graph)
+}

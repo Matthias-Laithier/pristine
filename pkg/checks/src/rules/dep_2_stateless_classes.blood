@@ -1,0 +1,436 @@
+namespace pristine.checks.rules.dep_2_stateless_classes
+
+priv const CHECK_ID: str = "DEP-2"
+priv const TITLE: str = "Stateless Classes"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Python module-level classes that only group static or class methods, with one public method or private helpers, no bases, decorators, attributes, or instances. JS/TS: plain classes with one public static operation and optional private helpers, no state, this/super use, inheritance, decorators, or non-namespace references in their module."
+
+priv const WRITE_KINDS: [str; 4] = [
+    "assignment_expression",
+    "augmented_assignment_expression",
+    "update_expression",
+    "unary_expression",
+]
+priv const METHOD_DECORATORS: [str; 2] = ["staticmethod", "classmethod"]
+priv const NEUTRAL_MEMBER_KINDS: [str; 2] = ["pass_statement", "comment"]
+priv const STUB_STATEMENT_KINDS: [str; 4] = ["pass_statement", "raise_statement", "comment", "ellipsis"]
+priv const SCRIPT_CLASS_CANDIDATES: [str; 2] = ["class_declaration", "abstract_class_declaration"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_PY_AND_SCRIPT,
+        run,
+    )
+}
+
+priv fn format_msg(name: str) -> str {
+    pristine.checks.composition.STATELESS_MESSAGE.replace("{name}", name)
+}
+
+priv fn field_text(parsed: pristine.syntax.ParsedFile, node: u32, field: str) -> str {
+    match pristine.syntax.ParsedFile.child_by_field(parsed, node, field) {
+        .Some(id) => pristine.syntax.ParsedFile.text_of(parsed, id),
+        .None => "",
+    }
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_test_class_name(name: str) -> bool {
+    if !name.starts_with("Test") {
+        return false
+    }
+    for i in 4..name.len() {
+        if !is_ascii_word(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_stub_statement(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if pristine.syntax.contains_str(STUB_STATEMENT_KINDS, kind) || pristine.checks.composition.python_docstring(parsed, node) {
+        return true
+    }
+    if kind == "expression_statement" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        if kids.len() == 1 {
+            return pristine.syntax.contains_str(STUB_STATEMENT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[0]))
+        }
+    }
+    false
+}
+
+priv fn py_free_method(parsed: pristine.syntax.ParsedFile, method: u32, decorators: Set<str>) -> bool {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, method, "body") else {
+        return false
+    }
+    let name = field_text(parsed, method, "name")
+    if pristine.checks.composition.dunder_name(name) {
+        return false
+    }
+    let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let all_stub = for i in 0..stmts.len() {
+        if !py_stub_statement(parsed, stmts[i]) {
+            break false
+        }
+    } else { true }
+    if all_stub {
+        return false
+    }
+    if decorators.contains("staticmethod") {
+        return true
+    }
+    if !decorators.contains("classmethod") {
+        return false
+    }
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, method, "parameters") else {
+        return false
+    }
+    let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    if pkids.len() == 0 {
+        return false
+    }
+    let first = pkids[0]
+    if pristine.syntax.ParsedFile.kind_of(parsed, first) == "typed_parameter" {
+        match pristine.syntax.ParsedFile.first_named_child(parsed, first) {
+            .Some(inner) => { first = inner },
+            .None => return false,
+        }
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, first) != "identifier" {
+        return false
+    }
+    let receiver = pristine.syntax.ParsedFile.text_of(parsed, first)
+    let body_nodes = pristine.syntax.ParsedFile.subtree_nodes(parsed, body)
+    for i in 0..body_nodes.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, body_nodes[i]) == "identifier"
+            && pristine.syntax.ParsedFile.text_of(parsed, body_nodes[i]) == receiver
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_decorated_free_method(parsed: pristine.syntax.ParsedFile, member: u32) -> bool {
+    let .Some(method) = pristine.syntax.ParsedFile.child_by_field(parsed, member, "definition") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, method) != "function_definition" {
+        return false
+    }
+    let decorators: Set<str> = Set.new()
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, member)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "decorator" {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, kids[i]) is .Some(d) {
+                let dtext = pristine.syntax.ParsedFile.text_of(parsed, d)
+                if !pristine.syntax.contains_str(METHOD_DECORATORS, dtext) {
+                    return false
+                }
+                decorators.insert(move dtext)
+            }
+        }
+    }
+    py_free_method(parsed, method, decorators)
+}
+
+priv fn py_free_member(parsed: pristine.syntax.ParsedFile, member: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, member)
+    if kind == "function_definition" {
+        return py_free_method(parsed, member, Set.new())
+    }
+    if kind == "decorated_definition" {
+        return py_decorated_free_method(parsed, member)
+    }
+    pristine.syntax.contains_str(NEUTRAL_MEMBER_KINDS, kind) || pristine.checks.composition.python_docstring(parsed, member)
+}
+
+priv fn py_plain_bases(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(bases) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "superclasses") else {
+        return true
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, bases)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.text_of(parsed, kids[i]) != "object" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_extended_bases(parsed: pristine.syntax.ParsedFile) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let py_cls: [str; 1] = ["class_definition"]
+    let nodes = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, pristine.syntax.ParsedFile.root(parsed), py_cls)
+    for i in 0..nodes.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, nodes[i], "superclasses") is .Some(holder) {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, holder)
+            for j in 0..kids.len() {
+                let text = pristine.syntax.ParsedFile.text_of(parsed, kids[j])
+                let leaf = match pristine.files.rsplit_once(text, '.') {
+                    .Some((_, tail)) => tail,
+                    .None => text,
+                }
+                out.insert(move leaf)
+            }
+        }
+    }
+    out
+}
+
+priv fn py_stateless(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "type_parameters").is_some() || !py_plain_bases(parsed, node) {
+        return false
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return false
+    }
+    let members = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let total_methods: u64 = 0
+    let public_methods: u64 = 0
+    for i in 0..members.len() {
+        let member = members[i]
+        let method = pristine.syntax.ParsedFile.child_by_field(parsed, member, "definition") ?? member
+        if pristine.syntax.ParsedFile.kind_of(parsed, method) == "function_definition" {
+            total_methods += 1
+            if !field_text(parsed, method, "name").starts_with("_") {
+                public_methods += 1
+            }
+        }
+    }
+    if !(public_methods < total_methods || public_methods == 1) {
+        return false
+    }
+    for i in 0..members.len() {
+        if !py_free_member(parsed, members[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_used_as_namespace(parsed: pristine.syntax.ParsedFile, node: u32, name: str) -> bool {
+    let top = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..top.len() {
+        let child = top[i]
+        if child == node || pristine.syntax.ParsedFile.text_of(parsed, child).starts_with("__all__") {
+            continue
+        }
+        let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, child)
+        for j in 0..sub.len() {
+            let found = sub[j]
+            let kind = pristine.syntax.ParsedFile.kind_of(parsed, found)
+            if kind == "string" && pristine.syntax.ParsedFile.text_of(parsed, found).contains(name) {
+                return false
+            }
+            if kind == "identifier" && pristine.syntax.ParsedFile.text_of(parsed, found) == name {
+                let ok = match pristine.syntax.ParsedFile.parent_of(parsed, found) {
+                    .Some(p) => pristine.syntax.ParsedFile.kind_of(parsed, p) == "attribute"
+                        && pristine.syntax.ParsedFile.child_by_field(parsed, p, "object") == .Some(found),
+                    .None => false,
+                }
+                if !ok {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn python_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("class") || (!parsed.text.contains("staticmethod") && !parsed.text.contains("classmethod")) {
+        return []
+    }
+    let extended: Option<Set<str>> = .None
+    let out: Vec<pristine.model.Finding> = []
+    let top = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..top.len() {
+        let node = top[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "class_definition" {
+            continue
+        }
+        let name = field_text(parsed, node, "name")
+        if (parsed.is_test && is_test_class_name(name)) || !py_stateless(parsed, node) {
+            continue
+        }
+        let ext = match extended {
+            .Some(e) => e,
+            .None => {
+                let e = py_extended_bases(parsed)
+                extended = .Some(e.clone())
+                e
+            },
+        }
+        if ext.contains(name) || !py_used_as_namespace(parsed, node, name) {
+            continue
+        }
+        out.push(pristine.model.Finding.code(
+            parsed.path,
+            pristine.syntax.ParsedFile.line_of(parsed, node),
+            CHECK_ID,
+            .Warning,
+            format_msg(name),
+        ))
+    }
+    out
+}
+
+priv fn js_static_method(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "method_definition" {
+        return false
+    }
+    let members = pristine.checks.composition.class_children(parsed, node)
+    let has_static = false
+    for i in 0..members.len() {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, members[i])
+        if k == "static" { has_static = true }
+        if k == "decorator" || k == "get" || k == "set" { return false }
+    }
+    if !has_static {
+        return false
+    }
+    let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+        return false
+    }
+    let nk = pristine.syntax.ParsedFile.kind_of(parsed, name_node)
+    if nk != "property_identifier" && nk != "private_property_identifier" {
+        return false
+    }
+    if pristine.checks.composition.body_children(parsed, node).len() == 0 {
+        return false
+    }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, node)
+    for i in 0..sub.len() {
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, sub[i])
+        if sk == "this" || sk == "super" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn js_is_public(parsed: pristine.syntax.ParsedFile, method: u32) -> bool {
+    let name = field_text(parsed, method, "name")
+    if name.starts_with("_") || name.starts_with("#") {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, method)
+    for i in 0..kids.len() {
+        let t = pristine.syntax.ParsedFile.text_of(parsed, kids[i])
+        if t == "private" || t == "protected" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn js_namespace_only(parsed: pristine.syntax.ParsedFile, node: u32, name: str) -> bool {
+    let decl = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name")
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    let str_kinds: [str; 1] = ["string"]
+    let strings = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, root, str_kinds)
+    for i in 0..strings.len() {
+        if pristine.syntax.ParsedFile.text_of(parsed, strings[i]).contains(name) {
+            return false
+        }
+    }
+    let id_kinds: [str; 2] = ["identifier", "type_identifier"]
+    let ids = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, root, id_kinds)
+    for i in 0..ids.len() {
+        let found = ids[i]
+        if Option.Some(found) == decl || pristine.syntax.ParsedFile.text_of(parsed, found) != name {
+            continue
+        }
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, found) else {
+            return false
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "member_expression"
+            || pristine.syntax.ParsedFile.child_by_field(parsed, parent, "object") != .Some(found)
+        {
+            return false
+        }
+        if pristine.syntax.ParsedFile.parent_of(parsed, parent) is .Some(gp) {
+            if pristine.syntax.contains_str(WRITE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, gp)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn script_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("class") || !parsed.text.contains("static") {
+        return []
+    }
+    let classes = pristine.checks.composition.module_classes(parsed, SCRIPT_CLASS_CANDIDATES)
+    let candidates: Vec<(str, u32)> = []
+    classes.for_each { name, node =>
+        let methods = pristine.checks.composition.body_children(parsed, node)
+        if !pristine.checks.composition.plain_header(parsed, node) || methods.len() == 0 {
+            return
+        }
+        let pub_count: u64 = 0
+        for i in 0..methods.len() {
+            if !js_static_method(parsed, methods[i]) {
+                return
+            }
+            if js_is_public(parsed, methods[i]) {
+                pub_count += 1
+            }
+        }
+        if pub_count == 1 {
+            candidates.push((name.clone(), node))
+        }
+    }
+    if candidates.len() == 0 {
+        return []
+    }
+    candidates.sort_by { a, b =>
+        let (_, na) = a
+        let (_, nb) = b
+        pristine.syntax.ParsedFile.node(parsed, na).start_byte.cmp(pristine.syntax.ParsedFile.node(parsed, nb).start_byte)
+    }
+    let extended: Set<str> = Set.new()
+    let all_cls = pristine.syntax.ParsedFile.typed_subtree_nodes(
+        parsed,
+        pristine.syntax.ParsedFile.root(parsed),
+        pristine.checks.composition.ALL_SCRIPT_CLASSES,
+    )
+    for i in 0..all_cls.len() {
+        if pristine.checks.composition.base_name(parsed, all_cls[i]) is .Some(base) {
+            extended.insert(move base)
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..candidates.len() {
+        let (name, node) = candidates[i]
+        if !extended.contains(name) && js_namespace_only(parsed, node, name) {
+            out.push(pristine.model.Finding.code(
+                parsed.path,
+                pristine.syntax.ParsedFile.line_of(parsed, node),
+                CHECK_ID,
+                .Warning,
+                format_msg(name),
+            ))
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => python_findings(parsed),
+        .JavaScript | .TypeScript | .Tsx => if !parsed.is_test { script_findings(parsed) } else { [] },
+        _ => [],
+    }
+}

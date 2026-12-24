@@ -1,0 +1,762 @@
+/// Unbounded Concurrent Fan-Out (`SAFE-8`).
+namespace pristine.checks.rules.safe_8_unbounded_fan_out
+
+priv const CHECK_ID: str = "SAFE-8"
+priv const TITLE: str = "Unbounded Concurrent Fan-Out"
+priv const SUMMARY: str = "Python asyncio.gather over a spread comprehension or map, and TaskGroup spawns in a loop, that start work per item of an awaited load, where neither the fanned coroutine nor the loop body holds an asyncio or anyio semaphore or limiter with async with. A load is the awaited result of an imported function or of a method on another object than the method's own receiver, or a collection derived from one, and every assignment of the iterated name must be a load. Parameters, functions and methods of the same file, fields and items of a loaded record, slices, literals, loads that pass a size, tests, and durable workflow modules are exempt. JS/TS Promise.all(items.map(async ...)) over a variable assigned only awaited imported loads, with awaited callback work. Parameters, local loads, sized loads, tests and durable workflows are exempt. Callbacks using an imported p-limit factory's limiter are exempt. Rust join_all/try_join_all over dynamic collections and tokio::spawn or JoinSet spawns in loops without a concurrency bound are reported; small fixed literals, rayon, tests and bounded work are exempt."
+priv const PY_FIX: str = "run it through an asyncio.Semaphore or a bounded pool, or iterate a collection with a named fixed bound"
+priv const SCRIPT_FIX: str = "use a bounded concurrency limiter"
+
+priv const PY_REQ_TOKENS: [str; 3] = ["gather", "TaskGroup", "create_task_group"]
+priv const PY_COMP_KINDS: [str; 4] = ["list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression"]
+priv const PY_FN_SCOPES: [str; 3] = [
+    "function_definition", "class_definition", "lambda",
+]
+priv const PY_NESTED_SCOPES: [str; 6] = [
+    "function_definition", "class_definition", "lambda",
+    "list_comprehension", "dictionary_comprehension", "set_comprehension",
+]
+priv const PY_TASK_GROUPS: [str; 2] = ["asyncio.TaskGroup", "anyio.create_task_group"]
+priv const PY_SPAWN_METHODS: [str; 2] = ["create_task", "start_soon"]
+priv const PY_LIMITER_FACTORIES: [str; 5] = [
+    "asyncio.Semaphore", "asyncio.BoundedSemaphore", "asyncio.Queue",
+    "anyio.Semaphore", "anyio.CapacityLimiter",
+]
+priv const PY_ACQ_METHODS: [str; 2] = ["acquire", "get"]
+priv const PY_WRAPPERS: [str; 6] = ["enumerate", "sorted", "reversed", "list", "tuple", "set"]
+priv const PY_MAPPING_VIEWS: [str; 3] = ["keys", "values", "items"]
+priv const PY_TIMEOUT_ARGS: [str; 6] = ["timeout", "connect_timeout", "read_timeout", "write_timeout", "pool_timeout", "deadline"]
+priv const PY_SIZE_KEYS: [str; 6] = ["limit", "size", "pageSize", "take", "maxResults", "count"]
+priv const SCRIPT_FN_KINDS: [str; 8] = [
+    "function_definition", "function_declaration", "generator_function_declaration",
+    "method_definition", "lambda", "arrow_function", "function_expression", "generator_function",
+]
+priv const WORKFLOW_PREFIXES: [str; 2] = ["@temporalio/", "@mistralai/workflows/"]
+
+priv const RUST_BOUNDS: [str; 8] = [
+    "Semaphore", "acquire_owned", "acquire", "buffer_unordered",
+    "buffered", "chunks", "LIMIT", "MAX_CONCUR",
+]
+priv const RUST_DYNAMIC_MARKERS: [str; 17] = [
+    "vec!", ".iter", ".into_iter", ".map", ".filter", ".flat_map", ".collect",
+    ".clone", ".to_vec", ".values", ".keys", ".next", ".pop", ".is_empty",
+    ".len", "::iter", "::stream",
+]
+priv const RUST_RAYON_MARKERS: [str; 2] = ["par_iter", "into_par_iter"]
+priv const RUST_WRAPPERS: [str; 3] = ["reference_expression", "parenthesized_expression", "await_expression"]
+priv const RUST_JOIN_NAMES: [str; 2] = ["join_all", "try_join_all"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn is_durable_py_module(module: str) -> bool {
+    module == "temporalio" || module.starts_with("temporalio.")
+        || module == "mistralai.workflows" || module.starts_with("mistralai.workflows.")
+}
+
+priv fn py_holds_limiter(parsed: pristine.syntax.ParsedFile, scope: u32, bindings: Map<str, str>) -> bool {
+    let with_kinds: [str; 1] = ["with_item"]
+    let items = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, scope, with_kinds)
+    for i in 0..items.len() {
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, items[i])
+        if txt.contains("Semaphore") || txt.contains("CapacityLimiter") || txt.contains("sem") || txt.contains("limiter") {
+            let parent_opt = pristine.syntax.ParsedFile.parent_of(parsed, items[i])
+            if parent_opt is .Some(p) {
+                if pristine.syntax.ParsedFile.parent_of(parsed, p) is .Some(ws) {
+                    if pristine.checks.boundaries.async_token(parsed, ws) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn py_scope_limiters(parsed: pristine.syntax.ParsedFile, scope: u32, bindings: Map<str, str>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let assigns = pristine.syntax.own_nodes_in_scope(parsed, scope, PY_NESTED_SCOPES, .Some(["assignment"]))
+    for i in 0..assigns.len() {
+        let a = assigns[i]
+        let .Some(lhs) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, lhs) != "identifier" { continue }
+        let .Some(rhs_raw) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "right") else { continue }
+        let rhs = pristine.checks.boundaries.unwrap_parens(parsed, rhs_raw)
+        if pristine.syntax.ParsedFile.kind_of(parsed, rhs) != "call" { continue }
+        let cn = pristine.syntax.callee_of(parsed, rhs)
+        if pristine.checks.boundaries.qualified(cn, bindings) is .Some(q) {
+            if pristine.syntax.contains_str(PY_LIMITER_FACTORIES, q) {
+                names.insert(pristine.syntax.ParsedFile.text_of(parsed, lhs))
+            }
+        }
+    }
+    names
+}
+
+priv fn py_element_uses_limiter(parsed: pristine.syntax.ParsedFile, spread: u32, scope: u32, bindings: Map<str, str>) -> bool {
+    let limiters = py_scope_limiters(parsed, scope, bindings)
+    if limiters.len() == 0 { return false }
+    let elem_opt: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, spread) == "call" {
+        let args = pristine.checks.boundaries.call_arguments(parsed, spread)
+        if args.len() > 0 { .Some(args[0]) } else { .None }
+    } else {
+        pristine.syntax.ParsedFile.first_named_child(parsed, spread)
+    }
+    let .Some(elem) = elem_opt else { return false }
+    let ec = pristine.checks.boundaries.unwrap_parens(parsed, elem)
+    if pristine.syntax.ParsedFile.kind_of(parsed, ec) != "call" { return false }
+    let args = pristine.checks.boundaries.call_arguments(parsed, ec)
+    for i in 0..args.len() {
+        let a = args[i]
+        let val = if pristine.syntax.ParsedFile.kind_of(parsed, a) == "keyword_argument" {
+            let .Some(v) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "value") else { continue }
+            v
+        } else {
+            a
+        }
+        let uv = pristine.checks.boundaries.unwrap_parens(parsed, val)
+        if pristine.syntax.ParsedFile.kind_of(parsed, uv) == "identifier"
+            && limiters.contains(pristine.syntax.ParsedFile.text_of(parsed, uv))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_size_type(parsed: pristine.syntax.ParsedFile, ann_opt: Option<u32>) -> bool {
+    let .Some(ann) = ann_opt else { return false }
+    let .Some(decl) = pristine.syntax.ParsedFile.first_named_child(parsed, ann) else { return false }
+    if pristine.syntax.ParsedFile.kind_of(parsed, decl) != "generic_type" {
+        return pristine.syntax.ParsedFile.text_of(parsed, decl) == "int"
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, decl)
+    if kids.len() < 2 { return false }
+    let holder = pristine.syntax.ParsedFile.text_of(parsed, kids[0])
+    if holder != "Annotated" && holder != "typing.Annotated" { return false }
+    let args = pristine.syntax.ParsedFile.named_children(parsed, kids[kids.len() - 1])
+    if args.len() == 0 { return false }
+    py_is_size_type(parsed, .Some(args[0]))
+}
+
+priv fn py_is_int_param(parsed: pristine.syntax.ParsedFile, func: u32, name: str) -> bool {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else { return false }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    for i in 0..kids.len() {
+        let p = kids[i]
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+        if pk == "typed_parameter" || pk == "typed_default_parameter" {
+            let .Some(pn) = pristine.syntax.ParsedFile.first_named_child(parsed, p) else { continue }
+            if pristine.syntax.ParsedFile.text_of(parsed, pn) == name {
+                if py_is_size_type(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "type")) {
+                    return true
+                }
+                if pristine.syntax.ParsedFile.child_by_field(parsed, p, "value") is .Some(defv) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, defv) == "integer" { return true }
+                }
+                return false
+            }
+        } else if pk == "default_parameter" {
+            let .Some(pn) = pristine.syntax.ParsedFile.child_by_field(parsed, p, "name") else { continue }
+            if pristine.syntax.ParsedFile.text_of(parsed, pn) == name {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, p, "value") is .Some(defv) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, defv) == "integer" { return true }
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn py_is_size(parsed: pristine.syntax.ParsedFile, val: u32) -> bool {
+    let u = pristine.checks.boundaries.unwrap_parens(parsed, val)
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, u)
+    if k == "integer" { return true }
+    if k == "identifier" {
+        let name = pristine.syntax.ParsedFile.text_of(parsed, u)
+        let cur = pristine.syntax.ParsedFile.parent_of(parsed, u)
+        while cur is .Some(anc) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "function_definition" {
+                if py_is_int_param(parsed, anc, name) {
+                    return true
+                }
+            }
+            cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+        }
+    }
+    false
+}
+
+priv fn py_passes_size(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let args = pristine.checks.boundaries.call_arguments(parsed, call)
+    for i in 0..args.len() {
+        let a = args[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, a) == "keyword_argument" {
+            let kname = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, a, "name"))
+            if pristine.syntax.contains_str(PY_TIMEOUT_ARGS, kname) { continue }
+            if pristine.syntax.contains_str(PY_SIZE_KEYS, kname) { return true }
+            if pristine.syntax.ParsedFile.child_by_field(parsed, a, "value") is .Some(v) {
+                if py_is_size(parsed, v) { return true }
+            }
+        } else if py_is_size(parsed, a) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_unwrap_wrappers(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = pristine.checks.boundaries.unwrap_parens(parsed, node)
+    loop {
+        if pristine.syntax.ParsedFile.kind_of(parsed, cur) != "call" { break }
+        let cn = pristine.syntax.callee_of(parsed, cur)
+        if !pristine.syntax.contains_str(PY_WRAPPERS, cn) { break }
+        let args = pristine.checks.boundaries.call_arguments(parsed, cur)
+        if args.len() != 1 { break }
+        cur = pristine.checks.boundaries.unwrap_parens(parsed, args[0])
+    }
+    cur
+}
+
+priv fn py_is_awaited_load(parsed: pristine.syntax.ParsedFile, val: u32, bindings: Map<str, str>, imported: Set<str>) -> bool {
+    let cur = pristine.checks.boundaries.unwrap_parens(parsed, val)
+    if pristine.syntax.ParsedFile.kind_of(parsed, cur) != "await" {
+        return false
+    }
+    let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, cur) else {
+        return false
+    }
+    let call = pristine.checks.boundaries.unwrap_parens(parsed, inner)
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call" {
+        return false
+    }
+    if py_passes_size(parsed, call) {
+        return false
+    }
+    let cname = pristine.syntax.callee_of(parsed, call)
+    let dot = cname.find(".") catch { NotFound { .. } => cname.len() }
+    let head = if dot < cname.len() { cname[0..dot].clone() } else { cname.clone() }
+    imported.contains(head) || (cname.contains(".") && head != "self" && head != "cls")
+}
+
+priv fn py_is_data(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>, imported: Set<str>, depth: u64) -> bool {
+    if depth >= 8 { return false }
+    let u = py_unwrap_wrappers(parsed, node)
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, u)
+    if kind == "await" {
+        return py_is_awaited_load(parsed, u, bindings, imported)
+    }
+    if kind == "call" {
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, u, "function") else { return false }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) == "attribute" {
+            let attr = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute"))
+            if pristine.syntax.contains_str(PY_MAPPING_VIEWS, attr) {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") is .Some(obj) {
+                    return py_is_data(parsed, obj, bindings, imported, depth + 1)
+                }
+            }
+        }
+        return false
+    }
+    if pristine.syntax.contains_str(PY_COMP_KINDS, kind) {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, u)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "for_in_clause" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "right") is .Some(r) {
+                    if py_is_data(parsed, r, bindings, imported, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if kind != "identifier" {
+        return false
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, u)
+    let use_start = pristine.syntax.ParsedFile.node(parsed, u).start_byte.to_u64()
+    let .Some(fn_scope) = pristine.checks.core.scope_of(parsed, u, PY_FN_SCOPES) else {
+        return false
+    }
+    let assigns = pristine.syntax.own_nodes_in_scope(parsed, fn_scope, PY_FN_SCOPES, .Some(["assignment"]))
+    let matched = false
+    for i in 0..assigns.len() {
+        let a = assigns[i]
+        if pristine.syntax.ParsedFile.node(parsed, a).end_byte.to_u64() >= use_start { continue }
+        if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, a, "left")) == name {
+            matched = true
+            let .Some(rhs) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "right") else {
+                return false
+            }
+            if !py_is_data(parsed, rhs, bindings, imported, depth + 1) {
+                return false
+            }
+        }
+    }
+    matched
+}
+
+priv fn py_unbounded_collection(parsed: pristine.syntax.ParsedFile, loop_node: u32, bindings: Map<str, str>, imported: Set<str>) -> Option<u32> {
+    let coll: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, loop_node) == "for_statement" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, loop_node, "right")
+    } else if pristine.syntax.ParsedFile.kind_of(parsed, loop_node) == "call" {
+        let args = pristine.checks.boundaries.call_arguments(parsed, loop_node)
+        if args.len() >= 2 { .Some(args[1]) } else { .None }
+    } else {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, loop_node)
+        let found: Option<u32> = .None
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "for_in_clause" {
+                found = pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "right")
+                break
+            }
+        }
+        found
+    }
+    let .Some(c) = coll else {
+        return .None
+    }
+    let unwrapped = py_unwrap_wrappers(parsed, c)
+    if py_is_data(parsed, c, bindings, imported, 0) {
+        .Some(unwrapped)
+    } else {
+        .None
+    }
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("asyncio") && !parsed.text.contains("anyio") {
+        return []
+    }
+    let has_req = for i in 0..PY_REQ_TOKENS.len() {
+        if parsed.text.contains(PY_REQ_TOKENS[i]) {
+            break true
+        }
+    } else { false }
+    if !has_req {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let imported: Set<str> = Set.new()
+    let has_gather = false
+    let has_group = false
+    let bkeys = bindings.keys_view()
+    for i in 0..bkeys.len() {
+        imported.insert(bkeys[i].clone())
+        if bindings.lookup(bkeys[i]) is .Some(t) {
+            if is_durable_py_module(t) {
+                return []
+            }
+            if t == "asyncio" || t == "asyncio.gather" { has_gather = true }
+            if t == "asyncio" || t == "asyncio.TaskGroup" || t == "anyio" || t == "anyio.create_task_group" {
+                has_group = true
+            }
+        }
+    }
+    if !has_gather && !has_group {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if has_gather {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let cn = pristine.syntax.callee_of(parsed, call)
+            if pristine.checks.boundaries.qualified(cn, bindings) is .Some("asyncio.gather") {
+                let args = pristine.checks.boundaries.call_arguments(parsed, call)
+                for j in 0..args.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, args[j]) == "list_splat" {
+                        if pristine.syntax.ParsedFile.first_named_child(parsed, args[j]) is .Some(spread) {
+                            let sk = pristine.syntax.ParsedFile.kind_of(parsed, spread)
+                            let is_fan = if sk == "call" {
+                                pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, spread, "function")) == "map"
+                            } else {
+                                pristine.syntax.contains_str(PY_COMP_KINDS, sk)
+                            }
+                            if is_fan {
+                                if py_unbounded_collection(parsed, spread, bindings, imported) is .Some(coll) {
+                                    let fn_scope = pristine.checks.core.scope_of(parsed, call, PY_NESTED_SCOPES)
+                                    let bounded = match fn_scope {
+                                        .Some(s) => py_holds_limiter(parsed, s, bindings) || py_element_uses_limiter(parsed, spread, s, bindings),
+                                        .None => false,
+                                    }
+                                    if !bounded {
+                                        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                                        let ctxt = pristine.syntax.ParsedFile.text_of(parsed, coll)
+                                        out.push(pristine.checks.boundaries.exec_warning(
+                                            parsed,
+                                            CHECK_ID,
+                                            line,
+                                            "'${cn}' fans out over '${ctxt}' with no concurrency bound; ${PY_FIX}",
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if has_group {
+        let items = pristine.syntax.ParsedFile.nodes_of(parsed, "with_item")
+        for i in 0..items.len() {
+            let item = items[i]
+            if pristine.syntax.ParsedFile.child_by_field(parsed, item, "value") is .Some(val) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, val) == "as_pattern" {
+                    if pristine.syntax.ParsedFile.first_named_child(parsed, val) is .Some(call) {
+                        let cn = pristine.syntax.callee_of(parsed, call)
+                        if pristine.checks.boundaries.qualified(cn, bindings) is .Some(q) {
+                            if pristine.syntax.contains_str(PY_TASK_GROUPS, q) {
+                                let alias = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, val, "alias"))
+                                if !alias.is_empty() {
+                                    if pristine.syntax.ParsedFile.parent_of(parsed, item) is .Some(p) {
+                                        if pristine.syntax.ParsedFile.parent_of(parsed, p) is .Some(ws) {
+                                            let c_kinds: [str; 1] = ["call"]
+                                            let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, ws, c_kinds)
+                                            for j in 0..calls.len() {
+                                                let sc = calls[j]
+                                                let scn = pristine.syntax.callee_of(parsed, sc)
+                                                if scn == "${alias}.create_task" || scn == "${alias}.start_soon" {
+                                                    let cur = pristine.syntax.ParsedFile.parent_of(parsed, sc)
+                                                    while cur is .Some(anc) {
+                                                        if anc == ws || pristine.syntax.contains_str(PY_NESTED_SCOPES, pristine.syntax.ParsedFile.kind_of(parsed, anc)) {
+                                                            break
+                                                        }
+                                                        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+                                                        if ak == "for_statement" || pristine.syntax.contains_str(PY_COMP_KINDS, ak) {
+                                                            if py_unbounded_collection(parsed, anc, bindings, imported) is .Some(coll) {
+                                                                if !py_holds_limiter(parsed, anc, bindings) {
+                                                                    let line = pristine.syntax.ParsedFile.line_of(parsed, sc)
+                                                                    let ctxt = pristine.syntax.ParsedFile.text_of(parsed, coll)
+                                                                    out.push(pristine.checks.boundaries.exec_warning(
+                                                                        parsed,
+                                                                        CHECK_ID,
+                                                                        line,
+                                                                        "'${scn}' fans out over '${ctxt}' with no concurrency bound; ${PY_FIX}",
+                                                                    ))
+                                                                }
+                                                            }
+                                                            break
+                                                        }
+                                                        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if !text.contains("Promise") || !text.contains("all") || !text.contains("map") || !text.contains("async") || !text.contains("await") {
+        return []
+    }
+    let bindings = pristine.clients.script_bindings(parsed)
+    if bindings.len() == 0 {
+        return []
+    }
+    let bkeys = bindings.keys_view()
+    let has_p_limit = false
+    let p_limit_names: Set<str> = Set.new()
+    for i in 0..bkeys.len() {
+        if bindings.lookup(bkeys[i]) is .Some(t) {
+            for j in 0..WORKFLOW_PREFIXES.len() {
+                if t.starts_with(WORKFLOW_PREFIXES[j]) {
+                    return []
+                }
+            }
+            if t == "p-limit/default" {
+                has_p_limit = true
+                p_limit_names.insert(bkeys[i].clone())
+            }
+        }
+    }
+    let limiter_vars: Set<str> = Set.new()
+    if has_p_limit {
+        let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+        for i in 0..decls.len() {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, decls[i], "value") is .Some(v) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, v) == "call_expression" {
+                    if p_limit_names.contains(pristine.syntax.callee_of(parsed, v)) {
+                        limiter_vars.insert(pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, decls[i], "name")))
+                    }
+                }
+            }
+        }
+    }
+    let scopes = pristine.clients.ScriptScopes.new()
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if pristine.syntax.callee_of(parsed, call) != "Promise.all" {
+            continue
+        }
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        if args.len() != 1 || pristine.syntax.ParsedFile.kind_of(parsed, args[0]) != "call_expression" {
+            continue
+        }
+        let mapped = args[0]
+        let .Some(member) = pristine.syntax.ParsedFile.child_by_field(parsed, mapped, "function") else {
+            continue
+        }
+        let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, member, "object") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, recv) != "identifier"
+            || pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, member, "property")) != "map"
+        {
+            continue
+        }
+        let map_args = pristine.checks.boundaries.call_arguments(parsed, mapped)
+        if map_args.len() == 0 {
+            continue
+        }
+        let cb = map_args[0]
+        if !pristine.syntax.contains_str(SCRIPT_FN_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, cb))
+            || !pristine.checks.boundaries.async_token(parsed, cb)
+        {
+            continue
+        }
+        let .Some(cb_body) = pristine.syntax.ParsedFile.child_by_field(parsed, cb, "body") else {
+            continue
+        }
+        let aw_kinds: [str; 1] = ["await_expression"]
+        let has_await = pristine.syntax.ParsedFile.kind_of(parsed, cb_body) == "await_expression"
+            || pristine.syntax.own_nodes_in_scope(parsed, cb_body, SCRIPT_FN_KINDS, .Some(aw_kinds)).len() > 0
+        if !has_await || pristine.clients.ScriptScopes.is_shadowed(mut scopes, parsed, call, "Promise", false) {
+            continue
+        }
+        let uses_limiter = false
+        if limiter_vars.len() > 0 {
+            let ckinds: [str; 1] = ["call_expression"]
+            let cb_calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, cb, ckinds)
+            for j in 0..cb_calls.len() {
+                if limiter_vars.contains(pristine.syntax.callee_of(parsed, cb_calls[j])) {
+                    uses_limiter = true
+                    break
+                }
+            }
+        }
+        if uses_limiter {
+            continue
+        }
+        let name = pristine.syntax.ParsedFile.text_of(parsed, recv)
+        let .Some(fn_scope) = pristine.checks.core.scope_of(parsed, mapped, SCRIPT_FN_KINDS) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, fn_scope, "parameters") is .Some(params) {
+            if pristine.syntax.ParsedFile.text_of(parsed, params).contains(name) {
+                continue
+            }
+        }
+        let body = pristine.syntax.ParsedFile.child_by_field(parsed, fn_scope, "body") ?? fn_scope
+        let akinds: [str; 2] = ["variable_declarator", "assignment_expression"]
+        let assigns = pristine.syntax.own_nodes_in_scope(parsed, body, SCRIPT_FN_KINDS, .Some(akinds))
+        let saw_load = false
+        let all_loads = for j in 0..assigns.len() {
+            let a = assigns[j]
+            let tgt = match pristine.syntax.ParsedFile.child_by_field(parsed, a, "name") {
+                .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+                .None => pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, a, "left")),
+            }
+            if tgt != name {
+                continue
+            }
+            saw_load = true
+            let val: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, a, "value") {
+                .Some(v) => .Some(v),
+                .None => pristine.syntax.ParsedFile.child_by_field(parsed, a, "right"),
+            }
+            let ok = false
+            if val is .Some(v) && pristine.syntax.ParsedFile.kind_of(parsed, v) == "await_expression" {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, v) is .Some(inner) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "call_expression" {
+                        if pristine.clients.qualified_script_call(parsed, inner, bindings, mut scopes).is_some() {
+                            ok = true
+                        }
+                    }
+                }
+            }
+            if !ok {
+                break false
+            }
+        } else { true }
+        if saw_load && all_loads {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            out.push(pristine.checks.boundaries.exec_warning(
+                parsed,
+                CHECK_ID,
+                line,
+                "'Promise.all' fans out over '${name}' with no concurrency bound; ${SCRIPT_FIX}",
+            ))
+        }
+    }
+    out
+}
+
+priv fn rust_dynamic_collection(parsed: pristine.syntax.ParsedFile, raw_node: u32) -> bool {
+    let cur = raw_node
+    while pristine.syntax.contains_str(RUST_WRAPPERS, pristine.syntax.ParsedFile.kind_of(parsed, cur)) {
+        let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, cur) else {
+            break
+        }
+        cur = inner
+    }
+    let text = pristine.checks.boundaries.compact_node(parsed, cur)
+    for i in 0..RUST_RAYON_MARKERS.len() {
+        if text.contains(RUST_RAYON_MARKERS[i]) {
+            return false
+        }
+    }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+    if k == "tuple_expression" {
+        return false
+    }
+    if k == "array_expression" {
+        return pristine.syntax.ParsedFile.node(parsed, cur).named_child_count > 4
+    }
+    if k == "range_expression" {
+        return text.ends_with("..")
+    }
+    if k == "macro_invocation" {
+        let m = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, cur, "macro"))
+        if m.ends_with("vec") {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, cur) is .Some(tt) {
+                if pristine.syntax.ParsedFile.node(parsed, tt).named_child_count <= 4 {
+                    return false
+                }
+            }
+        }
+    }
+    if k == "identifier" || k == "field_expression" {
+        return true
+    }
+    if k == "call_expression" || k == "macro_invocation" || k == "binary_expression" || k == "let_condition" || k == "let_chain" {
+        for i in 0..RUST_DYNAMIC_MARKERS.len() {
+            if text.contains(RUST_DYNAMIC_MARKERS[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || pristine.checks.boundaries.is_cargo_support(parsed) {
+        return []
+    }
+    let text = parsed.text
+    if !((text.contains("join_all") || text.contains("tokio") || text.contains("JoinSet"))
+        && (text.contains("join_all") || text.contains("spawn")))
+    {
+        return []
+    }
+    let res = pristine.checks.boundaries.RustResolver.build(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.checks.boundaries.call_function_node(parsed, call) else {
+            continue
+        }
+        let compact_callee = pristine.checks.boundaries.compact_node(parsed, func)
+        let callee_name = if compact_callee.starts_with("::") { compact_callee[2..compact_callee.len()].clone() } else { compact_callee }
+        let is_join = pristine.syntax.contains_str(RUST_JOIN_NAMES, callee_name)
+            || callee_name == "futures::future::join_all"
+            || callee_name == "futures::future::try_join_all"
+        let coll_opt: Option<u32> = if is_join {
+            pristine.checks.boundaries.rust_nth_argument(parsed, call, 0)
+        } else {
+            let is_spawn = callee_name == "tokio::spawn" || callee_name == "tokio::task::spawn"
+                || (callee_name == "spawn" && text.contains("use tokio::spawn"))
+            if !is_spawn && callee_name.ends_with(".spawn") {
+                let recv = callee_name[0..(callee_name.len() - 6)].clone()
+                let fn_scope = pristine.checks.core.scope_of(parsed, call, ["function_item"]) ?? pristine.syntax.ParsedFile.root(parsed)
+                let stxt = pristine.checks.boundaries.compact_node(parsed, fn_scope)
+                if stxt.contains("JoinSet::new") && stxt.contains("letmut${recv}") {
+                    is_spawn = true
+                }
+            }
+            if !is_spawn {
+                .None
+            } else {
+                let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+                let found_c: Option<u32> = .None
+                while cur is .Some(anc) {
+                    let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+                    if ak == "function_item" || ak == "closure_expression" { break }
+                    if ak == "for_expression" {
+                        found_c = pristine.syntax.ParsedFile.child_by_field(parsed, anc, "value")
+                        break
+                    }
+                    if ak == "while_expression" {
+                        found_c = pristine.syntax.ParsedFile.child_by_field(parsed, anc, "condition")
+                        break
+                    }
+                    cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+                }
+                found_c
+            }
+        }
+        let .Some(coll) = coll_opt else {
+            continue
+        }
+        if pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, call) || !rust_dynamic_collection(parsed, coll) {
+            continue
+        }
+        let fn_scope = pristine.checks.core.scope_of(parsed, call, ["function_item"]) ?? pristine.syntax.ParsedFile.root(parsed)
+        let stxt = pristine.syntax.ParsedFile.text_of(parsed, fn_scope)
+        let is_bounded = for j in 0..RUST_BOUNDS.len() {
+            if stxt.contains(RUST_BOUNDS[j]) {
+                break true
+            }
+        } else { false }
+        if !is_bounded {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            let ctxt = pristine.checks.boundaries.compact_node(parsed, coll)
+            out.push(pristine.checks.boundaries.exec_warning(
+                parsed,
+                CHECK_ID,
+                line,
+                "'${callee_name}' fans out over '${ctxt}' with no concurrency bound; ${SCRIPT_FIX}",
+            ))
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+        .Blood => []
+    }
+}
+

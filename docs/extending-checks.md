@@ -1,252 +1,109 @@
-# Add a check to the native CLI
+# Add a check to the Blood CLI
 
-Create `src/checks/rules/<group>_<number>_<name>/mod.rs`, for example
-`src/checks/rules/str_99_placeholder/mod.rs` for `STR-99`. This single file is
-the entry point for the rule.
-Cargo discovers the file on the next build. Keep the descriptor, implementation,
-positive fixture and boundary tests together. The examples below are complete
-files. Pick a free ID with `pristine checks` and describe exactly what triggers it.
+Create `pkg/checks/src/rules/<group>_<number>_<name>.blood`, for example
+`pkg/checks/src/rules/str_99_placeholder.blood` for `STR-99`, then run
+`make sync-rules` (which updates `pkg/checks/src/registry_generated.blood`).
+Put tests in `pkg/checks/tests/rules/<group>_<number>_<name>_tests.blood` —
+never put inline `test "..."` blocks or `*_tests.blood` files under `src/`.
+Pick a free ID with `pristine checks` and describe exactly what triggers it.
 
 ## A rule for one source file
 
-A `FileCheck` runs in a worker on an already parsed file. Use `parsed.nodes_of`
-for specific syntax kinds and `parsed.text_of` for optional fields. This example
-flags a function named `placeholder` in Python and Rust.
+A `FileCheck` is a pure Blood function running on a parsed `ParsedFile` across
+Python, JavaScript, TypeScript, TSX, Rust, and Blood (`.blood`).
 
-```rust
-use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
-#[cfg(test)]
-use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
-use crate::syntax::{ParsedFile, line_of};
+```blood
+namespace pristine.checks.rules.str_99_placeholder
 
-pub const CHECK: FileCheck = FileCheck {
-    check_id: "STR-99",
-    title: "Placeholder function",
-    summary: "Python and Rust functions named placeholder, including tests.",
-    languages: CheckLanguages::PythonAndRust,
-    anchor: FindingScope::Line,
-    run,
-};
-
-#[cfg(test)]
-pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::production("src/lib.rs", "fn placeholder() {}\n"));
-
-fn run(parsed: &ParsedFile) -> Vec<Finding> {
-    parsed
-        .nodes_of(&["function_definition", "function_item"])
-        .into_iter()
-        .filter(|node| parsed.text_of(node.child_by_field_name("name")) == Some("placeholder"))
-        .map(|node| {
-            Finding::code(
-                &parsed.path,
-                line_of(node),
-                CHECK.check_id,
-                Severity::Warning,
-                "rename placeholder",
-            )
-        })
-        .collect()
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, ["function_definition", "function_item"])
+    for i in 0..nodes.len() {
+        let id = nodes[i]
+        if pristine.syntax.ParsedFile.function_name(parsed, id) == .Some("placeholder") {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, id)
+            out.push(pristine.model.Finding.code(parsed.path, line, "STR-99", .Warning, "rename placeholder"))
+        }
+    }
+    out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::syntax::Language;
-
-    #[test]
-    fn checks_declarations_in_both_languages() {
-        let python = ParsedFile::parse(
-            "app.py".into(),
-            Language::Python,
-            "def placeholder(): pass".into(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(run(&python)[0].line, 1);
-        let rust = ParsedFile::parse(
-            "app.rs".into(),
-            Language::Rust,
-            "fn real() { placeholder(); }".into(),
-            false,
-        )
-        .unwrap();
-        assert!(run(&rust).is_empty());
-    }
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        "STR-99",
+        "Placeholder function",
+        "check",
+        "Functions named placeholder.",
+        pristine.checks.LANGS_ALL,
+        run,
+    )
 }
 ```
 
-Choose `CheckLanguages` in [definitions.rs](../src/checks/definitions.rs).
-`ScriptOnly` includes JavaScript and TypeScript. JSX follows JavaScript; TSX follows
-TypeScript. File dispatch and `checks --language` use the same declaration.
+Then add its unit tests in `pkg/checks/tests/rules/str_99_placeholder_tests.blood`:
 
-### Sharing a syntax traversal
+```blood
+namespace pristine.checks.rules.str_99_placeholder
 
-Start with `FileCheck`. When a rule visits specific syntax kinds, it can share a
-single traversal with other rules through `VisitorFileCheck`. See the
-[Python match rule](../src/checks/rules/str_26_banned_match/mod.rs) for a
-stateless callback and [function size](../src/checks/rules/str_2_function_size/mod.rs)
-for per-file state. Keep the standalone `run` function delegated to
-`CHECK.visitor.run(parsed)` so fixtures exercise the same callbacks. A prefilter
-may skip a file only when that file cannot contain a match. Test the rule both
-alone and with other visitors enabled.
+test "str_99_flags_placeholder_in_blood" {
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("app.blood", "pub fn placeholder() -> u64 { 1 }\n", false)
+    let found = run(parsed)
+    assert(found.len() == 1)
+    assert(found[0].line == 1)
+}
+```
 
-Reuse the lazy semantic data on `ParsedFile` when resolving bindings. Python
-checks can borrow `import_bindings_ref()` and `all_parameter_names_ref()`.
-Rust checks can use `RustResolver` for scoped imports. JavaScript and TypeScript
-test rules share `script_test_semantics()`.
+Choose a language bitmask in [definitions.blood](../pkg/checks/src/definitions.blood)
+(`LANGS_ALL`, `LANGS_ALL_CORE`, `LANGS_PYTHON_ONLY`, `LANGS_SCRIPT_ONLY`,
+`LANGS_RUST_ONLY`, `LANGS_RUST_AND_BLOOD`, etc.). File dispatch and
+`checks --language` read the same declaration.
 
 ## A rule for paths or multiple files
 
-A `PathCheck` runs once per scan, including on cache hits. Its language list
-informs the catalog. Use `SOURCE_LANGUAGES` or a slice of lowercase names:
-`python`, `javascript`, `typescript`, `rust`, `sql`. The check itself selects relevant paths from `ctx.files`.
-Use `&[]` for language-independent checks, as in [asset placement](../src/checks/rules/str_7_asset_placement/mod.rs).
+A `PathCheck` runs once per scan, including on cache hits. Export `path_spec()`
+and `run_path(ctx)`. Declare any worker facts required (`FACT_IMPORTS`,
+`FACT_GRAPH`, `FACT_CLONES`, `FACT_STRUCTURAL`, `FACT_COHESION`,
+`FACT_CONTRACTS`, `FACT_TYPES`, `FACT_SINGLETONS`, `FACT_RUST_BACKEND`).
 
-```rust
-use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext};
-#[cfg(test)]
-use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
-use std::path::Path;
+```blood
+namespace pristine.checks.rules.str_98_placeholder_module
 
-pub const CHECK: PathCheck = PathCheck {
-    check_id: "STR-98",
-    title: "Placeholder module",
-    summary: "Rust source files named placeholder.rs in any directory.",
-    languages: &["rust"],
-    anchor: FindingScope::File,
-    facts: &[],
-    run,
-};
-
-#[cfg(test)]
-pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::path(
-    "src/placeholder.rs",
-    &[("src/placeholder.rs", "pub fn example() {}\n")],
-));
-
-fn run(ctx: &PathCheckContext) -> Vec<Finding> {
-    ctx.files
-        .iter()
-        .filter(|path| Path::new(path).ends_with("placeholder.rs"))
-        .map(|path| Finding::code(path, 1, CHECK.check_id, Severity::Warning, "rename placeholder.rs"))
-        .collect()
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        "STR-98",
+        "Placeholder module",
+        "check",
+        "Source files named placeholder.blood in any directory.",
+        ["blood"],
+        0,
+    )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_only_the_exact_file_name() {
-        let files = ["src/old_placeholder.rs".into(), "src/placeholder.rs".into()];
-        let ctx = PathCheckContext {
-            files: &files,
-            outcomes: &Default::default(),
-            graph_files: None,
-        };
-        let found = run(&ctx);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].path, "src/placeholder.rs");
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if p.ends_with("placeholder.blood") {
+            out.push(pristine.model.Finding.code(p, 1, "STR-98", .Warning, "rename placeholder.blood"))
+        }
     }
+    out
 }
 ```
-
-For cross-file analysis, read `ctx.outcomes` and declare the facts you need.
-`--no-cache --only` extracts just the selected facts, so always test that mode.
-`Fact::Imports` requests import records. `Fact::Graph` also expands changed scans
-to repository targets and restricts code findings to changed paths. Unchanged
-files may have no outcome. Preserve verification failures. Other available facts
-are `Clones`, `Structural`, `Cohesion`, `Contracts`, `Types`, `Singletons` and
-`RustBackend` (routes, mounts and environment keys). See [CheckedOutcome](../src/reports/outcomes.rs).
-Adding a grammar or collecting a new kind of worker fact requires engine changes.
 
 ## A rule for project configuration
 
 `pristine project` loads the repository once and runs each `ProjectCheck` in ID
-order. Use the loaded `Project` and its reader to keep track of checked and
-unreadable inputs. Never execute the project's commands. A project rule has no
-source-language filter or Rust fixture. This example checks for a root Makefile
-when the repository has a `Cargo.toml`.
-
-```rust
-use crate::checks::definitions::{FindingScope, ProjectCheck};
-#[cfg(test)]
-use crate::checks::rules::RustCoverage;
-use crate::project::repository::loading::Project;
-use crate::reports::findings::{Finding, Severity};
-
-pub const CHECK: ProjectCheck = ProjectCheck {
-    anchor: FindingScope::File,
-    check_id: "PROJ-99",
-    title: "Cargo build entry point",
-    summary: "Require a root Makefile for Cargo projects.",
-    run,
-};
-
-#[cfg(test)]
-pub const RUST_COVERAGE: Option<RustCoverage> = None;
-
-fn run(project: &Project) -> Vec<Finding> {
-    if project.makefile_path.is_some() || !project.entries.contains("Cargo.toml") {
-        return Vec::new();
-    }
-    vec![Finding::code(
-        project.shown("Cargo.toml"),
-        1,
-        CHECK.check_id,
-        Severity::Warning,
-        "add a root Makefile",
-    )]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::project::tests_support::{TempProject, loaded};
-
-    #[test]
-    fn checks_only_cargo_roots_without_a_makefile() {
-        let root = TempProject::new();
-        assert!(run(&loaded(&root)).is_empty());
-        root.write("Cargo.toml", "[workspace]\n");
-        assert_eq!(run(&loaded(&root)).len(), 1);
-        root.write("Makefile", "check:\n\tcargo test\n");
-        assert!(run(&loaded(&root)).is_empty());
-    }
-}
-```
-
-## Choose the finding location
-
-| `FindingScope` | What `--diff-lines` includes | Display |
-| --- | --- | --- |
-| `Line` | Edits to the reported line | Line and optional context |
-| `FileOnFirstLine` | Edits to the reported line | File for line 1, otherwise the line and optional context |
-| `Function` | Edits inside a function whose declaration is on the reported line | Declaration line |
-| `EnclosingFunction` | Edits inside a function containing the reported line | Reported line |
-| `File` | Any edit to the file | File, without a snippet |
-| `FileWithLine` | Any edit to the file | Line and optional context |
+order. Export `project_spec()` and `run_project(proj)`. Never execute the
+project's commands.
 
 ## Verify the rule
 
-For rules covering Rust, supply a positive `RUST_COVERAGE` fixture as above.
-Use `RustCoverage::test_file` for test code, `generated` for computed sources,
-or `path_with_manifest` for a custom Cargo manifest. For other rules use
-`#[cfg(test)] pub const RUST_COVERAGE: Option<RustCoverage> = None;`.
-Add `#[cfg(test)]` tests for negative cases and each language you support.
-
 ```sh
-cargo test --locked --lib rust_coverage
-cargo run --locked -- checks STR-99 --language rust --json
-cargo run --locked -- check --no-cache --only STR-99 path/to/fixture.rs
+make sync-rules
+blood check
+blood test pkg/checks/src/rules/str_99_placeholder.blood
 make check
 ```
-
-Run `make format` before `make check`. Cargo alone cannot format modules discovered
-by [the build script](../build.rs). Put rule-specific helpers and tests beside
-`mod.rs`. Keep genuinely shared analysis in `checks/core`, `checks/boundaries`,
-`checks/testing`, or `checks/composition`. Avoid importing one rule from another.
-The repository contract declares rule entry files so `DEP-12` can follow helpers
-without relying on local build artifacts.

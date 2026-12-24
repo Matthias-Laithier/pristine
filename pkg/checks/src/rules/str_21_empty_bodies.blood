@@ -1,0 +1,315 @@
+/// No Empty Class or Function Bodies (`STR-21`).
+namespace pristine.checks.rules.str_21_empty_bodies
+
+priv const CHECK_ID: str = "STR-21"
+priv const TITLE: str = "No Empty Class or Function Bodies"
+priv const SUMMARY: str = "Python classes and functions whose body contains only docstrings (pass or ... marks an intentional empty body), and Rust production functions with empty `{}` bodies outside trait definitions/implementations, intentional no-op hooks, `#[cfg]` shims, and test scopes."
+
+priv const NOOP_EXACT_NAMES: [str; 4] = ["noop", "no_op", "nop", "do_nothing"]
+priv const NOOP_PREFIXES: [str; 3] = ["noop_", "no_op_", "nop_"]
+priv const NOOP_SUFFIXES: [str; 3] = ["_noop", "_no_op", "_nop"]
+priv const NOOP_COMMENT_PHRASES: [str; 7] = [
+    "no-op",
+    "noop",
+    "no op",
+    "intentionally empty",
+    "deliberately empty",
+    "nothing to do",
+    "do nothing",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PY_RUST_BLOOD,
+        run,
+    )
+}
+
+priv fn is_comment_kind(kind: str) -> bool {
+    kind == "comment" || kind == "line_comment" || kind == "block_comment" || kind == "doc_comment"
+}
+
+priv fn node_name(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") is .Some(n) {
+        let text = pristine.syntax.ParsedFile.text_of(parsed, n)
+        if !text.is_empty() {
+            return text
+        }
+    }
+    "<anonymous>"
+}
+
+priv fn empty_msg(kind_label: str, name: str) -> str {
+    "${kind_label} '${name}' has an empty body; implement the body or remove the unused definition"
+}
+
+priv fn is_intentional_noop_name(name: str) -> bool {
+    let trimmed = if name.starts_with("r#") { name[2..name.len()].clone() } else { name.clone() }
+    let norm = pristine.checks.core.ascii_lower_str(trimmed)
+    if pristine.checks.core.str_in(NOOP_EXACT_NAMES, norm) {
+        return true
+    }
+    for i in 0..NOOP_PREFIXES.len() {
+        if norm.starts_with(NOOP_PREFIXES[i]) {
+            return true
+        }
+    }
+    for i in 0..NOOP_SUFFIXES.len() {
+        if norm.ends_with(NOOP_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_intentional_noop_comment(text: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(text)
+    if low.contains("todo") || low.contains("fixme") {
+        return false
+    }
+    for i in 0..NOOP_COMMENT_PHRASES.len() {
+        if low.contains(NOOP_COMMENT_PHRASES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_cfg_shim_attribute(text: str) -> bool {
+    let compact = pristine.syntax.compact_str(text)
+    let inner = if compact.starts_with("#![") && compact.ends_with("]") {
+        compact[3..(compact.len() - 1)].clone()
+    } else if compact.starts_with("#[") && compact.ends_with("]") {
+        compact[2..(compact.len() - 1)].clone()
+    } else {
+        return false
+    }
+    if !inner.starts_with("cfg(") || !inner.ends_with(")") {
+        return false
+    }
+    let cfg = inner[4..(inner.len() - 1)].clone()
+    cfg != "not(test)"
+}
+
+priv fn container_has_inner_cfg_shim(parsed: pristine.syntax.ParsedFile, container: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, container)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "inner_attribute_item" {
+            if is_cfg_shim_attribute(pristine.syntax.ParsedFile.text_of(parsed, kids[i])) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn item_has_cfg_shim(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, item)
+    while sib is .Some(prev) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, prev)
+        if kind == "attribute_item" && is_cfg_shim_attribute(pristine.syntax.ParsedFile.text_of(parsed, prev)) {
+            return true
+        }
+        if kind != "attribute_item" && !is_comment_kind(kind) {
+            break
+        }
+        sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, prev)
+    }
+    false
+}
+
+priv fn in_cfg_shim_scope(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if item_has_cfg_shim(parsed, node) || container_has_inner_cfg_shim(parsed, pristine.syntax.ParsedFile.root(parsed)) {
+        return true
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(owner) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, owner)
+        if k == "mod_item" || k == "impl_item" {
+            if item_has_cfg_shim(parsed, owner) {
+                return true
+            }
+            if pristine.syntax.ParsedFile.child_by_field(parsed, owner, "body") is .Some(body) {
+                if container_has_inner_cfg_shim(parsed, body) {
+                    return true
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, owner)
+    }
+    false
+}
+
+priv fn in_rust_trait_or_trait_impl(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(list) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, list) != "declaration_list" {
+        return false
+    }
+    let .Some(owner) = pristine.syntax.ParsedFile.parent_of(parsed, list) else {
+        return false
+    }
+    let ok = pristine.syntax.ParsedFile.kind_of(parsed, owner)
+    ok == "trait_item" || (ok == "impl_item" && pristine.syntax.ParsedFile.child_by_field(parsed, owner, "trait").is_some())
+}
+
+priv fn in_blood_trait_or_impl(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(parent) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if k == "trait_item" {
+            return true
+        }
+        if k == "impl_item" {
+            let text = pristine.syntax.ParsedFile.text_of(parsed, parent)
+            if text.contains(" for ") {
+                return true
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, parent)
+    }
+    false
+}
+
+priv fn has_preceding_noop_doc(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, item)
+    while sib is .Some(prev) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, prev)
+        let text = pristine.syntax.ParsedFile.text_of(parsed, prev)
+        if is_comment_kind(kind) && is_intentional_noop_comment(text) {
+            return true
+        }
+        if kind == "attribute_item" {
+            let compact = pristine.syntax.compact_str(text)
+            if compact.starts_with("#[doc") && is_intentional_noop_comment(text) {
+                return true
+            }
+        }
+        if kind != "attribute_item" && kind != "attribute" && !is_comment_kind(kind) {
+            break
+        }
+        sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, prev)
+    }
+    false
+}
+
+priv fn is_empty_block_body(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, body) != "block" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    if kids.len() == 0 {
+        return true
+    }
+    for i in 0..kids.len() {
+        let cid = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, cid)
+        if !is_comment_kind(ck) || is_intentional_noop_comment(pristine.syntax.ParsedFile.text_of(parsed, cid)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_empty_python_body(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return true
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..kids.len() {
+        let cid = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, cid) == "comment" {
+            continue
+        }
+        if !pristine.checks.core.is_docstring_statement(parsed, cid) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    let kinds: [str; 2] = ["class_definition", "function_definition"]
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if is_empty_python_body(parsed, node) {
+            let label = if pristine.syntax.ParsedFile.kind_of(parsed, node) == "class_definition" {
+                "class"
+            } else {
+                "function"
+            }
+            let name = node_name(parsed, node)
+            out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Error, empty_msg(label, name)))
+        }
+    }
+    out
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || pristine.files.is_non_production_rust_or_test_support_target(parsed.path) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if !is_empty_block_body(parsed, node) {
+            continue
+        }
+        let name = node_name(parsed, node)
+        if is_intentional_noop_name(name)
+            || pristine.syntax.is_in_rust_test_scope(parsed, node)
+            || in_rust_trait_or_trait_impl(parsed, node)
+            || in_cfg_shim_scope(parsed, node)
+            || has_preceding_noop_doc(parsed, node)
+        {
+            continue
+        }
+        out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Error, empty_msg("function", name)))
+    }
+    out
+}
+
+priv fn check_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if !is_empty_block_body(parsed, node) {
+            continue
+        }
+        let name = node_name(parsed, node)
+        if is_intentional_noop_name(name)
+            || pristine.syntax.is_in_blood_test_scope(parsed, node)
+            || in_blood_trait_or_impl(parsed, node)
+            || has_preceding_noop_doc(parsed, node)
+        {
+            continue
+        }
+        out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Error, empty_msg("function", name)))
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .Blood => check_blood(parsed)
+        _ => []
+    }
+}
+

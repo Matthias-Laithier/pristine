@@ -1,0 +1,50 @@
+namespace pristine.checks.rules.dep_15_declared_deps
+
+test "dep_15_flags_dev_and_undeclared_rust_crates" {
+    let imps: Vec<pristine.model.RustImport> = [
+        pristine.model.RustImport { line: 1, path: "serde::Serialize", is_mod_decl: false, in_test: false },
+        pristine.model.RustImport { line: 2, path: "proptest::prelude::*", is_mod_decl: false, in_test: false },
+        pristine.model.RustImport { line: 3, path: "mystery::Thing", is_mod_decl: false, in_test: false },
+        pristine.model.RustImport { line: 4, path: "std::collections::HashMap", is_mod_decl: false, in_test: false },
+    ]
+    let deps: Set<str> = Set.new()
+    deps.insert("serde")
+    let dev_deps: Set<str> = Set.new()
+    dev_deps.insert("proptest")
+    let found = check_rust_imports("src/lib.rs", imps.view_of(), deps, dev_deps)
+    assert found.len() == 2
+    assert found[0].severity == .Error
+    assert found[0].message.contains("dev dependency 'proptest'")
+    assert found[1].severity == .Warning
+    assert found[1].message.contains("undeclared Rust crate 'mystery'")
+}
+
+test "dep_15_flags_dev_and_undeclared_js_packages" {
+    let specs: Vec<pristine.model.ScriptSpecifierRecord> = [
+        pristine.model.ScriptSpecifierRecord { specifier: "react", line: 1 },
+        pristine.model.ScriptSpecifierRecord { specifier: "vitest", line: 2 },
+        pristine.model.ScriptSpecifierRecord { specifier: "node:fs", line: 3 },
+        pristine.model.ScriptSpecifierRecord { specifier: "chalk", line: 4 },
+    ]
+    let deps: Set<str> = Set.new()
+    deps.insert("react")
+    let dev_deps: Set<str> = Set.new()
+    dev_deps.insert("vitest")
+    let found = check_script_specs("src/app.ts", specs.view_of(), deps, dev_deps)
+    assert found.len() == 2
+    assert found[0].severity == .Error
+    assert found[0].message.contains("devDependency 'vitest'")
+    assert found[1].severity == .Warning
+    assert found[1].message.contains("undeclared package 'chalk'")
+}
+
+test "dep_15_parses_minified_package_json" {
+    let raw = r#"{"name":"web","dependencies":{"react":"19.1.1","lucide-react":"0.544.0"},"devDependencies":{"vitest":"4.1.12"}}"#
+    assert parse_package_json_name(raw) == "web"
+    let deps = parse_package_json_section(raw, "dependencies")
+    let dev = parse_package_json_section(raw, "devDependencies")
+    assert deps.contains("react")
+    assert deps.contains("lucide-react")
+    assert dev.contains("vitest")
+    assert !deps.contains("vitest")
+}

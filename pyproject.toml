@@ -30,6 +30,7 @@ keywords = [
     "typescript",
     "javascript",
     "rust",
+    "blood",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -45,23 +46,12 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
-    "Programming Language :: Rust",
     "Programming Language :: JavaScript",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
     "Topic :: Security",
 ]
 dependencies = []
-
-[build-system]
-requires = ["maturin>=1.9,<2"]
-build-backend = "maturin"
-
-[tool.maturin]
-bindings = "bin"
-locked = true
-strip = true
-sdist-generator = "cargo"
 
 [dependency-groups]
 dev = [
@@ -71,6 +61,7 @@ dev = [
 ]
 
 [tool.uv]
+package = false
 environments = ["python_version >= '3.15'"]
 
 [tool.ruff]
@@ -93,6 +84,6 @@ all = "error"
 
 [tool.pristine]
 entrypoints = [
-    "src/checks/rules/*.rs",
-    "src/checks/rules/*/mod.rs",
+    "app/src/main.blood",
+    "pkg/checks/src/rules/*.blood",
 ]

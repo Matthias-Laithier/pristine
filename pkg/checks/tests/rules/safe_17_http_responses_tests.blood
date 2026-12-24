@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_17_http_responses
+
+test "safe_17 flags unchecked http responses in python script and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = "import requests\ndef f(url):\n    r = requests.get(url)\n    return r.json()\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("http.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 4)
+
+        let js = "async function load(url: string) {\n  const res = await fetch(url);\n  return res.json();\n}\n"
+        let js_hits = run(pristine.syntax.ParsedFile.parse("http.ts", .TypeScript, js, false))
+        assert(js_hits.len() == 1)
+        assert(js_hits[0].line == 3)
+
+        let rs = "async fn load(client: &reqwest::Client, url: &str) -> Result<String, reqwest::Error> {\n    client.get(url).send().await?.text().await\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/http.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+    }
+}

@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.str_5_global_placement
+
+test "str_5_blood_const_above_fn_passes" {
+    let src = "const LIMIT: u64 = 8\nfn run() -> u64 { LIMIT }\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_5_flags_blood_const_below_fn_and_struct" {
+    let src = "fn run() -> u64 { LIMIT }\nconst LIMIT: u64 = 8\nstruct Item { x: u64 }\nconst OTHER: u64 = 1\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/globals.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 2
+    assert found[0].check_id == "STR-5"
+    assert found[0].severity == .Warning
+    assert found[0].message.contains("constant 'LIMIT'")
+    assert found[1].message.contains("constant 'OTHER'")
+}

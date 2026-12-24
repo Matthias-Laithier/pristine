@@ -1,0 +1,914 @@
+namespace pristine.checks.rules.str_5_global_placement
+
+priv const CHECK_ID: str = "STR-5"
+priv const TITLE: str = "Global Placement"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Module-level variables and constants below the first function or class. Values beside their dependencies, dunder metadata and Python type aliases are allowed. Rust checks top-level const and static items below functions or type definitions, excluding test-only declarations."
+priv const MESSAGE_PREFIX: str = "global '"
+priv const MESSAGE_SUFFIX: str = "' sits below a function or class; move it to the top of the file, right after the imports"
+priv const RUST_MESSAGE_PREFIX: str = "constant '"
+priv const RUST_MESSAGE_SUFFIX: str = "' sits below a function or type; move it to the top of the file, after the imports"
+priv const RUST_START_KINDS: [str; 5] = ["function_item", "struct_item", "enum_item", "trait_item", "impl_item"]
+priv const SCRIPT_START_KINDS: [str; 3] = ["function_declaration", "generator_function_declaration", "class_declaration"]
+priv const PYTHON_START_KINDS: [str; 2] = ["function_definition", "class_definition"]
+priv const IMPORT_CALL_PREFIXES: [str; 3] = ["require(", "import(", "await import("]
+priv const TYPING_MODULES: [str; 3] = ["typing.", "typing_extensions.", "collections.abc."]
+priv const BUILTIN_TYPES: [str; 11] = [
+    "dict", "list", "set", "frozenset", "tuple", "type",
+    "str", "int", "float", "bool", "bytes",
+]
+priv const TYPE_CONSTRUCTOR_NAMES: [str; 6] = [
+    "TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "TypedDict", "NamedTuple",
+]
+priv const NAME_FIELDS: [str; 3] = ["name", "left", "alias"]
+priv const REFERENCE_FIELDS: [str; 3] = ["value", "right", "type"]
+priv const MUTATION_TARGET_KINDS: [str; 4] = [
+    "attribute", "subscript", "member_expression", "subscript_expression",
+]
+priv const LOCAL_BINDING_KINDS: [str; 8] = [
+    "assignment", "augmented_assignment", "named_expression", "for_statement",
+    "for_in_clause", "function_definition", "class_definition", "as_pattern",
+]
+priv const SCRIPT_LOCAL_KINDS: [str; 1] = ["variable_declarator"]
+priv const SCRIPT_REF_KINDS: [str; 2] = ["identifier", "shorthand_property_identifier"]
+priv const REF_KIND_INDEXED: u8 = 0
+priv const REF_KIND_MODULE: u8 = 1
+priv const REF_KIND_SCRIPT: u8 = 2
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv struct Declaration {
+    names: Set<str>
+    node: u32
+    source_text: str
+    kind: u8
+    cached_refs: Option<Set<str>>
+}
+
+priv fn is_special_name(name: str) -> bool {
+    if name == "_" {
+        return true
+    }
+    if !name.starts_with("__") {
+        return false
+    }
+    for i in 2..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_rust_or_blood_const(parsed: pristine.syntax.ParsedFile, kind: str) -> bool {
+    if parsed.language == .Blood {
+        kind == "const_item"
+    } else {
+        kind == "const_item" || kind == "static_item"
+    }
+}
+
+priv fn rust_or_blood_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("const") && !parsed.text.contains("static") {
+        return []
+    }
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    let items = pristine.syntax.ParsedFile.named_children(parsed, root)
+    let started = false
+    let pending_test = false
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, item)
+        if kind == "attribute_item" {
+            if pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, item)) {
+                pending_test = true
+            }
+            continue
+        }
+        if kind == "inner_attribute_item" {
+            if pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, item)) {
+                return []
+            }
+            continue
+        }
+        if kind == "line_comment" || kind == "block_comment" || kind == "doc_comment" || kind == "attribute" {
+            continue
+        }
+        let test_item = pending_test
+        pending_test = false
+        if !is_rust_or_blood_const(parsed, kind) {
+            if pristine.checks.core.str_in(RUST_START_KINDS, kind) {
+                started = true
+            }
+            continue
+        }
+        if started && !test_item {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, item, "name") is .Some(name_node) {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+                let line = pristine.syntax.ParsedFile.line_of(parsed, item)
+                let message = "${RUST_MESSAGE_PREFIX}${name}${RUST_MESSAGE_SUFFIX}"
+                out.push(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Warning, message))
+            }
+        }
+    }
+    out
+}
+
+priv fn value_of(parsed: pristine.syntax.ParsedFile, binding: u32) -> Option<u32> {
+    let val: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, binding, "value") {
+        .Some(v) => .Some(v)
+        .None => pristine.syntax.ParsedFile.child_by_field(parsed, binding, "right")
+    }
+    let .Some(v) = val else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, v) == "expression_list" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, v)
+        if kids.len() == 1 {
+            return .Some(kids[0])
+        }
+    }
+    .Some(v)
+}
+
+priv fn is_function_valued(parsed: pristine.syntax.ParsedFile, val: Option<u32>) -> bool {
+    let .Some(v) = val else {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, v)
+    if pristine.checks.core.str_in(pristine.syntax.ANONYMOUS_FUNCTION_KINDS, kind) {
+        return true
+    }
+    if pristine.checks.core.str_in(pristine.syntax.CALL_KINDS, kind) {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, v, "arguments") is .Some(args) {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+            for i in 0..kids.len() {
+                if pristine.checks.core.str_in(pristine.syntax.ANONYMOUS_FUNCTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_identifiers_into(
+    parsed: pristine.syntax.ParsedFile,
+    root: u32,
+    filter: Option<Set<str>>,
+    mut found: Set<str>,
+) {
+    let pending: Vec<u32> = [root]
+    while pending.len() > 0 {
+        let child = pending.pop() catch { NotFound { .. } => break }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if kind.contains("identifier") && pristine.checks.core.is_plain_identifier(parsed, child) {
+            let name = pristine.syntax.ParsedFile.text_of(parsed, child)
+            let keep = match filter {
+                .Some(f) => f.contains(name)
+                .None => true
+            }
+            if keep {
+                found.insert(name.clone())
+            }
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, child)
+        for i in 0..kids.len() {
+            pending.push(kids[i])
+        }
+    }
+}
+
+priv fn identifiers(parsed: pristine.syntax.ParsedFile, root: u32) -> Set<str> {
+    let found: Set<str> = Set.new()
+    collect_identifiers_into(parsed, root, .None, mut found)
+    found
+}
+
+priv fn set_union(a: Set<str>, b: Set<str>) -> Set<str> {
+    let out = a.clone()
+    let items = b.items_view()
+    for i in 0..items.len() {
+        out.insert(items[i].clone())
+    }
+    out
+}
+
+priv fn set_diff(a: Set<str>, b: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = a.items_view()
+    for i in 0..items.len() {
+        if !b.contains(items[i]) {
+            out.insert(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn sets_overlap(a: Set<str>, b: Set<str>) -> bool {
+    let items = a.items_view()
+    for i in 0..items.len() {
+        if b.contains(items[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bound_names(parsed: pristine.syntax.ParsedFile, binding: u32) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let targets: Vec<u32> = []
+    for i in 0..NAME_FIELDS.len() {
+        let kids = pristine.syntax.ParsedFile.children_by_field(parsed, binding, NAME_FIELDS[i])
+        for j in 0..kids.len() {
+            targets.push(kids[j])
+        }
+    }
+    if targets.len() == 0 {
+        return out
+    }
+    if targets.len() == 1 {
+        let t = targets[0]
+        let tk = pristine.syntax.ParsedFile.kind_of(parsed, t)
+        if tk == "identifier" {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, t).clone())
+            return out
+        }
+        if pristine.checks.core.str_in(MUTATION_TARGET_KINDS, tk) {
+            return out
+        }
+        return identifiers(parsed, t)
+    }
+    for i in 0..targets.len() {
+        if pristine.checks.core.str_in(MUTATION_TARGET_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, targets[i])) {
+            return out
+        }
+    }
+    for i in 0..targets.len() {
+        collect_identifiers_into(parsed, targets[i], .None, mut out)
+    }
+    out
+}
+
+priv fn is_py_ref_scope(kind: str) -> bool {
+    pristine.checks.core.str_in(pristine.syntax.NESTED_SCOPE_KINDS, kind) || pristine.checks.core.str_in(pristine.syntax.COMPREHENSION_KINDS, kind)
+}
+
+priv fn add_imported_names(parsed: pristine.syntax.ParsedFile, stmt: u32, mut local: Set<str>) {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if ck == "aliased_import" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, child, "alias") is .Some(a) {
+                local.insert(pristine.syntax.ParsedFile.text_of(parsed, a).clone())
+            }
+        } else if ck == "dotted_name" {
+            let parts = pristine.syntax.ParsedFile.named_children(parsed, child)
+            if parts.len() > 0 {
+                let first = pristine.syntax.ParsedFile.text_of(parsed, parts[0])
+                local.insert(first.clone())
+            } else {
+                local.insert(pristine.syntax.ParsedFile.text_of(parsed, child).clone())
+            }
+        }
+    }
+}
+
+priv fn py_signature_references(parsed: pristine.syntax.ParsedFile, node: u32) -> Set<str> {
+    let found: Set<str> = Set.new()
+    let sig_fields: [str; 2] = ["superclasses", "return_type"]
+    for i in 0..sig_fields.len() {
+        let kids = pristine.syntax.ParsedFile.children_by_field(parsed, node, sig_fields[i])
+        for j in 0..kids.len() {
+            collect_identifiers_into(parsed, kids[j], .None, mut found)
+        }
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "parameters") is .Some(params) {
+        let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+        for i in 0..pkids.len() {
+            let p = pkids[i]
+            let pfields: [str; 2] = ["value", "type"]
+            for j in 0..pfields.len() {
+                let fkids = pristine.syntax.ParsedFile.children_by_field(parsed, p, pfields[j])
+                for k in 0..fkids.len() {
+                    collect_identifiers_into(parsed, fkids[k], .None, mut found)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn module_references(parsed: pristine.syntax.ParsedFile, node: u32, shadowed: Set<str>) -> Set<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if !is_py_ref_scope(kind) {
+        return set_diff(identifiers(parsed, node), shadowed)
+    }
+    let local: Set<str> = Set.new()
+    let param_names = pristine.syntax.python_parameter_names(parsed, node)
+    for i in 0..param_names.len() {
+        local.insert(param_names[i].clone())
+    }
+    let raw_refs: Set<str> = Set.new()
+    let nested: Vec<u32> = []
+    let body = if pristine.checks.core.str_in(pristine.syntax.COMPREHENSION_KINDS, kind) {
+        node
+    } else {
+        pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") ?? node
+    }
+    let pending = pristine.syntax.ParsedFile.named_children(parsed, body)
+    while pending.len() > 0 {
+        let member = pending.pop() catch { NotFound { .. } => break }
+        let mk = pristine.syntax.ParsedFile.kind_of(parsed, member)
+        if mk == "identifier" {
+            if pristine.checks.core.is_plain_identifier(parsed, member) {
+                raw_refs.insert(pristine.syntax.ParsedFile.text_of(parsed, member).clone())
+            }
+            continue
+        }
+        if pristine.checks.core.str_in(LOCAL_BINDING_KINDS, mk) {
+            let bnames = bound_names(parsed, member).items_view()
+            for i in 0..bnames.len() {
+                local.insert(bnames[i].clone())
+            }
+        } else if mk == "import_statement" || mk == "import_from_statement" {
+            add_imported_names(parsed, member, mut local)
+        }
+        if is_py_ref_scope(mk) {
+            nested.push(member)
+            continue
+        }
+        let mkids = pristine.syntax.ParsedFile.named_children(parsed, member)
+        for i in 0..mkids.len() {
+            pending.push(mkids[i])
+        }
+    }
+    let masked = set_union(shadowed, local)
+    let refs = set_diff(raw_refs, masked)
+    let inner_shad = if kind == "class_definition" { shadowed } else { masked }
+    for i in 0..nested.len() {
+        let nr = module_references(parsed, nested[i], inner_shad).items_view()
+        for j in 0..nr.len() {
+            refs.insert(nr[j].clone())
+        }
+    }
+    let sig_refs = set_diff(py_signature_references(parsed, node), shadowed).items_view()
+    for i in 0..sig_refs.len() {
+        refs.insert(sig_refs[i].clone())
+    }
+    refs
+}
+
+priv fn is_script_scope(kind: str) -> bool {
+    pristine.checks.core.str_in(pristine.syntax.FUNCTION_KINDS, kind) || kind == "class_declaration" || kind == "class"
+}
+
+priv fn script_parameters(parsed: pristine.syntax.ParsedFile, node: u32) -> Set<str> {
+    let found: Set<str> = Set.new()
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "parameters") is .Some(params) {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+        for i in 0..kids.len() {
+            let p = pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "pattern") ?? kids[i]
+            collect_identifiers_into(parsed, p, .None, mut found)
+        }
+        return found
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "parameter") is .Some(param) {
+        collect_identifiers_into(parsed, param, .None, mut found)
+    }
+    found
+}
+
+priv fn script_references(parsed: pristine.syntax.ParsedFile, node: u32, shadowed: Set<str>) -> Set<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return set_diff(identifiers(parsed, node), shadowed)
+    }
+    if !is_script_scope(kind) {
+        return set_diff(identifiers(parsed, node), shadowed)
+    }
+    let local = script_parameters(parsed, node)
+    let raw_refs: Set<str> = Set.new()
+    let nested: Vec<u32> = []
+    let scopes: Vec<str> = []
+    let fns = pristine.syntax.FUNCTION_KINDS
+    for i in 0..fns.len() {
+        scopes.push(fns[i].clone())
+    }
+    scopes.push("class_declaration")
+    scopes.push("class")
+    let own = pristine.syntax.own_nodes_in_scope(parsed, body, scopes.view_of(), .None)
+    for i in 0..own.len() {
+        let member = own[i]
+        let mk = pristine.syntax.ParsedFile.kind_of(parsed, member)
+        if pristine.checks.core.str_in(SCRIPT_REF_KINDS, mk) {
+            raw_refs.insert(pristine.syntax.ParsedFile.text_of(parsed, member).clone())
+            continue
+        }
+        if is_script_scope(mk) || pristine.checks.core.str_in(SCRIPT_LOCAL_KINDS, mk) {
+            let name = match pristine.syntax.ParsedFile.child_by_field(parsed, member, "name") {
+                .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n)
+                .None => ""
+            }
+            local.insert(name.clone())
+        }
+        if is_script_scope(mk) {
+            nested.push(member)
+        }
+    }
+    let masked = set_union(shadowed, local)
+    let found = set_diff(raw_refs, masked)
+    let inner_shad = if kind == "class" || kind == "class_declaration" { shadowed } else { masked }
+    for i in 0..nested.len() {
+        let nr = script_references(parsed, nested[i], inner_shad).items_view()
+        for j in 0..nr.len() {
+            found.insert(nr[j].clone())
+        }
+    }
+    found
+}
+
+priv fn declaration_refs(parsed: pristine.syntax.ParsedFile, mut decls: Vec<Declaration>, idx: u64) -> Set<str> {
+    if decls[idx].cached_refs is .Some(r) {
+        return r.clone()
+    }
+    let d_node = decls[idx].node
+    let d_kind = decls[idx].kind
+    let d_names = decls[idx].names.clone()
+    let raw = if d_kind == REF_KIND_INDEXED {
+        identifiers(parsed, d_node)
+    } else if d_kind == REF_KIND_MODULE {
+        module_references(parsed, d_node, Set.new())
+    } else {
+        script_references(parsed, d_node, Set.new())
+    }
+    let refs = set_diff(raw, d_names)
+    decls[idx] = Declaration {
+        names: d_names,
+        node: d_node,
+        source_text: decls[idx].source_text.clone(),
+        kind: d_kind,
+        cached_refs: .Some(refs.clone()),
+    }
+    refs
+}
+
+priv fn is_type_reference(
+    parsed: pristine.syntax.ParsedFile,
+    node: Option<u32>,
+    imports: Map<str, str>,
+    has_imports: bool,
+) -> bool {
+    let .Some(n) = node else {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, n)
+    if kind != "identifier" && kind != "attribute" {
+        return false
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, n)
+    if pristine.checks.core.str_in(BUILTIN_TYPES, text) {
+        return true
+    }
+    if !has_imports {
+        return false
+    }
+    if pristine.syntax.python_qualified_callee(text, imports) is .Some(qualified) {
+        for i in 0..TYPING_MODULES.len() {
+            if qualified.starts_with(TYPING_MODULES[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_union_members(parsed: pristine.syntax.ParsedFile, node: u32, mut out: Vec<u32>) {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "binary_operator" {
+        out.push(node)
+        return
+    }
+    let is_pipe = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator") {
+        .Some(op) => pristine.syntax.ParsedFile.text_of(parsed, op) == "|"
+        .None => false
+    }
+    if !is_pipe {
+        out.push(node)
+        return
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") is .Some(left) {
+        collect_union_members(parsed, left, mut out)
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "right") is .Some(right) {
+        collect_union_members(parsed, right, mut out)
+    }
+}
+
+priv fn is_type_constructor(name: str) -> bool {
+    if name == "pydantic.create_model" {
+        return true
+    }
+    if name.starts_with("typing.") {
+        return pristine.checks.core.str_in(TYPE_CONSTRUCTOR_NAMES, name[7..name.len()])
+    }
+    if name.starts_with("typing_extensions.") {
+        return pristine.checks.core.str_in(TYPE_CONSTRUCTOR_NAMES, name[18..name.len()])
+    }
+    false
+}
+
+priv fn is_type_call(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    imports: Map<str, str>,
+    has_imports: bool,
+) -> bool {
+    if !has_imports {
+        return false
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+        return false
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, func)
+    if pristine.syntax.python_qualified_callee(text, imports) is .Some(qualified) {
+        return is_type_constructor(qualified)
+    }
+    false
+}
+
+priv fn is_type_expression(
+    parsed: pristine.syntax.ParsedFile,
+    node: Option<u32>,
+    imports: Map<str, str>,
+    has_imports: bool,
+) -> bool {
+    let .Some(n) = node else {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, n)
+    if kind == "subscript" {
+        return is_type_reference(
+            parsed,
+            pristine.syntax.ParsedFile.child_by_field(parsed, n, "value"),
+            imports,
+            has_imports,
+        )
+    }
+    if kind == "call" {
+        return is_type_call(parsed, n, imports, has_imports)
+    }
+    if kind == "binary_operator" {
+        let members: Vec<u32> = []
+        collect_union_members(parsed, n, mut members)
+        if members.len() <= 1 {
+            return false
+        }
+        for i in 0..members.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, members[i]) == "none"
+                || is_type_expression(parsed, .Some(members[i]), imports, has_imports)
+            {
+                return true
+            }
+        }
+        return false
+    }
+    is_type_reference(parsed, .Some(n), imports, has_imports)
+}
+
+priv fn is_exempt_binding(
+    parsed: pristine.syntax.ParsedFile,
+    binding: u32,
+    names: [str],
+    imports: Map<str, str>,
+    has_imports: bool,
+) -> bool {
+    let all_special = for i in 0..names.len() {
+        if !is_special_name(names[i]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_special {
+        return true
+    }
+    let type_node = pristine.syntax.ParsedFile.child_by_field(parsed, binding, "type")
+    if type_node is .Some(tn) {
+        if pristine.syntax.ParsedFile.text_of(parsed, tn).ends_with("TypeAlias") {
+            return true
+        }
+    }
+    let val = value_of(parsed, binding)
+    if val is .Some(v) {
+        let text = pristine.syntax.ParsedFile.text_of(parsed, v)
+        for i in 0..IMPORT_CALL_PREFIXES.len() {
+            if text.starts_with(IMPORT_CALL_PREFIXES[i]) {
+                return true
+            }
+        }
+    }
+    type_node.is_none() && is_type_expression(parsed, val, imports, has_imports)
+}
+
+priv fn all_covered(work: Set<str>, decls: Vec<Declaration>, suffix: [u64]) -> bool {
+    for i in 0..suffix.len() {
+        if !sets_overlap(work, decls[suffix[i]].names) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn grow_pass(
+    pending: [u64],
+    mut decls: Vec<Declaration>,
+    mut work: Set<str>,
+    known: Set<str>,
+    parsed: pristine.syntax.ParsedFile,
+) -> (Vec<u64>, bool) {
+    let grown = false
+    let next_pending: Vec<u64> = []
+    for i in 0..pending.len() {
+        let idx = pending[i]
+        let name_matched = sets_overlap(work, decls[idx].names)
+        let src_ok = if name_matched {
+            true
+        } else {
+            let src = decls[idx].source_text.clone()
+            let wlist = work.items_view()
+            for j in 0..wlist.len() {
+                if src.contains(wlist[j]) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if !name_matched && !src_ok {
+            next_pending.push(idx)
+            continue
+        }
+        let refs = declaration_refs(parsed, mut decls, idx)
+        if !name_matched && !sets_overlap(work, refs) {
+            next_pending.push(idx)
+            continue
+        }
+        let before = work.len()
+        let dnames = decls[idx].names.items_view()
+        for j in 0..dnames.len() {
+            work.insert(dnames[j].clone())
+        }
+        let rlist = refs.items_view()
+        for j in 0..rlist.len() {
+            if known.contains(rlist[j]) {
+                work.insert(rlist[j].clone())
+            }
+        }
+        if work.len() > before {
+            grown = true
+        }
+    }
+    (next_pending, grown)
+}
+
+priv fn expand_related(
+    related: Set<str>,
+    mut decls: Vec<Declaration>,
+    init_pending: Vec<u64>,
+    known: Set<str>,
+    suffix: [u64],
+    parsed: pristine.syntax.ParsedFile,
+) -> Set<str> {
+    let work = related.clone()
+    let pending = init_pending.clone()
+    while !all_covered(work, decls, suffix) {
+        let (next_pending, grown) = grow_pass(pending.view_of(), mut decls, mut work, known, parsed)
+        if !grown {
+            break
+        }
+        pending = next_pending
+    }
+    work
+}
+
+priv fn reads_adjacent_dependencies(
+    parsed: pristine.syntax.ParsedFile,
+    binding: u32,
+    names: Set<str>,
+    mut decls: Vec<Declaration>,
+    last_decls: Map<str, u64>,
+    known: Set<str>,
+) -> bool {
+    if known.len() == 0 {
+        return false
+    }
+    let deps: Set<str> = Set.new()
+    for i in 0..REFERENCE_FIELDS.len() {
+        let kids = pristine.syntax.ParsedFile.children_by_field(parsed, binding, REFERENCE_FIELDS[i])
+        for j in 0..kids.len() {
+            collect_identifiers_into(parsed, kids[j], .Some(known.clone()), mut deps)
+        }
+    }
+    if deps.len() == 0 {
+        return false
+    }
+    let dep_list = deps.items_view()
+    let has_start = false
+    let start: u64 = 0
+    for i in 0..dep_list.len() {
+        if last_decls.lookup(dep_list[i]) is .Some(idx) {
+            if !has_start || idx < start {
+                start = idx
+                has_start = true
+            }
+        }
+    }
+    let suffix: Vec<u64> = []
+    if has_start {
+        for i in start..decls.len() {
+            suffix.push(i)
+        }
+    }
+    let related = set_union(deps, names)
+    let expanded = expand_related(related, mut decls, suffix, known, suffix.view_of(), parsed)
+    if all_covered(expanded, decls, suffix.view_of()) {
+        return true
+    }
+    if suffix.len() == decls.len() {
+        return false
+    }
+    let all_pending: Vec<u64> = []
+    for i in 0..decls.len() {
+        all_pending.push(i)
+    }
+    let expanded2 = expand_related(expanded, mut decls, all_pending, known, suffix.view_of(), parsed)
+    all_covered(expanded2, decls, suffix.view_of())
+}
+
+priv fn collect_stmt_bindings(parsed: pristine.syntax.ParsedFile, stmt: u32, is_py: bool) -> Vec<u32> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+    if is_py {
+        if kind == "assignment" { [stmt] } else { [] }
+    } else if kind == "variable_declarator" {
+        [stmt]
+    } else if kind == "lexical_declaration" || kind == "variable_declaration" {
+        let out: Vec<u32> = []
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "variable_declarator" {
+                out.push(kids[i])
+            }
+        }
+        out
+    } else {
+        []
+    }
+}
+
+priv fn has_trailing_binding(parsed: pristine.syntax.ParsedFile, stmts: [u32], is_py: bool) -> bool {
+    let started = false
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+        let is_start = if is_py {
+            pristine.checks.core.str_in(PYTHON_START_KINDS, kind)
+        } else {
+            pristine.checks.core.str_in(SCRIPT_START_KINDS, kind)
+        }
+        if is_start {
+            started = true
+        }
+        let bindings = collect_stmt_bindings(parsed, stmt, is_py)
+        for j in 0..bindings.len() {
+            let is_fn = is_function_valued(parsed, value_of(parsed, bindings[j]))
+            if started && !is_fn {
+                return true
+            }
+            if is_fn {
+                started = true
+            }
+        }
+    }
+    false
+}
+
+priv fn add_declaration(
+    parsed: pristine.syntax.ParsedFile,
+    mut decls: Vec<Declaration>,
+    mut last_decls: Map<str, u64>,
+    mut known: Set<str>,
+    node: u32,
+    names: Set<str>,
+    kind: u8,
+) {
+    let idx = decls.len()
+    let nlist = names.items_view()
+    for i in 0..nlist.len() {
+        last_decls.insert(nlist[i].clone(), idx)
+        known.insert(nlist[i].clone())
+    }
+    decls.push(Declaration {
+        names: names.clone(),
+        node,
+        source_text: pristine.syntax.ParsedFile.text_of(parsed, node).clone(),
+        kind,
+        cached_refs: .None,
+    })
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language == .Rust || parsed.language == .Blood {
+        return rust_or_blood_findings(parsed)
+    }
+    let is_py = parsed.language == .Python
+    if is_py && !parsed.text.contains("=") {
+        return []
+    }
+    let stmts = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    if !has_trailing_binding(parsed, stmts.view_of(), is_py) {
+        return []
+    }
+    let imports: Map<str, str> = if is_py {
+        pristine.syntax.python_import_bindings(parsed)
+    } else {
+        Map.new()
+    }
+    let decls: Vec<Declaration> = []
+    let last_decls: Map<str, u64> = Map.new()
+    let known: Set<str> = Set.new()
+    let started = false
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+        let is_start = if is_py {
+            pristine.checks.core.str_in(PYTHON_START_KINDS, kind)
+        } else {
+            pristine.checks.core.str_in(SCRIPT_START_KINDS, kind)
+        }
+        let bindings = collect_stmt_bindings(parsed, stmt, is_py)
+        if is_start {
+            started = true
+        }
+        if started && bindings.len() == 0 {
+            let def_names: Set<str> = Set.new()
+            let self_names = bound_names(parsed, stmt).items_view()
+            for j in 0..self_names.len() {
+                def_names.insert(self_names[j].clone())
+            }
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+            for j in 0..kids.len() {
+                let cnames = bound_names(parsed, kids[j]).items_view()
+                for k in 0..cnames.len() {
+                    def_names.insert(cnames[k].clone())
+                }
+            }
+            if def_names.len() > 0 {
+                let rkind = if is_py { REF_KIND_MODULE } else { REF_KIND_SCRIPT }
+                add_declaration(parsed, mut decls, mut last_decls, mut known, stmt, def_names, rkind)
+            }
+        }
+        for j in 0..bindings.len() {
+            let b = bindings[j]
+            let is_def = is_function_valued(parsed, value_of(parsed, b))
+            let names = bound_names(parsed, b)
+            let name_view = names.items_view()
+            let misplaced = started
+                && !is_def
+                && name_view.len() > 0
+                && !is_exempt_binding(parsed, b, name_view, imports, is_py)
+                && !reads_adjacent_dependencies(parsed, b, names, mut decls, last_decls, known)
+            if misplaced {
+                let name_vec: Vec<str> = []
+                for k in 0..name_view.len() {
+                    name_vec.push(name_view[k].clone())
+                }
+                name_vec.sort()
+                let line = pristine.syntax.ParsedFile.line_of(parsed, b)
+                let joined = std.text.join(name_vec, ", ")
+                let message = "${MESSAGE_PREFIX}${joined}${MESSAGE_SUFFIX}"
+                out.push(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Warning, message))
+            }
+            if is_def {
+                started = true
+            }
+            if started && names.len() > 0 {
+                add_declaration(parsed, mut decls, mut last_decls, mut known, b, names, REF_KIND_INDEXED)
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,167 @@
+/// Unnecessary Materialization and Redundant Allocations (`STR-34`).
+namespace pristine.checks.rules.str_34_materialization
+
+priv const CHECK_ID: str = "STR-34"
+priv const TITLE: str = "Unnecessary Materialization and Redundant Allocations"
+priv const SUMMARY: str = "Provably redundant Rust materializations and clones discarded immediately (warning): `.collect::<Vec<_>>().len()/is_empty()`, `.collect::<Vec<_>>().into_iter()/iter()` chained through lazy adapters into a single-pass terminal `Iterator` consumer, `.to_vec().iter()/len()/is_empty()`, and `.clone()`/`.to_owned()` followed immediately by `&self` read-only methods. Ownership-producing `.to_vec().into_iter()`, escaping iterators, `DoubleEndedIterator`/`ExactSizeIterator` steps (`.rev()`, `.next_back()`, `.len()`), and test scopes are exempt."
+
+priv const TO_VEC_READ_ZERO_ARG: [str; 3] = ["iter", "len", "is_empty"]
+priv const LAZY_SINGLE_PASS_ADAPTERS: [str; 16] = [
+    "map", "filter", "filter_map", "flat_map", "take", "skip", "enumerate", "zip",
+    "chain", "cloned", "copied", "inspect", "flatten", "fuse", "step_by", "peekable",
+]
+priv const TERMINAL_SINGLE_PASS_CONSUMERS: [str; 22] = [
+    "for_each", "try_for_each", "fold", "try_fold", "reduce", "count", "any", "all",
+    "find", "find_map", "position", "sum", "product", "min", "max", "min_by", "max_by",
+    "min_by_key", "max_by_key", "collect", "partition", "unzip",
+]
+priv const BORROW_READ_ZERO_ARG: [str; 14] = [
+    "len", "is_empty", "iter", "as_str", "as_slice", "as_bytes", "as_deref",
+    "chars", "bytes", "trim", "first", "last", "keys", "values",
+]
+priv const BORROW_READ_ONE_ARG: [str; 5] = ["contains", "contains_key", "starts_with", "ends_with", "get"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_RUST_ONLY,
+        run,
+    )
+}
+
+priv fn is_borrow_read_method(method: str, arity: u64) -> bool {
+    (arity == 0 && pristine.checks.core.str_in(BORROW_READ_ZERO_ARG, method))
+        || (arity == 1 && pristine.checks.core.str_in(BORROW_READ_ONE_ARG, method))
+}
+
+priv fn is_vec_turbofish(text: str) -> bool {
+    let compact = pristine.syntax.compact_str(text)
+    let inner = if compact.starts_with("::<") {
+        compact[3..compact.len()].clone()
+    } else if compact.starts_with("<") {
+        compact[1..compact.len()].clone()
+    } else {
+        compact
+    }
+    inner.starts_with("Vec<") || inner.starts_with("std::vec::Vec<") || inner.starts_with("alloc::vec::Vec<")
+}
+
+// Returns (receiver, method_name, args_node, type_args_opt) for a Rust method call.
+priv fn method_call_parts(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(u32, str, u32, Option<u32>)> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call_expression" {
+        return .None
+    }
+    let .Some(func0) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let func = func0
+    let type_args: Option<u32> = .None
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) == "generic_function" {
+        type_args = pristine.syntax.ParsedFile.child_by_field(parsed, func, "type_arguments")
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "function") else {
+            return .None
+        }
+        func = inner
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+        return .None
+    }
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+        return .None
+    }
+    let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else {
+        return .None
+    }
+    .Some((recv, pristine.syntax.ParsedFile.text_of(parsed, field), args, type_args))
+}
+
+priv fn parent_method_call(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(u32, str)> {
+    let .Some(pfield) = pristine.syntax.ParsedFile.parent_of(parsed, call) else { return .None }
+    if pristine.syntax.ParsedFile.kind_of(parsed, pfield) != "field_expression" { return .None }
+    let .Some(p0) = pristine.syntax.ParsedFile.parent_of(parsed, pfield) else { return .None }
+    let parent = if pristine.syntax.ParsedFile.kind_of(parsed, p0) == "generic_function" {
+        let .Some(gp) = pristine.syntax.ParsedFile.parent_of(parsed, p0) else { return .None }
+        gp
+    } else {
+        p0
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "call_expression" { return .None }
+    let .Some((_, method, _, _)) = method_call_parts(parsed, parent) else { return .None }
+    .Some((parent, method))
+}
+
+priv fn reaches_terminal_single_pass(parsed: pristine.syntax.ParsedFile, start: u32) -> bool {
+    let cur = start
+    while parent_method_call(parsed, cur) is .Some((pcall, method)) {
+        if pristine.checks.core.str_in(TERMINAL_SINGLE_PASS_CONSUMERS, method) {
+            return true
+        }
+        if !pristine.checks.core.str_in(LAZY_SINGLE_PASS_ADAPTERS, method) {
+            return false
+        }
+        cur = pcall
+    }
+    false
+}
+
+priv fn is_vec_collect_waste(
+    parsed: pristine.syntax.ParsedFile,
+    outer_call: u32,
+    outer_method: str,
+    outer_arity: u64,
+    type_args_opt: Option<u32>,
+) -> bool {
+    if outer_arity != 0 {
+        return false
+    }
+    let .Some(ta) = type_args_opt else {
+        return false
+    }
+    if !is_vec_turbofish(pristine.syntax.ParsedFile.text_of(parsed, ta)) {
+        return false
+    }
+    if outer_method == "len" || outer_method == "is_empty" {
+        return true
+    }
+    if outer_method == "into_iter" || outer_method == "iter" {
+        return reaches_terminal_single_pass(parsed, outer_call)
+    }
+    false
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if pristine.checks.core.is_exempt_rust_file(parsed) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let outer_call = calls[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, outer_call) { continue }
+        let .Some((recv, outer_method, outer_args, _)) = method_call_parts(parsed, outer_call) else { continue }
+        let .Some((_, inner_method, inner_args, inner_ta)) = method_call_parts(parsed, recv) else { continue }
+        if pristine.syntax.ParsedFile.named_children(parsed, inner_args).len() != 0 { continue }
+        let outer_arity = pristine.syntax.ParsedFile.named_children(parsed, outer_args).len()
+        let redundant = if inner_method == "collect" {
+            is_vec_collect_waste(parsed, outer_call, outer_method, outer_arity, inner_ta)
+        } else if inner_method == "to_vec" {
+            outer_arity == 0 && pristine.checks.core.str_in(TO_VEC_READ_ZERO_ARG, outer_method)
+        } else if inner_method == "clone" || inner_method == "to_owned" {
+            is_borrow_read_method(outer_method, outer_arity)
+        } else {
+            false
+        }
+        if redundant {
+            let msg = "unnecessary materialization `.${inner_method}().${outer_method}(...)`; operate on the iterator or borrowed value directly without allocating"
+            out.push(pristine.checks.core.finding_at(parsed, outer_call, CHECK_ID, .Warning, msg))
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+

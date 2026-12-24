@@ -1,0 +1,292 @@
+namespace pristine.checks.rules.str_18_component_complexity
+
+priv const CHECK_ID: str = "STR-18"
+priv const TITLE: str = "React Component State Soup, Nested JSX Ternaries, and Boolean Prop Explosion"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "PascalCase React components or custom use* hooks with 5+ (warning) or 7+ (error) direct useState / React.useState calls, nested ternary expressions whose branches contain JSX, and *Props interfaces or object type aliases with 4+ (warning) or 6+ (error) optional boolean props in JS/TS/JSX/TSX. Tests and .d.ts are exempt."
+
+priv const STATE_WARNING_THRESHOLD: u64 = 5
+priv const STATE_ERROR_THRESHOLD: u64 = 7
+priv const BOOL_PROPS_WARNING_THRESHOLD: u64 = 4
+priv const BOOL_PROPS_ERROR_THRESHOLD: u64 = 6
+priv const MIN_NESTED_TERNARIES: u64 = 2
+priv const STATE_FIX: str = "consolidate related state into useReducer, a single discriminated-union state object, or a form library"
+priv const TERNARY_FIX: str = "extract conditional JSX into early returns or a helper"
+priv const BOOL_PROPS_FIX: str = "boolean prop explosion creates invalid state combinations; replace mutually exclusive flags with a discriminated union 'variant' prop"
+priv const USE_STATE_CALLEES: [str; 2] = ["useState", "React.useState"]
+priv const BOOL_UNION_PARTS: [str; 2] = ["boolean", "undefined"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv fn count_occurrences_at_least(text: str, needle: str, target: u64) -> bool {
+    let found: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let pos = text.find_from(needle, from) catch { NotFound { .. } => return false }
+        found += 1
+        if found >= target {
+            return true
+        }
+        from = pos + needle.len()
+    }
+    false
+}
+
+priv fn has_ternary_ancestor(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let holder = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while holder is .Some(current) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, current)
+        if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, k) {
+            return false
+        }
+        if k == "ternary_expression" {
+            return true
+        }
+        holder = pristine.syntax.ParsedFile.parent_of(parsed, current)
+    }
+    false
+}
+
+priv fn branch_has_jsx(parsed: pristine.syntax.ParsedFile, branch: Option<u32>) -> bool {
+    let .Some(root) = branch else {
+        return false
+    }
+    let root_kind = pristine.syntax.ParsedFile.kind_of(parsed, root)
+    if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, root_kind) {
+        return false
+    }
+    if pristine.syntax.contains_str(pristine.checks.boundaries.JSX_KINDS, root_kind) {
+        return true
+    }
+    let stack: Vec<u32> = pristine.syntax.ParsedFile.children(parsed, root)
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(pristine.checks.boundaries.JSX_KINDS, k) {
+            return true
+        }
+        if !pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, k) {
+            let kids = pristine.syntax.ParsedFile.children(parsed, cur)
+            for i in 0..kids.len() {
+                stack.push(kids[i])
+            }
+        }
+    }
+    false
+}
+
+priv fn nested_jsx_ternary_finding(parsed: pristine.syntax.ParsedFile, ternary: u32) -> Option<pristine.model.Finding> {
+    if !has_ternary_ancestor(parsed, ternary) {
+        return .None
+    }
+    let consequence = pristine.syntax.ParsedFile.child_by_field(parsed, ternary, "consequence")
+    let alternative = pristine.syntax.ParsedFile.child_by_field(parsed, ternary, "alternative")
+    if branch_has_jsx(parsed, consequence) || branch_has_jsx(parsed, alternative) {
+        .Some(pristine.checks.boundaries.frontend_finding(
+            parsed,
+            ternary,
+            CHECK_ID,
+            .Warning,
+            "nested JSX ternary expression; ${TERNARY_FIX}",
+        ))
+    } else {
+        .None
+    }
+}
+
+priv fn is_optional_boolean_prop(parsed: pristine.syntax.ParsedFile, prop: u32) -> bool {
+    let has_q = false
+    let kids = pristine.syntax.ParsedFile.children(parsed, prop)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "?" {
+            has_q = true
+            break
+        }
+    }
+    if !has_q {
+        return false
+    }
+    let .Some(ann) = pristine.syntax.ParsedFile.child_by_field(parsed, prop, "type") else {
+        return false
+    }
+    let ann_kids = pristine.syntax.ParsedFile.named_children(parsed, ann)
+    if ann_kids.len() != 1 {
+        return false
+    }
+    let ty = ann_kids[0]
+    let ty_kind = pristine.syntax.ParsedFile.kind_of(parsed, ty)
+    if ty_kind == "predefined_type" {
+        return pristine.syntax.ParsedFile.text_of(parsed, ty) == "boolean"
+    }
+    if ty_kind != "union_type" {
+        return false
+    }
+    let parts = pristine.checks.boundaries.py_non_comment_children(parsed, ty)
+    let has_bool = false
+    for i in 0..parts.len() {
+        let t = pristine.syntax.ParsedFile.text_of(parsed, parts[i])
+        if !pristine.syntax.contains_str(BOOL_UNION_PARTS, t) {
+            return false
+        }
+        if t == "boolean" {
+            has_bool = true
+        }
+    }
+    has_bool
+}
+
+priv fn boolean_props_finding(
+    parsed: pristine.syntax.ParsedFile,
+    decl: u32,
+    is_interface: bool,
+) -> Option<pristine.model.Finding> {
+    let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "name") else {
+        return .None
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+    if !name.ends_with("Props") {
+        return .None
+    }
+    let body: u32 = if is_interface {
+        let .Some(b) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "body") else {
+            return .None
+        }
+        b
+    } else {
+        let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "value") else {
+            return .None
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, val) != "object_type" {
+            return .None
+        }
+        val
+    }
+    let count: u64 = 0
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "property_signature"
+            && is_optional_boolean_prop(parsed, kids[i])
+        {
+            count += 1
+        }
+    }
+    if count < BOOL_PROPS_WARNING_THRESHOLD {
+        return .None
+    }
+    let severity: pristine.model.Severity = if count >= BOOL_PROPS_ERROR_THRESHOLD { .Error } else { .Warning }
+    .Some(pristine.checks.boundaries.frontend_finding(
+        parsed,
+        decl,
+        CHECK_ID,
+        severity,
+        "'${name}' declares ${count} optional boolean props; ${BOOL_PROPS_FIX}",
+    ))
+}
+
+priv fn state_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let counts: Map<u32, u64> = Map.new()
+    let order: Vec<u32> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, call)
+        if !txt.contains("useState") {
+            continue
+        }
+        if !pristine.syntax.contains_str(USE_STATE_CALLEES, pristine.checks.boundaries.callee_text(parsed, call)) {
+            continue
+        }
+        let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, call) else {
+            continue
+        }
+        if !pristine.syntax.contains_str(pristine.checks.boundaries.SCRIPT_FN_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, func)) {
+            continue
+        }
+        let prev = counts.lookup(func) ?? 0
+        if prev == 0 {
+            order.push(func)
+        }
+        counts.insert(func, prev + 1)
+    }
+    let has_over = for i in 0..order.len() {
+        if (counts.lookup(order[i]) ?? 0) >= STATE_WARNING_THRESHOLD {
+            break true
+        }
+    } else { false }
+    if !has_over {
+        return []
+    }
+    let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..order.len() {
+        let func = order[i]
+        let count = counts.lookup(func) ?? 0
+        if count < STATE_WARNING_THRESHOLD {
+            continue
+        }
+        let role = pristine.checks.boundaries.ScriptContext.scope_role(ctx, parsed, func, false)
+        let .Some(label) = role.label else {
+            continue
+        }
+        let severity: pristine.model.Severity = if count >= STATE_ERROR_THRESHOLD { .Error } else { .Warning }
+        out.push(pristine.checks.boundaries.frontend_finding(
+            parsed,
+            func,
+            CHECK_ID,
+            severity,
+            "component or hook '${label}' has ${count} useState calls; ${STATE_FIX}",
+        ))
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.eligible_script(parsed) {
+        return []
+    }
+    let text = parsed.text
+    let check_state = count_occurrences_at_least(text, "useState", STATE_WARNING_THRESHOLD)
+    let check_ternary = text.contains("<") && text.contains(":") && count_occurrences_at_least(text, "?", MIN_NESTED_TERNARIES)
+    let check_props = pristine.checks.boundaries.is_ts_language(parsed.language)
+        && text.contains("Props")
+        && count_occurrences_at_least(text, "boolean", BOOL_PROPS_WARNING_THRESHOLD)
+    if !check_state && !check_ternary && !check_props {
+        return []
+    }
+    let findings: Vec<pristine.model.Finding> = if check_state { state_findings(parsed) } else { [] }
+    if check_ternary {
+        let ternaries = pristine.syntax.ParsedFile.nodes_of(parsed, "ternary_expression")
+        for i in 0..ternaries.len() {
+            if nested_jsx_ternary_finding(parsed, ternaries[i]) is .Some(hit) {
+                findings.push(move hit)
+            }
+        }
+    }
+    if check_props {
+        let ifaces = pristine.syntax.ParsedFile.nodes_of(parsed, "interface_declaration")
+        for i in 0..ifaces.len() {
+            if boolean_props_finding(parsed, ifaces[i], true) is .Some(hit) {
+                findings.push(move hit)
+            }
+        }
+        let aliases = pristine.syntax.ParsedFile.nodes_of(parsed, "type_alias_declaration")
+        for i in 0..aliases.len() {
+            if boolean_props_finding(parsed, aliases[i], false) is .Some(hit) {
+                findings.push(move hit)
+            }
+        }
+    }
+    if findings.len() > 1 {
+        findings.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    findings
+}

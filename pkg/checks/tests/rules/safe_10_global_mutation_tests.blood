@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_10_global_mutation
+
+test "safe_10 detects global mutation across python, script, and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/g.py", .Python, "ITEMS = []\ndef add(x):\n    ITEMS.append(x)\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_global = pristine.syntax.ParsedFile.parse("src/g.py", .Python, "COUNT = 0\ndef bump():\n    global COUNT\n    COUNT += 1\n", false)
+        assert(run(py_global).len() == 1)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/g.ts", .TypeScript, "let count = 0\nfunction bump() { count += 1 }\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/global_state.rs", .Rust, "static mut STATE: usize = 0;\nfn bump() { unsafe { STATE += 1; } }\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/global_state.rs", .Rust, "static PARSED_CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache));\nfn f() { PARSED_CACHE.lock().unwrap(); }\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

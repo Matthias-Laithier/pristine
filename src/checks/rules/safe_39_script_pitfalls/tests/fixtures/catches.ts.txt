@@ -1,6 +1,0 @@
-try { a(); } catch (e) { throw e; }
-try { a(); } catch (err) { log(err); throw new Error('boom'); }
-try { a(); } catch (err) { throw new TypeError('bad type'); }
-try { a(); } catch (err) { throw new ApiError('boom', 500); }
-try { a(); } catch (err) { throw new Error('boom', { cause: err }); }
-try { a(); } catch (err) { throw new Error(String(err)); }

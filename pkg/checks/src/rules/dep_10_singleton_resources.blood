@@ -1,0 +1,318 @@
+namespace pristine.checks.rules.dep_10_singleton_resources
+
+priv const CHECK_ID: str = "DEP-10"
+priv const TITLE: str = "Duplicate Singleton Resource Construction"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Detects heavyweight singleton resources (database engines/pools, Prisma/Redis/Supabase/QueryClient/HTTP client pools, AI/vector/cloud SDK clients, Rust HTTP/database/Redis clients and Tokio runtimes, and Python pydantic-settings BaseSettings subclasses) constructed in more than one non-test Python, JS/TS, or Rust module. Tests, migrations, alembic, scripts, and __main__.py are exempt. Cargo benches, examples, test helpers, and Rust test-support files are also exempt."
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS | pristine.model.FACT_SINGLETONS,
+    )
+}
+
+priv fn is_skipped(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
+    match outcomes.get_view(path) {
+        .Some(.Skipped { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn lang_family(path: str) -> str {
+    let low = pristine.files.ascii_lower(path)
+    if low.ends_with(".py") {
+        "python"
+    } else if low.ends_with(".rs") {
+        "rust"
+    } else {
+        "script"
+    }
+}
+
+priv fn lang_of_path(path: str) -> Option<pristine.syntax.Language> {
+    let low = pristine.files.ascii_lower(path)
+    if low.ends_with(".py") { .Some(.Python) }
+    else if low.ends_with(".rs") { .Some(.Rust) }
+    else if low.ends_with(".tsx") { .Some(.Tsx) }
+    else if low.ends_with(".ts") || low.ends_with(".mts") || low.ends_with(".cts") { .Some(.TypeScript) }
+    else if low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".mjs") || low.ends_with(".cjs") { .Some(.JavaScript) }
+    else { .None }
+}
+
+priv fn duplicate_finding(path: str, line: u64, key: str, is_settings: bool, others: str) -> pristine.model.Finding {
+    let decision = if is_settings { "settings" } else { "resource" }
+    let how = if is_settings { "with @lru_cache or " } else { "" }
+    pristine.model.Finding.code(
+        path,
+        line,
+        CHECK_ID,
+        .Error,
+        "singleton ${decision} '${key}' constructed in multiple modules (also in ${others}); construct once ${how}in lifespan/composition root and inject it",
+    )
+}
+
+priv fn record_site(
+    mut sites: Map<str, Map<str, u64>>,
+    site_key: str,
+    path: str,
+    line: u64,
+) {
+    let mods: Map<str, u64> = Map.new()
+    if sites.get_view(site_key) is .Some(existing) {
+        existing.for_each { k, v => mods.insert(k.clone(), v) }
+    }
+    match mods.lookup(path) {
+        .None => { mods.insert(path.clone(), line) },
+        .Some(prev) => {
+            if line < prev {
+                mods.insert(path.clone(), line)
+            }
+        },
+    }
+    sites.insert(site_key.clone(), move mods)
+}
+
+priv fn nearest_manifest_root(path: str, manifest_name: str) -> str needs { std.sys.Fs } {
+    let dir = pristine.imports.dirname(path)
+    let cur = dir.clone()
+    loop {
+        if cur.is_empty() {
+            return if pristine.files.is_file(manifest_name) { cur } else { "" }
+        }
+        let cand = "${cur}/${manifest_name}"
+        if pristine.files.is_file(cand) {
+            return cur
+        }
+        let git_path = "${cur}/.git"
+        if pristine.files.path_exists(git_path) {
+            return ""
+        }
+        if cur == "/" || cur == "." {
+            return ""
+        }
+        let parent = pristine.imports.dirname(cur)
+        if parent == cur {
+            return ""
+        }
+        cur = parent
+    }
+}
+
+pub fn findings_for_sites(
+    sites: Map<str, Map<str, u64>>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    sites.for_each { site_key, mods =>
+        if mods.len() < 2 {
+            return
+        }
+        let parts = site_key.split("\u{0}")
+        if parts.len() < 2 {
+            return
+        }
+        let key = parts[parts.len() - 1]
+        let is_settings = parts.len() >= 4 && parts[parts.len() - 2] == "1"
+        let mkeys = mods.keys_view()
+        for i in 0..mkeys.len() {
+            let p = mkeys[i]
+            if !checked.contains(p) {
+                continue
+            }
+            let line = mods.lookup(p) ?? 1
+            let others: Vec<str> = []
+            for j in 0..mkeys.len() {
+                if mkeys[j] != p {
+                    others.push(mkeys[j].clone())
+                }
+            }
+            others.sort()
+            out.push(duplicate_finding(p, line, key, is_settings, std.text.join(others, ", ")))
+        }
+    }
+    out.sort_by { a, b =>
+        if a.path != b.path {
+            a.path.cmp(b.path)
+        } else if a.line != b.line {
+            a.line.cmp(b.line)
+        } else {
+            a.message.cmp(b.message)
+        }
+    }
+    out
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        val = val * 10 + (b - 48).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn is_packed_row(item: pristine.model.ScriptSpecifierRecord) -> bool {
+    item.line == pristine.checks.composition.PACKED_LINE || (item.line == 0 && item.specifier.contains("\n"))
+}
+
+priv fn resolve_settings_classes(
+    py_rows: [(str, str)],
+) -> (Set<str>, Set<str>) {
+    let known: Set<str> = Set.new()
+    let edge_paths: Vec<str> = []
+    let edge_kinds: Vec<u8> = []
+    let edge_names: Vec<str> = []
+    let edge_bases: Vec<str> = []
+    for i in 0..py_rows.len() {
+        let (path, key) = py_rows[i]
+        if key.starts_with("D:") {
+            let name = key[2..key.len()].clone()
+            known.insert("${path}\u{0}${name}")
+        } else if key.len() >= 3 && key.byte(1) == 58 {
+            let kind = key.byte(0)
+            let rest = key[2..key.len()].clone()
+            let colon_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { std.NotFound { .. } => .None }
+            if colon_opt is .Some(col) {
+                let name = rest[0..col].clone()
+                let base = rest[(col + 1)..rest.len()].clone()
+                edge_paths.push(path.clone())
+                edge_kinds.push(kind)
+                edge_names.push(name)
+                edge_bases.push(base)
+            }
+        }
+    }
+    loop {
+        let names: Set<str> = Set.new()
+        let kitems = known.items_view()
+        for i in 0..kitems.len() {
+            let k = kitems[i]
+            let sep_opt: Option<u64> = try { .Some(k.find("\u{0}")?) } catch { std.NotFound { .. } => .None }
+            if sep_opt is .Some(sep) {
+                names.insert(k[(sep + 1)..k.len()].clone())
+            }
+        }
+        let changed = false
+        for i in 0..edge_paths.len() {
+            let p = edge_paths[i]
+            let kind = edge_kinds[i]
+            let name = edge_names[i]
+            let base = edge_bases[i]
+            let matched = if kind == 76 {
+                known.contains("${p}\u{0}${base}")
+            } else {
+                names.contains(base)
+            }
+            if matched {
+                if known.insert("${p}\u{0}${name}") {
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            return (names, known)
+        }
+    }
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let checked: Set<str> = Set.new()
+    let sites: Map<str, Map<str, u64>> = Map.new()
+    let py_class_rows: Vec<(str, str)> = []
+    let py_packed_rows: Vec<(str, str)> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if is_skipped(ctx.outcomes, p) {
+            continue
+        }
+        checked.insert(p.clone())
+        let family = lang_family(p)
+        let manifest_name = if family == "rust" { "Cargo.toml" } else { "pyproject.toml" }
+        let cached: Option<pristine.model.SingletonFacts> = match ctx.outcomes.get_view(p) {
+            .Some(.Checked { checked: co }) => co.singleton_facts.clone(),
+            _ => .None,
+        }
+        let facts_opt: Option<pristine.model.SingletonFacts> = match cached {
+            .Some(f) => .Some(f),
+            .None => {
+                let .Some(lang) = lang_of_path(p) else { continue }
+                let text = std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => continue,
+                    std.Malformed { .. } => continue,
+                }
+                let parsed = pristine.syntax.ParsedFile.parse(p, lang, text, pristine.files.is_test_path(p))
+                pristine.checks.composition.extract_singleton_facts_from_parsed(parsed)
+            },
+        }
+        if facts_opt is .Some(facts) {
+            if !facts.items.is_empty() {
+                let root = nearest_manifest_root(p, manifest_name)
+                for j in 0..facts.items.len() {
+                    let item = facts.items[j]
+                    if family == "python" {
+                        if item.line == 0 && !item.specifier.contains("\n") {
+                            py_class_rows.push((p.clone(), item.specifier.clone()))
+                        } else if is_packed_row(item) {
+                            py_packed_rows.push((p.clone(), item.specifier.clone()))
+                        } else if item.line > 0 {
+                            let site_key = "${root}\u{0}${family}\u{0}0\u{0}${item.specifier}"
+                            record_site(mut sites, site_key, p, item.line)
+                        }
+                    } else {
+                        let site_key = "${root}\u{0}${family}\u{0}0\u{0}${item.specifier}"
+                        record_site(mut sites, site_key, p, item.line)
+                    }
+                }
+            }
+        }
+    }
+    if py_class_rows.len() > 0 && py_packed_rows.len() > 0 {
+        let (names, known) = resolve_settings_classes(py_class_rows.view_of())
+        if names.len() > 0 {
+            for i in 0..py_packed_rows.len() {
+                let (p, packed) = py_packed_rows[i]
+                let rows = packed.lines()
+                let root_opt: Option<str> = .None
+                for r in 0..rows.len() {
+                    let parts = rows[r].split(":")
+                    if parts.len() != 3 {
+                        continue
+                    }
+                    let target = parts[0]
+                    let caller = parts[1]
+                    let line_str = parts[2]
+                    if !names.contains(target) {
+                        continue
+                    }
+                    if !caller.is_empty() && !known.contains("${p}\u{0}${caller}") {
+                        continue
+                    }
+                    if parse_u64(line_str) is .Some(line) {
+                        let root = match root_opt {
+                            .Some(r0) => r0.clone(),
+                            .None => {
+                                let r0 = nearest_manifest_root(p, "pyproject.toml")
+                                root_opt = .Some(r0.clone())
+                                r0
+                            },
+                        }
+                        let site_key = "${root}\u{0}python\u{0}1\u{0}${target}"
+                        record_site(mut sites, site_key, p, line)
+                    }
+                }
+            }
+        }
+    }
+    findings_for_sites(sites, checked)
+}

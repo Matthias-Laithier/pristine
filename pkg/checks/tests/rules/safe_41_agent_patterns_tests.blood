@@ -1,0 +1,22 @@
+namespace pristine.checks.rules.safe_41_agent_patterns
+
+test "safe_41 flags nextjs client boundary, server action, redirect in try, and env leak" {
+    provide { pristine.ts_ffi.TsC } {
+        let client_page = "'use client'\nexport default function Page() { return <div /> }\n"
+        let p = pristine.syntax.ParsedFile.parse("src/app/page.tsx", .Tsx, client_page, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-41")
+
+        let server_imp = "'use client'\nimport fs from 'fs'\nexport function C() { return <div /> }\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/components/C.tsx", .Tsx, server_imp, false)
+        assert(run(p2).len() == 1)
+
+        let redir = "import { redirect } from 'next/navigation'\nfunction f() { try { redirect('/a') } catch (e) {} }\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/action.ts", .TypeScript, redir, false)
+        assert(run(p3).len() == 1)
+
+        let env_leak = "const k = process.env.NEXT_PUBLIC_API_KEY\n"
+        let p4 = pristine.syntax.ParsedFile.parse("src/cfg.ts", .TypeScript, env_leak, false)
+        assert(run(p4).len() == 1)
+    }
+}

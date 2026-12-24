@@ -1,0 +1,33 @@
+namespace pristine.checks.rules.dep_5_import_time_work
+
+test "dep_5_flags_python_import_time_work_and_exempts_main_guard" {
+    let src = "import os\nTOKEN = os.getenv('TOKEN')\nif __name__ == '__main__':\n    os.getenv('OK')\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/config.py", .Python, src, false))
+        assert found.len() == 1
+        assert found[0].line == 2
+        assert found[0].severity == .Error
+        assert found[0].message.contains("environment read at import time")
+    }
+}
+
+test "dep_5_flags_ts_import_time_env_and_exempts_public_env" {
+    let src = "const SECRET = process.env.API_SECRET;\nconst MODE = process.env.NODE_ENV;\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/env.ts", .TypeScript, src, false))
+        assert found.len() == 1
+        assert found[0].line == 1
+        assert found[0].severity == .Error
+    }
+}
+
+test "dep_5_flags_rust_lazylock_connect" {
+    let src = "use std::net::TcpStream;\nuse std::sync::LazyLock;\nstatic CONN: LazyLock<TcpStream> = LazyLock::new(|| TcpStream::connect(\"127.0.0.1:8080\").unwrap());\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/eager.rs", .Rust, src, false))
+        assert found.len() == 1
+        assert found[0].line == 3
+        assert found[0].severity == .Error
+        assert found[0].message.contains("network call or client construction at import time")
+    }
+}

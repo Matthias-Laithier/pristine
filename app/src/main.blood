@@ -1,0 +1,430 @@
+namespace pristine.app
+
+priv fn anchor_path(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for i in 0..paths.len() {
+        if pristine.files.path_exists(paths[i]) {
+            return paths[i].clone()
+        }
+    }
+    "."
+}
+
+priv fn unchecked_report(path: str, message: str) -> pristine.model.Report {
+    pristine.model.Report {
+        findings: [],
+        unchecked: [pristine.model.ReportPath { path: path.clone(), reason: message.clone() }],
+        skipped: [],
+        checked_files: 0,
+        missing: [],
+        unsupported: [],
+    }
+}
+
+priv fn scope_error_report(diff: Option<str>) -> pristine.model.Report {
+    let scope = match diff {
+        .Some(d) => "--diff $d",
+        .None => "--changed",
+    }
+    unchecked_report(".", "could not resolve git changes for $scope")
+}
+
+priv fn existing_dir_for_cache(cwd: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = if path.starts_with("/") {
+        path.clone()
+    } else {
+        pristine.files.join_path(cwd, path)
+    }
+    if !pristine.files.path_exists(full) {
+        return .None
+    }
+    let canonical = pristine.files.realpath(full)
+    if pristine.files.is_dir(canonical) {
+        .Some(canonical)
+    } else {
+        let par = pristine.files.dirname(canonical)
+        if par.is_empty() { .Some("/") } else { .Some(par) }
+    }
+}
+
+priv fn common_path(paths: [str]) -> Option<str> {
+    if paths.len() == 0 {
+        return .None
+    }
+    let prefix = paths[0].split("/")
+    for i in 1..paths.len() {
+        let cur = paths[i].split("/")
+        let limit = if prefix.len() < cur.len() { prefix.len() } else { cur.len() }
+        let matched: u64 = 0
+        while matched < limit && prefix[matched] == cur[matched] {
+            matched += 1
+        }
+        let next: Vec<str> = []
+        for j in 0..matched {
+            next.push(prefix[j].clone())
+        }
+        prefix = next
+    }
+    if prefix.len() == 0 {
+        return .None
+    }
+    let joined = std.text.join(prefix, "/")
+    if joined.is_empty() && paths[0].starts_with("/") {
+        .Some("/")
+    } else if joined.is_empty() {
+        .None
+    } else {
+        .Some(joined)
+    }
+}
+
+priv fn cache_root_for_paths(paths: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = pristine.files.realpath(pristine.files.current_dir())
+    let has_override = match std.sys.Env.var("PRISTINE_CACHE_DIR") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let target_dirs: Vec<str> = []
+    if paths.is_empty() {
+        target_dirs.push(cwd.clone())
+    } else {
+        for i in 0..paths.len() {
+            if existing_dir_for_cache(cwd, paths[i]) is .Some(d) {
+                target_dirs.push(d)
+            }
+        }
+    }
+    if target_dirs.is_empty() {
+        return .None
+    }
+    let first_repo = pristine.files.git_repo_root(target_dirs[0])
+    if first_repo is .Some(repo0) {
+        let repo0_canon = pristine.files.realpath(repo0)
+        let all_same = for i in 1..target_dirs.len() {
+            match pristine.files.git_repo_root(target_dirs[i]) {
+                .Some(ri) => {
+                    if pristine.files.realpath(ri) != repo0_canon {
+                        break false
+                    }
+                },
+                .None => {
+                    break false
+                },
+            }
+        } else {
+            true
+        }
+        if all_same {
+            return .Some(repo0_canon)
+        }
+    }
+    let any_repo = first_repo.is_some()
+    if !any_repo {
+        for i in 1..target_dirs.len() {
+            if pristine.files.git_repo_root(target_dirs[i]).is_some() {
+                any_repo = true
+                break
+            }
+        }
+    }
+    if any_repo && !has_override {
+        return .None
+    }
+    let .Some(common) = common_path(target_dirs.view_of()) else {
+        return .None
+    }
+    if has_override || target_dirs.contains(common) || common == cwd || common.starts_with("${cwd}/") {
+        .Some(common)
+    } else {
+        .None
+    }
+}
+
+priv fn check_usage_error(args: CheckArgs) -> Option<u8> needs { std.sys.Stdio } {
+    if args.diff_lines && !args.changed && args.diff.is_none() {
+        write_err("pristine: --diff-lines requires --changed or --diff REF\n")
+        return .Some(EXIT_USAGE)
+    }
+    if args.paths.is_empty() && !args.changed && args.diff.is_none() {
+        write_err("pristine: provide at least one path, or pass --changed or --diff REF\n")
+        return .Some(EXIT_USAGE)
+    }
+    if !validate_selectors(args.only) {
+        return .Some(EXIT_USAGE)
+    }
+    .None
+}
+
+pub fn run_check(args: CheckArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, pristine.ts_ffi.TsC } {
+    if check_usage_error(args) is .Some(code) {
+        return code
+    }
+    let options = RenderOptions {
+        only: args.only.clone(),
+        json: args.json,
+        max: args.max,
+        context: args.context,
+        triage: args.triage.clone(),
+        fail_on_warning: args.fail_on_warning,
+        edges: .None,
+    }
+    let contract = pristine.model.load_contract(.Some(anchor_path(args.paths))) catch {
+        err => return print_report(unchecked_report(err.path, err.message), options),
+    }
+    let excludes = pristine.model.cwd_exclude_patterns(contract.exclude, contract.root_dir)
+    for i in 0..args.exclude.len() {
+        excludes.push(args.exclude[i].clone())
+    }
+    let changed = args.changed || args.diff.is_some()
+    let files: Vec<str> = []
+    let missing: Vec<str> = []
+    let stats: Map<str, pristine.files.FileStat> = Map.new()
+    if changed {
+        let .Some(found) = pristine.files.discover_changed(args.paths, args.diff, excludes) else {
+            return print_report(scope_error_report(args.diff), options)
+        }
+        files = found
+    } else {
+        let disc = pristine.files.expand_paths(args.paths, excludes)
+        files = disc.files
+        missing = disc.missing
+        stats = disc.stats
+    }
+    let line_ranges: Option<Map<str, Option<Set<u64>>>> = if args.diff_lines {
+        pristine.files.discover_changed_lines(args.paths, args.diff)
+    } else {
+        .None
+    }
+    if args.diff_lines && line_ranges.is_none() {
+        return print_report(scope_error_report(args.diff), options)
+    }
+    let need_edges = args.triage == "topo"
+    let graph_files: Option<Vec<str>> = if !changed || files.is_empty() {
+        .None
+    } else if !need_edges && !pristine.engine.needs_repository_graph(args.only) {
+        .None
+    } else {
+        let targets: Vec<str> = if args.paths.is_empty() { ["."] } else { args.paths.clone() }
+        .Some(pristine.files.expand_paths(targets, excludes).files)
+    }
+    let cache_root: Option<str> = if args.no_cache {
+        .None
+    } else {
+        cache_root_for_paths(args.paths)
+    }
+    let jobs = match args.jobs {
+        .Some(j) => j,
+        .None => pristine.engine.default_jobs(),
+    }
+    let workers = pristine.engine.WorkerConfig.new(jobs, args.in_process)
+    let exec = pristine.engine.execute_checks(
+        files,
+        stats,
+        workers,
+        cache_root,
+        args.only,
+        need_edges,
+        graph_files,
+    )
+    let merged_missing = exec.report.missing.clone()
+    for i in 0..missing.len() {
+        merged_missing.push(missing[i].clone())
+    }
+    let report = pristine.model.Report {
+        findings: exec.report.findings.clone(),
+        unchecked: exec.report.unchecked.clone(),
+        skipped: exec.report.skipped.clone(),
+        checked_files: exec.report.checked_files,
+        missing: merged_missing,
+        unsupported: exec.report.unsupported.clone(),
+    }
+    let filtered_report = match line_ranges {
+        .Some(ranges) => filter_by_diff_lines(report, ranges),
+        .None => report,
+    }
+    let render_edges: Option<Vec<pristine.model.DependencyEdge>> = if need_edges {
+        .Some(exec.edges)
+    } else {
+        .None
+    }
+    print_report(
+        filtered_report,
+        RenderOptions {
+            only: options.only,
+            json: options.json,
+            max: options.max,
+            context: options.context,
+            triage: options.triage,
+            fail_on_warning: options.fail_on_warning,
+            edges: render_edges,
+        },
+    )
+}
+
+pub fn run_project(args: ProjectArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !validate_selectors(args.only) {
+        return EXIT_USAGE
+    }
+    if !pristine.files.is_dir(args.path) {
+        write_err("pristine: not a directory: ${args.path}\n")
+        return EXIT_USAGE
+    }
+    let options = RenderOptions {
+        only: args.only.clone(),
+        json: args.json,
+        max: args.max,
+        context: false,
+        triage: "density",
+        fail_on_warning: args.fail_on_warning,
+        edges: .None,
+    }
+    print_report(pristine.project.inspect_project(args.path), options)
+}
+
+priv fn run_audit_command(
+    cmd: [str],
+    cwd: str,
+    timeout_ns: u64,
+    limit: u64,
+) -> pristine.audit.ProcessResult needs { std.sys.Process } {
+    let args: Vec<str> = []
+    for i in 1..cmd.len() {
+        args.push(cmd[i].clone())
+    }
+    let spec = std.sys.Command {
+        program: cmd[0].clone(),
+        args: args,
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: timeout_ns,
+    }
+    let out = std.sys.run_bytes(spec, limit) catch {
+        std.sys.IoError { .. } => {
+            return pristine.audit.ProcessResult {
+                returncode: .None,
+                stdout: [],
+                stderr: [],
+                problem: .Some("native tool failed to execute"),
+            }
+        },
+    }
+    if out.timed_out {
+        return pristine.audit.ProcessResult {
+            returncode: .None,
+            stdout: [],
+            stderr: [],
+            problem: .Some("native tool timed out"),
+        }
+    }
+    if out.truncated {
+        return pristine.audit.ProcessResult {
+            returncode: .None,
+            stdout: [],
+            stderr: [],
+            problem: .Some("native tool output exceeded limit"),
+        }
+    }
+    let rc: Option<i32> = match out.status {
+        .Code { code } => .Some(code.to_i32()),
+        _ => .None,
+    }
+    pristine.audit.ProcessResult {
+        returncode: rc,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        problem: .None,
+    }
+}
+
+priv fn resolve_osv_on_path() -> Result<str, pristine.audit.NativeToolUnavailable> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if !path_env.is_empty() {
+        let dirs = path_env.split(":")
+        for i in 0..dirs.len() {
+            if !dirs[i].is_empty() {
+                let candidate = std.path.join(dirs[i], "osv-scanner")
+                if pristine.files.is_file(candidate) {
+                    return .Ok(candidate)
+                }
+            }
+        }
+    }
+    .Err(pristine.audit.unavailable("osv-scanner is not available on PATH"))
+}
+
+pub fn run_audit(args: AuditArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let scan_result = pristine.audit.scan_lockfile_with(
+        args.path,
+        { _name => resolve_osv_on_path() },
+        { cmd, cwd, timeout_ns, limit => run_audit_command(cmd, cwd, timeout_ns, limit) },
+    )
+    let report = pristine.audit.evaluate_scanner(scan_result)
+    let rendered = if args.json {
+        pristine.audit.render_json(report, args.max)
+    } else {
+        pristine.audit.render_text(report, args.max)
+    }
+    write_out("$rendered\n")
+    pristine.audit.audit_exit_code(report).to_u8()
+}
+
+pub fn run_guide() -> u8 needs { std.sys.Stdio } {
+    write_out(pristine.model.GUIDE)
+    EXIT_CLEAN
+}
+
+pub fn run_checks(args: ChecksArgs) -> u8 needs { std.sys.Stdio } {
+    let entries = match pristine.checks.select_entries(args.filters) {
+        .Ok(e) => e,
+        .Err(msg) => {
+            write_err("pristine: $msg\n")
+            return EXIT_USAGE
+        },
+    }
+    let filtered = match args.language {
+        .Some(lang) => pristine.checks.select_entries_for_language(entries, lang),
+        .None => entries,
+    }
+    if args.json {
+        write_out("${render_checks_json(filtered)}\n")
+    } else if !filtered.is_empty() {
+        write_out("${pristine.model.render_checks_text(filtered)}\n")
+    }
+    EXIT_CLEAN
+}
+
+pub fn dispatch(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, pristine.ts_ffi.TsC } {
+    let cmd = match parse_args(raw_args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            write_err("$msg\n")
+            return EXIT_USAGE
+        },
+    }
+    match cmd {
+        .InspectWorker => pristine.engine.worker_main(),
+        .Version => {
+            write_out("pristine $VERSION\n")
+            EXIT_CLEAN
+        },
+        .Help { text } => {
+            write_out(text)
+            EXIT_CLEAN
+        },
+        .Check { args } => run_check(args),
+        .Project { args } => run_project(args),
+        .Audit { args } => run_audit(args),
+        .Impact { args } => emit_cli_output(run_impact(args)),
+        .Map { args } => emit_cli_output(run_map(args)),
+        .Init { args } => emit_cli_output(run_init(args)),
+        .Guide => run_guide(),
+        .Checks { args } => run_checks(args),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, pristine.ts_ffi.TsC } {
+        dispatch(std.os.args())
+    }
+}

@@ -1,0 +1,138 @@
+namespace pristine.checks
+
+pub const LANG_PYTHON: u8 = 1
+pub const LANG_JAVASCRIPT: u8 = 2
+pub const LANG_TYPESCRIPT: u8 = 4
+pub const LANG_TSX: u8 = 8
+pub const LANG_RUST: u8 = 16
+pub const LANG_BLOOD: u8 = 32
+
+pub const LANGS_PYTHON_ONLY: u8 = 1
+pub const LANGS_TS_ONLY: u8 = 12
+pub const LANGS_SCRIPT_ONLY: u8 = 14
+pub const LANGS_RUST_ONLY: u8 = 16
+pub const LANGS_BLOOD_ONLY: u8 = 32
+pub const LANGS_PY_AND_RUST: u8 = 17
+pub const LANGS_PY_AND_SCRIPT: u8 = 15
+pub const LANGS_PY_AND_TS: u8 = 13
+pub const LANGS_SCRIPT_AND_RUST: u8 = 30
+pub const LANGS_RUST_AND_BLOOD: u8 = 48
+pub const LANGS_PY_RUST_BLOOD: u8 = 49
+pub const LANGS_ALL_CORE: u8 = 31
+pub const LANGS_ALL: u8 = 63
+
+pub fn lang_mask(lang: pristine.syntax.Language) -> u8 {
+    match lang {
+        .Python => LANG_PYTHON
+        .JavaScript => LANG_JAVASCRIPT
+        .TypeScript => LANG_TYPESCRIPT
+        .Tsx => LANG_TSX
+        .Rust => LANG_RUST
+        .Blood => LANG_BLOOD
+    }
+}
+
+pub fn supports_lang(mask: u8, lang: pristine.syntax.Language) -> bool {
+    (mask & lang_mask(lang)) != 0
+}
+
+pub fn languages_for_mask(mask: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    if (mask & LANG_PYTHON) != 0 { out.push("python") }
+    if (mask & LANG_JAVASCRIPT) != 0 { out.push("javascript") }
+    if (mask & (LANG_TYPESCRIPT | LANG_TSX)) != 0 { out.push("typescript") }
+    if (mask & LANG_RUST) != 0 { out.push("rust") }
+    if (mask & LANG_BLOOD) != 0 { out.push("blood") }
+    out
+}
+
+pub fn source_languages() -> Vec<str> {
+    ["python", "javascript", "typescript", "rust", "blood"]
+}
+
+pub fn core_source_languages() -> Vec<str> {
+    ["python", "javascript", "typescript", "rust"]
+}
+
+pub struct FileCheck {
+    pub entry: pristine.model.CheckEntry
+    pub lang_mask: u8
+    pub run: fn(pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding>
+}
+
+pub struct PathCheckContext {
+    pub files: Vec<str>
+    pub outcomes: Map<str, pristine.model.Outcome>
+    pub graph_files: Option<Vec<str>>
+    pub graph: Option<pristine.imports.ImportGraph>
+}
+
+pub struct PathCheckSpec {
+    pub entry: pristine.model.CheckEntry
+    pub facts: u64
+}
+
+pub struct ProjectCheckSpec {
+    pub entry: pristine.model.CheckEntry
+}
+
+pub fn make_file_check(
+    check_id: str,
+    title: str,
+    checked_by: str,
+    summary: str,
+    lang_mask: u8,
+    run: fn(pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding>,
+) -> FileCheck {
+    FileCheck {
+        entry: pristine.model.CheckEntry {
+            check_id: check_id.clone(),
+            title: title.clone(),
+            checked_by: checked_by.clone(),
+            scope: .File,
+            summary: summary.clone(),
+            languages: languages_for_mask(lang_mask),
+        },
+        lang_mask,
+        run,
+    }
+}
+
+pub fn make_path_spec(
+    check_id: str,
+    title: str,
+    checked_by: str,
+    summary: str,
+    languages: Vec<str>,
+    facts: u64,
+) -> PathCheckSpec {
+    PathCheckSpec {
+        entry: pristine.model.CheckEntry {
+            check_id: check_id.clone(),
+            title: title.clone(),
+            checked_by: checked_by.clone(),
+            scope: .Path,
+            summary: summary.clone(),
+            languages: languages.clone(),
+        },
+        facts,
+    }
+}
+
+pub fn make_project_spec(
+    check_id: str,
+    title: str,
+    checked_by: str,
+    summary: str,
+) -> ProjectCheckSpec {
+    ProjectCheckSpec {
+        entry: pristine.model.CheckEntry {
+            check_id: check_id.clone(),
+            title: title.clone(),
+            checked_by: checked_by.clone(),
+            scope: .Project,
+            summary: summary.clone(),
+            languages: [],
+        },
+    }
+}

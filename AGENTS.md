@@ -4,45 +4,37 @@
 
 ## Architecture
 
-The distributed CLI is the Cargo binary in `src/main.rs` (library root `src/lib.rs`, build script `build.rs`).
+The distributed CLI is a native Blood 0.0.19 workspace (`workspace.blood`, `package.lock`), with the binary entrypoint in `app/src/main.blood` (`pristine.app.main`).
 
-- `src/checks/rules/` holds auto-discovered file, path, and project checks, one module per rule (`<group>_<number>_<name>/mod.rs`). `src/checks/definitions.rs` owns the check contracts; `src/checks/registry.rs` registers discovered checks in ID order. Shared helpers live in `src/checks/{core,boundaries,composition,testing}/`.
-- File checks receive one parsed file (direct or batched via `VisitorFileCheck`). Path checks receive discovered paths and cached worker facts once in the main process.
-- `src/project/` inspects root tooling configuration without executing the project's gate. Its inspection registry connects checks to repository loading, command parsing, and static-tool configuration readers.
-- `src/catalog/` renders the seven-principle guide and executable check catalog from check descriptors. IDs identify findings and remain stable, without per-ID prose documents.
-- `src/files/` owns discovery and classification; `src/syntax/` owns tree-sitter parsing and shared syntax helpers; `src/clients/` and `src/imports/` own external-client recognition and import-edge readers.
-- `src/engine/` inspects files in isolated worker processes (default) or threads (`--in-process`). `src/services/` owns caching, native-tool provisioning, and scanner boundaries.
-- `src/reports/` owns findings, per-file outcomes, triage, and aggregation; `src/cli/` owns arguments and text/JSON presentation.
-- `src/audit/` validates native OSV evidence and advisory results. Keep extraction, lookup, and verification gaps distinct from security conclusions.
+- `pkg/ts_ffi/` isolates the vendored Tree-sitter 0.27.3 runtime and pinned C grammars (`python 0.25.0`, `javascript 0.25.0`, `typescript/tsx 0.23.2`, `rust 0.24.2`) behind a flat-CST C bridge (`c/ts_bridge.c`) so all checks remain pure Blood.
+- `pkg/syntax/` provides the unified `ParsedFile` flat CST, CSR kind index, native pure-Blood 0.0.19 lexer/parser (`blood_*.blood`), and Python/JS-TS/Rust/Blood syntax, scope, call, and test-scope helpers.
+- `pkg/model/` owns findings, per-file outcomes, reports, Tarjan SCC triage, settings, repository contracts (`pristine.toml` / `[tool.pristine]`), and catalog descriptors.
+- `pkg/files/` owns discovery, exclusion globs, vendor/generated/test classification, path ops, and git diff/hunk readers.
+- `pkg/clients/` owns external-client recognition and dependency-injection detection; `pkg/imports/` owns multi-language import extraction and repository dependency graphs (Python, JS/TS + `tsconfig`, Rust, and Blood namespaces).
+- `pkg/project/` inspects root tooling configuration (Makefile, `pyproject.toml`, `package.json`, `Cargo.toml`, `package.blood`/`workspace.blood`, and static-tool configs) without executing project gates.
+- `pkg/audit/` validates native OSV-Scanner 2.7.0 evidence and advisory results with pinned SHA-256 artifacts, bounded transport/process execution, and strict JSON/schema validation.
+- `pkg/checks/` holds check descriptors (`definitions.blood`), shared helpers (`core_*`, `boundaries_*`, `composition_*`, `testing_*`), one rule file per check under `pkg/checks/src/rules/<group>_<number>_<name>.blood`, and the generated registry (`registry_generated.blood` via `tools/sync_rules.py`).
+- `pkg/engine/` orchestrates single-file inspection, worker fact extraction, isolated worker processes (`--inspect-worker` with binary `PRISTINE_WORKER_BIN=1` and JSON-line codecs), `--in-process` execution, and the partitioned disk `OutcomeCache` (`outcomes-*.bin` + `.delta.bin`).
+- `app/` owns CLI argument parsing, byte-exact text and JSON rendering, and `map`/`impact`/`init` subcommands.
 
 ## Runtime contracts
 
 - Workers run at most `--jobs N` processes, half the CPU cores by default, with binary IPC (`PRISTINE_WORKER_BIN=1`) and JSON-line `--inspect-worker` support. A crash or timeout leaves only the current file unchecked; replacement workers continue the scan.
-- Tree-sitter grammars are bundled statically into the binary. Discovery respects exclusions and leaves out vendored directories. Missing paths are report evidence, not an aborted run.
+- Tree-sitter grammars are bundled statically into the binary; `.blood` files are parsed natively in pure Blood. Discovery respects exclusions and leaves out vendored directories. Missing paths are report evidence, not an aborted run.
 - Text and JSON describe the same report. `--max N` caps displayed findings while totals and triage retain full counts. Complete verification covers only enabled detected patterns; unsupported inputs and failed boundaries remain explicit verification gaps.
 - Native tools prefer exactly compatible installed binaries, otherwise verified pinned releases in a private cache. Provisioning and scanner failures are incomplete verification, never clean scans. Preserve input/output limits, finite deadlines, integrity checks, and advisory source evidence.
 
 ## Changing checks
 
-1. Read [docs/extending-checks.md](docs/extending-checks.md). Each rule lives in `src/checks/rules/<group>_<number>_<name>/mod.rs`. Keep `CHECK`, `RUST_COVERAGE`, and behavioral tests in that module. Cargo discovers it automatically via `build.rs`. Run `make format` to format discovered modules.
+1. Read [docs/extending-checks.md](docs/extending-checks.md). Add one file `pkg/checks/src/rules/<group>_<number>_<name>.blood` exporting `file_check()` (or `path_spec()` + `run_path()`, or `project_spec()` + `run_project()`), put its unit tests in `pkg/checks/tests/rules/<group>_<number>_<name>_tests.blood` (no tests in `src/`), then run `make sync-rules`.
 2. Metadata names actual languages, patterns, and exemptions; it does not claim whole-field coverage.
-3. Test observable behavior and boundaries through colocated Rust unit tests, `RUST_COVERAGE`, and end-to-end CLI integration tests in `tests/cli/`. Keep tests deterministic, with independent expected results.
+3. Test observable behavior and boundaries through colocated Blood unit tests and end-to-end CLI integration tests in `tests/cli/`. Keep tests deterministic, with independent expected results.
 4. For new detection behavior, run it on several real repositories and inspect every finding. Favor precision over recall; uncertain cases remain unverified rather than becoming false positives.
 
 ## Quality gate and pins
 
-- `make check` builds debug and release binaries, checks formatting, lint, types, Rust unit tests, CLI integration tests, and benchmark harness tests, then scans `src`, `build.rs`, `tests`, and `benchmarks` with the release binary. It must pass with zero findings. `pristine project .` checks the Makefile and manifests and must report zero findings.
-- Run `make check-all` before pushing; it adds a gitleaks history scan. No continuous CI workflow runs on pushes or PRs (the repository is private); run the gate locally before pushing.
+- `make check` verifies rule registry sync, checks formatting, runs `ruff`, `ty`, `blood check`, builds debug and release binaries (`target/debug/pristine` and `target/release/pristine`), runs `blood test --all-reaching`, `pytest` (`tests` and `benchmarks/tests`), and self-checks `tests`, `benchmarks`, and `pristine project .`.
+- Run `make check-all` before pushing; it adds a gitleaks history scan.
 - Native scanner tests replay reviewed responses and fake process/download boundaries; live advisory lookup and release downloads stay outside the gate.
 - Native compatibility is pinned to OSV-Scanner 2.7.0. Update hashes, boundary tests, and compatibility evidence together when changing this release.
-- Keep lint exceptions narrow in `pyproject.toml`: test assertions and bounded argument-list subprocess calls at test boundaries. Each exception must match intended behavior, not hide a defect.
 - Commits use one-line conventional messages, `type(scope): summary`, and pass `make check`.
-
-## Releases
-
-- Distribution name on PyPI is `pristine-cli` (CLI command stays `pristine`). The published package is CLI-only (native Rust binary, no importable `pristine` Python module). `requires-python` is `>=3.9` for native wheel installs, while repository development tooling (`tests/cli/`, `benchmarks/`) stays pinned to Python 3.15 via `.python-version`, `[tool.uv]`, `[tool.ruff]`, and `[tool.ty.environment]`. Do not add private GitHub URLs to `[project.urls]` in `pyproject.toml`, and keep README images on public URLs (PyPI does not serve files from the wheel or private repo).
-- To publish a release from `main`:
-  1. Bump `version` in `pyproject.toml` and `Cargo.toml`, refresh both lockfiles, sync the dev environment, then pass `make check-all` and `pristine project .`.
-  2. Commit `chore(release): prepare vX.Y.Z`, create an annotated tag `git tag -a vX.Y.Z -m "vX.Y.Z"` on `main`, and push `git push origin main vX.Y.Z`.
-  3. `.github/workflows/publish.yml` runs on `v*` tag pushes (and manual `workflow_dispatch` on `main`), verifies the commit is on `origin/main`, checks `Cargo.toml`/`pyproject.toml`/tag version parity and MSRV 1.90.0, builds and smoke-tests native wheels (version metadata + all 5 bundled grammars) for Linux (`x86_64`, `aarch64` cross-compiled on `ubuntu-latest` and tested under QEMU) and macOS (`universal2`) with pinned maturin and Rust builder versions, builds and `cargo check --locked --all-targets`-verifies the trimmed sdist (Rust sources plus the two audit JSON fixtures), and publishes to PyPI via OIDC Trusted Publishing (`environment: pypi`, `attestations: false` because the repo is private). Windows is not supported.
-  4. Verify the workflow run and `https://pypi.org/project/pristine-cli/`, then create the matching GitHub Release (`gh release create vX.Y.Z ...`).

@@ -1,0 +1,234 @@
+namespace pristine.audit
+
+pub fn inspect_fields(mut problems: Vec<str>, document: view Vec<JsonField>, key: str, context: str) {
+    let allowed = allowed_fields(key)
+    try {
+        check_fields(document, allowed.view_of(), context)?
+    } catch {
+        MalformedNativeRecord { message } => {
+            problems.push(move message)
+        },
+    }
+}
+
+pub fn checked_record(
+    mut problems: Vec<str>,
+    value: Option<view StrictValue>,
+    key: str,
+    context: str,
+) -> view Vec<JsonField> fails { MalformedNativeRecord } {
+    let document = object_record(value, context)?
+    inspect_fields(mut problems, document, key, context)
+    document
+}
+
+priv struct GroupEntry {
+    id: str,
+    aliases: Vec<str>,
+}
+
+priv fn group_get(groups: view Vec<GroupEntry>, id: str) -> Option<view Vec<str>> {
+    for i in 0..groups.len() {
+        if (groups[i].id == id) {
+            return .Some(groups[i].aliases)
+        }
+    }
+    .None
+}
+
+priv fn group_contains(groups: view Vec<GroupEntry>, id: str) -> bool {
+    for i in 0..groups.len() {
+        if (groups[i].id == id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn group_merge(mut groups: Vec<GroupEntry>, id: str, more: view Vec<str>) {
+    for i in 0..groups.len() {
+        if (groups[i].id == id) {
+            let combined: Vec<str> = []
+            for j in 0..groups[i].aliases.len() {
+                combined.push(groups[i].aliases[j].clone())
+            }
+            for j in 0..more.len() {
+                combined.push(more[j].clone())
+            }
+            groups[i].aliases = unique_strs(combined)
+            return
+        }
+    }
+    let copy: Vec<str> = []
+    for j in 0..more.len() {
+        copy.push(more[j].clone())
+    }
+    groups.push(GroupEntry { id: id.clone(), aliases: unique_strs(copy) })
+}
+
+priv fn parse_alias(mut problems: Vec<str>, entry: view StrictValue, context: str) -> Option<str> {
+    try {
+        .Some(text(.Some(entry), context)?)
+    } catch {
+        MalformedNativeRecord { message } => {
+            problems.push(move message)
+            .None
+        },
+    }
+}
+
+priv fn parse_aliases(mut problems: Vec<str>, value: view StrictValue, context: str) -> Vec<str> {
+    let entries = array(.Some(value), context) catch {
+        MalformedNativeRecord { message } => {
+            problems.push(move message)
+            return []
+        },
+    }
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        if (parse_alias(mut problems, entries[i], context) is .Some(a)) {
+            out.push(move a)
+        }
+    }
+    out
+}
+
+priv fn advisory_aliases(
+    mut problems: Vec<str>,
+    advisory: view Vec<JsonField>,
+    identifier: str,
+    groups: view Vec<GroupEntry>,
+) -> Vec<str> {
+    let combined: Vec<str> = []
+    if (obj_get(advisory, "aliases") is .Some(raw_val)) {
+        let raw = parse_aliases(mut problems, raw_val, "advisory aliases")
+        for i in 0..raw.len() {
+            combined.push(raw[i].clone())
+        }
+    }
+    if (group_get(groups, identifier) is .Some(grouped)) {
+        for i in 0..grouped.len() {
+            combined.push(grouped[i].clone())
+        }
+    }
+    let dedup = unique_strs(combined)
+    let out: Vec<str> = []
+    for i in 0..dedup.len() {
+        if (dedup[i] != identifier) {
+            out.push(dedup[i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_advisory(
+    mut problems: Vec<str>,
+    source: SourceEvidence,
+    package: PackageIdentity,
+    value: view StrictValue,
+    groups: view Vec<GroupEntry>,
+) -> DependencyFinding fails { MalformedNativeRecord } {
+    let advisory = object_record(.Some(value), "advisory")?
+    let identifier = text(obj_get(advisory, "id"), "advisory ID")?
+    inspect_fields(mut problems, advisory, "advisory", "advisory")
+    let aliases = advisory_aliases(mut problems, advisory, identifier, groups)
+    let fixed = try {
+        fixed_versions(advisory, package)?
+    } catch {
+        MalformedNativeRecord { message } => {
+            problems.push("$identifier: $message")
+            []
+        },
+    }
+    DependencyFinding {
+        source_path: source.path.clone(),
+        source_type: source.source_type.clone(),
+        package: package.package.clone(),
+        version: package.version.clone(),
+        ecosystem: package.ecosystem.clone(),
+        advisory_id: move identifier,
+        aliases: move aliases,
+        fixed_versions: move fixed,
+    }
+}
+
+priv fn parse_vulnerabilities(
+    mut findings: Vec<DependencyFinding>,
+    mut problems: Vec<str>,
+    source: SourceEvidence,
+    identity: PackageIdentity,
+    value: view StrictValue,
+    groups: view Vec<GroupEntry>,
+) fails { MalformedNativeRecord } {
+    let items = array(.Some(value), "vulnerabilities")?
+    for i in 0..items.len() {
+        try {
+            let finding = parse_advisory(mut problems, source, identity, items[i], groups)?
+            findings.push(move finding)
+        } catch {
+            MalformedNativeRecord { message } => {
+                problems.push("${source.path}: ${identity.package}: advisory $i: $message")
+            },
+        }
+    }
+}
+
+priv fn parse_group(
+    mut problems: Vec<str>,
+    value: view StrictValue,
+    mut grouped: Vec<GroupEntry>,
+) fails { MalformedNativeRecord } {
+    let group = checked_record(mut problems, .Some(value), "group", "advisory group")?
+    let identifiers = texts(obj_get(group, "ids"), "group IDs")?
+    if (identifiers.is_empty()) {
+        fail malformed("advisory group has no IDs")
+    }
+    let combined: Vec<str> = []
+    for i in 0..identifiers.len() {
+        combined.push(identifiers[i].clone())
+    }
+    if (obj_get(group, "aliases") is .Some(raw_val)) {
+        let raw = parse_aliases(mut problems, raw_val, "group aliases")
+        for i in 0..raw.len() {
+            combined.push(raw[i].clone())
+        }
+    }
+    let aliases = unique_strs(combined)
+    if (!grouped.is_empty()) {
+        let dup = false
+        for i in 0..identifiers.len() {
+            if (group_contains(grouped, identifiers[i])) {
+                dup = true
+            }
+        }
+        if (dup) {
+            problems.push("advisory occurs in multiple native groups")
+        }
+    }
+    for i in 0..identifiers.len() {
+        group_merge(mut grouped, identifiers[i].clone(), aliases)
+    }
+    if (obj_get(group, "max_severity") is .Some(sev) && !sev.is_str()) {
+        fail malformed("group severity is not text")
+    }
+}
+
+priv fn parse_groups(mut problems: Vec<str>, value: view StrictValue) -> Vec<GroupEntry> {
+    let grouped: Vec<GroupEntry> = []
+    let items = array(.Some(value), "advisory groups") catch {
+        MalformedNativeRecord { message } => {
+            problems.push(move message)
+            return grouped
+        },
+    }
+    for i in 0..items.len() {
+        try {
+            parse_group(mut problems, items[i], mut grouped)?
+        } catch {
+            MalformedNativeRecord { message } => {
+                problems.push(move message)
+            },
+        }
+    }
+    grouped
+}

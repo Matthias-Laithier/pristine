@@ -1,0 +1,27 @@
+namespace pristine.checks.rules.str_1_file_size
+
+priv const CHECK_ID: str = "STR-1"
+priv const TITLE: str = "File Size"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Code file length in lines, all lines counted (hard limit 200)."
+priv const FILE_LINE_LIMIT: u64 = 200
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let line_count = pristine.syntax.ParsedFile.line_count(parsed)
+    if line_count <= FILE_LINE_LIMIT {
+        return []
+    }
+    let message = "file has ${line_count} lines (hard limit ${FILE_LINE_LIMIT}); split along cohesive responsibilities with small interfaces — do NOT compress formatting, strip blank lines, or slice into vague '_helpers'/'_part2' files"
+    [pristine.model.Finding.code(parsed.path, 1, CHECK_ID, .Error, message)]
+}

@@ -1,0 +1,670 @@
+/// Dropped Tasks and Cancellation (`SAFE-5`).
+namespace pristine.checks.rules.safe_5_task_ownership
+
+priv const CHECK_ID: str = "SAFE-5"
+priv const TITLE: str = "Dropped Tasks and Cancellation"
+priv const SUMMARY: str = "Python asyncio tasks created and dropped as a bare statement, and except clauses that catch CancelledError, or BaseException in an async def, without re-raising it. JS/TS bare calls to imported axios, node-fetch/undici fetch, and Node fs/timers promise APIs; assigned, returned, awaited and explicitly handled promises are exempt. Rust dropped tokio/async_std/smol/std::thread spawn handles (bare, `_`-assigned, or `drop(...)`, including imported aliases), discarded async blocks and known tokio/reqwest/futures futures, and ineffective cancellation (dropping a JoinHandle without aborting or passing a JoinHandle by value to tokio::time::timeout); named, returned, awaited, collected, aborted, borrowed-for-timeout handles and test/support scopes are exempt. Generic floating promises and cancellation equivalence are not inferred."
+
+priv const PY_TASK_FACTORIES: [str; 2] = ["asyncio.create_task", "asyncio.ensure_future"]
+priv const PY_CANCELLED_ERRORS: [str; 2] = ["asyncio.CancelledError", "asyncio.exceptions.CancelledError"]
+priv const PY_STR_CALLS: [str; 3] = ["str", "repr", "type"]
+priv const PY_NESTED_SCOPES: [str; 6] = [
+    "function_definition", "class_definition", "lambda",
+    "list_comprehension", "dictionary_comprehension", "set_comprehension",
+]
+
+priv const SCRIPT_ASYNC_PREFIXES: [str; 7] = [
+    "axios", "node-fetch", "undici",
+    "fs/promises", "node:fs/promises",
+    "timers/promises", "node:timers/promises",
+]
+priv const SCRIPT_HTTP_METHODS: [str; 8] = ["get", "post", "put", "patch", "delete", "head", "options", "request"]
+priv const SCRIPT_FS_METHODS: [str; 13] = [
+    "readFile", "writeFile", "appendFile", "readdir", "stat", "lstat",
+    "access", "unlink", "mkdir", "rm", "rename", "copyFile", "open",
+]
+
+priv const DROPPED_SPAWN_MSG: str = "drops the spawned handle; retain and join/await or abort it, or detach it explicitly"
+priv const DROPPED_FUTURE_MSG: str = "drops a known future without awaiting or spawning it; await or spawn the future"
+priv const TOKIO_ASYNC_SPAWNS: [str; 3] = ["tokio::spawn", "tokio::task::spawn", "tokio::task::spawn_local"]
+priv const ASYNC_STD_SPAWNS: [str; 3] = [
+    "async_std::task::spawn", "async_std::task::spawn_blocking", "async_std::task::spawn_local",
+]
+priv const KNOWN_FUTURE_CALLS: [str; 35] = [
+    "tokio::time::sleep", "tokio::time::sleep_until", "tokio::time::timeout", "tokio::time::timeout_at",
+    "tokio::task::yield_now", "tokio::signal::ctrl_c",
+    "tokio::fs::read", "tokio::fs::read_to_string", "tokio::fs::write",
+    "tokio::fs::remove_file", "tokio::fs::remove_dir", "tokio::fs::remove_dir_all",
+    "tokio::fs::create_dir", "tokio::fs::create_dir_all", "tokio::fs::copy", "tokio::fs::rename",
+    "tokio::fs::metadata", "tokio::fs::symlink_metadata", "tokio::fs::read_dir", "tokio::fs::canonicalize",
+    "tokio::fs::File::open", "tokio::fs::File::create", "tokio::fs::File::create_new",
+    "tokio::net::TcpStream::connect", "tokio::net::TcpListener::bind", "tokio::net::UdpSocket::bind",
+    "reqwest::get",
+    "futures::future::join", "futures::future::join_all", "futures::future::try_join",
+    "futures::future::try_join_all", "futures::future::select", "futures::future::select_all",
+    "async_std::task::sleep", "async_std::task::yield_now",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn is_loop_receiver(receiver: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(receiver)
+    let trimmed = if low.ends_with("()") { low[0..(low.len() - 2)].clone() } else { low }
+    let tail = pristine.checks.boundaries.tail(trimmed)
+    tail.ends_with("loop")
+}
+
+priv fn py_caught_names(parsed: pristine.syntax.ParsedFile, clause: u32) -> Vec<str> {
+    let .Some(raw_caught) = pristine.syntax.ParsedFile.child_by_field(parsed, clause, "value") else {
+        return []
+    }
+    let as_kinds: [str; 1] = ["as_pattern"]
+    let caught = pristine.checks.boundaries.first_child_if(parsed, raw_caught, as_kinds)
+    let ck = pristine.syntax.ParsedFile.kind_of(parsed, caught)
+    if ck == "tuple" || ck == "parenthesized_expression" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, caught)
+        let out: Vec<str> = []
+        for i in 0..kids.len() {
+            out.push(pristine.syntax.ParsedFile.text_of(parsed, kids[i]))
+        }
+        out
+    } else {
+        [pristine.syntax.ParsedFile.text_of(parsed, caught)]
+    }
+}
+
+priv fn py_can_be_cancelled(parsed: pristine.syntax.ParsedFile, clause: u32) -> bool {
+    let chain: Vec<u32> = []
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, clause)
+    while cur is .Some(anc) {
+        chain.push(anc)
+        if pristine.syntax.contains_str(PY_NESTED_SCOPES, pristine.syntax.ParsedFile.kind_of(parsed, anc)) {
+            break
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    if chain.len() == 0 {
+        return false
+    }
+    let last = chain[chain.len() - 1]
+    if !pristine.syntax.ParsedFile.is_async(parsed, last) {
+        return false
+    }
+    for i in 0..chain.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, chain[i])
+        if ck == "except_clause" || ck == "finally_clause" {
+            return false
+        }
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, chain[0], "body") else {
+        return false
+    }
+    let own = pristine.syntax.own_nodes_in_scope(parsed, body, PY_NESTED_SCOPES, .None)
+    for i in 0..own.len() {
+        let n = own[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if pristine.syntax.contains_str(PY_NESTED_SCOPES, nk) {
+            continue
+        }
+        if pristine.syntax.ParsedFile.is_async(parsed, n) {
+            return true
+        }
+        if nk == "await" {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, n) is .Some(child) {
+                let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+                if ck != "identifier" && ck != "attribute" && ck != "subscript" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn py_names_include_cancellation(names: [str], bindings: Map<str, str>) -> bool {
+    for i in 0..names.len() {
+        if pristine.checks.boundaries.qualified(names[i], bindings) is .Some(q) {
+            if pristine.syntax.contains_str(PY_CANCELLED_ERRORS, q) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn py_uses_caught_value(parsed: pristine.syntax.ParsedFile, reference: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, reference) else {
+        return false
+    }
+    let .Some(holder) = pristine.syntax.ParsedFile.parent_of(parsed, parent) else {
+        return false
+    }
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    if pk == "interpolation" {
+        return false
+    }
+    if pk == "keyword_argument" {
+        let is_val = match pristine.syntax.ParsedFile.child_by_field(parsed, parent, "value") {
+            .Some(v) => v == reference,
+            .None => false,
+        }
+        let kname = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, parent, "name"))
+        return is_val && kname != "exc_info"
+    }
+    let holder_callee = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, holder, "function"))
+    pk != "argument_list" || !pristine.syntax.contains_str(PY_STR_CALLS, holder_callee)
+}
+
+priv fn py_propagates(parsed: pristine.syntax.ParsedFile, clause: u32) -> bool {
+    let alias_text: Option<str> = match pristine.syntax.ParsedFile.child_by_field(parsed, clause, "value") {
+        .Some(c) => match pristine.syntax.ParsedFile.child_by_field(parsed, c, "alias") {
+            .Some(a) => .Some(pristine.syntax.ParsedFile.text_of(parsed, a)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, clause)
+    if kids.len() == 0 {
+        return false
+    }
+    let block = kids[kids.len() - 1]
+    let nodes = pristine.syntax.own_nodes_in_scope(parsed, block, PY_NESTED_SCOPES, .None)
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if pristine.syntax.contains_str(PY_NESTED_SCOPES, nk) {
+            continue
+        }
+        if nk == "raise_statement" {
+            return true
+        }
+        if nk == "identifier" {
+            let val = pristine.syntax.ParsedFile.text_of(parsed, n)
+            let matched = val == "add_note" || match alias_text {
+                .Some(a) => a == val,
+                .None => false,
+            }
+            if matched && py_uses_caught_value(parsed, n) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let has_tasks = parsed.text.contains("create_task") || parsed.text.contains("ensure_future")
+    let has_cancel = parsed.text.contains("async") && parsed.text.contains("except")
+    if !has_tasks && !has_cancel {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    if has_tasks {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, call) else {
+                continue
+            }
+            let stmt = if pristine.syntax.ParsedFile.kind_of(parsed, parent) == "expression_statement" {
+                pristine.syntax.ParsedFile.parent_of(parsed, parent) ?? parent
+            } else {
+                parent
+            }
+            let sk = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+            if sk != "module" && sk != "block" {
+                continue
+            }
+            let callee_name = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+            let (recv, method) = match pristine.files.rsplit_once(callee_name, '.') {
+                .Some((r, m)) => (r, m),
+                .None => ("", callee_name.clone()),
+            }
+            let is_spawn = (method == "create_task" && is_loop_receiver(recv))
+                || match pristine.checks.boundaries.qualified(callee_name, bindings) {
+                    .Some(q) => pristine.syntax.contains_str(PY_TASK_FACTORIES, q),
+                    .None => false,
+                }
+            if is_spawn {
+                let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                let msg = "'${callee_name}(...)' creates a task and drops its reference; keep the task and await it, or spawn it in a TaskGroup"
+                out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+            }
+        }
+    }
+    if has_cancel {
+        let clauses = pristine.syntax.ParsedFile.nodes_of(parsed, "except_clause")
+        for i in 0..clauses.len() {
+            let clause = clauses[i]
+            let names = py_caught_names(parsed, clause)
+            let catches = if py_names_include_cancellation(names.view_of(), bindings) {
+                py_can_be_cancelled(parsed, clause)
+            } else if (names.len() == 0 || names.contains("BaseException")) && py_can_be_cancelled(parsed, clause) {
+                let ok = true
+                if pristine.syntax.ParsedFile.parent_of(parsed, clause) is .Some(parent) {
+                    let sibs = pristine.syntax.ParsedFile.named_children(parsed, parent)
+                    for j in 0..sibs.len() {
+                        if sibs[j] == clause {
+                            break
+                        }
+                        if py_names_include_cancellation(py_caught_names(parsed, sibs[j]).view_of(), bindings) {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                ok
+            } else {
+                false
+            }
+            if catches && !py_propagates(parsed, clause) {
+                let head = pristine.checks.boundaries.exception_head(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, clause, "value"))
+                let line = pristine.syntax.ParsedFile.line_of(parsed, clause)
+                let msg = "'${head}' swallows the task's cancellation; re-raise it with a bare 'raise' after the cleanup"
+                out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if !(text.contains("import")
+        && (text.contains("axios") || text.contains("node-fetch") || text.contains("undici") || text.contains("promises")))
+    {
+        return []
+    }
+    let raw_bindings = pristine.clients.script_bindings(parsed)
+    let scopes = pristine.clients.ScriptScopes.new()
+    let bindings: Map<str, str> = Map.new()
+    let keys = raw_bindings.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if raw_bindings.lookup(k) is .Some(t) {
+            for j in 0..SCRIPT_ASYNC_PREFIXES.len() {
+                if t.starts_with(SCRIPT_ASYNC_PREFIXES[j]) {
+                    bindings.insert(k.clone(), t)
+                    break
+                }
+            }
+        }
+    }
+    if bindings.len() == 0 {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let stmts = pristine.syntax.ParsedFile.nodes_of(parsed, "expression_statement")
+    for i in 0..stmts.len() {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, stmts[i])
+        for j in 0..kids.len() {
+            let call = kids[j]
+            if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call_expression" {
+                continue
+            }
+            let callee_node = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") ?? call
+            let callee_txt = pristine.syntax.ParsedFile.text_of(parsed, callee_node)
+            let dot = callee_txt.find(".") catch { NotFound { .. } => callee_txt.len() }
+            let head = if dot < callee_txt.len() { callee_txt[0..dot].clone() } else { callee_txt.clone() }
+            let tail_part = if dot < callee_txt.len() { callee_txt[(dot + 1)..callee_txt.len()].clone() } else { "" }
+            let .Some(binding) = bindings.lookup(head) else {
+                continue
+            }
+            let target = pristine.checks.boundaries.binding_target(binding, tail_part)
+            let norm = target.replace("/default/", "/")
+            let fs_method: Option<str> = if norm.starts_with("fs/promises/") {
+                .Some(norm[12..norm.len()].clone())
+            } else if norm.starts_with("node:fs/promises/") {
+                .Some(norm[17..norm.len()].clone())
+            } else {
+                .None
+            }
+            let timer_method: Option<str> = if norm.starts_with("timers/promises/") {
+                .Some(norm[16..norm.len()].clone())
+            } else if norm.starts_with("node:timers/promises/") {
+                .Some(norm[21..norm.len()].clone())
+            } else {
+                .None
+            }
+            let known = norm == "node-fetch/default"
+                || norm == "undici/fetch"
+                || target == "axios/default"
+                || match fs_method {
+                    .Some(m) => pristine.syntax.contains_str(SCRIPT_FS_METHODS, m),
+                    .None => false,
+                }
+                || match timer_method {
+                    .Some(m) => m == "setTimeout" || m == "setImmediate",
+                    .None => false,
+                }
+                || (norm.starts_with("axios/") && pristine.syntax.contains_str(SCRIPT_HTTP_METHODS, norm[6..norm.len()].clone()))
+            if known && !pristine.clients.ScriptScopes.is_shadowed(mut scopes, parsed, call, head, false) {
+                let compact_callee = pristine.checks.boundaries.compact_node(parsed, callee_node)
+                let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                let msg = "'${compact_callee}(...)' drops a known asynchronous operation; await, return, or retain and handle its promise"
+                out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+            }
+        }
+    }
+    out
+}
+
+priv fn classify_spawn_name(resolved: str) -> u8 {
+    if resolved == "tokio::task::spawn_blocking" { return 2 }
+    if resolved == "std::thread::spawn" || resolved == "thread::spawn" { return 4 }
+    if resolved == "smol::spawn" { return 5 }
+    if pristine.syntax.contains_str(TOKIO_ASYNC_SPAWNS, resolved) { return 1 }
+    if pristine.syntax.contains_str(ASYNC_STD_SPAWNS, resolved) { return 3 }
+    0
+}
+
+priv fn is_drop_call(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    match pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, call) {
+        .Some(r) => r == "drop" || r == "std::mem::drop" || r == "core::mem::drop",
+        .None => false,
+    }
+}
+
+priv fn is_discarded_rust_expr(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, expr: u32) -> bool {
+    let cur = expr
+    loop {
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, cur) else {
+            return false
+        }
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if pk == "parenthesized_expression" {
+            cur = parent
+            continue
+        }
+        if pk == "expression_statement" {
+            let kids = pristine.syntax.ParsedFile.children(parsed, parent)
+            for i in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == ";" {
+                    return true
+                }
+            }
+            let sib = pristine.syntax.ParsedFile.next_named_sibling(parsed, parent)
+            while sib is .Some(s) {
+                let sk = pristine.syntax.ParsedFile.kind_of(parsed, s)
+                if sk != "line_comment" && sk != "block_comment" && sk != "doc_comment" {
+                    return true
+                }
+                sib = pristine.syntax.ParsedFile.next_named_sibling(parsed, s)
+            }
+            return false
+        }
+        if pk == "let_declaration" {
+            return pristine.checks.boundaries.rust_is_wildcard_let_value(parsed, cur)
+        }
+        if pk == "arguments" {
+            if pristine.syntax.ParsedFile.parent_of(parsed, parent) is .Some(call) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, call) == "call_expression" {
+                    return is_drop_call(res, parsed, call)
+                }
+            }
+            return false
+        }
+        return false
+    }
+}
+
+priv fn classify_handle_spawn(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, func: u32) -> u8 {
+    let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else {
+        return 0
+    }
+    let fname = pristine.syntax.ParsedFile.text_of(parsed, field)
+    let kind: u8 = if fname == "spawn" { 1 } else if fname == "spawn_blocking" { 2 } else { 0 }
+    if kind == 0 {
+        return 0
+    }
+    let .Some(raw_recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+        return 0
+    }
+    let recv = pristine.checks.boundaries.unwrap_parens(parsed, raw_recv)
+    if pristine.syntax.ParsedFile.kind_of(parsed, recv) != "call_expression" {
+        return 0
+    }
+    match pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, recv) {
+        .Some("tokio::runtime::Handle::current") => kind,
+        _ => 0,
+    }
+}
+
+priv fn classify_spawn_call(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, call: u32) -> u8 {
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call_expression" {
+        return 0
+    }
+    let .Some(func) = pristine.checks.boundaries.call_function_node(parsed, call) else {
+        return 0
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+        return classify_handle_spawn(res, parsed, func)
+    }
+    match pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, call) {
+        .Some(r) => classify_spawn_name(r),
+        .None => 0,
+    }
+}
+
+priv fn find_spawn_binding(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, ident: u32, name: str) -> Option<(u32, u32, u8)> {
+    let ident_start = pristine.syntax.ParsedFile.node(parsed, ident).start_byte
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, ident)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if ak == "function_item" || ak == "closure_expression" {
+            return .None
+        }
+        if ak == "block" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, anc)
+            let found = false
+            let latest: Option<(u32, u8)> = .None
+            for i in 0..kids.len() {
+                let c = kids[i]
+                if pristine.syntax.ParsedFile.node(parsed, c).end_byte <= ident_start
+                    && pristine.syntax.ParsedFile.kind_of(parsed, c) == "let_declaration"
+                {
+                    let pat = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, c, "pattern"))
+                    let pname = if pat.starts_with("mut ") { pat[4..pat.len()].clone() } else { pat }
+                    if pname == name {
+                        found = true
+                        latest = match pristine.syntax.ParsedFile.child_by_field(parsed, c, "value") {
+                            .Some(v) => {
+                                let k = classify_spawn_call(res, parsed, pristine.checks.boundaries.unwrap_parens(parsed, v))
+                                if k != 0 { .Some((c, k)) } else { .None }
+                            }
+                            .None => .None,
+                        }
+                    }
+                }
+            }
+            if found {
+                if latest is .Some((decl, kind)) {
+                    if pristine.checks.boundaries.resolves_to_let(parsed, ident, decl, name) {
+                        return .Some((anc, decl, kind))
+                    }
+                }
+                return .None
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    .None
+}
+
+priv fn aborted_before(parsed: pristine.syntax.ParsedFile, scope: u32, name: str, after_byte: u32, before_byte: u32) -> bool {
+    let call_kinds: [str; 1] = ["call_expression"]
+    let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, scope, call_kinds)
+    for i in 0..calls.len() {
+        let c = calls[i]
+        let cn = pristine.syntax.ParsedFile.node(parsed, c)
+        if cn.start_byte >= after_byte && cn.end_byte <= before_byte {
+            if pristine.checks.boundaries.rust_method_call(parsed, c) is .Some((recv, method)) {
+                if method == "abort" && pristine.syntax.ParsedFile.text_of(parsed, pristine.checks.boundaries.unwrap_parens(parsed, recv)) == name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_drop_finding(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, call: u32) -> Option<pristine.model.Finding> {
+    let .Some(raw_arg) = pristine.checks.boundaries.rust_single_argument(parsed, call) else {
+        return .None
+    }
+    let arg = pristine.checks.boundaries.unwrap_parens(parsed, raw_arg)
+    if pristine.syntax.ParsedFile.kind_of(parsed, arg) != "identifier" {
+        return .None
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, arg)
+    let .Some((block, decl, kind)) = find_spawn_binding(res, parsed, arg, name) else {
+        return .None
+    }
+    if kind == 1 && aborted_before(parsed, block, name, pristine.syntax.ParsedFile.node(parsed, decl).end_byte, pristine.syntax.ParsedFile.node(parsed, call).start_byte) {
+        return .None
+    }
+    let call_txt = pristine.checks.boundaries.compact_node(parsed, call)
+    let msg: Option<str> = match kind {
+        4 => .Some("'${call_txt}' drops a std::thread::JoinHandle, which detaches the OS thread without stopping it; join '${name}' or coordinate shutdown explicitly")
+        3 => .Some("'${call_txt}' drops an async_std::task::JoinHandle, which detaches the task instead of cancelling it; await '${name}.cancel()' or await '${name}'")
+        2 => .Some("'${call_txt}' drops a spawn_blocking JoinHandle, detaching the blocking task (abort cannot stop it once started); await '${name}' or use cooperative cancellation")
+        1 => .Some("'${call_txt}' drops a JoinHandle without aborting it, which detaches the task instead of cancelling it; call '${name}.abort()' before dropping or await it")
+        _ => .None
+    }
+    match msg {
+        .Some(m) => .Some(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, call), m)),
+        .None => .None,
+    }
+}
+
+priv fn rust_timeout_finding(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, call: u32) -> Option<pristine.model.Finding> {
+    let .Some(target) = pristine.checks.boundaries.rust_nth_argument(parsed, call, 1) else {
+        return .None
+    }
+    let kind = classify_spawn_call(res, parsed, target)
+    if kind == 0 && pristine.syntax.ParsedFile.kind_of(parsed, target) == "identifier" {
+        if find_spawn_binding(res, parsed, target, pristine.syntax.ParsedFile.text_of(parsed, target)) is .Some((_, _, k)) {
+            kind = k
+        }
+    }
+    let callee_txt = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+    let msg: Option<str> = match kind {
+        3 => .Some("'${callee_txt}(...)' times out an async_std::task::JoinHandle by value; on timeout the handle is dropped and the task keeps running detached — await the inner future directly or cancel the handle explicitly")
+        2 => .Some("'${callee_txt}(...)' times out a spawn_blocking JoinHandle; on timeout the handle is dropped and the blocking task keeps running (abort cannot stop it once started) — use cooperative cancellation or bounded work")
+        1 => .Some("'${callee_txt}(...)' times out a JoinHandle by value; on timeout the handle is dropped and the spawned task keeps running detached — await the inner future directly or borrow '&mut handle' and abort on timeout")
+        _ => .None
+    }
+    match msg {
+        .Some(m) => .Some(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, call), m)),
+        .None => .None,
+    }
+}
+
+priv fn dropped_rust_msg(parsed: pristine.syntax.ParsedFile, call: u32, detail: str) -> pristine.model.Finding {
+    let callee_txt = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+    let msg = "'${callee_txt}(...)' ${detail}"
+    pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, call), msg)
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || pristine.checks.boundaries.is_non_production_rust(parsed) {
+        return []
+    }
+    let text = parsed.text
+    let has_spawn = text.contains("spawn")
+    let has_drop = has_spawn && text.contains("drop")
+    let has_calls = has_spawn || text.contains("tokio") || text.contains("reqwest") || text.contains("futures") || text.contains("async_std")
+    let has_async = text.contains("async")
+    if !has_calls && !has_async {
+        return []
+    }
+    let res = pristine.checks.boundaries.RustResolver.build(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    if has_calls {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let .Some(func) = pristine.checks.boundaries.call_function_node(parsed, call) else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+                if has_spawn {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") is .Some(f) {
+                        let fnm = pristine.syntax.ParsedFile.text_of(parsed, f)
+                        if (fnm == "spawn" || fnm == "spawn_blocking")
+                            && is_discarded_rust_expr(res, parsed, call)
+                            && classify_handle_spawn(res, parsed, func) != 0
+                            && !pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, call)
+                        {
+                            out.push(dropped_rust_msg(parsed, call, DROPPED_SPAWN_MSG))
+                        }
+                    }
+                }
+                continue
+            }
+            let .Some(resolved) = pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, call) else {
+                continue
+            }
+            if pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, call) {
+                continue
+            }
+            if has_drop && (resolved == "drop" || resolved == "std::mem::drop" || resolved == "core::mem::drop") {
+                if rust_drop_finding(res, parsed, call) is .Some(f) {
+                    out.push(move f)
+                }
+            } else if resolved == "tokio::time::timeout" || resolved == "tokio::time::timeout_at" {
+                if rust_timeout_finding(res, parsed, call) is .Some(f) {
+                    out.push(move f)
+                } else if is_discarded_rust_expr(res, parsed, call) {
+                    out.push(dropped_rust_msg(parsed, call, DROPPED_FUTURE_MSG))
+                }
+            } else if has_spawn && classify_spawn_name(resolved) != 0 {
+                if is_discarded_rust_expr(res, parsed, call) {
+                    out.push(dropped_rust_msg(parsed, call, DROPPED_SPAWN_MSG))
+                }
+            } else if pristine.syntax.contains_str(KNOWN_FUTURE_CALLS, resolved) {
+                if is_discarded_rust_expr(res, parsed, call) {
+                    out.push(dropped_rust_msg(parsed, call, DROPPED_FUTURE_MSG))
+                }
+            }
+        }
+    }
+    if has_async {
+        let blocks = pristine.syntax.ParsedFile.nodes_of(parsed, "async_block")
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            if is_discarded_rust_expr(res, parsed, b) && !pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, b) {
+                let line = pristine.syntax.ParsedFile.line_of(parsed, b)
+                out.push(pristine.checks.boundaries.exec_error(
+                    parsed,
+                    CHECK_ID,
+                    line,
+                    "async block is dropped without being awaited or spawned; await or spawn the future",
+                ))
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+        .Blood => []
+    }
+}
+

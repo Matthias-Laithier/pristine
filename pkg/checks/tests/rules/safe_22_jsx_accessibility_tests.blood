@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.safe_22_jsx_accessibility
+
+test "safe_22 flags clickable divs missing alt placeholder anchors and form buttons" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "export function Toolbar({ onRun }: { onRun: () => void }) {\n  return (\n    <section>\n      <div onClick={onRun}>Bad</div>\n      <img src='/a.png' />\n      <a href='#'>Jump</a>\n      <a onClick={onRun}>Click</a>\n      <button type='button' onClick={onRun}>Good</button>\n      <div role='button' onClick={onRun} onKeyDown={onRun}>Accessible</div>\n      <div onClick={(event) => event.stopPropagation()}>Modal body</div>\n    </section>\n  );\n}\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("Toolbar.tsx", .Tsx, src, false))
+        assert(hits.len() == 4)
+        assert(hits[0].line == 4)
+        assert(hits[1].line == 5)
+        assert(hits[2].line == 6)
+        assert(hits[3].line == 7)
+
+        let form = "export function Form({ onRun }: { onRun: () => void }) {\n  return (\n    <form>\n      <button onClick={onRun}>Submit</button>\n      <a href='/x'><button type='button'>Nested</button></a>\n    </form>\n  );\n}\n"
+        let fhits = run(pristine.syntax.ParsedFile.parse("Form.tsx", .Tsx, form, false))
+        assert(fhits.len() == 2)
+        assert(fhits[0].line == 4)
+        assert(fhits[0].severity == .Warning)
+        assert(fhits[1].line == 5)
+        assert(fhits[1].severity == .Error)
+    }
+}

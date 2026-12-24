@@ -1,0 +1,24 @@
+namespace pristine.checks.rules.safe_38_security_hygiene
+
+test "safe_38 flags secret fallbacks and weak hashes across languages including blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/secrets.rs", .Rust, "fn secret() -> String {\n    std::env::var(\"JWT_SECRET\").unwrap_or_else(|_| \"hardcoded-dev-secret\".to_string())\n}\n", false)
+        assert(run(rs).len() == 1)
+
+        let py = pristine.syntax.ParsedFile.parse("src/secrets.py", .Python, "import os\nSECRET = os.getenv(\"JWT_SECRET\", \"dev-secret\")\n", false)
+        assert(run(py).len() == 1)
+
+        let ts = pristine.syntax.ParsedFile.parse("src/secrets.ts", .TypeScript, "const s = process.env.API_KEY ?? \"fallback\"\n", false)
+        assert(run(ts).len() == 1)
+    }
+
+    let b_bad = "namespace app\npub fn secret() -> str {\n    std.sys.Env.get(\"JWT_SECRET\") ?? \"dev-secret\"\n}\npub fn hash_pw(pw: str) -> str {\n    std.crypto.md5(pw)\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/sec.blood", b_bad, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 2)
+    assert(b_hits[0].check_id == "SAFE-38")
+
+    let b_ok = "namespace app\npub fn ok() -> str { \"hi\" }\ntest \"hashes\" {\n    let _ = std.crypto.sha1(\"x\")\n}\n"
+    let b2 = pristine.syntax.ParsedFile.parse_blood_pure("src/sec.blood", b_ok, false)
+    assert(run(b2).len() == 0)
+}

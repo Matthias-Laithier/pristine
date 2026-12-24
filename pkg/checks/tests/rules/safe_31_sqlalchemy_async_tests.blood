@@ -1,0 +1,17 @@
+namespace pristine.checks.rules.safe_31_sqlalchemy_async
+
+test "safe_31 flags async sessionmaker engine and repo commit" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine\nengine = create_async_engine('postgresql+asyncpg://localhost/db')\nSession = async_sessionmaker(engine)\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("db.py", .Python, src, false))
+        assert(hits.len() == 2)
+        assert(hits[0].line == 2)
+        assert(hits[0].severity == .Warning)
+        assert(hits[1].line == 3)
+        assert(hits[1].severity == .Error)
+
+        let repo_hits = run(pristine.syntax.ParsedFile.parse("src/repositories/users.py", .Python, "def save(session):\n    session.commit()\n", false))
+        assert(repo_hits.len() == 1)
+        assert(repo_hits[0].line == 2)
+    }
+}

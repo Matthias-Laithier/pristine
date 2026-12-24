@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_19_transport_safety
+
+test "safe_19 flags tls bypass and unmanaged clients" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = "fn build() {\n    reqwest::Client::builder().danger_accept_invalid_certs(true);\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/tls.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+
+        let js = "const agent = { rejectUnauthorized: false };\n"
+        let js_hits = run(pristine.syntax.ParsedFile.parse("tls.ts", .TypeScript, js, false))
+        assert(js_hits.len() == 1)
+        assert(js_hits[0].line == 1)
+
+        let py = "import httpx\ndef fetch():\n    return httpx.get('https://x', verify=False)\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("tls.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 3)
+    }
+}

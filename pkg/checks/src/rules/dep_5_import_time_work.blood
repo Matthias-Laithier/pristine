@@ -1,0 +1,798 @@
+namespace pristine.checks.rules.dep_5_import_time_work
+
+priv const CHECK_ID: str = "DEP-5"
+priv const TITLE: str = "Import-Time External Work"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Known env, file, network, process, signal, dotenv, asyncio primitive, and output work in eager module expressions. Python eager class expressions, JS/TS static fields, blocks and computed names, and Rust LazyLock, lazy_static! and ctor initializers are included. Main guards, tests and recognized entrypoints are exempt."
+
+priv const PREVIEW_LENGTH: u64 = 60
+priv const PY_KINDS: [str; 2] = ["attribute", "call"]
+priv const JS_KINDS: [str; 7] = [
+    "member_expression",
+    "subscript_expression",
+    "variable_declarator",
+    "call_expression",
+    "new_expression",
+    "expression_statement",
+    "import_statement",
+]
+priv const PYTHON_STOP_KINDS: [str; 4] = ["import_statement", "import_from_statement", "typed_parameter", "comment"]
+priv const SCRIPT_STOP_KINDS: [str; 12] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "decorator",
+    "generator_function",
+    "import_statement",
+    "comment",
+    "interface_declaration",
+    "type_alias_declaration",
+]
+priv const RUST_CLIENT_METHODS: [str; 3] = ["get", "post", "send"]
+priv const RUST_COMMAND_METHODS: [str; 3] = ["output", "status", "spawn"]
+priv const RUST_DIRECT_NETWORK: [str; 7] = [
+    "TcpStream::connect",
+    "UdpSocket::bind",
+    "PgPool::connect",
+    "SqlitePool::connect",
+    "Connection::open",
+    "Client::connect",
+    "redis::Client::open",
+]
+priv const RUST_COMMENT_AND_LIT: [str; 5] = [
+    "line_comment",
+    "block_comment",
+    "doc_comment",
+    "string_literal",
+    "raw_string_literal",
+]
+
+priv struct WorkSpec {
+    kind: str
+    severity: pristine.model.Severity
+}
+
+priv fn env_work() -> WorkSpec { WorkSpec { kind: "environment read", severity: .Error } }
+priv fn file_work() -> WorkSpec { WorkSpec { kind: "file access", severity: .Error } }
+priv fn net_work() -> WorkSpec { WorkSpec { kind: "network call or client construction", severity: .Error } }
+priv fn proc_work() -> WorkSpec { WorkSpec { kind: "thread or process start", severity: .Error } }
+priv fn sig_work() -> WorkSpec { WorkSpec { kind: "signal handler registration", severity: .Error } }
+priv fn out_work() -> WorkSpec { WorkSpec { kind: "output or logging", severity: .Warning } }
+priv fn dotenv_work() -> WorkSpec { WorkSpec { kind: "dotenv loading", severity: .Error } }
+priv fn async_work() -> WorkSpec { WorkSpec { kind: "asyncio primitive construction", severity: .Error } }
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn is_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !pristine.checks.core.is_word_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_entrypoint_path(path: str) -> bool {
+    let base = pristine.files.basename(path)
+    if base == "__main__.py" || base == "manage.py" || base == "setup.py" || base == "noxfile.py" || base == "tasks.py" {
+        return true
+    }
+    if path.ends_with("/alembic/env.py") || path == "alembic/env.py" || path.ends_with("/migrations/env.py") || path == "migrations/env.py" {
+        return true
+    }
+    if base.contains(".config.") {
+        return true
+    }
+    let parts = pristine.files.pure_posix_parts(path)
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() && (parts[i] == "scripts" || parts[i] == "bin" || parts[i] == "examples") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_main_guard_expr(compact: str) -> bool {
+    let s = if compact.starts_with("(") && compact.ends_with(")") && compact.len() >= 2 {
+        compact[1..(compact.len() - 1)].clone()
+    } else {
+        compact.clone()
+    }
+    s == "__name__=='__main__'"
+        || s == "__name__==\"__main__\""
+        || s == "'__main__'==__name__"
+        || s == "\"__main__\"==__name__"
+        || s == "require.main===module"
+}
+
+priv fn is_main_guard_if(parsed: pristine.syntax.ParsedFile, node: u32, guard: bool) -> bool {
+    if !guard || pristine.syntax.ParsedFile.kind_of(parsed, node) != "if_statement" {
+        return false
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, node, "condition") {
+        .Some(c) => is_main_guard_expr(pristine.syntax.ParsedFile.compact_text(parsed, c)),
+        .None => false,
+    }
+}
+
+priv fn is_js_field(kind: str) -> bool {
+    kind == "public_field_definition" || kind == "field_definition"
+}
+
+priv fn has_static_modifier(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "static" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn allows_script(parsed: pristine.syntax.ParsedFile, parent: u32, child: u32) -> bool {
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+    if pk == "class_declaration" || pk == "abstract_class_declaration" || pk == "class" {
+        return ck == "class_heritage" || ck == "class_body" || ck == "decorator"
+    }
+    let allowed = (!is_js_field(pk) && pk != "method_definition") || ck == "decorator"
+    if allowed {
+        return true
+    }
+    if ck == "computed_property_name" && pristine.syntax.ParsedFile.child_by_field(parsed, parent, "name") == .Some(child) {
+        return true
+    }
+    is_js_field(pk) && pristine.syntax.ParsedFile.child_by_field(parsed, parent, "value") == .Some(child) && has_static_modifier(parsed, parent)
+}
+
+priv fn python_default_allowed(parsed: pristine.syntax.ParsedFile, parent: u32, node: u32) -> bool {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, parent, "parameters") else {
+        return false
+    }
+    let ns = pristine.syntax.ParsedFile.node(parsed, node).start_byte
+    let ne = pristine.syntax.ParsedFile.node(parsed, node).end_byte
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]).contains("default_") {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "value") is .Some(val) {
+                let vn = pristine.syntax.ParsedFile.node(parsed, val)
+                if vn.start_byte <= ns && ne <= vn.end_byte {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn python_generator_allowed(parsed: pristine.syntax.ParsedFile, parent: u32, node: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+    let ns = pristine.syntax.ParsedFile.node(parsed, node).start_byte
+    let ne = pristine.syntax.ParsedFile.node(parsed, node).end_byte
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "for_in_clause" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "right") is .Some(rhs) {
+                let rn = pristine.syntax.ParsedFile.node(parsed, rhs)
+                return rn.start_byte <= ns && ne <= rn.end_byte
+            }
+        }
+    }
+    false
+}
+
+priv fn allows_python(parsed: pristine.syntax.ParsedFile, parent: u32, child: u32, node: u32) -> bool {
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    if pk == "assignment" {
+        return pristine.syntax.ParsedFile.child_by_field(parsed, parent, "left") == .Some(child)
+            || pristine.syntax.ParsedFile.child_by_field(parsed, parent, "right") == .Some(child)
+    }
+    if pk == "class_definition" {
+        return pristine.syntax.ParsedFile.child_by_field(parsed, parent, "superclasses") == .Some(child)
+            || pristine.syntax.ParsedFile.child_by_field(parsed, parent, "body") == .Some(child)
+    }
+    if pk == "function_definition" || pk == "lambda" {
+        return python_default_allowed(parsed, parent, node)
+    }
+    pk != "generator_expression" || python_generator_allowed(parsed, parent, node)
+}
+
+priv fn is_eager(parsed: pristine.syntax.ParsedFile, node: u32, python: bool, guard: bool) -> bool {
+    let child = node
+    let holder = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while holder is .Some(cur) {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if python {
+            if pristine.syntax.contains_str(PYTHON_STOP_KINDS, ck) {
+                return false
+            }
+        } else {
+            if pristine.syntax.contains_str(SCRIPT_STOP_KINDS, ck) {
+                return false
+            }
+        }
+        if is_main_guard_if(parsed, cur, guard) {
+            let alts = pristine.syntax.ParsedFile.children_by_field(parsed, cur, "alternative")
+            if !alts.contains(child) {
+                return false
+            }
+        }
+        if python && !allows_python(parsed, cur, child, node) {
+            return false
+        }
+        if !python && !allows_script(parsed, cur, child) {
+            return false
+        }
+        child = cur
+        holder = pristine.syntax.ParsedFile.parent_of(parsed, cur)
+    }
+    true
+}
+
+priv fn eager_nodes(parsed: pristine.syntax.ParsedFile, kinds: [str], python: bool, guard: bool) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let stack: Vec<u32> = [pristine.syntax.ParsedFile.root(parsed)]
+    while stack.len() > 0 {
+        let node = stack.pop() catch { NotFound { .. } => break }
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        if pristine.syntax.contains_str(kinds, k) {
+            found.push(node)
+        }
+        if is_main_guard_if(parsed, node, guard) {
+            let alts = pristine.syntax.ParsedFile.children_by_field(parsed, node, "alternative")
+            for i in 0..alts.len() {
+                stack.push(alts[i])
+            }
+        } else if python {
+            if pristine.syntax.contains_str(PYTHON_STOP_KINDS, k) {
+                continue
+            }
+            if k == "function_definition" || k == "lambda" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, node, "parameters") is .Some(params) {
+                    let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+                    for i in 0..pkids.len() {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, pkids[i]).contains("default_") {
+                            if pristine.syntax.ParsedFile.child_by_field(parsed, pkids[i], "value") is .Some(v) {
+                                stack.push(v)
+                            }
+                        }
+                    }
+                }
+            } else if k == "generator_expression" {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+                for i in 0..kids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "for_in_clause" {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "right") is .Some(rhs) {
+                            stack.push(rhs)
+                        }
+                    }
+                }
+            } else {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+                for i in 0..kids.len() {
+                    if allows_python(parsed, node, kids[i], kids[i]) {
+                        stack.push(kids[i])
+                    }
+                }
+            }
+        } else {
+            if pristine.syntax.contains_str(SCRIPT_STOP_KINDS, k) {
+                continue
+            }
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+            for i in 0..kids.len() {
+                if allows_script(parsed, node, kids[i]) {
+                    stack.push(kids[i])
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn match_py_call_subject(s: str) -> Option<WorkSpec> {
+    // Env
+    if s == "getenv" || s == "os.getenv" { return .Some(env_work()) }
+    // File access
+    if s == "open" || s == "io.open" || s == "codecs.open" { return .Some(file_work()) }
+    let os_file: [str; 6] = ["os.makedirs", "os.mkdir", "os.listdir", "os.scandir", "os.remove", "os.unlink"]
+    if pristine.syntax.contains_str(os_file, s) { return .Some(file_work()) }
+    let path_methods: [str; 6] = [".read_text", ".read_bytes", ".write_text", ".write_bytes", ".mkdir", ".touch"]
+    for i in 0..path_methods.len() {
+        if s.ends_with(path_methods[i]) { return .Some(file_work()) }
+    }
+    // Network / client construction
+    let net_exact: [str; 28] = [
+        "requests.get", "requests.post", "requests.put", "requests.patch", "requests.delete", "requests.head", "requests.request", "requests.Session",
+        "httpx.get", "httpx.post", "httpx.put", "httpx.patch", "httpx.delete", "httpx.head", "httpx.request", "httpx.Client", "httpx.AsyncClient",
+        "boto3.client", "boto3.resource", "boto3.Session",
+        "Redis", "StrictRedis", "redis.Redis", "redis.StrictRedis", "redis.from_url", "redis.Redis.from_url", "redis.StrictRedis.from_url",
+        "urlopen",
+    ]
+    if pristine.syntax.contains_str(net_exact, s) { return .Some(net_work()) }
+    let net_more: [str; 22] = [
+        "urllib.request.urlopen",
+        "create_engine", "create_async_engine", "sqlalchemy.create_engine", "sqlalchemy.create_async_engine",
+        "MongoClient", "pymongo.MongoClient", "AsyncIOMotorClient",
+        "psycopg.connect", "psycopg2.connect", "sqlite3.connect", "pymysql.connect", "asyncpg.connect",
+        "OpenAI", "AsyncOpenAI", "openai.OpenAI", "openai.AsyncOpenAI",
+        "Anthropic", "AsyncAnthropic", "anthropic.Anthropic", "anthropic.AsyncAnthropic",
+        "QdrantClient",
+    ]
+    if pristine.syntax.contains_str(net_more, s) || s == "Mistral" || s == "mistralai.Mistral" || s == "socket.socket" || s == "socket.create_connection" {
+        return .Some(net_work())
+    }
+    // Process / thread
+    let proc_exact: [str; 8] = [
+        "subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen",
+        "os.system", "os.popen", "os.fork",
+    ]
+    if pristine.syntax.contains_str(proc_exact, s) { return .Some(proc_work()) }
+    if s.ends_with(".start") && (s.contains("Thread(") || s.contains("Process(") || s.contains("Timer(")) {
+        return .Some(proc_work())
+    }
+    // Signal
+    if s == "signal.signal" { return .Some(sig_work()) }
+    // Output
+    if s == "print" || s == "pprint" || s == "sys.stdout.write" || s == "sys.stderr.write" || s == "logging.basicConfig" || s.starts_with("logging.config.") {
+        return .Some(out_work())
+    }
+    let log_roots: [str; 4] = ["logging.", "logger.", "log.", "LOGGER."]
+    let log_methods: [str; 6] = ["debug", "info", "warning", "error", "exception", "critical"]
+    for i in 0..log_roots.len() {
+        if s.starts_with(log_roots[i]) {
+            let m = s[log_roots[i].len()..s.len()].clone()
+            if pristine.syntax.contains_str(log_methods, m) {
+                return .Some(out_work())
+            }
+        }
+    }
+    // Dotenv
+    let dotenv_exact: [str; 4] = ["load_dotenv", "dotenv_values", "dotenv.load_dotenv", "dotenv.dotenv_values"]
+    if pristine.syntax.contains_str(dotenv_exact, s) { return .Some(dotenv_work()) }
+    // Asyncio primitives
+    let async_exact: [str; 6] = ["asyncio.Lock", "asyncio.Semaphore", "asyncio.BoundedSemaphore", "asyncio.Event", "asyncio.Queue", "asyncio.Condition"]
+    if pristine.syntax.contains_str(async_exact, s) { return .Some(async_work()) }
+    .None
+}
+
+priv fn match_js_call_subject(s: str) -> Option<WorkSpec> {
+    if s.starts_with("fs.") || s.starts_with("fsp.") || s.starts_with("fs.promises.") {
+        let last = match pristine.files.rsplit_once(s, '.') { .Some((_, t)) => t, .None => s }
+        if is_ident(last) { return .Some(file_work()) }
+    }
+    let fs_sync: [str; 7] = ["readFileSync", "writeFileSync", "appendFileSync", "existsSync", "mkdirSync", "readdirSync", "statSync"]
+    if pristine.syntax.contains_str(fs_sync, s) { return .Some(file_work()) }
+    let net_exact: [str; 8] = ["fetch", "axios.get", "axios.post", "axios.put", "axios.patch", "axios.delete", "axios.request", "mongoose.connect"]
+    if pristine.syntax.contains_str(net_exact, s) || s == "createPool" || s == "createClient" || s.ends_with(".createClient") {
+        return .Some(net_work())
+    }
+    let proc_exact: [str; 12] = [
+        "exec", "spawn", "execFile", "execSync", "spawnSync", "execFileSync",
+        "child_process.exec", "child_process.spawn", "child_process.execFile",
+        "child_process.execSync", "child_process.spawnSync", "child_process.execFileSync",
+    ]
+    if pristine.syntax.contains_str(proc_exact, s) { return .Some(proc_work()) }
+    if s == "process.on" || s == "process.once" { return .Some(sig_work()) }
+    if s.starts_with("console.") {
+        let m = s[8..s.len()].clone()
+        if is_ident(m) { return .Some(out_work()) }
+    }
+    if s == "dotenv.config" || s == "require('dotenv').config" || s == "require(\"dotenv\").config" {
+        return .Some(dotenv_work())
+    }
+    .None
+}
+
+priv fn match_js_new_subject(s: str) -> Option<WorkSpec> {
+    let net_ctors: [str; 18] = [
+        "PrismaClient", "Redis", "IRedis", "Pool", "MongoClient", "OpenAI", "Anthropic", "Mistral",
+        "Sequelize", "Stripe", "WebSocket", "S3Client", "DynamoDBClient", "SQSClient", "SNSClient",
+        "SecretsManagerClient", "LambdaClient", "I?Redis",
+    ]
+    if pristine.syntax.contains_str(net_ctors, s) { return .Some(net_work()) }
+    if s == "Worker" { return .Some(proc_work()) }
+    .None
+}
+
+priv fn public_env(s: str) -> bool {
+    if !s.starts_with("process.env.") {
+        return false
+    }
+    let rest = s[12..s.len()].clone()
+    if rest.starts_with("NEXT_PUBLIC_") {
+        return true
+    }
+    if rest.starts_with("NODE_ENV") {
+        if rest.len() == 8 { return true }
+        let next = rest.byte(8)
+        return !pristine.checks.core.is_word_byte(next)
+    }
+    false
+}
+
+priv fn exempt_destructure(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(pat) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, pat) != "object_pattern" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pat)
+    if kids.len() == 0 {
+        return false
+    }
+    for i in 0..kids.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        let name_node: Option<u32> = if ck == "shorthand_property_identifier_pattern" {
+            .Some(kids[i])
+        } else if ck == "object_assignment_pattern" {
+            pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "left")
+        } else if ck == "pair_pattern" {
+            pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "key")
+        } else {
+            .None
+        }
+        let .Some(nn) = name_node else { return false }
+        let t = pristine.syntax.ParsedFile.text_of(parsed, nn)
+        if t != "NODE_ENV" && !t.starts_with("NEXT_PUBLIC_") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_node_work(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    python: bool,
+    bindings: Map<str, str>,
+) -> Option<WorkSpec> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    let fn_node: Option<u32> = if kind == "call" || kind == "call_expression" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, node, "function")
+    } else if kind == "new_expression" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, node, "constructor")
+    } else {
+        .Some(node)
+    }
+    let .Some(func) = fn_node else { return .None }
+    if kind == "attribute" {
+        let attr = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") {
+            .Some(a) => pristine.syntax.ParsedFile.text_of(parsed, a),
+            .None => "",
+        }
+        if attr != "environ" { return .None }
+    }
+    if kind == "variable_declarator" && exempt_destructure(parsed, node) {
+        return .None
+    }
+    let subj = pristine.syntax.ParsedFile.compact_text(parsed, func)
+    if python {
+        if kind == "attribute" {
+            return if subj == "os.environ" { .Some(env_work()) } else { .None }
+        }
+        if match_py_call_subject(subj) is .Some(w) {
+            return .Some(w)
+        }
+        if pristine.checks.composition.qualify(subj, bindings) is .Some(q) {
+            if q != subj {
+                return match_py_call_subject(q)
+            }
+        }
+        return .None
+    }
+    if kind == "member_expression" {
+        if subj.starts_with("process.env.") && !public_env(subj) {
+            let rest = subj[12..subj.len()].clone()
+            if is_ident(rest) { return .Some(env_work()) }
+        }
+        return .None
+    }
+    if kind == "subscript_expression" {
+        if subj.starts_with("process.env[") && subj.ends_with("]") && subj.len() > 13 {
+            return .Some(env_work())
+        }
+        return .None
+    }
+    if kind == "variable_declarator" {
+        if subj.starts_with("{") && subj.contains("}=process.env") {
+            return .Some(env_work())
+        }
+        return .None
+    }
+    if kind == "call_expression" { return match_js_call_subject(subj) }
+    if kind == "new_expression" { return match_js_new_subject(subj) }
+    if kind == "expression_statement" {
+        if subj == "require('dotenv/config')" || subj == "require('dotenv/config');" || subj == "require(\"dotenv/config\")" || subj == "require(\"dotenv/config\");" {
+            return .Some(dotenv_work())
+        }
+        return .None
+    }
+    if kind == "import_statement" {
+        if subj == "import'dotenv/config'" || subj == "import'dotenv/config';" || subj == "import\"dotenv/config\"" || subj == "import\"dotenv/config\";" {
+            return .Some(dotenv_work())
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let end: u64 = 0
+    let count: u64 = 0
+    for cp in s.chars() {
+        if count == max_chars {
+            return s[0..end].clone()
+        }
+        end += if cp <= 0x7f { 1 } else if cp <= 0x7ff { 2 } else if cp <= 0xffff { 3 } else { 4 }
+        count += 1
+    }
+    s.clone()
+}
+
+priv fn render_hits(parsed: pristine.syntax.ParsedFile, mut hits: Vec<(u64, u64, WorkSpec)>) -> Vec<pristine.model.Finding> {
+    hits.sort_by { a, b =>
+        let (sa, _, _) = a
+        let (sb, _, _) = b
+        sa.cmp(sb)
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let seen_lines: Set<u64> = Set.new()
+    for i in 0..hits.len() {
+        let (_, line, spec) = hits[i]
+        if !seen_lines.insert(line) {
+            continue
+        }
+        let raw = pristine.syntax.ParsedFile.line_str(parsed, line)
+        let trimmed = raw.trim()
+        let preview = take_chars(trimmed, PREVIEW_LENGTH)
+        out.push(pristine.model.Finding.code(
+            parsed.path,
+            line,
+            CHECK_ID,
+            spec.severity,
+            "${spec.kind} at import time ('${preview}'); move it into a function the entrypoint calls",
+        ))
+    }
+    out
+}
+
+// ── Rust check ─────────────────────────────────────────────────────────
+
+priv fn rust_qualified(callee: str, name: str) -> bool {
+    callee == name || (callee.ends_with(name) && callee.len() > name.len() + 1 && callee.byte(callee.len() - name.len() - 1) == ':' && callee.byte(callee.len() - name.len() - 2) == ':')
+}
+
+priv fn rust_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    let raw = match pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") {
+        .Some(f) => pristine.syntax.ParsedFile.compact_text(parsed, f),
+        .None => "",
+    }
+    if raw.starts_with("::") { raw[2..raw.len()].clone() } else { raw }
+}
+
+priv fn rust_named_call(parsed: pristine.syntax.ParsedFile, call: u32, name: str) -> bool {
+    pristine.syntax.ParsedFile.kind_of(parsed, call) == "call_expression" && rust_qualified(rust_callee(parsed, call), name)
+}
+
+priv fn rust_chained_call(parsed: pristine.syntax.ParsedFile, call: u32, root: str, methods: [str]) -> bool {
+    let cur = call
+    loop {
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "function") else { break }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" { break }
+        let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else { break }
+        let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else { break }
+        if pristine.syntax.ParsedFile.kind_of(parsed, recv) != "call_expression" { break }
+        if !pristine.syntax.contains_str(methods, pristine.syntax.ParsedFile.text_of(parsed, field)) {
+            return false
+        }
+        cur = recv
+    }
+    rust_named_call(parsed, cur, root)
+}
+
+priv fn rust_work_for_call(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<WorkSpec> {
+    let callee = rust_callee(parsed, call)
+    if callee.starts_with("reqwest::blocking::") {
+        return .Some(net_work())
+    }
+    for i in 0..RUST_DIRECT_NETWORK.len() {
+        if rust_qualified(callee, RUST_DIRECT_NETWORK[i]) {
+            return .Some(net_work())
+        }
+    }
+    if rust_chained_call(parsed, call, "Client::new", RUST_CLIENT_METHODS) {
+        return .Some(net_work())
+    }
+    if rust_chained_call(parsed, call, "Command::new", RUST_COMMAND_METHODS) {
+        return .Some(proc_work())
+    }
+    .None
+}
+
+priv fn rust_module_items(parsed: pristine.syntax.ParsedFile) -> Vec<u32> {
+    let items: Vec<u32> = []
+    let stack: Vec<u32> = [pristine.syntax.ParsedFile.root(parsed)]
+    while stack.len() > 0 {
+        let node = stack.pop() catch { NotFound { .. } => break }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+            if ck == "mod_item" || ck == "declaration_list" {
+                stack.push(kids[i])
+            } else {
+                items.push(kids[i])
+            }
+        }
+    }
+    items
+}
+
+priv fn rust_is_ctor(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let attrs = pristine.checks.testing.attributes(parsed, func)
+    for i in 0..attrs.len() {
+        let c = pristine.syntax.ParsedFile.compact_text(parsed, attrs[i])
+        if c == "#[ctor::ctor]" || c == "#[::ctor::ctor]" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_lazy_lock_type(parsed: pristine.syntax.ParsedFile, ty: u32) -> bool {
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, ty)
+    if !raw.contains("LazyLock") {
+        return false
+    }
+    let compact = pristine.syntax.ParsedFile.compact_text(parsed, ty)
+    let lt = compact.find("<") catch { NotFound { .. } => compact.len() }
+    let base = compact[0..lt].clone()
+    let trimmed = if base.starts_with("::") { base[2..base.len()].clone() } else { base }
+    rust_qualified(trimmed, "LazyLock")
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let t = parsed.text
+    if !(t.contains("LazyLock") || t.contains("lazy_static") || t.contains("ctor")) {
+        return []
+    }
+    if !(t.contains("connect") || t.contains("bind") || t.contains("open") || t.contains("reqwest") || t.contains("Client") || t.contains("Command")) {
+        return []
+    }
+    let sem = pristine.syntax.RustFileSemantics.build(parsed)
+    let items = rust_module_items(parsed)
+    let hits: Vec<(u64, u64, WorkSpec)> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let ik = pristine.syntax.ParsedFile.kind_of(parsed, item)
+        if ik == "static_item" && t.contains("LazyLock") {
+            let .Some(ty) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "type") else { continue }
+            let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "value") else { continue }
+            if !rust_lazy_lock_type(parsed, ty) || !rust_named_call(parsed, val, "LazyLock::new") { continue }
+            if pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, item) { continue }
+            let args_id = pristine.syntax.ParsedFile.child_by_field(parsed, val, "arguments")
+            let stack: Vec<(u32, bool)> = [(val, false)]
+            while stack.len() > 0 {
+                let (node, in_closure) = stack.pop() catch { NotFound { .. } => break }
+                if pristine.syntax.ParsedFile.kind_of(parsed, node) == "call_expression" {
+                    if rust_work_for_call(parsed, node) is .Some(w) {
+                        if !pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, node) {
+                            hits.push((pristine.syntax.ParsedFile.node(parsed, node).start_byte.to_u64(), pristine.syntax.ParsedFile.line_of(parsed, node), w))
+                        }
+                    }
+                }
+                let is_lazy_args = args_id == .Some(node)
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+                for k in 0..kids.len() {
+                    let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[k])
+                    if ck == "function_item" || ck == "macro_invocation" || ck == "macro_invocation_item" || ck == "async_block" {
+                        continue
+                    }
+                    if ck == "closure_expression" {
+                        if !in_closure && is_lazy_args {
+                            stack.push((kids[k], true))
+                        }
+                    } else {
+                        stack.push((kids[k], in_closure))
+                    }
+                }
+            }
+        } else if ik == "function_item" && t.contains("ctor") && t.contains("#[") && rust_is_ctor(parsed, item) {
+            if pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, item) { continue }
+            let stack: Vec<u32> = pristine.syntax.ParsedFile.named_children(parsed, item)
+            while stack.len() > 0 {
+                let node = stack.pop() catch { NotFound { .. } => break }
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+                if nk == "call_expression" {
+                    if rust_work_for_call(parsed, node) is .Some(w) {
+                        if !pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, node) {
+                            hits.push((pristine.syntax.ParsedFile.node(parsed, node).start_byte.to_u64(), pristine.syntax.ParsedFile.line_of(parsed, node), w))
+                        }
+                    }
+                }
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+                for k in 0..kids.len() {
+                    let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[k])
+                    if ck != "function_item" && ck != "closure_expression" && ck != "async_block" {
+                        stack.push(kids[k])
+                    }
+                }
+            }
+        } else if (ik == "macro_invocation" || ik == "macro_invocation_item") && t.contains("lazy_static") {
+            let txt = pristine.syntax.ParsedFile.text_of(parsed, item)
+            if txt.contains("lazy_static") && txt.contains("static ref") && !pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, item) {
+                let base_line = pristine.syntax.ParsedFile.line_of(parsed, item)
+                let lines = txt.lines()
+                for li in 0..lines.len() {
+                    let l = lines[li]
+                    if l.trim().starts_with("//") { continue }
+                    let has_net = l.contains("reqwest::blocking::")
+                        || l.contains("TcpStream::connect(")
+                        || l.contains("UdpSocket::bind(")
+                        || l.contains("PgPool::connect(")
+                        || l.contains("SqlitePool::connect(")
+                        || l.contains("Connection::open(")
+                        || l.contains("Client::connect(")
+                        || l.contains("redis::Client::open(")
+                        || (l.contains("Client::new(") && (l.contains(".get(") || l.contains(".post(") || l.contains(".send(")))
+                    if has_net {
+                        hits.push((li, base_line + li, net_work()))
+                    } else if l.contains("Command::new(") && (l.contains(".output(") || l.contains(".status(") || l.contains(".spawn(")) {
+                        hits.push((li, base_line + li, proc_work()))
+                    }
+                }
+            }
+        }
+    }
+    render_hits(parsed, mut hits)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language == .Rust {
+        return check_rust(parsed)
+    }
+    let supported = parsed.language == .Python || pristine.checks.boundaries.is_script_lang(parsed.language)
+    if !supported || parsed.is_test || parsed.text.starts_with("#!") || is_entrypoint_path(parsed.path) {
+        return []
+    }
+    let python = parsed.language == .Python
+    let guard = parsed.text.contains(if python { "__main__" } else { "module" })
+    let bindings = if python { pristine.syntax.python_import_bindings(parsed) } else { Map.new() }
+    let nodes = if python {
+        eager_nodes(parsed, PY_KINDS, true, guard)
+    } else {
+        eager_nodes(parsed, JS_KINDS, false, guard)
+    }
+    let hits: Vec<(u64, u64, WorkSpec)> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if match_node_work(parsed, node, python, bindings) is .Some(w) {
+            if is_eager(parsed, node, python, guard) {
+                hits.push((
+                    pristine.syntax.ParsedFile.node(parsed, node).start_byte.to_u64(),
+                    pristine.syntax.ParsedFile.line_of(parsed, node),
+                    w,
+                ))
+            }
+        }
+    }
+    render_hits(parsed, mut hits)
+}

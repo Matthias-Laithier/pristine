@@ -1,4 +1,0 @@
-fn stop(code: i32) {
-    std::process::exit(code);
-    process::abort();
-}

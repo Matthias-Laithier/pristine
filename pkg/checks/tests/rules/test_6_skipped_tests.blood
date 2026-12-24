@@ -1,0 +1,23 @@
+namespace pristine.checks.rules.test_6_skipped
+
+test "test_6 flags rust #[ignore] on #[test]" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\n#[ignore]\nfn skipped() {\n    assert_eq!(1, 1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Error)
+        assert(found[0].line == 2)
+    }
+}
+
+test "test_6 flags script .only and .skip" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "it.only('focus', () => {});\ntest.skip('later', () => {});\n"
+        let parsed = pristine.syntax.ParsedFile.parse("app.test.ts", .TypeScript, src, true)
+        let found = run(parsed)
+        assert(found.len() == 2)
+        assert(found[0].message.contains("focused"))
+        assert(found[1].message.contains("skipped"))
+    }
+}

@@ -1,9 +1,0 @@
-const a = items.reduce((acc, x) => ({ ...acc, [x]: true }), {});
-const b = items.reduce((acc, x) => [...acc, x], []);
-const c = items.reduce((acc, x) => {
-  return { ...acc, [x]: 1 };
-}, {});
-const d = items.reduce((acc, x) => {
-  acc[x] = 1;
-  return acc;
-}, {});

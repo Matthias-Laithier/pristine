@@ -1,0 +1,16 @@
+namespace pristine.checks.rules.proj_2_verification_gates
+
+priv const CHECK_ID: str = "PROJ-2"
+priv const TITLE: str = "Verification Gates"
+priv const CHECKED_BY: str = "project"
+priv const SUMMARY: str = "The complete gate includes the fast gate."
+
+pub fn project_spec() -> pristine.checks.ProjectCheckSpec {
+    pristine.checks.make_project_spec(CHECK_ID, TITLE, CHECKED_BY, SUMMARY)
+}
+
+pub fn run_project(
+    proj: pristine.project.Project,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    pristine.project.check_proj_2_gates(proj)
+}

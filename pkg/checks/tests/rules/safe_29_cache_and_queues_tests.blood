@@ -1,0 +1,15 @@
+namespace pristine.checks.rules.safe_29_cache_and_queues
+
+test "safe_29 flags unbounded channels and queues" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = "fn make_bus() {\n    let _ = tokio::sync::mpsc::unbounded_channel::<u8>();\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/queues.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+
+        let py = "import asyncio\nq = asyncio.Queue()\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("src/queues.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 2)
+    }
+}

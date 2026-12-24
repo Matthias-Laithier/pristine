@@ -1,0 +1,43 @@
+namespace pristine.checks.rules.str_7_asset_placement
+
+priv fn make_ctx(move paths: Vec<str>) -> pristine.checks.PathCheckContext {
+    pristine.checks.PathCheckContext {
+        files: move paths,
+        outcomes: Map.new(),
+        graph_files: .None,
+        graph: .None,
+    }
+}
+
+test "str_7_reports_assets_outside_or_loose_in_assets" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let found = run_path(make_ctx(move [
+            "frontend/src/components/acme_logo.png",
+            "frontend/Inter-Regular.ttf",
+            "frontend/assets/images/acme_logo.png",
+            "frontend/assets/acme_logo.png",
+        ]))
+        assert found.len() == 3
+        assert found[0].severity == .Error
+        assert found[1].severity == .Error
+        assert found[2].severity == .Warning
+        assert found[2].path == "frontend/assets/acme_logo.png"
+    }
+}
+
+test "str_7_exempts_framework_tests_docs_and_next_icons" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let found = run_path(make_ctx(move [
+            "frontend/public/favicon.ico",
+            "frontend/static/acme_logo.svg",
+            "android/app/src/main/res/mipmap-hdpi/ic_launcher.png",
+            "ios/Billing/Assets.xcassets/AppIcon.appiconset/icon.png",
+            "frontend/src/app/favicon.ico",
+            "backend/tests/fixtures/scanned_invoice.png",
+            "docs/images/architecture.png",
+            "billing/README.md",
+            "billing/invoice_flow.png",
+        ]))
+        assert found.len() == 0
+    }
+}

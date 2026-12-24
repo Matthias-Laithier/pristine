@@ -1,0 +1,264 @@
+/// JSX Accessibility and Semantic Elements (`SAFE-22`).
+namespace pristine.checks.rules.safe_22_jsx_accessibility
+
+priv const CHECK_ID: str = "SAFE-22"
+priv const TITLE: str = "JSX Accessibility and Semantic Elements"
+priv const SUMMARY: str = "Non-semantic clickable <div>/<span> without role and keyboard handler, <img> without alt, and <a> used with placeholder/javascript: href or onClick without href in TSX/JSX. Elements spreading props are exempt."
+priv const INSPECTED_TAGS: [str; 5] = ["div", "span", "img", "a", "button"]
+priv const NON_SEMANTIC_CLICK_TAGS: [str; 2] = ["div", "span"]
+priv const INTERACTIVE_TAGS: [str; 2] = ["a", "button"]
+priv const PRESENTATIONAL_ROLES: [str; 2] = ["presentation", "none"]
+priv const KEYBOARD_HANDLERS: [str; 3] = ["onKeyDown", "onKeyUp", "onKeyPress"]
+priv const PLACEHOLDER_HREFS: [str; 2] = ["", "#"]
+priv const CLICK_FIX: str = "use '<button type=\"button\">' instead of a clickable non-semantic element"
+priv const ALT_FIX: str = "provide descriptive alt text or alt=\"\" for decorative images"
+priv const ANCHOR_FIX: str = "use '<button type=\"button\">' for actions or provide a real 'href'"
+priv const FORM_BUTTON_TYPE_MSG: str = "<button> inside <form> without explicit type= defaults to type=\"submit\"; specify type=\"button\" or type=\"submit\""
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv fn trim_backtick_quotes(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '"' || raw.byte(start) == '\'' || raw.byte(start) == '`') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '"' || raw.byte(end - 1) == '\'' || raw.byte(end - 1) == '`') {
+        end -= 1
+    }
+    if start >= end { "" } else { raw[start..end].clone() }
+}
+
+priv fn string_attribute_value(parsed: pristine.syntax.ParsedFile, value: Option<u32>) -> Option<str> {
+    let .Some(val) = value else {
+        return .None
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, val)
+    if kind == "string" {
+        return .Some(pristine.checks.boundaries.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, val)))
+    }
+    if kind == "jsx_expression" {
+        let parts = pristine.checks.boundaries.non_comment_children(parsed, val)
+        if parts.len() == 1 {
+            let pk = pristine.syntax.ParsedFile.kind_of(parsed, parts[0])
+            if pk == "string" || pk == "template_string" {
+                return .Some(trim_backtick_quotes(pristine.syntax.ParsedFile.text_of(parsed, parts[0])))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_nullish_attr(parsed: pristine.syntax.ParsedFile, value: Option<u32>) -> bool {
+    let .Some(val) = value else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, val) != "jsx_expression" {
+        return false
+    }
+    let parts = pristine.checks.boundaries.non_comment_children(parsed, val)
+    if parts.len() != 1 {
+        return false
+    }
+    let inner = parts[0]
+    while pristine.syntax.ParsedFile.kind_of(parsed, inner) == "parenthesized_expression" {
+        let inner_parts = pristine.checks.boundaries.non_comment_children(parsed, inner)
+        if inner_parts.len() == 0 {
+            break
+        }
+        inner = inner_parts[0]
+    }
+    let ik = pristine.syntax.ParsedFile.kind_of(parsed, inner)
+    let txt = pristine.syntax.ParsedFile.text_of(parsed, inner)
+    ik == "null" || ik == "undefined" || txt == "null" || txt == "undefined"
+}
+
+priv fn handler_expression(parsed: pristine.syntax.ParsedFile, inner: u32) -> Option<u32> {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, inner, "body") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, body) != "statement_block" {
+        return .Some(body)
+    }
+    let stmts = pristine.checks.boundaries.non_comment_children(parsed, body)
+    if stmts.len() != 1 || pristine.syntax.ParsedFile.kind_of(parsed, stmts[0]) != "expression_statement" {
+        return .None
+    }
+    let exprs = pristine.checks.boundaries.non_comment_children(parsed, stmts[0])
+    if exprs.len() > 0 { .Some(exprs[0]) } else { .None }
+}
+
+priv fn is_stop_propagation_only(parsed: pristine.syntax.ParsedFile, handler: Option<u32>) -> bool {
+    let .Some(h) = handler else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, h) != "jsx_expression" {
+        return false
+    }
+    let parts = pristine.checks.boundaries.non_comment_children(parsed, h)
+    if parts.len() != 1 {
+        return false
+    }
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parts[0])
+    if pk != "arrow_function" && pk != "function_expression" {
+        return false
+    }
+    let .Some(expr) = handler_expression(parsed, parts[0]) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) != "call_expression" {
+        return false
+    }
+    let fn_text = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "function"))
+    fn_text.ends_with(".stopPropagation")
+}
+
+priv fn is_placeholder_href(parsed: pristine.syntax.ParsedFile, value: Option<u32>) -> bool {
+    let .Some(text) = string_attribute_value(parsed, value) else {
+        return false
+    }
+    let stripped = pristine.checks.core.ascii_lower_str(text.trim())
+    pristine.syntax.contains_str(PLACEHOLDER_HREFS, stripped) || stripped.starts_with("javascript:")
+}
+
+priv fn get_attr_val(attrs: Map<str, Option<u32>>, key: str) -> Option<u32> {
+    match attrs.lookup(key) {
+        .Some(opt) => opt,
+        .None => .None,
+    }
+}
+
+priv fn is_non_semantic_clickable(parsed: pristine.syntax.ParsedFile, tag: str, attrs: Map<str, Option<u32>>) -> bool {
+    if !pristine.syntax.contains_str(NON_SEMANTIC_CLICK_TAGS, tag) || !attrs.contains("onClick") {
+        return false
+    }
+    let role_val = get_attr_val(attrs, "role")
+    if string_attribute_value(parsed, role_val) is .Some(r) {
+        if pristine.syntax.contains_str(PRESENTATIONAL_ROLES, r) {
+            return false
+        }
+    }
+    let has_kb = for i in 0..KEYBOARD_HANDLERS.len() {
+        if attrs.contains(KEYBOARD_HANDLERS[i]) {
+            break true
+        }
+    } else { false }
+    let missing = !attrs.contains("role") || !has_kb
+    missing && !is_stop_propagation_only(parsed, get_attr_val(attrs, "onClick"))
+}
+
+priv fn might_flag_element(parsed: pristine.syntax.ParsedFile, tag: str, elem: u32) -> bool {
+    if !pristine.syntax.contains_str(INSPECTED_TAGS, tag) {
+        return false
+    }
+    let txt = pristine.syntax.ParsedFile.text_of(parsed, elem)
+    if pristine.syntax.contains_str(NON_SEMANTIC_CLICK_TAGS, tag) && !txt.contains("onClick") {
+        return false
+    }
+    if tag == "a" && !txt.contains("href") && !txt.contains("onClick") {
+        return false
+    }
+    !pristine.checks.boundaries.has_spread_props(parsed, elem)
+}
+
+priv fn ancestor_tag(parsed: pristine.syntax.ParsedFile, elem: u32, targets: [str]) -> Option<str> {
+    let holder = pristine.syntax.ParsedFile.parent_of(parsed, elem)
+    if holder is .Some(p) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, p) == "jsx_element" {
+            holder = pristine.syntax.ParsedFile.parent_of(parsed, p)
+        }
+    }
+    while holder is .Some(cur) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, cur) == "jsx_element" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "open_tag") is .Some(opening) {
+                let t = pristine.checks.boundaries.tag_name(parsed, opening)
+                if pristine.syntax.contains_str(targets, t) {
+                    return .Some(t)
+                }
+            }
+        }
+        holder = pristine.syntax.ParsedFile.parent_of(parsed, cur)
+    }
+    .None
+}
+
+priv fn structural_finding(parsed: pristine.syntax.ParsedFile, tag: str, elem: u32) -> Option<pristine.model.Finding> {
+    if pristine.syntax.contains_str(INTERACTIVE_TAGS, tag) {
+        if ancestor_tag(parsed, elem, INTERACTIVE_TAGS) is .Some(outer) {
+            let msg = "nested interactive '<${tag}>' inside '<${outer}>' breaks accessibility and causes HTML/hydration errors"
+            return .Some(pristine.checks.boundaries.frontend_finding(parsed, elem, CHECK_ID, .Error, msg))
+        }
+    }
+    if tag == "button" && !pristine.checks.boundaries.has_spread_props(parsed, elem) {
+        let attrs = pristine.checks.boundaries.jsx_attributes(parsed, elem)
+        let form_tags: [str; 1] = ["form"]
+        if !attrs.contains("type") && ancestor_tag(parsed, elem, form_tags).is_some() {
+            return .Some(pristine.checks.boundaries.frontend_finding(parsed, elem, CHECK_ID, .Warning, FORM_BUTTON_TYPE_MSG))
+        }
+    }
+    .None
+}
+
+priv fn element_finding(parsed: pristine.syntax.ParsedFile, elem: u32) -> Option<pristine.model.Finding> {
+    let tag = pristine.checks.boundaries.tag_name(parsed, elem)
+    if structural_finding(parsed, tag, elem) is .Some(s) {
+        return .Some(move s)
+    }
+    if tag == "button" || !might_flag_element(parsed, tag, elem) {
+        return .None
+    }
+    let raw_attrs = pristine.checks.boundaries.jsx_attributes(parsed, elem)
+    let attrs: Map<str, Option<u32>> = Map.new()
+    raw_attrs.for_each { k, v =>
+        if !is_nullish_attr(parsed, v) {
+            attrs.insert(k.clone(), v)
+        }
+    }
+    if is_non_semantic_clickable(parsed, tag, attrs) {
+        let msg = "clickable '<${tag}>' lacks role and keyboard handler; ${CLICK_FIX}"
+        return .Some(pristine.checks.boundaries.frontend_finding(parsed, elem, CHECK_ID, .Error, msg))
+    }
+    if tag == "img" && !attrs.contains("alt") {
+        let msg = "'<img>' is missing an 'alt' attribute; ${ALT_FIX}"
+        return .Some(pristine.checks.boundaries.frontend_finding(parsed, elem, CHECK_ID, .Error, msg))
+    }
+    let placeholder = attrs.contains("href") && is_placeholder_href(parsed, get_attr_val(attrs, "href"))
+    let missing_href = attrs.contains("onClick") && !attrs.contains("href")
+    if tag == "a" && (placeholder || missing_href) {
+        let msg = "anchor used as a button or placeholder link; ${ANCHOR_FIX}"
+        return .Some(pristine.checks.boundaries.frontend_finding(parsed, elem, CHECK_ID, .Error, msg))
+    }
+    .None
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.is_jsx_language(parsed.language)
+        || !pristine.checks.boundaries.is_eligible(parsed, false)
+        || !parsed.text.contains("<")
+        || !(parsed.text.contains("onClick")
+            || parsed.text.contains("img")
+            || parsed.text.contains("href")
+            || parsed.text.contains("<button")
+            || parsed.text.contains("<a"))
+    {
+        return []
+    }
+    let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..ctx.jsx_openings.len() {
+        if element_finding(parsed, ctx.jsx_openings[i]) is .Some(f) {
+            out.push(move f)
+        }
+    }
+    out
+}
+

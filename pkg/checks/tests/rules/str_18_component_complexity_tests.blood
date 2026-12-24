@@ -1,0 +1,41 @@
+namespace pristine.checks.rules.str_18_component_complexity
+
+test "str_18_flags_use_state_warning_and_error" {
+    let src = "import React, { useState } from 'react';\nexport function Form() {\n  const [a] = useState(0);\n  const [b] = useState(0);\n  const [c] = useState(0);\n  const [d] = useState(0);\n  const [e] = useState(0);\n  return <div />;\n}\nexport function BigForm() {\n  const [a] = useState(0);\n  const [b] = useState(0);\n  const [c] = useState(0);\n  const [d] = useState(0);\n  const [e] = useState(0);\n  const [f] = React.useState(0);\n  const [g] = useState(0);\n  return <div />;\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/Forms.tsx", .Tsx, src, false)
+        let found = run(parsed)
+        assert found.len() == 2
+        assert found[0].line == 2
+        assert found[0].severity == .Warning
+        assert found[0].message.contains("'Form' has 5 useState calls")
+        assert found[1].line == 10
+        assert found[1].severity == .Error
+        assert found[1].message.contains("'BigForm' has 7 useState calls")
+    }
+}
+
+test "str_18_flags_nested_jsx_ternary" {
+    let src = "export function View({ a, b }: { a: boolean; b: boolean }) {\n  return a ? (b ? <span>1</span> : <span>2</span>) : <div>3</div>;\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/View.tsx", .Tsx, src, false)
+        let found = run(parsed)
+        assert found.len() == 1
+        assert found[0].line == 2
+        assert found[0].severity == .Warning
+        assert found[0].message.contains("nested JSX ternary expression")
+    }
+}
+
+test "str_18_flags_boolean_prop_explosion" {
+    let src = "export interface ButtonProps {\n  primary?: boolean;\n  secondary?: boolean;\n  danger?: boolean;\n  ghost?: boolean;\n}\nexport type CardProps = {\n  a?: boolean;\n  b?: boolean;\n  c?: boolean;\n  d?: boolean;\n  e?: boolean | undefined;\n  f?: boolean;\n};\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/types.ts", .TypeScript, src, false)
+        let found = run(parsed)
+        assert found.len() == 2
+        assert found[0].line == 1
+        assert found[0].severity == .Warning
+        assert found[1].line == 7
+        assert found[1].severity == .Error
+    }
+}

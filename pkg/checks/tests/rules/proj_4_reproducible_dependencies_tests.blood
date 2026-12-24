@@ -1,0 +1,68 @@
+namespace pristine.checks.rules.proj_4_reproducible_dependencies
+
+test "proj_4_spec_matches_contract" {
+    let spec = project_spec()
+    assert spec.entry.check_id == "PROJ-4"
+    assert spec.entry.title == "Reproducible Dependencies"
+    assert spec.entry.checked_by == "project"
+    assert spec.entry.scope == .Project
+}
+
+test "proj_4_pinned_runtime_and_frozen_install_pass" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proj4-clean-") catch { std.sys.IoError { .. } => return }
+        defer {
+            let _closed: Option<bool> = try {
+                dir.close()?
+                .Some(true)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        let pyproj = "[project]\nname = \"app\"\nrequires-python = \">=3.13\"\n"
+        std.sys.write_text(std.path.join(dir.path(), "pyproject.toml"), pyproj) catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "Makefile"), "install:\n\tuv sync --locked\n") catch { std.sys.IoError { .. } => return }
+        let proj = pristine.project.load_project(dir.path())
+        let found = run_project(proj)
+        assert found.len() == 0
+    }
+}
+
+test "proj_4_lockfile_conflicts_unfrozen_and_unpinned" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proj4-bad-") catch { std.sys.IoError { .. } => return }
+        defer {
+            let _closed: Option<bool> = try {
+                dir.close()?
+                .Some(true)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        std.sys.write_text(std.path.join(dir.path(), "package.json"), "{}") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "package-lock.json"), "{}") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "pnpm-lock.yaml"), "") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "Makefile"), "install:\n\tpnpm install\n") catch { std.sys.IoError { .. } => return }
+        let proj = pristine.project.load_project(dir.path())
+        let found = run_project(proj)
+        assert found.len() == 3
+        let saw_conflict = false
+        let saw_unfrozen = false
+        let saw_unpinned = false
+        for i in 0..found.len() {
+            assert found[i].check_id == "PROJ-4"
+            if found[i].severity == .Error && found[i].message.contains("conflicting JavaScript lockfiles") {
+                saw_conflict = true
+            }
+            if found[i].severity == .Error && found[i].message.contains("'pnpm install' can rewrite the lockfile") {
+                saw_unfrozen = true
+            }
+            if found[i].severity == .Warning && found[i].message.contains("the Node.js version is not pinned") {
+                saw_unpinned = true
+            }
+        }
+        assert saw_conflict
+        assert saw_unfrozen
+        assert saw_unpinned
+    }
+}

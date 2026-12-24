@@ -1,0 +1,25 @@
+namespace pristine.checks.rules.safe_37_test_backdoors
+
+test "safe_37 flags test backdoors across python, script, rust, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/auth.py", .Python, "import os\nif os.getenv(\"PYTEST_CURRENT_TEST\"):\n    pass\n", false)
+        assert(run(py).len() == 1)
+
+        let ts = pristine.syntax.ParsedFile.parse("src/auth.ts", .TypeScript, "if (process.env.VITEST) { bypass() }\n", false)
+        assert(run(ts).len() == 1)
+
+        let rs = pristine.syntax.ParsedFile.parse("src/auth.rs", .Rust, "fn bypass() -> bool {\n    std::env::var(\"BYPASS_AUTH\").is_ok()\n}\n", false)
+        assert(run(rs).len() == 1)
+    }
+
+    let b_bad = "namespace app\npub fn check_auth() -> bool {\n    let v = std.sys.Env.get(\"BLOOD_TEST\")\n    v.is_some()\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/auth.blood", b_bad, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "SAFE-37")
+    assert(b_hits[0].severity == .Error)
+
+    let b_ok = "namespace app\npub fn check_auth() -> bool { true }\ntest \"env\" {\n    let _ = std.sys.Env.get(\"BLOOD_TEST\")\n}\n"
+    let b2 = pristine.syntax.ParsedFile.parse_blood_pure("src/auth.blood", b_ok, false)
+    assert(run(b2).len() == 0)
+}

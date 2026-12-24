@@ -1,0 +1,659 @@
+/// TEST-5: Live Model Clients in Tests (Python, JS/TS, Rust).
+namespace pristine.checks.rules.test_5_model_clients
+
+priv const CHECK_ID: str = "TEST-5"
+priv const PY_ENV_READERS: [str; 2] = ["os.getenv", "os.environ.get"]
+priv const IMPLICIT_ENV_PY_CLIENTS: [str; 9] = [
+    "openai.OpenAI",
+    "openai.AsyncOpenAI",
+    "anthropic.Anthropic",
+    "anthropic.AsyncAnthropic",
+    "mistralai.Mistral",
+    "mistralai.client.Mistral",
+    "cohere.Client",
+    "cohere.ClientV2",
+    "cohere.AsyncClient",
+]
+priv const PY_LOCAL_CLIENT_KWS: [str; 5] = ["base_url", "http_client", "server_url", "client", "async_client"]
+priv const SCRIPT_ENVIRONMENTS: [str; 2] = ["process.env", "import.meta.env"]
+priv const SCRIPT_LOCAL_CLIENT_KEYS: [str; 4] = ["baseURL", "fetch", "serverURL", "httpClient"]
+priv const RUST_CLIENT_MARKERS: [str; 3] = ["async_openai", "anthropic", "mistralai"]
+priv const RUST_LOCAL_MARKERS: [str; 3] = ["127.0.0.1", "localhost", "mock_server.uri()"]
+priv const RUST_LIVE_URLS: [str; 4] = [
+    "https://api.openai.com",
+    "https://api.anthropic.com",
+    "https://api.mistral.ai",
+    "https://generativelanguage.googleapis.com",
+]
+priv const RUST_REQUEST_METHODS: [str; 6] = ["get", "post", "put", "patch", "delete", "request"]
+priv const RUST_OPENAI_CONSTRUCTORS: [str; 2] = [
+    "async_openai::Client::new",
+    "async_openai::Client::with_config",
+]
+priv const MODEL_SURFACE_NAMES: [str; 10] = [
+    ".chat.", ".fim.", ".embeddings.", ".ocr.", ".agents.", ".conversations.",
+    ".classifiers.", ".messages.", ".responses.", ".completions.",
+]
+
+priv fn last_segment(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn first_segment(s: str, sep: str) -> str {
+    let pos = s.find(sep) catch { NotFound { .. } => return s.clone() }
+    s[0..pos].clone()
+}
+
+priv fn trim_leading_colons(s: str) -> str {
+    let cur = s.clone()
+    while cur.starts_with("::") {
+        cur = cur[2..cur.len()].clone()
+    }
+    cur
+}
+
+priv fn is_within(module: str, packages: [str], sep: u8) -> bool {
+    for i in 0..packages.len() {
+        let pkg = packages[i]
+        if module == pkg {
+            return true
+        }
+        if module.starts_with(pkg) && module.len() > pkg.len() && module.byte(pkg.len()) == sep {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_evals_path(path: str) -> bool {
+    let parts = pristine.files.pure_posix_parts(path)
+    for i in 0..parts.len() {
+        if parts[i] == "evals" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn in_scope(parsed: pristine.syntax.ParsedFile) -> bool {
+    if !parsed.is_test || is_evals_path(parsed.path) {
+        return false
+    }
+    let parts = pristine.files.pure_posix_parts(parsed.path)
+    let name = if parts.len() == 0 { "" } else { parts[parts.len() - 1] }
+    pristine.files.is_test_file(parsed.path) || name == pristine.files.PYTEST_CONFTEST
+}
+
+priv fn has_model_surface(text: str) -> bool {
+    if text.contains(".generate_content") {
+        return true
+    }
+    for i in 0..MODEL_SURFACE_NAMES.len() {
+        if text.contains(MODEL_SURFACE_NAMES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mentions_clients(parsed: pristine.syntax.ParsedFile) -> bool {
+    if parsed.language == .Python {
+        for i in 0..pristine.clients.PYTHON_MODEL_CLIENTS.len() {
+            if parsed.text.contains(first_segment(pristine.clients.PYTHON_MODEL_CLIENTS[i], ".")) {
+                return true
+            }
+        }
+        return false
+    }
+    for i in 0..pristine.clients.SCRIPT_MODEL_CLIENTS.len() {
+        if parsed.text.contains(first_segment(pristine.clients.SCRIPT_MODEL_CLIENTS[i], "/")) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Rust ---
+
+priv fn rust_call_fn(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(func_raw) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    let func = func_raw
+    while pristine.syntax.ParsedFile.kind_of(parsed, func) == "generic_function" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "function") else {
+            return .None
+        }
+        func = inner
+    }
+    .Some(func)
+}
+
+priv fn rust_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    match rust_call_fn(parsed, call) {
+        .Some(f) => trim_leading_colons(pristine.syntax.ParsedFile.compact_text(parsed, f)),
+        .None => "",
+    }
+}
+
+priv fn rust_method_name(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    let .Some(f) = rust_call_fn(parsed, call) else {
+        return ""
+    }
+    let fk = pristine.syntax.ParsedFile.kind_of(parsed, f)
+    if fk == "field_expression" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, f, "field") {
+            .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+            .None => "",
+        }
+    } else if fk == "scoped_identifier" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, f, "name") {
+            .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+            .None => "",
+        }
+    } else if fk == "identifier" {
+        pristine.syntax.ParsedFile.text_of(parsed, f)
+    } else {
+        ""
+    }
+}
+
+priv fn rust_mistral_ctor(callee: str) -> bool {
+    if !callee.starts_with("mistralai::") {
+        return false
+    }
+    let rest = callee[11..callee.len()].clone()
+    let last_colon = rest.len()
+    let found = false
+    while last_colon >= 2 {
+        last_colon -= 1
+        if rest.byte(last_colon - 1) == ':' && rest.byte(last_colon) == ':' {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    let client = rest[0..(last_colon - 1)].clone()
+    let method = rest[(last_colon + 1)..rest.len()].clone()
+    method == "new" && last_segment(client, "::").ends_with("Client")
+}
+
+priv fn rust_ctor_library(callee: str) -> Option<str> {
+    if pristine.checks.core.str_in(RUST_OPENAI_CONSTRUCTORS, callee) {
+        return .Some("async_openai")
+    }
+    if callee == "anthropic::Client::new" {
+        return .Some("anthropic")
+    }
+    if rust_mistral_ctor(callee) {
+        .Some("mistralai")
+    } else {
+        .None
+    }
+}
+
+priv fn rust_value_mentions(
+    parsed: pristine.syntax.ParsedFile,
+    val: u32,
+    markers: [str],
+    declared: Map<str, u32>,
+    depth: u64,
+) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, val) == "identifier" {
+        if depth == 0 {
+            return false
+        }
+        let .Some(src) = declared.lookup(pristine.syntax.ParsedFile.text_of(parsed, val)) else {
+            return false
+        }
+        return rust_value_mentions(parsed, src, markers, declared, depth - 1)
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, val)
+    for i in 0..markers.len() {
+        if text.contains(markers[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_args_mention(
+    parsed: pristine.syntax.ParsedFile,
+    call: u32,
+    markers: [str],
+    declared: Map<str, u32>,
+) -> bool {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    for i in 0..kids.len() {
+        if rust_value_mentions(parsed, kids[i], markers, declared, 2) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_reqwest_call(
+    parsed: pristine.syntax.ParsedFile,
+    call: u32,
+    callee: str,
+    declared: Map<str, u32>,
+) -> bool {
+    if !pristine.checks.core.str_in(RUST_REQUEST_METHODS, rust_method_name(parsed, call)) {
+        return false
+    }
+    if callee.contains("reqwest::") {
+        return true
+    }
+    let .Some(f) = rust_call_fn(parsed, call) else {
+        return false
+    }
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, f, "value") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, recv) != "identifier" {
+        return false
+    }
+    let .Some(val) = declared.lookup(pristine.syntax.ParsedFile.text_of(parsed, recv)) else {
+        return false
+    }
+    pristine.syntax.ParsedFile.compact_text(parsed, val).contains("reqwest::")
+}
+
+priv fn run_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let may = for i in 0..RUST_CLIENT_MARKERS.len() {
+        if parsed.text.contains(RUST_CLIENT_MARKERS[i]) {
+            break true
+        }
+    } else { false }
+    if !may && parsed.text.contains("reqwest") {
+        for i in 0..RUST_LIVE_URLS.len() {
+            if parsed.text.contains(RUST_LIVE_URLS[i]) {
+                may = true
+                break
+            }
+        }
+    }
+    if !may || is_evals_path(parsed.path) || (!parsed.is_test && !parsed.text.contains("test") && !parsed.text.contains("quickcheck")) {
+        return []
+    }
+    let scope = pristine.checks.testing.rust_test_scope_ranges(parsed, true)
+    if pristine.checks.testing.RustTestRanges.is_empty(scope) {
+        return []
+    }
+    let declared: Map<str, u32> = Map.new()
+    let decl_nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, ["let_declaration", "const_item", "static_item"])
+    for i in 0..decl_nodes.len() {
+        let d = decl_nodes[i]
+        let nf = if pristine.syntax.ParsedFile.kind_of(parsed, d) == "let_declaration" { "pattern" } else { "name" }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, d, nf) is .Some(n) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, n) == "identifier" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, d, "value") is .Some(v) {
+                    declared.insert(pristine.syntax.ParsedFile.text_of(parsed, n), v)
+                }
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if !pristine.checks.testing.in_rust_test_context(parsed, call) {
+            continue
+        }
+        let callee = rust_callee(parsed, call)
+        let lib: Option<str> = match rust_ctor_library(callee) {
+            .Some(l) => .Some(l),
+            .None => {
+                if rust_reqwest_call(parsed, call, callee, declared)
+                    && rust_args_mention(parsed, call, RUST_LIVE_URLS, declared)
+                {
+                    .Some("reqwest")
+                } else {
+                    .None
+                }
+            }
+        }
+        let .Some(library) = lib else {
+            continue
+        }
+        if !rust_args_mention(parsed, call, RUST_LOCAL_MARKERS, declared) {
+            let msg = "test calls a real model through ${library}; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"
+            out.push(pristine.checks.core.finding_at(parsed, call, CHECK_ID, .Warning, msg))
+        }
+    }
+    out
+}
+
+// --- Python ---
+
+priv fn py_read_key(
+    parsed: pristine.syntax.ParsedFile,
+    val: u32,
+    bindings: Map<str, str>,
+    assigned: Map<str, Vec<u32>>,
+    depth: u64,
+) -> (bool, Option<str>) {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, val)
+    if k == "identifier" && depth > 0 {
+        let .Some(sources) = assigned.get_view(pristine.syntax.ParsedFile.text_of(parsed, val)) else {
+            return (false, .None)
+        }
+        if sources.len() == 0 {
+            return (false, .None)
+        }
+        let found_key: Option<str> = .None
+        let any_read = false
+        for i in 0..sources.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, sources[i]) == "identifier" {
+                continue
+            }
+            any_read = true
+            let (is_env, name) = py_read_key(parsed, sources[i], bindings, assigned, depth - 1)
+            if !is_env {
+                return (false, .None)
+            }
+            if found_key.is_none() {
+                found_key = name
+            }
+        }
+        return (any_read, found_key)
+    }
+    if k == "subscript" {
+        let is_env = match pristine.syntax.ParsedFile.child_by_field(parsed, val, "value") {
+            .Some(c) => pristine.syntax.python_qualified_callee(pristine.syntax.ParsedFile.text_of(parsed, c), bindings) == .Some("os.environ"),
+            .None => false,
+        }
+        let key_name: Option<str> = match pristine.syntax.ParsedFile.child_by_field(parsed, val, "subscript") {
+            .Some(s) => {
+                if pristine.syntax.ParsedFile.kind_of(parsed, s) == "string" {
+                    .Some(pristine.checks.core.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, s)))
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        return (is_env, key_name)
+    }
+    if k == "call" {
+        let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, val, "arguments") else {
+            return (false, .None)
+        }
+        let callee = pristine.syntax.callee_of(parsed, val)
+        let is_env = match pristine.syntax.python_qualified_callee(callee, bindings) {
+            .Some(q) => pristine.checks.core.str_in(PY_ENV_READERS, q),
+            .None => false,
+        }
+        let key_name: Option<str> = match pristine.syntax.ParsedFile.first_named_child(parsed, args) {
+            .Some(f) => {
+                if pristine.syntax.ParsedFile.kind_of(parsed, f) == "string" {
+                    .Some(pristine.checks.core.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, f)))
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        return (is_env, key_name)
+    }
+    (false, .None)
+}
+
+priv fn py_live_client(parsed: pristine.syntax.ParsedFile) -> Option<(u64, Option<str>)> {
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let assigned: Map<str, Vec<u32>> = Map.new()
+    let assigns = pristine.syntax.ParsedFile.nodes_of(parsed, "assignment")
+    for i in 0..assigns.len() {
+        let a = assigns[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") is .Some(l) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, a, "right") is .Some(r) {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, l)
+                let list: Vec<u32> = match assigned.get_view(name) {
+                    .Some(existing) => {
+                        let v: Vec<u32> = []
+                        for j in 0..existing.len() { v.push(existing[j]) }
+                        v
+                    }
+                    .None => [],
+                }
+                list.push(r)
+                assigned.insert(name, move list)
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee = pristine.syntax.callee_of(parsed, call)
+        let q = pristine.syntax.python_qualified_callee(callee, bindings) ?? ""
+        if !is_within(q, pristine.clients.PYTHON_MODEL_CLIENTS, '.') {
+            continue
+        }
+        let args_opt = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments")
+        let kw_map: Map<str, u32> = match args_opt {
+            .Some(a) => pristine.syntax.keyword_values(parsed, pristine.syntax.ParsedFile.named_children(parsed, a).view_of()),
+            .None => Map.new(),
+        }
+        match kw_map.lookup("api_key") {
+            .Some(key_node) => {
+                let (is_env, key_name) = py_read_key(parsed, key_node, bindings, assigned, 2)
+                if is_env {
+                    return .Some((pristine.syntax.ParsedFile.line_of(parsed, call), key_name))
+                }
+            }
+            .None => {
+                if pristine.checks.core.str_in(IMPLICIT_ENV_PY_CLIENTS, q) {
+                    let all_kw = true
+                    if args_opt is .Some(a) {
+                        let kids = pristine.syntax.ParsedFile.named_children(parsed, a)
+                        for j in 0..kids.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) != "keyword_argument" {
+                                all_kw = false
+                                break
+                            }
+                        }
+                    }
+                    if all_kw {
+                        let has_local = for j in 0..PY_LOCAL_CLIENT_KWS.len() {
+                            if kw_map.contains(PY_LOCAL_CLIENT_KWS[j]) {
+                                break true
+                            }
+                        } else { false }
+                        if !has_local {
+                            return .Some((pristine.syntax.ParsedFile.line_of(parsed, call), .None))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// --- Script ---
+
+priv fn script_env_key(parsed: pristine.syntax.ParsedFile, val: u32) -> (bool, Option<str>) {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, val)
+    if k != "member_expression" && k != "subscript_expression" {
+        return (false, .None)
+    }
+    let .Some(obj) = pristine.syntax.ParsedFile.child_by_field(parsed, val, "object") else {
+        return (false, .None)
+    }
+    if !pristine.checks.core.str_in(SCRIPT_ENVIRONMENTS, pristine.syntax.ParsedFile.compact_text(parsed, obj)) {
+        return (false, .None)
+    }
+    let key_node: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, val, "property") {
+        .Some(p) => .Some(p),
+        .None => pristine.syntax.ParsedFile.child_by_field(parsed, val, "index"),
+    }
+    let name = match key_node {
+        .Some(kn) => pristine.checks.core.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, kn)),
+        .None => "",
+    }
+    if name.is_empty() { (true, .None) } else { (true, .Some(name)) }
+}
+
+priv fn script_live_client(parsed: pristine.syntax.ParsedFile) -> Option<(u64, Option<str>)> {
+    let clients: Set<str> = Set.new()
+    let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+    for i in 0..imports.len() {
+        let imp = imports[i]
+        if pristine.clients.is_type_only_import(parsed, imp) {
+            continue
+        }
+        let .Some(src_node) = pristine.syntax.ParsedFile.child_by_field(parsed, imp, "source") else {
+            continue
+        }
+        let src = pristine.checks.core.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, src_node))
+        if !is_within(src, pristine.clients.SCRIPT_MODEL_CLIENTS, '/') {
+            continue
+        }
+        let bindings = pristine.clients.script_import_bindings(parsed, imp)
+        for j in 0..bindings.len() {
+            let txt = pristine.syntax.ParsedFile.text_of(parsed, bindings[j])
+            clients.insert(txt)
+        }
+    }
+    if clients.len() == 0 {
+        return .None
+    }
+    let decls: Map<str, u32> = Map.new()
+    let decl_nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decl_nodes.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, decl_nodes[i], "name") is .Some(n) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, decl_nodes[i], "value") is .Some(v) {
+                decls.insert(pristine.syntax.ParsedFile.text_of(parsed, n), v)
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of_any(parsed, ["new_expression", "call_expression"])
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let is_new = pristine.syntax.ParsedFile.kind_of(parsed, call) == "new_expression"
+        let field = if is_new { "constructor" } else { "function" }
+        let .Some(callee_node) = pristine.syntax.ParsedFile.child_by_field(parsed, call, field) else {
+            continue
+        }
+        let head = first_segment(pristine.syntax.ParsedFile.text_of(parsed, callee_node), ".")
+        if !clients.contains(head) {
+            continue
+        }
+        let args_opt = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments")
+        let opts_opt: Option<u32> = match args_opt {
+            .Some(a) => pristine.syntax.ParsedFile.first_named_child(parsed, a),
+            .None => .None,
+        }
+        let api_key_node: Option<u32> = .None
+        let has_local = false
+        let has_spread = false
+        if opts_opt is .Some(opts) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, opts) == "object" {
+                let entries = pristine.syntax.ParsedFile.named_children(parsed, opts)
+                for j in 0..entries.len() {
+                    let e = entries[j]
+                    let ek = pristine.syntax.ParsedFile.kind_of(parsed, e)
+                    if ek == "spread_element" {
+                        has_spread = true
+                    } else if ek == "shorthand_property_identifier" {
+                        let kname = pristine.syntax.ParsedFile.text_of(parsed, e)
+                        if kname == "apiKey" { api_key_node = .Some(e) }
+                        if pristine.checks.core.str_in(SCRIPT_LOCAL_CLIENT_KEYS, kname) { has_local = true }
+                    } else if ek == "pair" {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, e, "key") is .Some(kn) {
+                            let kname = pristine.syntax.ParsedFile.text_of(parsed, kn)
+                            if kname == "apiKey" {
+                                api_key_node = pristine.syntax.ParsedFile.child_by_field(parsed, e, "value")
+                            }
+                            if pristine.checks.core.str_in(SCRIPT_LOCAL_CLIENT_KEYS, kname) { has_local = true }
+                        }
+                    }
+                }
+            }
+        }
+        match api_key_node {
+            .Some(kn) => {
+                let kk = pristine.syntax.ParsedFile.kind_of(parsed, kn)
+                let (is_env, name): (bool, Option<str>) = if kk == "identifier" || kk == "shorthand_property_identifier" {
+                    match decls.lookup(pristine.syntax.ParsedFile.text_of(parsed, kn)) {
+                        .Some(src_val) => script_env_key(parsed, src_val),
+                        .None => (false, Option.None),
+                    }
+                } else {
+                    script_env_key(parsed, kn)
+                }
+                if is_env {
+                    return .Some((pristine.syntax.ParsedFile.line_of(parsed, call), name))
+                }
+            }
+            .None => {
+                if is_new && !has_spread && !has_local {
+                    return .Some((pristine.syntax.ParsedFile.line_of(parsed, call), .None))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lang_name(lang: pristine.syntax.Language) -> str {
+    match lang {
+        .Python => "python",
+        .JavaScript => "javascript",
+        .TypeScript => "typescript",
+        .Tsx => "tsx",
+        .Rust => "rust",
+        .Blood => "blood",
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language == .Rust {
+        return run_rust(parsed)
+    }
+    if parsed.language == .Blood || !in_scope(parsed) {
+        return []
+    }
+    let .Some(table) = pristine.clients.client_table(lang_name(parsed.language)) else {
+        return []
+    }
+    if !mentions_clients(parsed) || !has_model_surface(parsed.text) {
+        return []
+    }
+    let clients = pristine.clients.ClientTable.model_clients(table, parsed)
+    if clients.len() == 0 {
+        return []
+    }
+    let live = if parsed.language == .Python {
+        py_live_client(parsed)
+    } else {
+        script_live_client(parsed)
+    }
+    let .Some((line, key)) = live else {
+        return []
+    }
+    let label = match key {
+        .Some(k) => "the ${k} key",
+        .None => "an API key",
+    }
+    let msg = "test calls a real model through ${pristine.clients.library_names(clients.view_of())} with ${label} from the environment; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"
+    [pristine.checks.core.finding(parsed, line, CHECK_ID, .Warning, msg)]
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        "Live Model Clients in Tests",
+        "check",
+        "Test files constructing a real LLM SDK client (Python openai, anthropic, mistralai Mistral, google.generativeai, cohere; JS/TS openai, @anthropic-ai/sdk, @mistralai/mistralai) whose API key argument reads the environment, with a model API in use. Evals and type-only imports are exempt. Rust test contexts also flag direct async_openai, mistralai and anthropic client construction and reqwest calls to live model APIs, except local mock servers.",
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+

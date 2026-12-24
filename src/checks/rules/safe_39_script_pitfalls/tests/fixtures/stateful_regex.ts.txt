@@ -1,9 +1,0 @@
-const GLOBAL_RE = /foo/g;
-const STICKY_RE = new RegExp('bar', 'yi');
-const SAFE_RE = /baz/i;
-const okTop = GLOBAL_RE.test('foo');
-function check(s: string) {
-  const localRe = /qux/g;
-  for (let m = GLOBAL_RE.exec(s); m; m = GLOBAL_RE.exec(s)) { void m; }
-  return GLOBAL_RE.test(s) || STICKY_RE.exec(s) || SAFE_RE.test(s) || localRe.test(s);
-}

@@ -1,0 +1,49 @@
+namespace pristine.checks.rules.safe_44_silent_defaults
+
+test "safe_44 flags silent defaults and respects exemptions" {
+    provide { pristine.ts_ffi.TsC } {
+        let bad = "fn load_cfg() -> String {\n    std::fs::read_to_string(\"cfg.toml\").unwrap_or_default()\n}\n"
+        let p = pristine.syntax.ParsedFile.parse("src/defaults.rs", .Rust, bad, false)
+        let hits = run(p)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "SAFE-44")
+        assert(hits[0].severity == .Warning)
+
+        let bad_match = "fn parse_num(s: &str) -> i32 {\n    match s.parse::<i32>() {\n        Ok(v) => v,\n        Err(_) => 0,\n    }\n}\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/defaults.rs", .Rust, bad_match, false)
+        assert(run(p2).len() == 1)
+
+        let ok_preserve = "fn dec(raw: &str) -> String {\n    String::from_utf8(raw).unwrap_or(raw)\n}\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/defaults.rs", .Rust, ok_preserve, false)
+        assert(run(p3).len() == 0)
+
+        let ok_bool = "fn flag(s: &str) -> bool {\n    s.parse().unwrap_or(false)\n}\n"
+        let p4 = pristine.syntax.ParsedFile.parse("src/defaults.rs", .Rust, ok_bool, false)
+        assert(run(p4).len() == 0)
+
+        let ok_log = "fn load_log() -> String {\n    match std::fs::read_to_string(\"a\") {\n        Ok(v) => v,\n        Err(_) => { eprintln!(\"fail\"); String::new() }\n    }\n}\n"
+        let p5 = pristine.syntax.ParsedFile.parse("src/defaults.rs", .Rust, ok_log, false)
+        assert(run(p5).len() == 0)
+    }
+}
+
+test "safe_44 flags silent defaults in blood catch clauses" {
+    let bad = "namespace demo\npub fn load_cfg(path: str) -> str {\n    std.sys.Fs.read_text(path) catch { _ => \"\" }\n}\n"
+    let p = pristine.syntax.ParsedFile.parse_blood_pure("src/defaults.blood", bad, false)
+    let hits = run(p)
+    assert(hits.len() == 1)
+    assert(hits[0].check_id == "SAFE-44")
+    assert(hits[0].severity == .Warning)
+
+    let bad_typed = "namespace demo\npub fn load_dir(path: str) -> [str] {\n    std.sys.Fs.list(path) catch { std.sys.IoError { .. } => [] }\n}\n"
+    let p2 = pristine.syntax.ParsedFile.parse_blood_pure("src/defaults.blood", bad_typed, false)
+    assert(run(p2).len() == 1)
+
+    let ok_log = "namespace demo\npub fn load_cfg(path: str) -> str {\n    std.sys.Fs.read_text(path) catch { _ => { std.Log.warn(\"missing\"); \"\" } }\n}\n"
+    let p3 = pristine.syntax.ParsedFile.parse_blood_pure("src/defaults.blood", ok_log, false)
+    assert(run(p3).len() == 0)
+
+    let ok_test = "namespace demo\ntest \"read\" {\n    let _ = std.sys.Fs.read_text(\"a\") catch { _ => \"\" }\n}\n"
+    let p4 = pristine.syntax.ParsedFile.parse_blood_pure("src/defaults.blood", ok_test, false)
+    assert(run(p4).len() == 0)
+}

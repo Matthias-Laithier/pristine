@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.str_25_code_golf
+
+test "str_25 detects dense arrays and code golf across rust, python, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/golf.rs", .Rust, "const ITEMS: [u8; 21] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-25")
+
+        let py = pristine.syntax.ParsedFile.parse("src/golf.py", .Python, "a = 1; b = 2\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-25")
+    }
+
+    let b_src = "namespace demo\npub const ITEMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/golf.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-25")
+}

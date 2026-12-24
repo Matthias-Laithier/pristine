@@ -1,0 +1,17 @@
+namespace pristine.checks.rules.str_4_comments
+
+test "str_4_clean_blood_file_passes" {
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", "pub fn run() -> u64 { 1 }\n", false)
+    assert run(parsed).len() == 0
+}
+
+test "str_4_flags_blood_line_and_doc_comments" {
+    let src = "// explains the obvious\n/// doc prose\npub fn run() -> u64 { 1 }\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/commented.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 2
+    assert found[0].check_id == "STR-4"
+    assert found[0].severity == .Error
+    assert found[0].message.contains("comment '// explains the obvious'")
+    assert found[1].message.contains("documentation text '/// doc prose'")
+}

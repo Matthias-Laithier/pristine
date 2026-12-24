@@ -1,0 +1,1658 @@
+/// Scattered Settings Reads (`SAFE-1`).
+namespace pristine.checks.rules.safe_1_scattered_settings
+
+priv const CHECK_ID: str = "SAFE-1"
+priv const TITLE: str = "Scattered Settings Reads"
+priv const SUMMARY: str = "Flags application environment reads outside config/settings modules: Python os.environ/os.getenv and proven env aliases; JS/TS process.env, destructuring, and forwarding; Rust std::env::var/var_os/vars/vars_os and env::var/var_os. Tests, config/settings modules (and Rust services modules), Cargo build scripts, benches/, examples/, subprocess/settings forwarding, and OS process variables are exempt."
+priv const MESSAGE: str = "environment read outside a config/settings module; define a typed settings class in config or settings and pass it in"
+
+priv const EXEMPT_MODULES: [str; 3] = ["config", "settings", "services"]
+priv const EXEMPT_RUST_DIRS: [str; 4] = ["tests", "services", "benches", "examples"]
+priv const PUBLIC_PREFIXES: [str; 4] = ["NEXT_PUBLIC_", "REACT_APP_", "VITE_", "PUBLIC_"]
+priv const SCRIPT_EXEMPT_KEYS: [str; 3] = ["NODE_ENV", "NODE_OPTIONS", "NEXT_RUNTIME"]
+priv const RUST_PROCESS_VARS: [str; 3] = ["COLORTERM", "RUST_LOG", "RUST_BACKTRACE"]
+priv const PROCESS_VARS_EXACT: [str; 46] = [
+    "PATH", "Path", "PATHEXT", "HOME", "HOMEDRIVE", "HOMEPATH",
+    "USER", "USERNAME", "USERPROFILE", "SHELL", "TERM", "EDITOR", "VISUAL", "PAGER",
+    "TMP", "TEMP", "TMPDIR", "TEMPDIR", "PWD", "LANG", "TZ",
+    "DISPLAY", "WAYLAND_DISPLAY", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR",
+    "CI", "VIRTUAL_ENV", "NODE_OPTIONS",
+    "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "SystemRoot", "SYSTEMDRIVE", "SystemDrive",
+    "COMSPEC", "ComSpec", "HOSTNAME", "COMPUTERNAME",
+    "PROGRAMFILES", "ProgramFiles", "PROGRAMDATA", "ProgramData", "ALLUSERSPROFILE", "WINDIR",
+]
+priv const PROCESS_VARS_EXTRA: [str; 14] = [
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REPOSITORY",
+]
+priv const PROCESS_VARS_GH: [str; 6] = [
+    "GITHUB_SERVER_URL", "GITHUB_SHA", "GITHUB_WORKFLOW", "GITHUB_WORKSPACE",
+    "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY",
+]
+priv const PROCESS_VAR_PREFIXES: [str; 7] = [
+    "LC_", "XDG_", "PYTHON", "SSH_", "KUBERNETES_", "GITHUB_RUN_", "GITHUB_EVENT_",
+]
+priv const PY_SUBPROCESS_PREFIXES: [str; 7] = [
+    "subprocess.", "asyncio.create_subprocess_", "anyio.open_process",
+    "os.exec", "os.spawn", "os.posix_spawn", "pty.",
+]
+priv const PY_ENV_PARAM_NAMES: [str; 5] = ["env", "environ", "environment", "env_vars", "env_map"]
+priv const PY_WRITE_CONTAINERS: [str; 7] = [
+    "expression_list", "pattern_list", "tuple_pattern", "list_pattern",
+    "parenthesized_expression", "list", "tuple",
+]
+priv const PY_INSPECTION_BUILTINS: [str; 21] = [
+    "isinstance", "issubclass", "len", "bool", "sorted", "list", "set", "frozenset",
+    "tuple", "iter", "type", "id", "repr", "str", "hash", "dir", "vars", "enumerate",
+    "any", "all", "dict.fromkeys",
+]
+priv const PY_WRAPPER_CALLS: [str; 5] = [
+    "dict", "MappingProxyType", "types.MappingProxyType", "copy.copy", "copy.deepcopy",
+]
+priv const PY_DISCARDABLE_ENV_CALLS: [str; 4] = [
+    "os.environ.pop", "os.environ.setdefault", "os.environb.pop", "os.environb.setdefault",
+]
+priv const PY_WSGI_VARS: [str; 17] = [
+    "REQUEST_METHOD", "PATH_INFO", "QUERY_STRING", "SCRIPT_NAME", "SERVER_NAME",
+    "SERVER_PORT", "SERVER_PROTOCOL", "SERVER_SOFTWARE", "CONTENT_TYPE", "CONTENT_LENGTH",
+    "RAW_URI", "REQUEST_URI", "REMOTE_ADDR", "REMOTE_PORT", "REMOTE_USER", "AUTH_TYPE",
+    "GATEWAY_INTERFACE",
+]
+priv const PY_SUBPROCESS_NAME_PARTS: [str; 15] = [
+    "popen", "spawn", "execve", "exec_file", "exec_sync", "exec_async", "exec_cmd",
+    "exec_command", "exec_shell", "exec_tool", "execa", "fork", "subprocess",
+    "stdio_server_parameters", "run_cmd",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn is_ascii_alnum_or_underscore(b: u8) -> bool {
+    pristine.checks.core.is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_process_var(name: str) -> bool {
+    if pristine.syntax.contains_str(PROCESS_VARS_EXACT, name)
+        || pristine.syntax.contains_str(PROCESS_VARS_EXTRA, name)
+        || pristine.syntax.contains_str(PROCESS_VARS_GH, name)
+        || name == "BUILDKITE"
+        || name.starts_with("BUILDKITE_")
+    {
+        return true
+    }
+    for i in 0..PROCESS_VAR_PREFIXES.len() {
+        if name.starts_with(PROCESS_VAR_PREFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_app_setting(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    if first != '_' && !pristine.checks.core.is_ascii_alpha(first) {
+        return false
+    }
+    for i in 1..name.len() {
+        if !is_ascii_alnum_or_underscore(name.byte(i)) {
+            return false
+        }
+    }
+    !is_process_var(name)
+}
+
+priv fn is_rust_app_setting(name: str) -> bool {
+    is_app_setting(name) && !pristine.syntax.contains_str(RUST_PROCESS_VARS, name) && !name.starts_with("CARGO_")
+}
+
+priv fn is_script_app_setting(key: str) -> bool {
+    if !is_app_setting(key) || pristine.syntax.contains_str(SCRIPT_EXEMPT_KEYS, key) {
+        return false
+    }
+    for i in 0..PUBLIC_PREFIXES.len() {
+        if key.starts_with(PUBLIC_PREFIXES[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sorted_unique_lines(mut lines: Vec<u64>) -> Vec<u64> {
+    lines.sort()
+    let out: Vec<u64> = []
+    for i in 0..lines.len() {
+        if out.len() == 0 || out[out.len() - 1] != lines[i] {
+            out.push(lines[i])
+        }
+    }
+    out
+}
+
+priv fn is_exempt_rust_file(parsed: pristine.syntax.ParsedFile) -> bool {
+    if parsed.is_test || pristine.checks.boundaries.is_settings_file(parsed, false) {
+        return true
+    }
+    let parts = pristine.files.pure_posix_parts(parsed.path)
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(EXEMPT_RUST_DIRS, parts[i]) {
+            return true
+        }
+    }
+    let base = pristine.files.basename(parsed.path)
+    let (stem, _) = pristine.files.splitext(base)
+    base == "build.rs" || stem == "services"
+}
+
+priv fn has_rust_env_var(text: str) -> bool {
+    let start: u64 = 0
+    while start + 5 <= text.len() {
+        let rel = text[start..text.len()].find("env") catch { NotFound { .. } => break }
+        let pos = start + rel
+        let i = pos + 3
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1
+        }
+        if i + 1 < text.len() && text.byte(i) == ':' && text.byte(i + 1) == ':' {
+            let j = i + 2
+            while j < text.len() && (text.byte(j) == ' ' || text.byte(j) == '\t' || text.byte(j) == '\n' || text.byte(j) == '\r') {
+                j += 1
+            }
+            if text[j..text.len()].starts_with("var") {
+                return true
+            }
+        }
+        start = pos + 3
+    }
+    false
+}
+
+priv fn py_is_subprocess_kwarg(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if ak == "keyword_argument" {
+            let kname = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "name"))
+            if kname == "env" {
+                if pristine.syntax.ParsedFile.parent_of(parsed, anc) is .Some(args) {
+                    if pristine.syntax.ParsedFile.parent_of(parsed, args) is .Some(call) {
+                        let cn = pristine.syntax.callee_of(parsed, call)
+                        if pristine.checks.boundaries.qualified(cn, bindings) is .Some(q) {
+                            for i in 0..PY_SUBPROCESS_PREFIXES.len() {
+                                if q.starts_with(PY_SUBPROCESS_PREFIXES[i]) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        if ak == "function_definition" || ak == "module" {
+            return false
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn py_str_lit(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(id) = node else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, id) != "string" {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, id)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "interpolation" {
+            return .None
+        }
+    }
+    .Some(pristine.checks.core.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, id)))
+}
+
+priv fn is_upper_app_setting(name: str) -> bool {
+    if name.len() < 2 {
+        return false
+    }
+    let first = name.byte(0)
+    if first < 'A' || first > 'Z' {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    if is_process_var(name) || name == "HTTPS" || name.starts_with("HTTP_") || name.starts_with("WSGI_") {
+        return false
+    }
+    !pristine.syntax.contains_str(PY_WSGI_VARS, name)
+}
+
+priv fn py_is_written_subscript(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = node
+    loop {
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, cur) else {
+            return false
+        }
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if pristine.syntax.contains_str(PY_WRITE_CONTAINERS, pk) {
+            cur = parent
+            continue
+        }
+        if pk == "delete_statement" {
+            return true
+        }
+        if pk == "assignment" || pk == "augmented_assignment" {
+            return match pristine.syntax.ParsedFile.child_by_field(parsed, parent, "left") {
+                .Some(lhs) => lhs == cur,
+                .None => false,
+            }
+        }
+        return false
+    }
+}
+
+priv fn py_module_string_constants(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let top = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    for i in 0..top.len() {
+        let stmt = top[i]
+        let assign_opt: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "assignment" {
+            .Some(stmt)
+        } else if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "expression_statement" {
+            match pristine.syntax.ParsedFile.first_named_child(parsed, stmt) {
+                .Some(inner) => if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "assignment" { .Some(inner) } else { .None },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let .Some(a) = assign_opt else { continue }
+        let .Some(lhs) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, lhs) != "identifier" { continue }
+        let rhs = pristine.checks.core.unparenthesized(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, a, "right"))
+        if py_str_lit(parsed, rhs) is .Some(val) {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, lhs), val)
+        }
+    }
+    out
+}
+
+priv fn py_resolve_key(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>, constants: Map<str, str>) -> Option<str> {
+    let .Some(raw) = node_opt else { return .None }
+    let node = pristine.checks.core.unwrap_parens(parsed, raw)
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "string" {
+        return py_str_lit(parsed, .Some(node))
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "identifier" {
+        return constants.lookup(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    .None
+}
+
+priv fn py_env_param_sets(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> (Set<str>, Set<str>) {
+    let active: Set<str> = Set.new()
+    let proven: Set<str> = Set.new()
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "function_definition" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameters") is .Some(params) {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+                for i in 0..kids.len() {
+                    let p = kids[i]
+                    let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+                    let pname = if pk == "identifier" {
+                        pristine.syntax.ParsedFile.text_of(parsed, p)
+                    } else if pk == "typed_parameter" {
+                        match pristine.syntax.ParsedFile.first_named_child(parsed, p) {
+                            .Some(id) => if pristine.syntax.ParsedFile.kind_of(parsed, id) == "identifier" { pristine.syntax.ParsedFile.text_of(parsed, id) } else { "" },
+                            .None => "",
+                        }
+                    } else if pk == "default_parameter" || pk == "typed_default_parameter" {
+                        pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "name"))
+                    } else {
+                        ""
+                    }
+                    if pname.is_empty() {
+                        continue
+                    }
+                    let is_def_env = (pk == "default_parameter" || pk == "typed_default_parameter")
+                        && py_is_os_environ_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "value"), bindings, 0)
+                    if is_def_env {
+                        proven.insert(pname.clone())
+                        active.insert(pname)
+                    } else if pristine.syntax.contains_str(PY_ENV_PARAM_NAMES, pname) {
+                        active.insert(pname)
+                    }
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    (active, proven)
+}
+
+priv const SETTINGS_STEMS: [str; 2] = ["config", "settings"]
+priv const SCRIPT_ENV_PARAM_NAMES: [str; 5] = ["env", "environ", "environment", "envVars", "envMap"]
+priv const SCRIPT_SCOPE_KINDS: [str; 8] = [
+    "function_definition", "function_declaration", "generator_function_declaration",
+    "method_definition", "lambda", "arrow_function", "function_expression", "generator_function",
+]
+priv const SCRIPT_NON_MAPPING_LITERALS: [str; 6] = [
+    "string", "template_string", "number", "true", "false", "array",
+]
+priv const SCRIPT_SAFE_OBJECT_CALLS: [str; 15] = [
+    "Array.isArray", "Boolean", "Object.defineProperties", "Object.defineProperty",
+    "Object.keys", "Object.values", "Object.entries", "Object.is", "Object.hasOwn",
+    "Object.getOwnPropertyNames", "Object.getPrototypeOf",
+    "Object.prototype.hasOwnProperty.call", "Reflect.deleteProperty", "Reflect.ownKeys", "Reflect.set",
+]
+priv const SCRIPT_OBJECT_WRAP_CALLS: [str; 4] = [
+    "Object.assign", "Object.freeze", "Object.seal", "structuredClone",
+]
+
+priv fn is_settings_module_target(q: str, sep: str, include_leaf: bool) -> bool {
+    if !q.contains("config") && !q.contains("settings") {
+        return false
+    }
+    let parts = q.split(sep)
+    let limit = if include_leaf {
+        parts.len()
+    } else if parts.len() > 0 {
+        parts.len() - 1
+    } else {
+        0
+    }
+    for i in 0..limit {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        let (stem, _) = pristine.files.splitext(p)
+        if pristine.syntax.contains_str(SETTINGS_STEMS, stem) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_in_pytest_hook(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if !parsed.text.contains("pytest_") {
+        return false
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "function_definition" {
+            let fnm = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "name"))
+            if fnm.starts_with("pytest_") {
+                return true
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn py_unwrap_items_call(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let inner = pristine.checks.core.unwrap_parens(parsed, node)
+    if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "call" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, inner, "function") is .Some(fn_node) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, fn_node) == "attribute" {
+                let attr = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "attribute"))
+                if attr == "items" && pristine.checks.boundaries.call_arguments(parsed, inner).len() == 0 {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "object") is .Some(obj) {
+                        return obj
+                    }
+                }
+            }
+        }
+    }
+    inner
+}
+
+priv fn py_is_env_source_expr(
+    parsed: pristine.syntax.ParsedFile,
+    node_opt: Option<u32>,
+    bindings: Map<str, str>,
+    active: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth > 8 { return false }
+    let .Some(raw) = node_opt else { return false }
+    let node = pristine.checks.core.unwrap_parens(parsed, raw)
+    let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if nk == "identifier" {
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, node)
+        if active.contains(txt) {
+            return true
+        }
+        let q = pristine.checks.boundaries.qualified(txt, bindings) ?? ""
+        return q == "os.environ" || q == "os.environb"
+    }
+    if nk == "attribute" {
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, node)
+        let q = pristine.checks.boundaries.qualified(txt, bindings) ?? ""
+        return q == "os.environ" || q == "os.environb" || txt == "os.environ" || txt == "os.environb"
+    }
+    if nk == "dictionary" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "dictionary_splat" {
+                if py_is_env_source_expr(parsed, pristine.checks.boundaries.py_first_non_comment(parsed, kids[i]), bindings, active, depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if nk == "dictionary_comprehension" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "for_in_clause" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "right") is .Some(rn) {
+                    let unwrapped = py_unwrap_items_call(parsed, rn)
+                    if py_is_env_source_expr(parsed, .Some(unwrapped), bindings, active, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if nk == "call" {
+        let cn = pristine.syntax.callee_of(parsed, node)
+        let cq = pristine.checks.boundaries.qualified(cn, bindings) ?? ""
+        if cq == "os.environ.copy" || cq == "os.environb.copy" || cn == "os.environ.copy" || cn == "os.environb.copy" {
+            return true
+        }
+        if pristine.syntax.contains_str(PY_WRAPPER_CALLS, cn) || (!cq.is_empty() && pristine.syntax.contains_str(PY_WRAPPER_CALLS, cq)) {
+            let args = pristine.checks.boundaries.call_arguments(parsed, node)
+            for i in 0..args.len() {
+                let a = args[i]
+                let target: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, a) == "dictionary_splat" {
+                    pristine.checks.boundaries.py_first_non_comment(parsed, a)
+                } else {
+                    .Some(py_unwrap_items_call(parsed, a))
+                }
+                if py_is_env_source_expr(parsed, target, bindings, active, depth + 1) {
+                    return true
+                }
+            }
+        }
+        if cn.ends_with(".copy") {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") is .Some(fn_node) {
+                return py_is_env_source_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "object"), bindings, active, depth + 1)
+            }
+        }
+    }
+    if nk == "conditional_expression" {
+        let parts = pristine.checks.boundaries.py_non_comment_children(parsed, node)
+        if parts.len() >= 3 {
+            return py_is_env_source_expr(parsed, .Some(parts[0]), bindings, active, depth + 1)
+                || py_is_env_source_expr(parsed, .Some(parts[2]), bindings, active, depth + 1)
+        }
+    }
+    if nk == "boolean_operator" {
+        let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator"))
+        if op == "or" {
+            return py_is_env_source_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "left"), bindings, active, depth + 1)
+                || py_is_env_source_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), bindings, active, depth + 1)
+        }
+    }
+    if nk == "binary_operator" {
+        let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator"))
+        if op == "|" {
+            return py_is_env_source_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "left"), bindings, active, depth + 1)
+                || py_is_env_source_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), bindings, active, depth + 1)
+        }
+    }
+    false
+}
+
+priv fn py_is_os_environ_expr(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>, bindings: Map<str, str>, depth: u32) -> bool {
+    let empty: Set<str> = Set.new()
+    py_is_env_source_expr(parsed, node_opt, bindings, empty, depth)
+}
+
+priv fn sort_assigns(mut items: Vec<(u64, str, Option<u32>)>) {
+    items.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn py_enclosing_env_vars(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> (Set<str>, Set<str>) {
+    let (active, proven) = py_env_param_sets(parsed, node, bindings)
+    let start = pristine.syntax.ParsedFile.node(parsed, node).start_byte
+    let assigns: Vec<(u64, str, Option<u32>)> = []
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if ak == "function_definition" || ak == "module" {
+            let body_opt: Option<u32> = if ak == "function_definition" {
+                pristine.syntax.ParsedFile.child_by_field(parsed, anc, "body")
+            } else {
+                .Some(anc)
+            }
+            if body_opt is .Some(body) {
+                let akinds: [str; 1] = ["assignment"]
+                let own = pristine.syntax.own_nodes_in_scope(parsed, body, pristine.checks.boundaries.PY_SCOPE_BREAK, .Some(akinds))
+                for i in 0..own.len() {
+                    let a = own[i]
+                    let ab = pristine.syntax.ParsedFile.node(parsed, a).start_byte
+                    if ab >= start {
+                        continue
+                    }
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") is .Some(lhs) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, lhs) == "identifier" {
+                            assigns.push((ab.to_u64(), pristine.syntax.ParsedFile.text_of(parsed, lhs), pristine.syntax.ParsedFile.child_by_field(parsed, a, "right")))
+                        }
+                    }
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    sort_assigns(mut assigns)
+    for i in 0..assigns.len() {
+        let (_, name, rhs) = assigns[i]
+        if py_is_env_source_expr(parsed, rhs, bindings, proven, 0) {
+            proven.insert(name.clone())
+            active.insert(name.clone())
+        } else if py_is_env_source_expr(parsed, rhs, bindings, active, 0) {
+            active.insert(name.clone())
+        }
+    }
+    (active, proven)
+}
+
+priv fn py_is_exempt_forward(callee: str, q: str) -> bool {
+    if pristine.syntax.contains_str(PY_INSPECTION_BUILTINS, callee)
+        || pristine.syntax.contains_str(PY_WRAPPER_CALLS, callee)
+        || (!q.is_empty() && pristine.syntax.contains_str(PY_WRAPPER_CALLS, q))
+    {
+        return true
+    }
+    if callee.ends_with(".update") && (q.is_empty() || q == "os.environ.update" || q == "os.environb.update") {
+        return true
+    }
+    for i in 0..PY_SUBPROCESS_PREFIXES.len() {
+        if q.starts_with(PY_SUBPROCESS_PREFIXES[i]) {
+            return true
+        }
+    }
+    let tail = pristine.checks.boundaries.tail(callee)
+    for i in 0..PY_SUBPROCESS_NAME_PARTS.len() {
+        if tail.contains(PY_SUBPROCESS_NAME_PARTS[i]) {
+            return true
+        }
+    }
+    if tail == "run_command" || tail == "run_subprocess" || tail == "run_process" || tail == "run_shell" || tail == "run_tool" {
+        return true
+    }
+    if !q.is_empty() && is_settings_module_target(q, ".", false) {
+        return true
+    }
+    false
+}
+
+priv fn py_is_discarded_call(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    match pristine.syntax.ParsedFile.parent_of(parsed, call) {
+        .Some(p) => {
+            let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+            pk == "expression_statement" || pk == "block" || pk == "module"
+        }
+        .None => false,
+    }
+}
+
+priv fn py_has_membership_op(parsed: pristine.syntax.ParsedFile, cmp: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.children(parsed, cmp)
+    for i in 0..kids.len() {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if k == "in" || k == "not in" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_unwrap_keys_view(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let u = pristine.checks.core.unwrap_parens(parsed, node)
+    if pristine.syntax.ParsedFile.kind_of(parsed, u) == "call" {
+        let cn = pristine.syntax.callee_of(parsed, u)
+        if cn.ends_with(".keys") {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, u, "function") is .Some(fn_node) {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "object") is .Some(obj) {
+                    return obj
+                }
+            }
+        }
+    }
+    u
+}
+
+priv fn py_read_lines(parsed: pristine.syntax.ParsedFile) -> Vec<u64> {
+    let text = parsed.text
+    if !text.contains("env") && !text.contains("Env") && !text.contains("ENV") {
+        return []
+    }
+    if text.contains("BaseSettings") && text.contains("pydantic") {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let constants = py_module_string_constants(parsed)
+    let lines: Vec<u64> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let cn = pristine.syntax.callee_of(parsed, call)
+        let q = pristine.checks.boundaries.qualified(cn, bindings) ?? ""
+        let is_direct_call = q == "os.getenv" || q == "os.getenvb"
+            || q == "os.environ.get" || q == "os.environ.pop" || q == "os.environ.setdefault"
+            || q == "os.environb.get" || q == "os.environb.pop" || q == "os.environb.setdefault"
+            || cn == "os.getenv" || cn == "os.environ.get"
+        if is_direct_call {
+            if py_is_discarded_call(parsed, call) && pristine.syntax.contains_str(PY_DISCARDABLE_ENV_CALLS, q) {
+                continue
+            }
+            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+            if args.len() > 0 {
+                if py_resolve_key(parsed, .Some(args[0]), constants) is .Some(key) {
+                    if is_app_setting(key) {
+                        lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+                    }
+                }
+            }
+            continue
+        }
+        if py_is_in_pytest_hook(parsed, call) {
+            continue
+        }
+        // Check env_param.get(CONST) / env_param.pop(CONST) / env_param.setdefault(CONST)
+        if pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") is .Some(fn_node) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, fn_node) == "attribute" {
+                let attr = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "attribute"))
+                if attr == "get" || attr == "pop" || attr == "setdefault" {
+                    if !(py_is_discarded_call(parsed, call) && (attr == "pop" || attr == "setdefault")) {
+                        let obj_node = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "object")
+                        let obj_txt = pristine.checks.boundaries.node_text(parsed, obj_node)
+                        let (env_active, _) = py_enclosing_env_vars(parsed, call, bindings)
+                        if env_active.contains(obj_txt) {
+                            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+                            if args.len() > 0 {
+                                if py_resolve_key(parsed, .Some(args[0]), constants) is .Some(key) {
+                                    if is_upper_app_setting(key) {
+                                        lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        // Check forwarded os.environ or proven env var to non-exempt callee
+        if !py_is_exempt_forward(cn, q) && !py_is_subprocess_kwarg(parsed, call, bindings) {
+            let (_, env_proven) = py_enclosing_env_vars(parsed, call, bindings)
+            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+            let forwards = for j in 0..args.len() {
+                let a = args[j]
+                let ak = pristine.syntax.ParsedFile.kind_of(parsed, a)
+                let val_opt: Option<u32> = if ak == "keyword_argument" {
+                    pristine.syntax.ParsedFile.child_by_field(parsed, a, "value")
+                } else if ak == "dictionary_splat" {
+                    pristine.checks.boundaries.py_first_non_comment(parsed, a)
+                } else {
+                    .Some(a)
+                }
+                if py_is_env_source_expr(parsed, val_opt, bindings, env_proven, 0) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if forwards {
+                lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+            }
+        }
+    }
+    let subs = pristine.syntax.ParsedFile.nodes_of(parsed, "subscript")
+    for i in 0..subs.len() {
+        let sub = subs[i]
+        if py_is_written_subscript(parsed, sub) || py_is_in_pytest_hook(parsed, sub) {
+            continue
+        }
+        let val_node = pristine.syntax.ParsedFile.child_by_field(parsed, sub, "value")
+        let val_txt = pristine.checks.boundaries.node_text(parsed, val_node)
+        let q = pristine.checks.boundaries.qualified(val_txt, bindings) ?? ""
+        let is_os_env = q == "os.environ" || q == "os.environb" || val_txt == "os.environ" || val_txt == "os.environb"
+        if is_os_env {
+            if py_resolve_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, sub, "subscript"), constants) is .Some(key) {
+                if is_app_setting(key) && !py_is_subprocess_kwarg(parsed, sub, bindings) {
+                    lines.push(pristine.syntax.ParsedFile.line_of(parsed, sub))
+                }
+            }
+        } else {
+            let (env_active, _) = py_enclosing_env_vars(parsed, sub, bindings)
+            if env_active.contains(val_txt) {
+                if py_resolve_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, sub, "subscript"), constants) is .Some(key) {
+                    if is_upper_app_setting(key) && !py_is_subprocess_kwarg(parsed, sub, bindings) {
+                        lines.push(pristine.syntax.ParsedFile.line_of(parsed, sub))
+                    }
+                }
+            }
+        }
+    }
+    let cmps = pristine.syntax.ParsedFile.nodes_of(parsed, "comparison_operator")
+    for i in 0..cmps.len() {
+        let cmp = cmps[i]
+        if !py_has_membership_op(parsed, cmp) {
+            continue
+        }
+        let ops = pristine.checks.boundaries.py_non_comment_children(parsed, cmp)
+        if ops.len() != 2 {
+            continue
+        }
+        let subject = py_unwrap_keys_view(parsed, ops[1])
+        if py_is_os_environ_expr(parsed, .Some(subject), bindings, 0) {
+            if py_resolve_key(parsed, .Some(ops[0]), constants) is .Some(key) {
+                if is_app_setting(key) {
+                    lines.push(pristine.syntax.ParsedFile.line_of(parsed, cmp))
+                }
+            }
+        } else {
+            let stxt = pristine.syntax.ParsedFile.text_of(parsed, subject)
+            let (env_active, _) = py_enclosing_env_vars(parsed, cmp, bindings)
+            if env_active.contains(stxt) {
+                if py_resolve_key(parsed, .Some(ops[0]), constants) is .Some(key) {
+                    if is_upper_app_setting(key) {
+                        lines.push(pristine.syntax.ParsedFile.line_of(parsed, cmp))
+                    }
+                }
+            }
+        }
+    }
+    sorted_unique_lines(mut lines)
+}
+
+priv fn script_is_script_upper_app_setting(key: str) -> bool {
+    if !is_upper_app_setting(key) || pristine.syntax.contains_str(SCRIPT_EXEMPT_KEYS, key) {
+        return false
+    }
+    for i in 0..PUBLIC_PREFIXES.len() {
+        if key.starts_with(PUBLIC_PREFIXES[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv const SCRIPT_UNWRAP_KINDS: [str; 4] = [
+    "parenthesized_expression", "non_null_expression", "as_expression", "satisfies_expression",
+]
+priv const SCRIPT_PROCESS_ENV_TYPES: [str; 2] = ["NodeJS.ProcessEnv", "ProcessEnv"]
+priv const SCRIPT_INFERRED_CB_METHODS: [str; 21] = [
+    "refine", "superRefine", "transform", "check", "then", "catch", "from", "groupBy",
+    "on", "once", "subscribe", "map", "filter", "find", "findIndex", "findLast",
+    "findLastIndex", "some", "every", "forEach", "flatMap",
+]
+priv const SCRIPT_INFERRED_CB_METHODS_2: [str; 4] = ["reduce", "reduceRight", "sort", "toSorted"]
+priv const SCRIPT_MAP_LOOKUP_METHODS: [str; 2] = ["get", "has"]
+
+priv fn script_strip_ws(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn script_ts_delta(text: str, idx: u64, ch: u8) -> i32 {
+    if ch == '<' || ch == '{' || ch == '[' || ch == '(' {
+        1
+    } else if ch == '>' || ch == '}' || ch == ']' || ch == ')' {
+        if ch == '>' && idx > 0 && text.byte(idx - 1) == '=' { 0 } else { -1 }
+    } else {
+        0
+    }
+}
+
+priv fn script_ts_unparen(text: str) -> str {
+    let s = text.clone()
+    while s.len() >= 2 && s.byte(0) == '(' && s.byte(s.len() - 1) == ')' {
+        let depth: i32 = 0
+        let ok = true
+        for i in 0..s.len() {
+            depth += script_ts_delta(s, i, s.byte(i))
+            if depth == 0 && i + 1 < s.len() {
+                ok = false
+                break
+            }
+        }
+        if ok && depth == 0 {
+            s = s[1..s.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+priv fn script_strip_nullish_union(text: str) -> str {
+    let parts: Vec<str> = []
+    let depth: i32 = 0
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '|' && depth == 0 {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        } else {
+            depth += script_ts_delta(text, i, b)
+        }
+    }
+    parts.push(text[start..text.len()].clone())
+    let kept: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { continue }
+        let up = script_ts_unparen(p)
+        if up != "undefined" && up != "null" {
+            kept.push(p.clone())
+        }
+    }
+    if kept.len() == 1 { kept[0].clone() } else { text.clone() }
+}
+
+priv fn script_unwrap_wrapper(text: str) -> str {
+    let prefixes: [str; 3] = ["Partial<", "Readonly<", "Required<"]
+    for i in 0..prefixes.len() {
+        let pre = prefixes[i]
+        if text.starts_with(pre) && text.ends_with(">") && text.len() > pre.len() + 1 {
+            return text[pre.len()..text.len() - 1].clone()
+        }
+    }
+    text.clone()
+}
+
+priv fn script_unwrap_ts_type(raw: str) -> str {
+    let start: u64 = 0
+    while start < raw.len() && raw.byte(start) == ':' {
+        start += 1
+    }
+    let cur = script_strip_ws(raw[start..raw.len()].clone())
+    loop {
+        let next = script_unwrap_wrapper(script_strip_nullish_union(script_ts_unparen(cur)))
+        if next == cur {
+            return cur
+        }
+        cur = next.clone()
+    }
+}
+
+priv fn script_is_string_union(text: str) -> bool {
+    let inner = script_ts_unparen(text)
+    let parts = inner.split("|")
+    let has_string = false
+    let count: u64 = 0
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        let p = script_ts_unparen(parts[i])
+        count += 1
+        if p == "string" {
+            has_string = true
+        } else if p != "undefined" && p != "null" {
+            return false
+        }
+    }
+    count > 0 && has_string
+}
+
+priv fn script_is_process_env_type(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    pristine.syntax.contains_str(SCRIPT_PROCESS_ENV_TYPES, script_unwrap_ts_type(raw))
+}
+
+priv fn script_is_js_env_annotation(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let c = script_unwrap_ts_type(raw)
+    if pristine.syntax.contains_str(SCRIPT_PROCESS_ENV_TYPES, c) {
+        return true
+    }
+    let rec_prefixes: [str; 3] = ["Record<string,", "Map<string,", "ReadonlyMap<string,"]
+    for i in 0..rec_prefixes.len() {
+        let pre = rec_prefixes[i]
+        if c.starts_with(pre) && c.ends_with(">") && c.len() > pre.len() + 1 {
+            return script_is_string_union(c[pre.len()..c.len() - 1])
+        }
+    }
+    // Index signature: {[k:string]:V} or {readonly[k:string]:V}
+    if c.starts_with("{") && c.ends_with("}") && c.len() > 4 {
+        let body = c[1..c.len() - 1]
+        let b2 = if body.starts_with("readonly") { body[8..body.len()] } else { body }
+        if b2.starts_with("[") {
+            let pos = b2.find(":string]:") catch { NotFound { .. } => return false }
+            let val_raw = b2[pos + 9..b2.len()]
+            let val = if val_raw.ends_with(";") { val_raw[0..val_raw.len() - 1] } else { val_raw }
+            return script_is_string_union(val)
+        }
+    }
+    false
+}
+
+priv fn script_unwrap_expr(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> Option<u32> {
+    let cur = node_opt
+    for _ in 0..16 {
+        let .Some(id) = cur else { return .None }
+        if pristine.syntax.contains_str(SCRIPT_UNWRAP_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, id)) {
+            cur = pristine.checks.boundaries.first_non_comment_child(parsed, id)
+        } else {
+            return .Some(id)
+        }
+    }
+    cur
+}
+
+priv fn script_norm_callee(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> str {
+    let raw = pristine.checks.boundaries.compact_node_opt(parsed, node_opt)
+    raw.replace("?.", ".")
+}
+
+priv fn script_is_command_runner(callee: str) -> bool {
+    let tail = pristine.checks.boundaries.tail(callee)
+    for i in 0..PY_SUBPROCESS_NAME_PARTS.len() {
+        if tail.contains(PY_SUBPROCESS_NAME_PARTS[i]) {
+            return true
+        }
+    }
+    tail == "exec" || tail == "execSync" || tail == "execFile" || tail == "execFileSync"
+        || tail == "spawn" || tail == "spawnSync" || tail == "fork" || tail == "execa"
+        || tail == "execaSync" || tail == "execCommand" || tail == "runCommand"
+        || tail == "runSubprocess" || tail == "runProcess" || tail == "runShell"
+}
+
+priv fn script_is_real_process_env(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> bool {
+    let .Some(node) = script_unwrap_expr(parsed, node_opt) else { return false }
+    let txt = script_norm_callee(parsed, .Some(node))
+    txt == "process.env" || txt == "globalThis.process.env" || txt == "global.process.env"
+}
+
+priv fn script_is_env_value_expr(
+    parsed: pristine.syntax.ParsedFile,
+    node_opt: Option<u32>,
+    active: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth > 8 { return false }
+    let .Some(node) = script_unwrap_expr(parsed, node_opt) else { return false }
+    if script_is_real_process_env(parsed, .Some(node)) {
+        return true
+    }
+    let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if nk == "identifier" || nk == "shorthand_property_identifier" {
+        return active.contains(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    if nk == "object" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "spread_element" {
+                if script_is_env_value_expr(parsed, pristine.checks.boundaries.first_non_comment_child(parsed, kids[i]), active, depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if nk == "assignment_expression" {
+        return script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), active, depth + 1)
+    }
+    if nk == "call_expression" {
+        let callee = script_norm_callee(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "function"))
+        if pristine.syntax.contains_str(SCRIPT_OBJECT_WRAP_CALLS, callee) {
+            let args = pristine.checks.boundaries.call_arguments(parsed, node)
+            for i in 0..args.len() {
+                if script_is_env_value_expr(parsed, .Some(args[i]), active, depth + 1) {
+                    return true
+                }
+            }
+        } else if callee == "Object.fromEntries" {
+            let args = pristine.checks.boundaries.call_arguments(parsed, node)
+            if args.len() > 0 {
+                let first_opt = script_unwrap_expr(parsed, .Some(args[0]))
+                if first_opt is .Some(first) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, first) == "call_expression"
+                        && script_norm_callee(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, first, "function")) == "Object.entries"
+                    {
+                        let inner_args = pristine.checks.boundaries.call_arguments(parsed, first)
+                        if inner_args.len() > 0 {
+                            return script_is_env_value_expr(parsed, .Some(inner_args[0]), active, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if nk == "binary_expression" {
+        let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator"))
+        if op == "??" || op == "||" {
+            return script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "left"), active, depth + 1)
+                || script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), active, depth + 1)
+        }
+        if op == "&&" {
+            return script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), active, depth + 1)
+        }
+    }
+    if nk == "ternary_expression" {
+        return script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "consequence"), active, depth + 1)
+            || script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "alternative"), active, depth + 1)
+    }
+    false
+}
+
+priv fn script_is_inferred_callback(parsed: pristine.syntax.ParsedFile, fn_node: u32) -> bool {
+    let .Some(args) = pristine.syntax.ParsedFile.parent_of(parsed, fn_node) else { return false }
+    if pristine.syntax.ParsedFile.kind_of(parsed, args) != "arguments" { return false }
+    let .Some(call) = pristine.syntax.ParsedFile.parent_of(parsed, args) else { return false }
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call_expression" { return false }
+    let .Some(callee) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else { return false }
+    if pristine.syntax.ParsedFile.kind_of(parsed, callee) != "member_expression" { return false }
+    let prop = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, callee, "property"))
+    pristine.syntax.contains_str(SCRIPT_INFERRED_CB_METHODS, prop)
+        || pristine.syntax.contains_str(SCRIPT_INFERRED_CB_METHODS_2, prop)
+}
+
+priv fn script_seed_param(
+    parsed: pristine.syntax.ParsedFile,
+    p: u32,
+    inferred_cb: bool,
+    mut active: Set<str>,
+    mut proven: Set<str>,
+) {
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+    let empty: Set<str> = Set.new()
+    if pk == "identifier" {
+        if !inferred_cb {
+            let nm = pristine.syntax.ParsedFile.text_of(parsed, p)
+            if pristine.syntax.contains_str(SCRIPT_ENV_PARAM_NAMES, nm) {
+                active.insert(nm)
+            }
+        }
+        return
+    }
+    if pk == "required_parameter" || pk == "optional_parameter" {
+        let pat_opt = pristine.syntax.ParsedFile.child_by_field(parsed, p, "pattern")
+        let type_raw = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "type"))
+        let def_opt = pristine.syntax.ParsedFile.child_by_field(parsed, p, "value")
+        let .Some(pat) = pat_opt else { return }
+        let patk = pristine.syntax.ParsedFile.kind_of(parsed, pat)
+        if patk == "identifier" {
+            let nm = pristine.syntax.ParsedFile.text_of(parsed, pat)
+            let is_def_env = script_is_env_value_expr(parsed, def_opt, empty, 0)
+            if is_def_env || script_is_process_env_type(type_raw) {
+                proven.insert(nm.clone())
+                active.insert(nm)
+            } else if pristine.syntax.contains_str(SCRIPT_ENV_PARAM_NAMES, nm) {
+                if type_raw.is_empty() {
+                    let inner_def = script_unwrap_expr(parsed, def_opt)
+                    let bad_def = match inner_def {
+                        .Some(dn) => pristine.syntax.contains_str(SCRIPT_NON_MAPPING_LITERALS, pristine.syntax.ParsedFile.kind_of(parsed, dn)),
+                        .None => false,
+                    }
+                    if !inferred_cb && !bad_def {
+                        let _ = active.insert(nm)
+                    }
+                } else if script_is_js_env_annotation(type_raw) {
+                    let _ = active.insert(nm)
+                }
+            }
+        } else if patk == "object_pattern" {
+            script_seed_destructured_param(parsed, pat, mut active, mut proven)
+        }
+        return
+    }
+    if pk == "assignment_pattern" {
+        let lhs_opt = pristine.syntax.ParsedFile.child_by_field(parsed, p, "left")
+        let rhs_opt = pristine.syntax.ParsedFile.child_by_field(parsed, p, "right")
+        let .Some(lhs) = lhs_opt else { return }
+        let lhsk = pristine.syntax.ParsedFile.kind_of(parsed, lhs)
+        if lhsk == "identifier" {
+            let nm = pristine.syntax.ParsedFile.text_of(parsed, lhs)
+            if script_is_env_value_expr(parsed, rhs_opt, empty, 0) {
+                proven.insert(nm.clone())
+                let _ = active.insert(nm)
+            } else if !inferred_cb && pristine.syntax.contains_str(SCRIPT_ENV_PARAM_NAMES, nm) {
+                let inner_def = script_unwrap_expr(parsed, rhs_opt)
+                let bad_def = match inner_def {
+                    .Some(dn) => pristine.syntax.contains_str(SCRIPT_NON_MAPPING_LITERALS, pristine.syntax.ParsedFile.kind_of(parsed, dn)),
+                    .None => false,
+                }
+                if !bad_def {
+                    let _ = active.insert(nm)
+                }
+            }
+        } else if lhsk == "object_pattern" {
+            script_seed_destructured_param(parsed, lhs, mut active, mut proven)
+        }
+    }
+}
+
+priv fn script_seed_destructured_param(
+    parsed: pristine.syntax.ParsedFile,
+    pattern: u32,
+    mut active: Set<str>,
+    mut proven: Set<str>,
+) {
+    let empty: Set<str> = Set.new()
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pattern)
+    for i in 0..kids.len() {
+        let c = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, c)
+        if ck == "object_assignment_pattern" {
+            let left_opt = pristine.syntax.ParsedFile.child_by_field(parsed, c, "left")
+            let right_opt = pristine.syntax.ParsedFile.child_by_field(parsed, c, "right")
+            if left_opt is .Some(ln) && pristine.syntax.ParsedFile.kind_of(parsed, ln) == "shorthand_property_identifier_pattern" {
+                let nm = pristine.syntax.ParsedFile.text_of(parsed, ln)
+                if script_is_env_value_expr(parsed, right_opt, empty, 0) {
+                    proven.insert(nm.clone())
+                    active.insert(nm)
+                }
+            }
+        } else if ck == "pair_pattern" {
+            let val_opt = pristine.syntax.ParsedFile.child_by_field(parsed, c, "value")
+            if val_opt is .Some(vn) && pristine.syntax.ParsedFile.kind_of(parsed, vn) == "assignment_pattern" {
+                let inner_l = pristine.syntax.ParsedFile.child_by_field(parsed, vn, "left")
+                let inner_r = pristine.syntax.ParsedFile.child_by_field(parsed, vn, "right")
+                if inner_l is .Some(il) && pristine.syntax.ParsedFile.kind_of(parsed, il) == "identifier" {
+                    if script_is_env_value_expr(parsed, inner_r, empty, 0) {
+                        let nm = pristine.syntax.ParsedFile.text_of(parsed, il)
+                        proven.insert(nm.clone())
+                        active.insert(nm)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn script_enclosing_env_vars(parsed: pristine.syntax.ParsedFile, node: u32) -> (Set<str>, Set<str>) {
+    let active: Set<str> = Set.new()
+    let proven: Set<str> = Set.new()
+    let start = pristine.syntax.ParsedFile.node(parsed, node).start_byte
+    let assigns: Vec<(u64, str, Option<u32>)> = []
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if pristine.syntax.contains_str(SCRIPT_SCOPE_KINDS, ak) {
+            let inferred_cb = script_is_inferred_callback(parsed, anc)
+            let holder: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameters") {
+                .Some(p) => .Some(p),
+                .None => pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameter"),
+            }
+            if holder is .Some(h) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, h) == "identifier" {
+                    script_seed_param(parsed, h, inferred_cb, mut active, mut proven)
+                } else {
+                    let kids = pristine.syntax.ParsedFile.named_children(parsed, h)
+                    for i in 0..kids.len() {
+                        script_seed_param(parsed, kids[i], inferred_cb, mut active, mut proven)
+                    }
+                }
+            }
+        }
+        if ak == "statement_block" || ak == "program" || pristine.syntax.contains_str(SCRIPT_SCOPE_KINDS, ak) {
+            let search_root: Option<u32> = if ak == "statement_block" || ak == "program" {
+                .Some(anc)
+            } else {
+                pristine.syntax.ParsedFile.child_by_field(parsed, anc, "body")
+            }
+            if search_root is .Some(root) {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, root)
+                for i in 0..kids.len() {
+                    let stmt = kids[i]
+                    let sb = pristine.syntax.ParsedFile.node(parsed, stmt).start_byte
+                    if sb >= start { continue }
+                    let sk = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+                    if sk == "lexical_declaration" || sk == "variable_declaration" {
+                        let decls = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+                        for j in 0..decls.len() {
+                            let d = decls[j]
+                            if pristine.syntax.ParsedFile.kind_of(parsed, d) == "variable_declarator" {
+                                if pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") is .Some(nm) {
+                                    if pristine.syntax.ParsedFile.kind_of(parsed, nm) == "identifier" {
+                                        assigns.push((sb.to_u64(), pristine.syntax.ParsedFile.text_of(parsed, nm), pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")))
+                                    }
+                                }
+                            }
+                        }
+                    } else if sk == "expression_statement" {
+                        if pristine.syntax.ParsedFile.first_named_child(parsed, stmt) is .Some(expr) {
+                            let ek = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+                            if ek == "assignment_expression" {
+                                if pristine.syntax.ParsedFile.child_by_field(parsed, expr, "left") is .Some(lhs) {
+                                    if pristine.syntax.ParsedFile.kind_of(parsed, lhs) == "identifier" {
+                                        assigns.push((sb.to_u64(), pristine.syntax.ParsedFile.text_of(parsed, lhs), pristine.syntax.ParsedFile.child_by_field(parsed, expr, "right")))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    sort_assigns(mut assigns)
+    for i in 0..assigns.len() {
+        let (_, name, rhs) = assigns[i]
+        if script_is_env_value_expr(parsed, rhs, proven, 0) {
+            proven.insert(name.clone())
+            active.insert(name.clone())
+        } else if script_is_env_value_expr(parsed, rhs, active, 0) {
+            active.insert(name.clone())
+        }
+    }
+    (active, proven)
+}
+
+priv fn script_module_string_constants(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, d) else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "lexical_declaration" { continue }
+        if !pristine.syntax.ParsedFile.text_of(parsed, parent).starts_with("const") { continue }
+        let .Some(owner) = pristine.syntax.ParsedFile.parent_of(parsed, parent) else { continue }
+        let ok = pristine.syntax.ParsedFile.kind_of(parsed, owner)
+        let is_top = ok == "program" || (ok == "export_statement" && match pristine.syntax.ParsedFile.parent_of(parsed, owner) {
+            .Some(g) => pristine.syntax.ParsedFile.kind_of(parsed, g) == "program",
+            .None => false,
+        })
+        if !is_top { continue }
+        let .Some(nm) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, nm) != "identifier" { continue }
+        let val = script_unwrap_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value"))
+        if pristine.checks.boundaries.script_string_literal(parsed, val) is .Some(s) {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, nm), s)
+        }
+    }
+    out
+}
+
+priv fn script_resolve_key(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>, constants: Map<str, str>) -> Option<str> {
+    let .Some(inner) = script_unwrap_expr(parsed, node_opt) else { return .None }
+    if pristine.checks.boundaries.script_string_literal(parsed, .Some(inner)) is .Some(s) {
+        return .Some(s)
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "identifier" {
+        return constants.lookup(pristine.syntax.ParsedFile.text_of(parsed, inner))
+    }
+    .None
+}
+
+priv fn script_effective_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    let fn_field: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") {
+        .Some(f) => .Some(f),
+        .None => pristine.syntax.ParsedFile.child_by_field(parsed, call, "constructor"),
+    }
+    let .Some(fn_node) = script_unwrap_expr(parsed, fn_field) else { return "" }
+    if pristine.syntax.ParsedFile.kind_of(parsed, fn_node) == "call_expression" {
+        let outer = script_norm_callee(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "function"))
+        if outer == "promisify" || outer.ends_with(".promisify") {
+            let args = pristine.checks.boundaries.call_arguments(parsed, fn_node)
+            if args.len() > 0 {
+                if script_unwrap_expr(parsed, .Some(args[0])) is .Some(inner) {
+                    return script_norm_callee(parsed, .Some(inner))
+                }
+            }
+        }
+    }
+    script_norm_callee(parsed, .Some(fn_node))
+}
+
+priv fn script_strip_call_apply(callee: str) -> str {
+    if callee.ends_with(".call") {
+        callee[0..callee.len() - 5].clone()
+    } else if callee.ends_with(".apply") {
+        callee[0..callee.len() - 6].clone()
+    } else {
+        callee.clone()
+    }
+}
+
+priv fn script_read_lines(parsed: pristine.syntax.ParsedFile) -> Vec<u64> {
+    let text = parsed.text
+    if !text.contains("process") && !text.contains("env") && !text.contains("Env") {
+        return []
+    }
+    let constants = script_module_string_constants(parsed)
+    let lines: Vec<u64> = []
+    let members = pristine.syntax.ParsedFile.nodes_of(parsed, "member_expression")
+    for i in 0..members.len() {
+        let m = members[i]
+        let obj_opt = pristine.syntax.ParsedFile.child_by_field(parsed, m, "object")
+        let prop_txt = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, m, "property"))
+        if script_is_real_process_env(parsed, obj_opt) && is_script_app_setting(prop_txt) {
+            lines.push(pristine.syntax.ParsedFile.line_of(parsed, m))
+        } else if script_is_script_upper_app_setting(prop_txt) {
+            let obj_txt = script_norm_callee(parsed, obj_opt)
+            let (active, _) = script_enclosing_env_vars(parsed, m)
+            if active.contains(obj_txt) {
+                lines.push(pristine.syntax.ParsedFile.line_of(parsed, m))
+            }
+        }
+    }
+    let subs = pristine.syntax.ParsedFile.nodes_of(parsed, "subscript_expression")
+    for i in 0..subs.len() {
+        let s = subs[i]
+        let obj_opt = pristine.syntax.ParsedFile.child_by_field(parsed, s, "object")
+        let key_opt = script_resolve_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, s, "index"), constants)
+        if script_is_real_process_env(parsed, obj_opt) {
+            if key_opt is .Some(k) && is_script_app_setting(k) {
+                lines.push(pristine.syntax.ParsedFile.line_of(parsed, s))
+            }
+        } else if key_opt is .Some(k) && script_is_script_upper_app_setting(k) {
+            let obj_txt = script_norm_callee(parsed, obj_opt)
+            let (active, _) = script_enclosing_env_vars(parsed, s)
+            if active.contains(obj_txt) {
+                lines.push(pristine.syntax.ParsedFile.line_of(parsed, s))
+            }
+        }
+    }
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") is .Some(nm) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, nm) == "object_pattern" {
+                let val_opt = pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")
+                let is_real = script_is_real_process_env(parsed, val_opt)
+                let (active, _): (Set<str>, Set<str>) = if is_real { (Set.new(), Set.new()) } else { script_enclosing_env_vars(parsed, d) }
+                let is_alias = !is_real && script_is_env_value_expr(parsed, val_opt, active, 0)
+                if is_real || is_alias {
+                    let kids = pristine.syntax.ParsedFile.named_children(parsed, nm)
+                    let hit = for j in 0..kids.len() {
+                        let c = kids[j]
+                        let ck = pristine.syntax.ParsedFile.kind_of(parsed, c)
+                        let key = if ck == "shorthand_property_identifier_pattern" {
+                            pristine.syntax.ParsedFile.text_of(parsed, c)
+                        } else if ck == "pair_pattern" {
+                            pristine.checks.core.trim_quotes(pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, c, "key")))
+                        } else if ck == "object_assignment_pattern" {
+                            pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, c, "left"))
+                        } else {
+                            ""
+                        }
+                        if (is_real && is_script_app_setting(key)) || (!is_real && script_is_script_upper_app_setting(key)) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if hit {
+                        lines.push(pristine.syntax.ParsedFile.line_of(parsed, d))
+                    }
+                }
+            }
+        }
+    }
+    let bins = pristine.syntax.ParsedFile.nodes_of(parsed, "binary_expression")
+    for i in 0..bins.len() {
+        let b = bins[i]
+        let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, b, "operator"))
+        if op == "in" {
+            if script_resolve_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, b, "left"), constants) is .Some(key) {
+                let right = pristine.syntax.ParsedFile.child_by_field(parsed, b, "right")
+                if script_is_real_process_env(parsed, right) && is_script_app_setting(key) {
+                    lines.push(pristine.syntax.ParsedFile.line_of(parsed, b))
+                } else if script_is_script_upper_app_setting(key) {
+                    let (active, _) = script_enclosing_env_vars(parsed, b)
+                    if script_is_env_value_expr(parsed, right, active, 0) {
+                        lines.push(pristine.syntax.ParsedFile.line_of(parsed, b))
+                    }
+                }
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        // Check env.get("KEY") / env.has("KEY")
+        if pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") is .Some(fn_node) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, fn_node) == "member_expression" {
+                let prop = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "property"))
+                if pristine.syntax.contains_str(SCRIPT_MAP_LOOKUP_METHODS, prop) {
+                    let args = pristine.checks.boundaries.call_arguments(parsed, call)
+                    if args.len() > 0 {
+                        if script_resolve_key(parsed, .Some(args[0]), constants) is .Some(key) && script_is_script_upper_app_setting(key) {
+                            let obj_opt = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "object")
+                            let (active, _) = script_enclosing_env_vars(parsed, call)
+                            if script_is_env_value_expr(parsed, obj_opt, active, 0) {
+                                lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let callee = script_effective_callee(parsed, call)
+        let base_callee = script_strip_call_apply(callee)
+        if pristine.syntax.contains_str(SCRIPT_SAFE_OBJECT_CALLS, callee)
+            || pristine.syntax.contains_str(SCRIPT_OBJECT_WRAP_CALLS, callee)
+        {
+            continue
+        }
+        let exempt_env_prop = script_is_command_runner(base_callee)
+        if exempt_env_prop {
+            continue
+        }
+        let (_, proven) = script_enclosing_env_vars(parsed, call)
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        let hit = for j in 0..args.len() {
+            let arg = args[j]
+            if script_is_env_value_expr(parsed, .Some(arg), proven, 0) {
+                break true
+            }
+            if script_unwrap_expr(parsed, .Some(arg)) is .Some(inner) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "object" {
+                    let okids = pristine.syntax.ParsedFile.named_children(parsed, inner)
+                    let ohit = for k in 0..okids.len() {
+                        let prop = okids[k]
+                        let pk = pristine.syntax.ParsedFile.kind_of(parsed, prop)
+                        if pk == "shorthand_property_identifier" {
+                            if script_is_env_value_expr(parsed, .Some(prop), proven, 0) {
+                                break true
+                            }
+                        } else if pk == "pair" {
+                            if script_is_env_value_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, prop, "value"), proven, 0) {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if ohit {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if hit {
+            lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+        }
+    }
+    let news = pristine.syntax.ParsedFile.nodes_of(parsed, "new_expression")
+    for i in 0..news.len() {
+        let call = news[i]
+        let (_, proven) = script_enclosing_env_vars(parsed, call)
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        for j in 0..args.len() {
+            if script_is_env_value_expr(parsed, .Some(args[j]), proven, 0) {
+                lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+                break
+            }
+        }
+    }
+    sorted_unique_lines(mut lines)
+}
+
+priv fn rust_in_exempt_scope(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.is_in_rust_test_scope(parsed, node) {
+        return true
+    }
+    if !parsed.text.contains("mod") {
+        return false
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "mod_item" {
+            let nm = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "name"))
+            if pristine.syntax.contains_str(EXEMPT_MODULES, nm) {
+                return true
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn rust_read_lines(parsed: pristine.syntax.ParsedFile) -> Vec<u64> {
+    if is_exempt_rust_file(parsed) || !has_rust_env_var(parsed.text) {
+        return []
+    }
+    let lines: Vec<u64> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "scoped_identifier" {
+            continue
+        }
+        let raw = pristine.checks.boundaries.compact_node(parsed, func)
+        let norm = if raw.starts_with("::") { raw[2..raw.len()].clone() } else { raw }
+        let is_all = norm == "std::env::vars" || norm == "std::env::vars_os"
+        let is_keyed = norm == "std::env::var" || norm == "std::env::var_os"
+            || norm == "env::var" || norm == "env::var_os"
+        if !is_all && !is_keyed {
+            continue
+        }
+        let is_app = if is_all {
+            true
+        } else {
+            match pristine.checks.boundaries.rust_nth_argument(parsed, call, 0) {
+                .Some(arg) => {
+                    let ak = pristine.syntax.ParsedFile.kind_of(parsed, arg)
+                    if ak == "string_literal" || ak == "raw_string_literal" {
+                        let kids = pristine.syntax.ParsedFile.named_children(parsed, arg)
+                        if kids.len() == 1 && pristine.syntax.ParsedFile.kind_of(parsed, kids[0]) == "string_content" {
+                            is_rust_app_setting(pristine.syntax.ParsedFile.text_of(parsed, kids[0]))
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => false,
+            }
+        }
+        if is_app && !rust_in_exempt_scope(parsed, call) {
+            lines.push(pristine.syntax.ParsedFile.line_of(parsed, call))
+        }
+    }
+    sorted_unique_lines(mut lines)
+}
+
+priv fn blood_read_lines(parsed: pristine.syntax.ParsedFile) -> Vec<u64> {
+    if !parsed.text.contains("std.sys.Env.var") && !parsed.text.contains("std.os.env") {
+        return []
+    }
+    let lines: Vec<u64> = []
+    let line_count = pristine.syntax.ParsedFile.line_count(parsed)
+    for ln in 1..=line_count {
+        let txt = pristine.syntax.ParsedFile.line_str(parsed, ln)
+        let trimmed = txt.trim()
+        if trimmed.starts_with("//") {
+            continue
+        }
+        if txt.contains("std.sys.Env.var") || txt.contains("std.os.env") {
+            lines.push(ln)
+        }
+    }
+    let out: Vec<u64> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    let test_lines: Set<u64> = Set.new()
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, c) {
+            test_lines.insert(pristine.syntax.ParsedFile.line_of(parsed, c))
+        }
+    }
+    for i in 0..lines.len() {
+        if !test_lines.contains(lines[i]) {
+            out.push(lines[i])
+        }
+    }
+    sorted_unique_lines(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let exempt = match parsed.language {
+        .Python => pristine.checks.boundaries.is_settings_file(parsed, false)
+        .Rust => is_exempt_rust_file(parsed)
+        .Blood => pristine.checks.boundaries.is_settings_file(parsed, false)
+        .JavaScript => pristine.checks.boundaries.is_settings_file(parsed, true)
+        .TypeScript => pristine.checks.boundaries.is_settings_file(parsed, true)
+        .Tsx => pristine.checks.boundaries.is_settings_file(parsed, true)
+    }
+    if exempt {
+        return []
+    }
+    let lines = match parsed.language {
+        .Python => py_read_lines(parsed)
+        .Rust => rust_read_lines(parsed)
+        .Blood => blood_read_lines(parsed)
+        .JavaScript => script_read_lines(parsed)
+        .TypeScript => script_read_lines(parsed)
+        .Tsx => script_read_lines(parsed)
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..lines.len() {
+        out.push(pristine.model.Finding.code(parsed.path, lines[i], CHECK_ID, .Warning, MESSAGE))
+    }
+    out
+}
+

@@ -1,0 +1,129 @@
+namespace pristine.checks.rules.test_2_test_location
+
+test "test_2 flags python and script tests beside source" {
+    provide { std.sys.MemFs } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: ["app/test_orders.py", "tests/test_orders.py", "src/foo.test.ts", "src/tests/unit.test.ts"],
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        }
+        let found = run_path(ctx)
+        assert(found.len() == 2)
+        assert(found[0].path == "app/test_orders.py")
+        assert(found[0].severity == .Error)
+        assert(found[1].path == "src/foo.test.ts")
+    }
+}
+
+test "test_2 rust conventions" {
+    provide { std.sys.MemFs } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: [
+                "src/bin/test_helper.rs",
+                "src/orders_tests.rs",
+            ],
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        }
+        let found = run_path(ctx)
+        assert(found.len() == 1)
+        assert(found[0].path == "src/bin/test_helper.rs")
+        assert(found[0].severity == .Error)
+    }
+}
+
+test "test_2 blood forbids test files outside tests and inside src" {
+    provide { std.sys.MemFs } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: [
+                "pkg/foo/src/bar_tests.blood",
+                "pkg/foo/src/tests/bar_tests.blood",
+                "pkg/foo/bar_test.blood",
+                "pkg/foo/bar_spec.blood",
+                "pkg/foo/tests.blood",
+                "pkg/foo/tests/bar_tests.blood",
+            ],
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        }
+        let found = run_path(ctx)
+        assert(found.len() == 5)
+        assert(found[0].path == "pkg/foo/src/bar_tests.blood")
+        assert(found[0].severity == .Error)
+        assert(found[0].line == 1)
+        assert(found[0].message.contains("inside src/"))
+        assert(found[1].path == "pkg/foo/src/tests/bar_tests.blood")
+        assert(found[1].severity == .Error)
+        assert(found[1].line == 1)
+        assert(found[1].message.contains("inside src/"))
+        assert(found[2].path == "pkg/foo/bar_test.blood")
+        assert(found[2].severity == .Error)
+        assert(found[2].message.contains("outside any tests/ folder"))
+        assert(found[3].path == "pkg/foo/bar_spec.blood")
+        assert(found[3].severity == .Error)
+        assert(found[4].path == "pkg/foo/tests.blood")
+        assert(found[4].severity == .Error)
+    }
+}
+
+test "test_2 blood forbids inline test blocks outside tests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pristine-test2-blood-") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bar_path = pristine.files.join_path(root, "pkg/foo/src/bar.blood")
+        let mentions_path = pristine.files.join_path(root, "pkg/foo/src/mentions.blood")
+        let ok_path = pristine.files.join_path(root, "pkg/foo/tests/bar_tests.blood")
+        try {
+            std.sys.Fs.make_dir_all(pristine.files.join_path(root, "pkg/foo/src"))?
+            std.sys.Fs.make_dir_all(pristine.files.join_path(root, "pkg/foo/tests"))?
+            std.sys.Fs.write(
+                bar_path,
+                std.bytes.of_str(
+                    "namespace foo\n\npub fn add(a: i64, b: i64) -> i64 { a + b }\n\ntest \"inline\" {\n    assert(true)\n}\n",
+                ),
+            )?
+            std.sys.Fs.write(
+                mentions_path,
+                std.bytes.of_str(
+                    "namespace foo\n\n// This mentions test in a comment.\npub fn test_helper() -> i64 {\n    let test_val: i64 = 1\n    test_val\n}\n",
+                ),
+            )?
+            std.sys.Fs.write(
+                ok_path,
+                std.bytes.of_str(
+                    "namespace foo\n\ntest \"ok\" {\n    assert(true)\n}\n",
+                ),
+            )?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        let ctx = pristine.checks.PathCheckContext {
+            files: [
+                bar_path.clone(),
+                mentions_path,
+                ok_path,
+            ],
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        }
+        let found = run_path(ctx)
+        assert(found.len() == 1)
+        assert(found[0].path == bar_path)
+        assert(found[0].severity == .Error)
+        assert(found[0].line == 5)
+        assert(found[0].message == BLOOD_INLINE_TEST_MESSAGE)
+    }
+}

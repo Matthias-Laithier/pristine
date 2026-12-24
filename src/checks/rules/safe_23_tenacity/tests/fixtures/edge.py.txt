@@ -1,5 +1,0 @@
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, stop_never, wait_exponential_jitter, wait_none
-@retry(stop=stop_never, wait=wait_none(), retry=retry_if_exception_type(), retry_error_callback=None)
-def bad() -> int: return 1
-@retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(), retry=retry_if_exception_type(TimeoutError), retry_error_callback=None, reraise=True)
-def ok() -> int: return 2

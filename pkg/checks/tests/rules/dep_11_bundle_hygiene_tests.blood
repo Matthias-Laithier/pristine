@@ -1,0 +1,30 @@
+namespace pristine.checks.rules.dep_11_bundle_hygiene
+
+test "dep_11_flags_mega_barrel_cjs_and_self_imports" {
+    let src = "import * as Icons from 'lucide-react';\nimport _ from 'lodash';\nimport { foo } from './index';\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/components/index.ts", .TypeScript, src, false))
+        assert found.len() == 3
+        assert found[0].message == "namespace import from 'lucide-react'; use named imports"
+        assert found[1].message == "root CJS import from 'lodash'; use subpath/ESM imports"
+        assert found[2].message == "barrel self-import './index'; import the target directly"
+    }
+}
+
+test "dep_11_flags_fast_refresh_hazards" {
+    let src = "export default () => <div />;\nexport const helper = 1;\nexport function Card() { return <div />; }\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/Card.tsx", .Tsx, src, false))
+        assert found.len() == 2
+        assert found[0].message.contains("anonymous default-exported React component")
+        assert found[1].message.contains("exports non-component value(s) (helper)")
+    }
+}
+
+test "dep_11_exempts_type_only_imports_and_tests" {
+    let src = "import type * as Icons from 'lucide-react';\nimport type { DebouncedFunc } from 'lodash';\n"
+    provide { pristine.ts_ffi.TsC } {
+        assert run(pristine.syntax.ParsedFile.parse("src/types.ts", .TypeScript, src, false)).len() == 0
+        assert run(pristine.syntax.ParsedFile.parse("src/Card.test.tsx", .Tsx, "import _ from 'lodash';\n", true)).len() == 0
+    }
+}

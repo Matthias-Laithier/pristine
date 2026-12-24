@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.safe_11_parameter_mutation
+
+test "safe_11 detects parameter mutation in python and typescript" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def add_item(items: list[str], x: str) -> None:\n    items.append(x)\n", false)
+        let py_hits = run(py_bad)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "SAFE-11")
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def add_item(items: list[str], x: str) -> list[str]:\n    items = list(items)\n    items.append(x)\n    return items\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/m.ts", .TypeScript, "function pushItem(items: string[], x: string) {\n    items.push(x)\n}\n", false)
+        let ts_hits = run(ts_bad)
+        assert(ts_hits.len() == 1)
+        assert(ts_hits[0].check_id == "SAFE-11")
+
+        let ts_ok = pristine.syntax.ParsedFile.parse("src/m.ts", .TypeScript, "function pushItem(items: string[], x: string): string[] {\n    return [...items, x]\n}\n", false)
+        assert(run(ts_ok).len() == 0)
+    }
+}

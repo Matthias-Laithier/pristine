@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.str_28_redundant_import_aliases
+
+test "str_28 flags redundant aliases in python and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "from a import foo as foo\nfrom b import bar as baz\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-28")
+
+        let rs = pristine.syntax.ParsedFile.parse("src/aliases.rs", .Rust, "use crate::orders::Order as Order;\nuse crate::io::Write as _;\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-28")
+
+        let rs_self = pristine.syntax.ParsedFile.parse("src/aliases.rs", .Rust, "use crate::orders::{self as orders};\n", false)
+        assert(run(rs_self).len() == 1)
+    }
+}

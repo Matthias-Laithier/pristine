@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_5_task_ownership
+
+test "safe_5 detects dropped tasks across python, script, and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/t.py", .Python, "import asyncio\nasync def go():\n    asyncio.create_task(work())\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/t.py", .Python, "import asyncio\nasync def go():\n    task = asyncio.create_task(work())\n    await task\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/t.ts", .TypeScript, "import fetch from 'node-fetch'\nfetch('https://example.com')\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/tasks.rs", .Rust, "async fn launch() {\n    tokio::spawn(async { work().await });\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/tasks.rs", .Rust, "async fn launch() {\n    let h = tokio::spawn(async { work().await });\n    let _ = h.await;\n}\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

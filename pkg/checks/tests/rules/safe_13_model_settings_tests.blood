@@ -1,0 +1,17 @@
+namespace pristine.checks.rules.safe_13_model_settings
+
+test "safe_13 detects hardcoded model settings" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "client.chat.completions.create(model='gpt-4o', temperature=0.7)\n", false)
+        assert(run(py_bad).len() == 2)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "client.chat.completions.create(model=cfg.model, temperature=0.0)\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/m.ts", .TypeScript, "call({ model: 'gpt-4o', temperature: 0.5 })\n", false)
+        assert(run(ts_bad).len() == 2)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/model.rs", .Rust, "fn request() -> Request {\n    Request { model: \"gpt-4o\".into(), temperature: 0.7 }\n}\n", false)
+        assert(run(rs_bad).len() == 2)
+    }
+}

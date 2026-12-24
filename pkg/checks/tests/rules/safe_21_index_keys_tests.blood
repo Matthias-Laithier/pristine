@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.safe_21_index_keys
+
+test "safe_21 flags array index and random react keys" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "interface Item { id: string; label: string }\nexport function List({ items }: { items: Item[] }) {\n  return (\n    <ul>\n      {items.map((item, idx) => <li key={idx}>{item.label}</li>)}\n      {items.map((item, idx) => <li key={item.id}>{idx}</li>)}\n    </ul>\n  );\n}\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("List.tsx", .Tsx, src, false))
+        assert(hits.len() == 1)
+        assert(hits[0].line == 5)
+        assert(hits[0].message == "uses array index 'idx' as React key; use a stable unique identifier from the item instead of the array index")
+
+        let rnd = "export const List = ({ items }: { items: string[] }) => (\n  <ul>\n    {items.map((item) => <li key={Math.random()}>{item}</li>)}\n    <li key={crypto.randomUUID()} />\n    <li key={Date.now()} />\n  </ul>\n);\n"
+        let rhits = run(pristine.syntax.ParsedFile.parse("List.tsx", .Tsx, rnd, false))
+        assert(rhits.len() == 3)
+        assert(rhits[0].line == 3)
+        assert(rhits[1].line == 4)
+        assert(rhits[2].line == 5)
+    }
+}

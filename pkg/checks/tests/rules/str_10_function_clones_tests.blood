@@ -1,0 +1,36 @@
+namespace pristine.checks.rules.str_10_function_clones
+
+test "str_10_spec_matches_contract" {
+    let spec = path_spec()
+    assert spec.entry.check_id == "STR-10"
+    assert spec.facts == pristine.model.FACT_CLONES
+}
+
+test "str_10_reports_exact_blood_clones" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let src_a = "pub fn settle_invoice(active: bool, base: i64) -> i64 {\n    let total = 0\n    if active { total += base }\n    let fee = total + 5\n    let tax = fee * 2\n    let net = tax - 1\n    let capped = net + base\n    capped\n}\n"
+        let src_b = "pub fn settle_copy(active: bool, base: i64) -> i64 {\n    let total = 0\n    if active { total += base }\n    let fee = total + 5\n    let tax = fee * 2\n    let net = tax - 1\n    let capped = net + base\n    capped\n}\n"
+        let pa = pristine.syntax.ParsedFile.parse_blood_pure("src/a.blood", src_a, false)
+        let pb = pristine.syntax.ParsedFile.parse_blood_pure("src/b.blood", src_b, false)
+        let oa = pristine.model.CheckedOutcome.new([])
+        oa.clone_blocks = pristine.checks.core.extract_clone_blocks(pa)
+        let ob = pristine.model.CheckedOutcome.new([])
+        ob.clone_blocks = pristine.checks.core.extract_clone_blocks(pb)
+        let outcomes: Map<str, pristine.model.Outcome> = Map.new()
+        outcomes.insert("src/a.blood", pristine.model.Outcome.checked(oa))
+        outcomes.insert("src/b.blood", pristine.model.Outcome.checked(ob))
+        let ctx = pristine.checks.PathCheckContext {
+            files: ["src/a.blood", "src/b.blood"],
+            outcomes: move outcomes,
+            graph_files: .None,
+            graph: .None,
+        }
+        let found = run_path(ctx)
+        assert found.len() == 1
+        assert found[0].check_id == "STR-10"
+        assert found[0].severity == .Warning
+        assert found[0].path == "src/a.blood"
+        assert found[0].message.contains("settle_invoice")
+        assert found[0].message.contains("settle_copy")
+    }
+}

@@ -1,0 +1,13 @@
+namespace pristine.checks.rules.test_8_rtl_craft
+
+test "test_8 flags fragile selectors, waitFor events, and whole-DOM snapshots" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "import { render, waitFor, fireEvent } from '@testing-library/react';\nconst { container } = render(<div />);\ncontainer.querySelector('.btn');\nwaitFor(() => { fireEvent.click(btn); });\nexpect(container).toMatchSnapshot();\n"
+        let parsed = pristine.syntax.ParsedFile.parse("button.test.tsx", .Tsx, src, true)
+        let found = run(parsed)
+        assert(found.len() == 3)
+        assert(found[0].severity == .Warning)
+        assert(found[1].severity == .Error)
+        assert(found[2].severity == .Warning)
+    }
+}

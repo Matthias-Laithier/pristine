@@ -1,0 +1,26 @@
+namespace pristine.checks.rules.str_1_file_size
+
+priv fn make_blood_lines(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 16)
+    for i in 0..count {
+        out.push_str("fn step_${i}() {}\n")
+    }
+    out.to_str() ?? ""
+}
+
+test "str_1_accepts_file_at_limit" {
+    let src = make_blood_lines(200)
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_1_flags_oversized_blood_file" {
+    let src = make_blood_lines(205)
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/big.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 1
+    assert found[0].check_id == "STR-1"
+    assert found[0].severity == .Error
+    assert found[0].line == 1
+    assert found[0].message.contains("file has 205 lines (hard limit 200)")
+}

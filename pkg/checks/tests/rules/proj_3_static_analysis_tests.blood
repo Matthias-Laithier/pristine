@@ -1,0 +1,71 @@
+namespace pristine.checks.rules.proj_3_static_analysis
+
+test "proj_3_spec_matches_contract" {
+    let spec = project_spec()
+    assert spec.entry.check_id == "PROJ-3"
+    assert spec.entry.title == "Static Analysis"
+    assert spec.entry.checked_by == "project"
+    assert spec.entry.scope == .Project
+}
+
+test "proj_3_clean_rust_gate_and_matching_contract_pass" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proj3-clean-") catch { std.sys.IoError { .. } => return }
+        defer {
+            let _closed: Option<bool> = try {
+                dir.close()?
+                .Some(true)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src")) catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "Cargo.toml"), "[package]\nname = \"app\"\n") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "src/lib.rs"), "pub fn ok() {}\n") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "pristine.toml"), "isolated = [\"src/*\"]\n") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(dir.path(), "Makefile"), "check:\n\tcargo fmt --check\n\tcargo clippy -- -D warnings\n") catch { std.sys.IoError { .. } => return }
+        let proj = pristine.project.load_project(dir.path())
+        let found = run_project(proj)
+        assert found.len() == 0
+    }
+}
+
+test "proj_3_stale_glob_and_invalid_contract" {
+    provide { std.sys.Host } {
+        let stale = std.r#test.TempDir.with_prefix("proj3-stale-") catch { std.sys.IoError { .. } => return }
+        defer {
+            let _closed: Option<bool> = try {
+                stale.close()?
+                .Some(true)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        std.sys.Fs.make_dir_all(std.path.join(stale.path(), "src")) catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(stale.path(), "pristine.toml"), "isolated = [\"src/missing/*\"]\n") catch { std.sys.IoError { .. } => return }
+        std.sys.write_text(std.path.join(stale.path(), "src/present.py"), "VALUE = 1\n") catch { std.sys.IoError { .. } => return }
+        let stale_proj = pristine.project.load_project(stale.path())
+        let stale_found = run_project(stale_proj)
+        assert stale_found.len() == 1
+        assert stale_found[0].check_id == "PROJ-3"
+        assert stale_found[0].severity == .Warning
+        assert stale_found[0].message.contains("stale contract glob 'src/missing/*'")
+
+        let bad = std.r#test.TempDir.with_prefix("proj3-bad-") catch { std.sys.IoError { .. } => return }
+        defer {
+            let _closed: Option<bool> = try {
+                bad.close()?
+                .Some(true)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        std.sys.write_text(std.path.join(bad.path(), "pristine.toml"), "service_dirs = [1]\n") catch { std.sys.IoError { .. } => return }
+        let bad_proj = pristine.project.load_project(bad.path())
+        let bad_found = run_project(bad_proj)
+        assert bad_found.len() == 1
+        assert bad_found[0].check_id == "PROJ-3"
+        assert bad_found[0].kind == .Verification
+        assert bad_found[0].severity == .Error
+    }
+}

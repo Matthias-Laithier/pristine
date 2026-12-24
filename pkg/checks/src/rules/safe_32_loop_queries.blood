@@ -1,0 +1,808 @@
+/// Loop N+1 Database and Redis Queries (`SAFE-32`).
+namespace pristine.checks.rules.safe_32_loop_queries
+
+priv const CHECK_ID: str = "SAFE-32"
+priv const TITLE: str = "Loop N+1 Database and Redis Queries"
+priv const SUMMARY: str = "Database and Redis read queries inside Python for loops referencing loop targets (SQLAlchemy, asyncpg/psycopg, Redis outside pipeline()), plus JS/TS awaited Prisma, Drizzle/SQL, Redis (error), and fetch (warning) N+1 calls inside for/for..of/while loops, Rust SQLx/Diesel/tokio_postgres/rusqlite/Redis (outside redis::pipe()) in for/while loops (error) and reqwest in for loops (warning), uncommitted SQLx write transactions (error), and unbounded prisma.findMany() or Rust SQLx fetch_all()/Diesel load() without filter/limit in route handlers (warning). Tests are exempt."
+
+priv const PY_SA_METHODS: [str; 3] = ["execute", "scalar", "scalars"]
+priv const PY_FETCH_METHODS: [str; 3] = ["fetch", "fetchrow", "fetchval"]
+priv const PY_REDIS_METHODS: [str; 5] = ["get", "hget", "hgetall", "exists", "smembers"]
+priv const PY_BATCH_CALLS: [str; 5] = [
+    "range",
+    "batched",
+    "chunked",
+    "itertools.batched",
+    "more_itertools.chunked",
+]
+priv const PY_SESSION_TYPES: [str; 2] = ["AsyncSession", "Session"]
+priv const PY_REDIS_TYPES: [str; 2] = ["Redis", "AsyncRedis"]
+priv const PY_DB_RECEIVER_TYPES: [str; 6] = ["AsyncConnection", "Connection", "Pool", "Database", "Cursor", "AsyncCursor"]
+priv const PY_REDIS_ROOTS: [str; 2] = ["redis", "aioredis"]
+priv const PY_DB_IMPORT_ROOTS: [str; 5] = ["asyncpg", "psycopg", "psycopg2", "databases", "aiosqlite"]
+priv const PY_DB_TEXT: [str; 8] = ["asyncpg", "psycopg", "databases", "aiosqlite", "Connection", "Pool", "Database", "Cursor"]
+priv const PY_REDIS_TEXT: [str; 3] = ["Redis", "redis", "from_url"]
+priv const PY_REDIS_METHOD_TEXT: [str; 3] = ["get", "exists", "smembers"]
+priv const PY_LOOP_STOP: [str; 5] = [
+    "function_definition",
+    "lambda",
+    "class_definition",
+    "for_statement",
+    "while_statement",
+]
+
+priv const SCRIPT_LOOP_KINDS: [str; 3] = ["for_statement", "for_in_statement", "while_statement"]
+priv const SCRIPT_STOP: [str; 11] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "generator_function",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+]
+priv const PRISMA_METHODS: [str; 6] = [
+    "findUnique",
+    "findUniqueOrThrow",
+    "findFirst",
+    "findFirstOrThrow",
+    "findMany",
+    "count",
+]
+priv const SQL_RECEIVERS: [str; 6] = ["pool", "client", "db", "tx", "conn", "connection"]
+priv const SCRIPT_REDIS_METHODS: [str; 6] = ["get", "hget", "hgetall", "exists", "smembers", "mget"]
+priv const FETCH_CALLEES: [str; 3] = ["fetch", "globalThis.fetch", "window.fetch"]
+priv const DRIZZLE_PREFIXES: [str; 4] = ["db.select(", "tx.select(", "this.db.select(", "this.tx.select("]
+priv const ROUTE_PATH_PARTS: [str; 9] = [
+    "api",
+    "route",
+    "routes",
+    "controller",
+    "controllers",
+    "handler",
+    "handlers",
+    "endpoint",
+    "endpoints",
+]
+priv const HTTP_HANDLERS: [str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+priv const ROUTER_METHODS: [str; 7] = ["get", "post", "put", "patch", "delete", "all", "use"]
+priv const UNBOUNDED_FIND_MANY_MSG: str = "unbounded prisma.findMany() without 'take' limit in route handler; add a 'take' cap or pagination"
+
+priv const RUST_SQL_ROOTS: [str; 5] = ["sqlx", "diesel", "diesel_async", "tokio_postgres", "rusqlite"]
+priv const RUST_DB_METHODS: [str; 7] = [
+    "fetch_one",
+    "fetch_all",
+    "fetch_optional",
+    "execute",
+    "query_one",
+    "query_opt",
+    "query_row",
+]
+priv const RUST_LOOP_KINDS: [str; 2] = ["for_expression", "while_expression"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+// Python
+
+priv fn is_py_attr_name(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    match pristine.syntax.ParsedFile.parent_of(parsed, node) {
+        .Some(p) => pristine.syntax.ParsedFile.kind_of(parsed, p) == "attribute"
+            && pristine.syntax.ParsedFile.child_by_field(parsed, p, "attribute") == .Some(node),
+        .None => false,
+    }
+}
+
+priv fn is_py_var_ref(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "identifier" || is_py_attr_name(parsed, node) {
+        return false
+    }
+    match pristine.syntax.ParsedFile.parent_of(parsed, node) {
+        .Some(p) => pristine.syntax.ParsedFile.kind_of(parsed, p) != "keyword_argument"
+            || pristine.syntax.ParsedFile.child_by_field(parsed, p, "name") != .Some(node),
+        .None => true,
+    }
+}
+
+priv fn py_target_names(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(id) = node else { return out }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, id)
+    for i in 0..sub.len() {
+        let n = sub[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, n) == "identifier" && !is_py_attr_name(parsed, n) {
+            let name = pristine.syntax.ParsedFile.text_of(parsed, n)
+            if name != "_" {
+                out.insert(move name)
+            }
+        }
+    }
+    out
+}
+
+priv fn py_expr_refs_targets(parsed: pristine.syntax.ParsedFile, root: u32, targets: Set<str>) -> bool {
+    let rtext = pristine.syntax.ParsedFile.text_of(parsed, root)
+    let any_match = false
+    let tview = targets.items_view()
+    for i in 0..tview.len() {
+        if rtext.contains(tview[i]) {
+            any_match = true
+            break
+        }
+    }
+    if !any_match {
+        return false
+    }
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let n = stack.pop() catch { NotFound { .. } => break }
+        if pristine.syntax.contains_str(pristine.checks.boundaries.PY_SCOPE_BREAK, pristine.syntax.ParsedFile.kind_of(parsed, n)) {
+            continue
+        }
+        if is_py_var_ref(parsed, n) && targets.contains(pristine.syntax.ParsedFile.text_of(parsed, n)) {
+            return true
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, n)
+        for i in 0..kids.len() {
+            stack.push(kids[i])
+        }
+    }
+    false
+}
+
+priv fn py_contains_select(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if !pristine.syntax.ParsedFile.text_of(parsed, node).contains("select") {
+        return false
+    }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, node)
+    for i in 0..sub.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, sub[i]) == "call"
+            && pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, sub[i])) == "select"
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_pipeline_with(parsed: pristine.syntax.ParsedFile, with_node: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, with_node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "with_clause" {
+            let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, kids[i])
+            for j in 0..sub.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, sub[j]) == "call"
+                    && pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, sub[j])) == "pipeline"
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn py_is_exempt_iterable(parsed: pristine.syntax.ParsedFile, loop_node: u32, bindings: Map<str, str>) -> bool {
+    let .Some(iter) = pristine.syntax.ParsedFile.child_by_field(parsed, loop_node, "right") else {
+        return true
+    }
+    let ik = pristine.syntax.ParsedFile.kind_of(parsed, iter)
+    if ik == "subscript" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, iter)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "slice" {
+                return true
+            }
+        }
+        return false
+    }
+    if ik != "call" {
+        return false
+    }
+    let raw = pristine.checks.boundaries.callee(parsed, iter)
+    if raw == "range" || pristine.syntax.contains_str(PY_BATCH_CALLS, raw) {
+        return true
+    }
+    match pristine.checks.boundaries.qualified(raw, bindings) {
+        .Some(q) => pristine.syntax.contains_str(PY_BATCH_CALLS, q),
+        .None => false,
+    }
+}
+
+priv struct PyScopeVars {
+    sessions: Set<str>,
+    redises: Set<str>,
+    dbs: Set<str>,
+}
+
+priv fn py_add_typed(name: str, type_node: Option<u32>, parsed: pristine.syntax.ParsedFile, mut vars: PyScopeVars) {
+    let .Some(tn) = type_node else { return }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, tn)
+    for i in 0..sub.len() {
+        let s = sub[i]
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, s)
+        if sk == "identifier" || sk == "attribute" {
+            let t = pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, s))
+            if pristine.syntax.contains_str(PY_SESSION_TYPES, t) {
+                vars.sessions.insert(name.clone())
+            }
+            if pristine.syntax.contains_str(PY_REDIS_TYPES, t) {
+                vars.redises.insert(name.clone())
+            }
+            if pristine.syntax.contains_str(PY_DB_RECEIVER_TYPES, t) {
+                vars.dbs.insert(name.clone())
+            }
+        }
+    }
+}
+
+priv fn py_add_factory(parsed: pristine.syntax.ParsedFile, name: str, node_opt: Option<u32>, bindings: Map<str, str>, mut vars: PyScopeVars) {
+    let .Some(raw_node) = node_opt else { return }
+    let node = if pristine.syntax.ParsedFile.kind_of(parsed, raw_node) == "await" {
+        pristine.syntax.ParsedFile.first_named_child(parsed, raw_node) ?? raw_node
+    } else {
+        raw_node
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call" {
+        return
+    }
+    let raw = pristine.checks.boundaries.callee(parsed, node)
+    let qualified = pristine.checks.boundaries.qualified(raw, bindings) ?? raw.clone()
+    let tl = pristine.checks.boundaries.tail(raw)
+    if pristine.syntax.contains_str(PY_SESSION_TYPES, tl)
+        || qualified.ends_with(".Session")
+        || qualified.ends_with(".AsyncSession")
+    {
+        vars.sessions.insert(name.clone())
+    }
+    let hd = pristine.checks.boundaries.head(qualified)
+    if pristine.syntax.contains_str(PY_REDIS_ROOTS, hd)
+        || pristine.syntax.contains_str(PY_REDIS_TYPES, tl)
+        || (tl == "from_url" && (raw == "from_url" || pristine.checks.core.ascii_lower_str(qualified).contains("redis")))
+    {
+        let _ = vars.redises.insert(name.clone())
+    }
+}
+
+priv fn py_param_name(parsed: pristine.syntax.ParsedFile, param: u32) -> str {
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, param)
+    if pk == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, param)
+    }
+    if pk == "typed_parameter" {
+        return match pristine.syntax.ParsedFile.first_named_child(parsed, param) {
+            .Some(first) => pristine.syntax.ParsedFile.text_of(parsed, first),
+            .None => "",
+        }
+    }
+    if pk == "default_parameter" || pk == "typed_default_parameter" {
+        return pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, param, "name"))
+    }
+    ""
+}
+
+priv fn py_collect_scope_vars(parsed: pristine.syntax.ParsedFile, scope: u32, bindings: Map<str, str>, mut vars: PyScopeVars) {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameters") is .Some(params) {
+        let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+        for i in 0..pkids.len() {
+            let p = pkids[i]
+            let pname = py_param_name(parsed, p)
+            if !pname.is_empty() {
+                py_add_typed(pname, pristine.syntax.ParsedFile.child_by_field(parsed, p, "type"), parsed, mut vars)
+            }
+        }
+    }
+    let body_opt: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, scope) == "function_definition" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body")
+    } else {
+        .Some(scope)
+    }
+    let .Some(body) = body_opt else { return }
+    let kinds: [str; 2] = ["assignment", "with_item"]
+    let own = pristine.syntax.own_nodes_in_scope(parsed, body, pristine.checks.boundaries.PY_SCOPE_BREAK, .Some(kinds))
+    for i in 0..own.len() {
+        let node = own[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        if nk == "assignment" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") is .Some(left) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, left) == "identifier" {
+                    let name = pristine.syntax.ParsedFile.text_of(parsed, left)
+                    py_add_typed(name, pristine.syntax.ParsedFile.child_by_field(parsed, node, "type"), parsed, mut vars)
+                    py_add_factory(parsed, name, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), bindings, mut vars)
+                }
+            }
+        } else if nk == "with_item" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") is .Some(val) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, val) == "as_pattern" {
+                    if pristine.syntax.ParsedFile.first_named_child(parsed, val) is .Some(expr) {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, val, "alias") is .Some(alias) {
+                            let aname = pristine.syntax.ParsedFile.text_of(parsed, alias)
+                            py_add_factory(parsed, aname, .Some(expr), bindings, mut vars)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn py_scope_vars_for_loop(parsed: pristine.syntax.ParsedFile, loop_node: u32, bindings: Map<str, str>) -> PyScopeVars {
+    let vars = PyScopeVars { sessions: Set.new(), redises: Set.new(), dbs: Set.new() }
+    py_collect_scope_vars(parsed, pristine.syntax.ParsedFile.root(parsed), bindings, mut vars)
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, loop_node)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "function_definition" {
+            py_collect_scope_vars(parsed, anc, bindings, mut vars)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    vars
+}
+
+priv fn py_push_reversed(mut pending: Vec<u32>, kids: Vec<u32>) {
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        pending.push(kids[i])
+    }
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || !parsed.text.contains("for") {
+        return []
+    }
+    let text = parsed.text
+    let can_sa = text.contains("select") && (text.contains("execute") || text.contains("scalar"))
+    let uses_db = text.contains("fetch") && pristine.checks.boundaries.mentions_any(text, PY_DB_TEXT)
+    let uses_redis = pristine.checks.boundaries.mentions_any(text, PY_REDIS_TEXT)
+        && pristine.checks.boundaries.mentions_any(text, PY_REDIS_METHOD_TEXT)
+    let has_session = text.contains("Session") && text.contains("get")
+    if !can_sa && !uses_db && !uses_redis && !has_session {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let has_db_import = false
+    bindings.for_each { _, target =>
+        if pristine.syntax.contains_str(PY_DB_IMPORT_ROOTS, pristine.checks.boundaries.head(target)) {
+            has_db_import = true
+        }
+    }
+    let has_db = uses_db && has_db_import
+    let has_pipe = text.contains("pipeline")
+    let findings: Vec<pristine.model.Finding> = []
+    let loops = pristine.syntax.ParsedFile.nodes_of(parsed, "for_statement")
+    for i in 0..loops.len() {
+        let loop_node = loops[i]
+        if pristine.syntax.ParsedFile.is_async(parsed, loop_node) || py_is_exempt_iterable(parsed, loop_node, bindings) {
+            continue
+        }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, loop_node, "body") else { continue }
+        if has_pipe {
+            let in_pipe = false
+            let cur = pristine.syntax.ParsedFile.parent_of(parsed, loop_node)
+            while cur is .Some(anc) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "with_statement" && py_is_pipeline_with(parsed, anc) {
+                    in_pipe = true
+                    break
+                }
+                cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+            }
+            if in_pipe { continue }
+        }
+        let targets = py_target_names(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, loop_node, "left"))
+        if targets.len() == 0 { continue }
+        let select_vars: Map<str, bool> = Map.new()
+        let pending: Vec<u32> = []
+        py_push_reversed(mut pending, pristine.syntax.ParsedFile.named_children(parsed, body))
+        let owned: Vec<u32> = []
+        while pending.len() > 0 {
+            let n = pending.pop() catch { NotFound { .. } => break }
+            let k = pristine.syntax.ParsedFile.kind_of(parsed, n)
+            if pristine.syntax.contains_str(PY_LOOP_STOP, k) || (has_pipe && k == "with_statement" && py_is_pipeline_with(parsed, n)) {
+                continue
+            }
+            if k == "assignment" || k == "call" {
+                owned.push(n)
+            }
+            py_push_reversed(mut pending, pristine.syntax.ParsedFile.named_children(parsed, n))
+        }
+        let scopes = py_scope_vars_for_loop(parsed, loop_node, bindings)
+        for j in 0..owned.len() {
+            let n = owned[j]
+            let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+            if can_sa && nk == "assignment" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, n, "left") is .Some(left) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, left) == "identifier" {
+                        let name = pristine.syntax.ParsedFile.text_of(parsed, left)
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, n, "right") is .Some(right) {
+                            if py_contains_select(parsed, right) {
+                                select_vars.insert(move name, py_expr_refs_targets(parsed, right, targets))
+                            } else {
+                                let _ = select_vars.remove(name)
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if nk != "call" { continue }
+            let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, n, "function") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" { continue }
+            let method = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute"))
+            let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, n, "arguments") else { continue }
+            if pristine.syntax.ParsedFile.node(parsed, args).named_child_count == 0 { continue }
+            let receiver = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "object"))
+            let refs = py_expr_refs_targets(parsed, args, targets)
+            let kind_label: Option<str> = .None
+            if can_sa && pristine.syntax.contains_str(PY_SA_METHODS, method) {
+                if refs && py_contains_select(parsed, args) {
+                    kind_label = .Some("SQLAlchemy read query")
+                } else if select_vars.len() > 0 {
+                    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, args)
+                    for k in 0..sub.len() {
+                        if is_py_var_ref(parsed, sub[k]) {
+                            if select_vars.lookup(pristine.syntax.ParsedFile.text_of(parsed, sub[k])) is .Some(sv_refs) {
+                                if refs || sv_refs {
+                                    kind_label = .Some("SQLAlchemy read query")
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if refs && has_db && pristine.syntax.contains_str(PY_FETCH_METHODS, method) {
+                kind_label = .Some("database fetch query")
+            } else if refs && has_session && method == "get" && scopes.sessions.contains(receiver) {
+                kind_label = .Some("SQLAlchemy session.get() query")
+            } else if refs && pristine.syntax.contains_str(PY_FETCH_METHODS, method) && scopes.dbs.contains(receiver) {
+                kind_label = .Some("database fetch query")
+            } else if refs && uses_redis && pristine.syntax.contains_str(PY_REDIS_METHODS, method) && scopes.redises.contains(receiver) {
+                kind_label = .Some("Redis single-key read")
+            }
+            if kind_label is .Some(kl) {
+                findings.push(pristine.checks.boundaries.backend_error(
+                    parsed,
+                    pristine.syntax.ParsedFile.line_of(parsed, n),
+                    CHECK_ID,
+                    "${kl} '${receiver}.${method}()' runs inside a for loop over loop item (N+1 query); batch the read",
+                ))
+            }
+        }
+    }
+    pristine.checks.boundaries.sorted_findings(move findings)
+}
+
+// Script (JS / TS / TSX)
+
+priv fn is_prisma_method(callee_name: str) -> Option<str> {
+    let parts = callee_name.split(".")
+    if parts.len() < 3 { return .None }
+    let method = parts[parts.len() - 1]
+    if !pristine.syntax.contains_str(PRISMA_METHODS, method) && method != "aggregate" {
+        return .None
+    }
+    let root = pristine.checks.core.ascii_lower_str(parts[parts.len() - 3])
+    if root == "prisma" || root == "tx" || root == "db" || root.ends_with("prisma") {
+        .Some(method.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn classify_script_awaited(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(str, pristine.model.Severity)> {
+    let raw = pristine.checks.boundaries.callee(parsed, call)
+    if pristine.syntax.contains_str(FETCH_CALLEES, raw) {
+        return .Some(("HTTP fetch() waterfall", .Warning))
+    }
+    for i in 0..DRIZZLE_PREFIXES.len() {
+        if raw.starts_with(DRIZZLE_PREFIXES[i]) {
+            return .Some(("Drizzle select query", .Error))
+        }
+    }
+    if is_prisma_method(raw).is_some() {
+        return .Some(("Prisma query", .Error))
+    }
+    if pristine.files.rsplit_once(raw, '.') is .Some((recv, method)) {
+        let base = pristine.checks.core.ascii_lower_str(pristine.checks.boundaries.tail(recv))
+        if method == "query" && pristine.syntax.contains_str(SQL_RECEIVERS, base) {
+            return .Some(("SQL query", .Error))
+        }
+        if pristine.syntax.contains_str(SCRIPT_REDIS_METHODS, method)
+            && (base == "redis" || base.ends_with("redis") || base.ends_with("redisclient"))
+        {
+            return .Some(("Redis single-key read", .Error))
+        }
+    }
+    .None
+}
+
+priv fn is_script_route_file(path: str) -> bool {
+    let parts = pristine.files.pure_posix_parts(path)
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            if pristine.syntax.contains_str(ROUTE_PATH_PARTS, pristine.checks.core.ascii_lower_str(parts[i])) {
+                return true
+            }
+        }
+    }
+    let (stem, _) = pristine.files.splitext(pristine.files.basename(path))
+    let low = pristine.checks.core.ascii_lower_str(stem)
+    pristine.syntax.contains_str(ROUTE_PATH_PARTS, low) || low.ends_with(".route") || low.ends_with(".controller")
+}
+
+priv fn inside_script_route_handler(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if ak == "function_declaration" {
+            let name = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "name"))
+            let exported = match pristine.syntax.ParsedFile.parent_of(parsed, anc) {
+                .Some(p) => pristine.syntax.ParsedFile.kind_of(parsed, p) == "export_statement",
+                .None => false,
+            }
+            if exported && pristine.syntax.contains_str(HTTP_HANDLERS, name) {
+                return true
+            }
+        } else if ak == "call_expression" {
+            let raw = pristine.checks.boundaries.callee(parsed, anc)
+            if pristine.files.rsplit_once(raw, '.') is .Some((_, m)) {
+                if pristine.syntax.contains_str(ROUTER_METHODS, m) {
+                    return true
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn script_is_ref_node(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if nk == "shorthand_property_identifier" {
+        return true
+    }
+    if nk != "identifier" {
+        return false
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+        return true
+    }
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    if pk == "member_expression" && pristine.syntax.ParsedFile.child_by_field(parsed, parent, "property") == .Some(node) {
+        return false
+    }
+    !(pk == "pair" && pristine.syntax.ParsedFile.child_by_field(parsed, parent, "key") == .Some(node))
+}
+
+priv fn script_refs_loop_var(parsed: pristine.syntax.ParsedFile, call: u32, targets: Set<str>) -> bool {
+    let ctext = pristine.syntax.ParsedFile.text_of(parsed, call)
+    let any_sub = false
+    let tview = targets.items_view()
+    for j in 0..tview.len() {
+        if ctext.contains(tview[j]) {
+            any_sub = true
+            break
+        }
+    }
+    if !any_sub {
+        return false
+    }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, call)
+    for j in 0..sub.len() {
+        if script_is_ref_node(parsed, sub[j]) && targets.contains(pristine.syntax.ParsedFile.text_of(parsed, sub[j])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test { return [] }
+    let findings: Vec<pristine.model.Finding> = []
+    let text = parsed.text
+    if text.contains("await") && (text.contains("for") || text.contains("while")) {
+        let loops = pristine.syntax.ParsedFile.nodes_of_any(parsed, SCRIPT_LOOP_KINDS)
+        for i in 0..loops.len() {
+            let lp = loops[i]
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, lp, "body") else { continue }
+            let targets: Set<str> = Set.new()
+            let lkind = pristine.syntax.ParsedFile.kind_of(parsed, lp)
+            let bind_src: Option<u32> = if lkind == "for_in_statement" {
+                pristine.syntax.ParsedFile.child_by_field(parsed, lp, "left")
+            } else if lkind == "for_statement" {
+                pristine.syntax.ParsedFile.child_by_field(parsed, lp, "initializer")
+            } else {
+                pristine.syntax.ParsedFile.child_by_field(parsed, lp, "condition")
+            }
+            if bind_src is .Some(bs) {
+                let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, bs)
+                for j in 0..sub.len() {
+                    let s = sub[j]
+                    let sk = pristine.syntax.ParsedFile.kind_of(parsed, s)
+                    if sk == "identifier" || sk == "shorthand_property_identifier_pattern" {
+                        let name = pristine.syntax.ParsedFile.text_of(parsed, s)
+                        if name != "_" {
+                            targets.insert(move name)
+                        }
+                    }
+                }
+            }
+            let pending = pristine.syntax.ParsedFile.named_children(parsed, body)
+            while pending.len() > 0 {
+                let n = pending.pop() catch { NotFound { .. } => break }
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+                if pristine.syntax.contains_str(SCRIPT_STOP, nk) { continue }
+                if nk == "await_expression" {
+                    if pristine.syntax.ParsedFile.first_named_child(parsed, n) is .Some(call) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, call) == "call_expression" {
+                            if script_refs_loop_var(parsed, call, targets) {
+                                if classify_script_awaited(parsed, call) is .Some((kind_label, sev)) {
+                                    let msg = "${kind_label} runs inside a loop over loop item (N+1); batch or parallelize the read"
+                                    findings.push(pristine.model.Finding.code(
+                                        parsed.path,
+                                        pristine.syntax.ParsedFile.line_of(parsed, call),
+                                        CHECK_ID,
+                                        sev,
+                                        msg,
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, n)
+                for j in 0..kids.len() {
+                    pending.push(kids[j])
+                }
+            }
+        }
+    }
+    if text.contains("findMany") {
+        let in_route = is_script_route_file(parsed.path)
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if is_prisma_method(pristine.checks.boundaries.callee(parsed, call)) != .Some("findMany") {
+                continue
+            }
+            if !in_route && !inside_script_route_handler(parsed, call) {
+                continue
+            }
+            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+            let lacks_take = true
+            if args.len() > 0 {
+                let first = args[0]
+                if pristine.syntax.ParsedFile.kind_of(parsed, first) != "object" {
+                    lacks_take = false
+                } else {
+                    let fkids = pristine.syntax.ParsedFile.named_children(parsed, first)
+                    for j in 0..fkids.len() {
+                        let fk = fkids[j]
+                        let kind = pristine.syntax.ParsedFile.kind_of(parsed, fk)
+                        if kind == "spread_element" {
+                            lacks_take = false
+                            break
+                        }
+                        if kind == "pair" && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fk, "key")) == "take" {
+                            lacks_take = false
+                            break
+                        }
+                        if kind == "shorthand_property_identifier" && pristine.syntax.ParsedFile.text_of(parsed, fk) == "take" {
+                            lacks_take = false
+                            break
+                        }
+                    }
+                }
+            }
+            if lacks_take {
+                findings.push(pristine.checks.boundaries.backend_warning(
+                    parsed,
+                    pristine.syntax.ParsedFile.line_of(parsed, call),
+                    CHECK_ID,
+                    UNBOUNDED_FIND_MANY_MSG,
+                ))
+            }
+        }
+    }
+    pristine.checks.boundaries.sorted_findings(move findings)
+}
+
+// Rust
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || pristine.checks.boundaries.is_non_production_rust(parsed) {
+        return []
+    }
+    let text = parsed.text
+    let has_sql = pristine.checks.boundaries.mentions_any(text, RUST_SQL_ROOTS)
+    let has_reqwest = text.contains("reqwest")
+    if !has_sql && !has_reqwest {
+        return []
+    }
+    if !text.contains("for") && !text.contains("while") {
+        return []
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    let seen_lines: Set<u64> = Set.new()
+    let loops = pristine.syntax.ParsedFile.nodes_of_any(parsed, RUST_LOOP_KINDS)
+    for i in 0..loops.len() {
+        let lp = loops[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, lp) { continue }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, lp, "body") else { continue }
+        let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, body)
+        for j in 0..sub.len() {
+            let n = sub[j]
+            if pristine.syntax.ParsedFile.kind_of(parsed, n) != "call_expression" { continue }
+            if has_sql {
+                let raw_callee = pristine.checks.boundaries.callee(parsed, n)
+                let method = pristine.checks.boundaries.tail(raw_callee)
+                let is_db_call = pristine.syntax.contains_str(RUST_DB_METHODS, method)
+                if !is_db_call {
+                    let parent_is_field = match pristine.syntax.ParsedFile.parent_of(parsed, n) {
+                        .Some(par) => pristine.syntax.ParsedFile.kind_of(parsed, par) == "field_expression",
+                        .None => false,
+                    }
+                    if !parent_is_field {
+                        if pristine.checks.boundaries.call_path(parsed, n) is .Some((callee, _)) {
+                            is_db_call = callee.starts_with("sqlx::query")
+                                || callee.contains("::sqlx::query")
+                                || callee.starts_with("tokio_postgres::")
+                        }
+                    }
+                }
+                if is_db_call {
+                    let line = pristine.syntax.ParsedFile.line_of(parsed, n)
+                    if seen_lines.insert(line) {
+                        let label = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "function"))
+                        findings.push(pristine.checks.boundaries.backend_error(
+                            parsed,
+                            line,
+                            CHECK_ID,
+                            "database query '${label}()' runs inside a loop (N+1 query); batch the read or reuse the connection",
+                        ))
+                    }
+                    continue
+                }
+            }
+            if has_reqwest {
+                if pristine.checks.boundaries.call_path(parsed, n) is .Some((callee, _)) {
+                    if callee.starts_with("reqwest::get") || callee.ends_with("client.get") {
+                        findings.push(pristine.checks.boundaries.backend_warning(
+                            parsed,
+                            pristine.syntax.ParsedFile.line_of(parsed, n),
+                            CHECK_ID,
+                            "HTTP reqwest call inside a loop (N+1); batch or parallelize the read",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    pristine.checks.boundaries.sorted_findings(move findings)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if pristine.checks.boundaries.is_script_lang(parsed.language) {
+        return check_script(parsed)
+    }
+    if parsed.language == .Rust {
+        return check_rust(parsed)
+    }
+    if parsed.language == .Python {
+        return check_python(parsed)
+    }
+    []
+}
+

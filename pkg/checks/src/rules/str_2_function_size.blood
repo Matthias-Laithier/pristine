@@ -1,0 +1,98 @@
+namespace pristine.checks.rules.str_2_function_size
+
+priv const CHECK_ID: str = "STR-2"
+priv const TITLE: str = "Function Size"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Function and method length, blank lines excluded (target 30, hard limit 50)."
+priv const TARGET_LINES: u64 = 30
+priv const HARD_LIMIT_LINES: u64 = 50
+priv const MIN_FUNCTION_BYTES_PER_LINE: u64 = 2
+priv const ITEM_FUNCTION_KINDS: [str; 1] = ["function_item"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn non_blank_lines(parsed: pristine.syntax.ParsedFile, start_row: u64, end_row: u64) -> u64 {
+    let count: u64 = 0
+    for row in start_row..=end_row {
+        let line = pristine.syntax.ParsedFile.line_str(parsed, row + 1)
+        if !line.trim().is_empty() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn fn_kinds_for(lang: pristine.syntax.Language) -> Vec<str> {
+    if lang == .Rust || lang == .Blood {
+        ["function_item"]
+    } else {
+        let out: Vec<str> = []
+        let all = pristine.syntax.FUNCTION_KINDS
+        for i in 0..all.len() {
+            out.push(all[i].clone())
+        }
+        out
+    }
+}
+
+priv fn compare_nodes(parsed: pristine.syntax.ParsedFile, a: u32, b: u32) -> Ordering {
+    let na = pristine.syntax.ParsedFile.node(parsed, a)
+    let nb = pristine.syntax.ParsedFile.node(parsed, b)
+    if na.start_byte != nb.start_byte {
+        if na.start_byte < nb.start_byte { .Less } else { .Greater }
+    } else if na.end_byte != nb.end_byte {
+        if na.end_byte > nb.end_byte { .Less } else { .Greater }
+    } else {
+        .Equal
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let lim = pristine.model.Limit.new(TARGET_LINES, HARD_LIMIT_LINES)
+    if pristine.syntax.ParsedFile.line_count(parsed) < TARGET_LINES {
+        return []
+    }
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, fn_kinds_for(parsed.language))
+    let hits: Vec<(u32, u64, pristine.model.Severity)> = []
+    for i in 0..nodes.len() {
+        let nid = nodes[i]
+        let n = pristine.syntax.ParsedFile.node(parsed, nid)
+        let start_row = n.start_row.to_u64()
+        let end_row = n.end_row.to_u64()
+        let byte_span = (n.end_byte - n.start_byte).to_u64()
+        if byte_span < TARGET_LINES * MIN_FUNCTION_BYTES_PER_LINE || end_row - start_row < TARGET_LINES {
+            continue
+        }
+        let count = non_blank_lines(parsed, start_row, end_row)
+        if pristine.model.Limit.severity_for(lim, count) is .Some(sev) {
+            hits.push((nid, count, sev))
+        }
+    }
+    if hits.len() == 0 {
+        return []
+    }
+    hits.sort_by { a, b =>
+        let (na, _, _) = a
+        let (nb, _, _) = b
+        compare_nodes(parsed, na, nb)
+    }
+    let limit_desc = pristine.model.Limit.describe(lim)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..hits.len() {
+        let (nid, count, sev) = hits[i]
+        let name = pristine.syntax.ParsedFile.function_name(parsed, nid) ?? "<anonymous>"
+        let line = pristine.syntax.ParsedFile.line_of(parsed, nid)
+        let message = "function '${name}' has ${count} non-blank lines (${limit_desc}); extract cohesive named helpers — do NOT compress lines, chain statements with ';', or pass 6+ params to mechanical wrappers"
+        out.push(pristine.model.Finding.code(parsed.path, line, CHECK_ID, sev, message))
+    }
+    out
+}

@@ -1,0 +1,19 @@
+namespace pristine.checks.rules.safe_14_type_escapes
+
+test "safe_14 detects python and typescript type escapes" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "from typing import Any, cast\ndef f(x: Any) -> int:\n    return cast(int, x)  # type: ignore\n", false)
+        let py_hits = run(py_bad)
+        assert(py_hits.len() == 3)
+
+        let py_coded = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "x = 1  # type: ignore[assignment]\n", false)
+        assert(run(py_coded).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/m.ts", .TypeScript, "const x: any = (y as unknown as string)\n// @ts-ignore\nconst z = a!\n", false)
+        let ts_hits = run(ts_bad)
+        assert(ts_hits.len() == 4)
+
+        let dts = pristine.syntax.ParsedFile.parse("src/m.d.ts", .TypeScript, "export declare const x: any\n", false)
+        assert(run(dts).len() == 0)
+    }
+}

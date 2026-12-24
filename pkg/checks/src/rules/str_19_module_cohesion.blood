@@ -1,0 +1,589 @@
+/// Mixed-Concern Modules (`STR-19`).
+namespace pristine.checks.rules.str_19_module_cohesion
+
+priv const CHECK_ID: str = "STR-19"
+priv const TITLE: str = "Mixed-Concern Modules"
+priv const SUMMARY: str = "Production modules with 4+ public top-level symbols whose intra-file and co-import graph splits into 2+ multi-symbol clusters consumed by disjoint directories (warning for 2 groups, error for 3+)."
+priv const MIN_CLUSTER_SIZE: u64 = 2
+priv const ERROR_CLUSTERS: u64 = 3
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.PathCheckSpec {
+        entry: pristine.model.CheckEntry {
+            check_id: CHECK_ID,
+            title: TITLE,
+            checked_by: "check",
+            scope: .Path,
+            summary: SUMMARY,
+            languages: pristine.checks.source_languages(),
+        },
+        facts: pristine.model.FACT_IMPORTS | pristine.model.FACT_COHESION,
+    }
+}
+
+priv fn checked_outcomes_map(ctx: pristine.checks.PathCheckContext) -> Map<str, pristine.model.CheckedOutcome> {
+    let out: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    let keys = ctx.outcomes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if ctx.outcomes.lookup(k) is .Some(outcome) {
+            if outcome is .Checked { checked } {
+                out.insert(k.clone(), checked.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn skip_target_path(path: str, outcomes: Map<str, pristine.model.Outcome>) -> bool {
+    match outcomes.lookup(path) {
+        .Some(.Checked { checked }) => match checked.cohesion_facts {
+            .Some(cf) => !cf.cluster.contains("|")
+            .None => false
+        }
+        _ => false
+    }
+}
+
+priv fn is_script_index_name(name: str) -> bool {
+    for i in 0..pristine.imports.SCRIPT_INDEX_NAMES.len() {
+        if pristine.imports.SCRIPT_INDEX_NAMES[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cohesion_excluded(path: str) -> bool {
+    if path.ends_with("__init__.py") || path.ends_with(".d.ts") {
+        return true
+    }
+    let dir = pristine.checks.core.dir_of(path)
+    let name = pristine.checks.core.base_name(path)
+    if is_script_index_name(name) || pristine.checks.core.is_test_directory(dir) || pristine.checks.core.is_test_name(name) {
+        return true
+    }
+    if path.ends_with(".rs") && pristine.files.is_rust_test_support_target(path) {
+        return true
+    }
+    false
+}
+
+priv fn all_one_directory(edges: [pristine.imports.ImportEdge]) -> bool {
+    if edges.len() == 0 {
+        return true
+    }
+    let first = pristine.checks.core.directory_of(edges[0].source)
+    for i in 1..edges.len() {
+        if pristine.checks.core.directory_of(edges[i].source) != first {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lang_for_path(path: str) -> Option<pristine.syntax.Language> {
+    if path.ends_with(".py") {
+        .Some(.Python)
+    } else if path.ends_with(".rs") {
+        .Some(.Rust)
+    } else if path.ends_with(".blood") {
+        .Some(.Blood)
+    } else if path.ends_with(".ts") {
+        .Some(.TypeScript)
+    } else if path.ends_with(".tsx") {
+        .Some(.Tsx)
+    } else if path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+        .Some(.JavaScript)
+    } else {
+        .None
+    }
+}
+
+priv fn cluster_for_path(
+    path: str,
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> str needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if outcomes.lookup(path) is .Some(.Checked { checked }) {
+        if checked.cohesion_facts is .Some(cf) {
+            return cf.cluster.clone()
+        }
+    }
+    let .Some(text) = pristine.imports.read_source_text(path) else {
+        return ""
+    }
+    if pristine.files.is_generated(text) {
+        return ""
+    }
+    let .Some(lang) = lang_for_path(path) else {
+        return ""
+    }
+    let parsed = if lang == .Blood {
+        pristine.syntax.ParsedFile.parse_blood_pure(path, text, false)
+    } else {
+        pristine.syntax.ParsedFile.parse(path, lang, text, false)
+    }
+    pristine.checks.core.extract_cohesion_facts(parsed).cluster
+}
+
+priv fn within_directory(path: str, directory: str) -> bool {
+    path == directory
+        || directory.is_empty()
+        || directory == "/"
+        || (path.starts_with("${directory}/"))
+}
+
+priv fn local_rust_edge(edge: pristine.imports.ImportEdge) -> bool {
+    if !edge.source.ends_with(".rs") || !edge.target.ends_with(".rs") {
+        return false
+    }
+    let src = pristine.checks.core.dir_of(edge.source)
+    let tgt = pristine.checks.core.dir_of(edge.target)
+    within_directory(src, tgt) || within_directory(tgt, src)
+}
+
+priv fn collect_multiline_block(lines: [str], start_idx: u64, open_ch: u8, close_ch: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let seen_open = false
+    let i = start_idx
+    let max_i = if lines.len() < start_idx + 40 { lines.len() } else { start_idx + 40 }
+    while i < max_i {
+        let ln = lines[i]
+        out.push_str(ln)
+        out.push_byte(' ')
+        for j in 0..ln.len() {
+            let b = ln.byte(j)
+            if b == open_ch {
+                depth += 1
+                seen_open = true
+            } else if b == close_ch && depth > 0 {
+                depth -= 1
+            }
+        }
+        if seen_open && depth == 0 {
+            break
+        }
+        if !seen_open {
+            if ln.contains(";") || !ln.ends_with("\\") {
+                break
+            }
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_line_comment(raw: str, is_py: bool) -> str {
+    let marker: u8 = if is_py { '#' } else { '/' }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == marker {
+            if is_py {
+                return raw[0..i].clone()
+            } else if i + 1 < raw.len() && raw.byte(i + 1) == '/' {
+                return raw[0..i].clone()
+            }
+        }
+    }
+    raw.clone()
+}
+
+priv const MAX_SCRIPT_NAMED_IMPORT_LINES: u64 = 20
+
+priv fn is_script_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_script_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_script_ident_byte(b: u8) -> bool {
+    is_script_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn skip_script_ws(text: str, pos: u64) -> u64 {
+    let i = pos
+    while i < text.len() && is_script_ws(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn script_starts_at(text: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > text.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if text.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn script_named_spec(spec: str) -> Option<str> {
+    let trimmed = spec.trim()
+    let pos: u64 = 0
+    if script_starts_at(trimmed, 0, "type") {
+        let ws = skip_script_ws(trimmed, 4)
+        if ws > 4 && ws < trimmed.len() && is_script_ident_start(trimmed.byte(ws)) {
+            pos = ws
+        }
+    }
+    if pos >= trimmed.len() || !is_script_ident_start(trimmed.byte(pos)) {
+        return .None
+    }
+    let end = pos + 1
+    while end < trimmed.len() && is_script_ident_byte(trimmed.byte(end)) {
+        end += 1
+    }
+    .Some(trimmed[pos..end].clone())
+}
+
+priv fn script_named_at_20(lines: [str], line: u64) -> Option<Vec<str>> {
+    if line == 0 || line > lines.len() {
+        return .None
+    }
+    let start = line - 1
+    let end = if start + MAX_SCRIPT_NAMED_IMPORT_LINES < lines.len() {
+        start + MAX_SCRIPT_NAMED_IMPORT_LINES
+    } else {
+        lines.len()
+    }
+    let parts_in: Vec<str> = []
+    for i in start..end {
+        parts_in.push(lines[i].clone())
+    }
+    let stmt = std.text.join(parts_in, "\n")
+    let pos = skip_script_ws(stmt, 0)
+    if !script_starts_at(stmt, pos, "import") && !script_starts_at(stmt, pos, "export") {
+        return .None
+    }
+    let ws1 = skip_script_ws(stmt, pos + 6)
+    if ws1 == pos + 6 {
+        return .None
+    }
+    let brace = ws1
+    if script_starts_at(stmt, brace, "type") {
+        let ws2 = skip_script_ws(stmt, brace + 4)
+        if ws2 > brace + 4 {
+            brace = ws2
+        }
+    }
+    if brace >= stmt.len() || stmt.byte(brace) != '{' {
+        return .None
+    }
+    let body_start = brace + 1
+    let body_end = stmt.find_from("}", body_start) catch { std.NotFound { .. } => return .None }
+    if body_end <= body_start {
+        return .None
+    }
+    let before_from = skip_script_ws(stmt, body_end + 1)
+    if before_from == body_end + 1 || !script_starts_at(stmt, before_from, "from") {
+        return .None
+    }
+    let before_quote = skip_script_ws(stmt, before_from + 4)
+    if before_quote == before_from + 4 || before_quote >= stmt.len() {
+        return .None
+    }
+    let q = stmt.byte(before_quote)
+    if q != '\'' && q != '"' && q != '`' {
+        return .None
+    }
+    let inner = stmt[body_start..body_end].clone()
+    let items = inner.split(",")
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if script_named_spec(items[i]) is .Some(name) {
+            out.push(move name)
+        }
+    }
+    .Some(out)
+}
+
+priv fn imported_symbols_from_text(source_text: str, line: u64, is_python: bool, is_script: bool) -> Option<Vec<str>> {
+    let lines = source_text.lines()
+    if line == 0 || line > lines.len() {
+        return .None
+    }
+    if is_script {
+        return script_named_at_20(lines.view_of(), line)
+    }
+    let idx = line - 1
+    if is_python {
+        let raw = collect_multiline_block(lines.view_of(), idx, '(', ')')
+        let pos_opt: Option<u64> = try { .Some(raw.find("import")?) } catch { NotFound { .. } => .None }
+        let .Some(pos) = pos_opt else {
+            return .None
+        }
+        let after = raw[(pos + 6)..raw.len()].clone()
+        if after.trim().starts_with("*") {
+            return .None
+        }
+        let cleaned = after.replace("(", "").replace(")", "")
+        let parts = cleaned.split(",")
+        let out: Vec<str> = []
+        for i in 0..parts.len() {
+            let item = strip_line_comment(parts[i], true).trim()
+            if item.is_empty() {
+                continue
+            }
+            let name = item.split(" as ")[0].trim()
+            if name == "*" {
+                return .None
+            }
+            if !name.is_empty() {
+                out.push(move name)
+            }
+        }
+        return if out.len() > 0 { .Some(out) } else { .None }
+    }
+    // Rust `use foo::{a, b};` or `use foo::a;` (including multiline brace groups).
+    let raw = strip_line_comment(collect_multiline_block(lines.view_of(), idx, '{', '}'), false)
+    let lb_opt: Option<u64> = try { .Some(raw.find("{")?) } catch { NotFound { .. } => .None }
+    let rb_opt: Option<u64> = try { .Some(raw.find("}")?) } catch { NotFound { .. } => .None }
+    if lb_opt is .Some(lbrace) {
+        if rb_opt is .Some(rbrace) {
+            if rbrace > lbrace {
+                let inner = raw[(lbrace + 1)..rbrace].clone()
+                let parts = inner.split(",")
+                let out: Vec<str> = []
+                for i in 0..parts.len() {
+                    let item = parts[i].trim()
+                    if item.is_empty() {
+                        continue
+                    }
+                    let name = item.split(" as ")[0].trim()
+                    if name == "*" {
+                        return .None
+                    }
+                    if !name.is_empty() && name != "self" {
+                        // Keep leaf after any nested ::
+                        let segs = name.split("::")
+                        let leaf = segs[segs.len() - 1].trim()
+                        if !leaf.is_empty() && leaf != "self" {
+                            out.push(move leaf)
+                        }
+                    }
+                }
+                return .Some(out)
+            }
+        }
+    }
+    let trimmed = raw.replace(";", "").trim()
+    let segs = trimmed.split("::")
+    if segs.len() > 1 {
+        let last = segs[segs.len() - 1].split(" as ")[0].trim()
+        if last == "*" {
+            return .None
+        }
+        if !last.is_empty() {
+            return .Some([move last])
+        }
+    }
+    .Some([])
+}
+
+priv fn decoded_graph(encoded: str) -> (Set<str>, Map<str, Set<str>>) {
+    let by_name: Set<str> = Set.new()
+    let connected: Map<str, Set<str>> = Map.new()
+    let raw_clusters = encoded.split("|")
+    for c in 0..raw_clusters.len() {
+        let members = raw_clusters[c].split(",")
+        let clean: Vec<str> = []
+        for m in 0..members.len() {
+            let name = members[m].trim()
+            if !name.is_empty() {
+                by_name.insert(name.clone())
+                clean.push(move name)
+            }
+        }
+        if clean.len() == 0 {
+            continue
+        }
+        let first = clean[0]
+        let fset = connected.lookup(first) ?? Set.new()
+        for m in 0..clean.len() {
+            let member = clean[m]
+            fset.insert(member.clone())
+            let mset = connected.lookup(member) ?? Set.new()
+            mset.insert(first.clone())
+            connected.insert(member.clone(), move mset)
+        }
+        connected.insert(first.clone(), move fset)
+    }
+    (by_name, connected)
+}
+
+priv fn eval_module_groups(
+    path: str,
+    encoded: str,
+    incoming: [pristine.imports.ImportEdge],
+) -> u64 needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if !encoded.contains("|") {
+        return 0
+    }
+    let (by_name, connected) = decoded_graph(encoded)
+    let is_py = path.ends_with(".py")
+    let is_rs = path.ends_with(".rs")
+    let is_script = path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".ts")
+        || path.ends_with(".tsx") || path.ends_with(".mjs") || path.ends_with(".cjs")
+        || path.ends_with(".mts") || path.ends_with(".cts")
+    let bname = pristine.checks.core.base_name(path)
+    let stem = if is_py && bname.ends_with(".py") { bname[0..(bname.len() - 3)].clone() } else { bname }
+    let roots: Map<str, str> = Map.new()
+    let consumers: Map<str, Set<str>> = Map.new()
+
+    for i in 0..incoming.len() {
+        let edge = incoming[i]
+        if cohesion_excluded(edge.source) {
+            continue
+        }
+        let .Some(src_text) = pristine.imports.read_source_text(edge.source) else {
+            return 0
+        }
+        if pristine.imports.is_pure_barrel(edge.source, src_text) {
+            continue
+        }
+        let .Some(raw_names) = imported_symbols_from_text(src_text, edge.line, is_py, is_script) else {
+            return 0
+        }
+        let matched: Vec<str> = []
+        let mentions_stem = false
+        for j in 0..raw_names.len() {
+            let rn = raw_names[j]
+            if rn == stem {
+                mentions_stem = true
+            }
+            if by_name.contains(rn) {
+                matched.push(rn.clone())
+            }
+        }
+        if matched.len() == 0 {
+            if is_py && (raw_names.len() == 0 || mentions_stem) {
+                return 0
+            }
+            continue
+        }
+        let first = match roots.lookup(edge.source) {
+            .Some(existing) => existing.clone(),
+            .None => {
+                let f = matched[0].clone()
+                roots.insert(edge.source.clone(), f.clone())
+                f
+            },
+        }
+        let targets: Set<str> = Set.new()
+        for j in 0..matched.len() {
+            if matched[j] != first {
+                targets.insert(matched[j].clone())
+            }
+        }
+        pristine.checks.core.link_all(mut connected, first, targets)
+        let count_consumer = !is_rs || !local_rust_edge(edge)
+        if count_consumer {
+            let src_dir = pristine.checks.core.directory_of(edge.source)
+            let cset = consumers.lookup(first) ?? Set.new()
+            cset.insert(src_dir)
+            consumers.insert(first, move cset)
+        }
+    }
+
+    let clusters = pristine.checks.core.connected_clusters(by_name, connected)
+    let active_groups: Vec<Set<str>> = []
+    for i in 0..clusters.len() {
+        let group = clusters[i]
+        if group.len() < MIN_CLUSTER_SIZE {
+            continue
+        }
+        let used: Set<str> = Set.new()
+        let items = group.items_view()
+        for j in 0..items.len() {
+            if consumers.lookup(items[j]) is .Some(dirs) {
+                let ditems = dirs.items_view()
+                for d in 0..ditems.len() {
+                    used.insert(ditems[d].clone())
+                }
+            }
+        }
+        if used.len() > 0 {
+            active_groups.push(move used)
+        }
+    }
+    if active_groups.len() < MIN_CLUSTER_SIZE {
+        return 0
+    }
+    pristine.checks.core.disjoint_group_count(active_groups)
+}
+
+priv fn evaluate_module_cohesion(
+    ctx: pristine.checks.PathCheckContext,
+    targets: Set<str>,
+    graph: pristine.imports.ImportGraph,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let incoming: Map<str, Vec<pristine.imports.ImportEdge>> = Map.new()
+    for i in 0..graph.edges.len() {
+        let edge = graph.edges[i]
+        if targets.contains(edge.target) && edge.source != edge.target {
+            let bucket = incoming.lookup(edge.target) ?? []
+            bucket.push(edge.clone())
+            incoming.insert(edge.target.clone(), move bucket)
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let tkeys = incoming.keys_view()
+    for i in 0..tkeys.len() {
+        let target = tkeys[i]
+        let .Some(edges) = incoming.lookup(target) else { continue }
+        if edges.len() < MIN_CLUSTER_SIZE || all_one_directory(edges.view_of()) {
+            continue
+        }
+        let encoded = cluster_for_path(target, ctx.outcomes)
+        let groups = eval_module_groups(target, encoded, edges.view_of())
+        if groups >= MIN_CLUSTER_SIZE {
+            let sev: pristine.model.Severity = if groups >= ERROR_CLUSTERS { .Error } else { .Warning }
+            let msg = "module '${target}' holds ${groups} unrelated symbol groups used by disjoint directories; split into focused modules"
+            out.push(pristine.model.Finding.code(target, 1, CHECK_ID, sev, msg))
+        }
+    }
+    out.sort_by { a, b =>
+        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let targets: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if !cohesion_excluded(p) && !skip_target_path(p, ctx.outcomes) {
+            targets.insert(p.clone())
+        }
+    }
+    if targets.len() == 0 {
+        return []
+    }
+    if ctx.graph is .Some(graph) {
+        return evaluate_module_cohesion(ctx, targets, graph)
+    }
+    let graph_list = ctx.graph_files ?? ctx.files
+    let checked_map = checked_outcomes_map(ctx)
+    let sources: Vec<pristine.imports.SourceFile> = Vec.with_capacity(graph_list.len())
+    for i in 0..graph_list.len() {
+        let gp = graph_list[i]
+        if checked_map.contains(gp) {
+            sources.push(pristine.imports.SourceFile.lazy(gp))
+        } else if pristine.imports.read_source_text(gp) is .Some(text) {
+            sources.push(pristine.imports.SourceFile.new(gp, text))
+        } else {
+            sources.push(pristine.imports.SourceFile.lazy(gp))
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), checked_map)
+    evaluate_module_cohesion(ctx, targets, graph)
+}
+

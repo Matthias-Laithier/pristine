@@ -1,0 +1,17 @@
+namespace pristine.checks.rules.dep_14_fullstack_parity
+
+test "dep_14_flags_duplicate_rust_route_on_same_router" {
+    let src = "use axum::{Router, routing::get};\nfn list_a() -> &'static str { \"a\" }\nfn list_b() -> &'static str { \"b\" }\npub fn app() -> Router {\n    Router::new()\n        .route(\"/api/v1/items\", get(list_a))\n        .route(\"/api/v1/items\", get(list_b))\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/routes.rs", .Rust, src, false)
+        let facts = pristine.checks.composition.extract_rust_backend(parsed)
+        let map: Map<str, pristine.model.RustBackendFacts> = Map.new()
+        map.insert("src/routes.rs", move facts)
+        let checked: Set<str> = Set.new()
+        checked.insert("src/routes.rs")
+        let found = detect_rust_parity(map, checked)
+        assert found.len() == 2
+        assert found[0].severity == .Error
+        assert found[0].message == "duplicate Rust route 'GET /api/v1/items' on the same router"
+    }
+}

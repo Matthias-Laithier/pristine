@@ -1,4 +1,0 @@
-import httpx
-def test_client() -> object:
-    resp = httpx.get('http://x')
-    return resp.json()

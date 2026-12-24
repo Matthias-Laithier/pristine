@@ -1,0 +1,436 @@
+/// TEST-10: Over-Mocking and Unspecced Mocks (Python, JS/TS, Rust).
+namespace pristine.checks.rules.test_10_mock_discipline
+
+priv const CHECK_ID: str = "TEST-10"
+priv const MOCK_FIX: str = "pass spec=RealClass, spec_set=RealClass, or wraps= (never spec=object/dict) so attribute mismatches fail fast, or use a small fake"
+priv const PATCH_FIX: str = "pass autospec=True, spec=RealClass, wraps=, or a concrete replacement"
+priv const MODULE_MOCK_FIX: str = "exercise real internal modules and restrict module mocking to external boundaries"
+priv const INTERNAL_MOCK_FIX: str = "exercise real internal collaborators and restrict mockall to external boundaries"
+priv const OVER_MOCK_FIX: str = "use a small fake at an external boundary and assert observable behavior"
+priv const OVER_MOCK_LIMIT: u64 = 4
+
+priv const MOCK_CONSTRUCTORS: [str; 6] = [
+    "unittest.mock.Mock",
+    "unittest.mock.MagicMock",
+    "unittest.mock.AsyncMock",
+    "mock.Mock",
+    "mock.MagicMock",
+    "mock.AsyncMock",
+]
+priv const INVALID_SPEC_NAMES: [str; 7] = ["object", "dict", "Any", "type", "list", "set", "tuple"]
+priv const SPEC_NAMES: [str; 2] = ["spec", "spec_set"]
+priv const MENTIONED_SCRIPT_TOKENS: [str; 3] = ["mock", "doMock", "unstable_mockModule"]
+priv const MODULE_MOCK_METHODS: [str; 3] = ["mock", "doMock", "unstable_mockModule"]
+priv const MODULE_MOCK_CALLS: [str; 8] = [
+    "vi.mock",
+    "vi.doMock",
+    "vitest.vi.mock",
+    "vitest.vi.doMock",
+    "jest.mock",
+    "jest.unstable_mockModule",
+    "@jest/globals.jest.mock",
+    "@jest/globals.jest.unstable_mockModule",
+]
+priv const INTERNAL_PREFIXES: [str; 5] = ["./", "../", "@/", "~/", "src/"]
+priv const STATIC_ASSET_SUFFIXES: [str; 14] = [
+    ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".json",
+]
+priv const INTERNAL_MARKERS: [str; 5] = ["Internal", "Domain", "Core", "Application", "UseCase"]
+priv const MOCK_CHAIN_METHODS: [str; 7] = ["returning", "return_const", "times", "with", "withf", "once", "never"]
+
+priv fn last_segment(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn warn_at(parsed: pristine.syntax.ParsedFile, node: u32, message: str) -> pristine.model.Finding {
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, message)
+}
+
+// --- Python ---
+
+priv fn py_is_valid_spec(parsed: pristine.syntax.ParsedFile, val: u32) -> bool {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, val)
+    if k == "none" || k == "false" || k == "dictionary" || k == "list" {
+        return false
+    }
+    !pristine.checks.core.str_in(INVALID_SPEC_NAMES, last_segment(pristine.syntax.ParsedFile.text_of(parsed, val), "."))
+}
+
+priv fn py_lookup_patch_position(name: str) -> Option<u64> {
+    if name == "unittest.mock.patch" || name == "mock.patch" || name == "mocker.patch" {
+        .Some(2)
+    } else if name == "unittest.mock.patch.object" || name == "mock.patch.object" || name == "mocker.patch.object" {
+        .Some(3)
+    } else {
+        .None
+    }
+}
+
+priv fn py_patch_position(qualified: Option<str>, callee: str) -> Option<u64> {
+    if qualified is .Some(q) {
+        if py_lookup_patch_position(q) is .Some(pos) {
+            return .Some(pos)
+        }
+    }
+    if callee == "mocker.patch" {
+        .Some(2)
+    } else if callee == "mocker.patch.object" {
+        .Some(3)
+    } else {
+        .None
+    }
+}
+
+priv fn py_has_mock_spec(parsed: pristine.syntax.ParsedFile, args: [u32]) -> bool {
+    if pristine.syntax.has_unknown_argument(parsed, args) {
+        return true
+    }
+    let kws = pristine.syntax.keyword_values(parsed, args)
+    let keys = kws.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let val = kws.lookup(name) ?? continue
+        if pristine.checks.core.str_in(SPEC_NAMES, name) && py_is_valid_spec(parsed, val) {
+            return true
+        }
+        if name == "wraps" && pristine.syntax.ParsedFile.kind_of(parsed, val) != "none" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_has_patch_spec(parsed: pristine.syntax.ParsedFile, args: [u32], repl_pos: u64) -> bool {
+    if pristine.syntax.positional_arguments(parsed, args).len() >= repl_pos
+        || pristine.syntax.has_unknown_argument(parsed, args)
+    {
+        return true
+    }
+    let kws = pristine.syntax.keyword_values(parsed, args)
+    let keys = kws.keys_view()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let val = kws.lookup(name) ?? continue
+        if (pristine.checks.core.str_in(SPEC_NAMES, name) || name == "autospec") && py_is_valid_spec(parsed, val) {
+            return true
+        }
+        if (name == "wraps" || name == "new" || name == "new_callable")
+            && pristine.syntax.ParsedFile.kind_of(parsed, val) != "none"
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test || (!parsed.text.contains("Mock") && !parsed.text.contains("patch")) {
+        return []
+    }
+    if !pristine.syntax.is_python_test_module(parsed) {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee = pristine.syntax.callee_of(parsed, call)
+        let args = pristine.syntax.call_arguments(parsed, call)
+        let q_opt = pristine.syntax.python_qualified_callee(callee, bindings)
+        let is_ctor = match q_opt {
+            .Some(q) => pristine.checks.core.str_in(MOCK_CONSTRUCTORS, q),
+            .None => false,
+        }
+        if is_ctor && !py_has_mock_spec(parsed, args.view_of()) {
+            out.push(warn_at(parsed, call, "unspecced '${callee}()'; ${MOCK_FIX}"))
+            continue
+        }
+        if py_patch_position(q_opt, callee) is .Some(pos) {
+            if !py_has_patch_spec(parsed, args.view_of(), pos) {
+                out.push(warn_at(parsed, call, "unspecced '${callee}()'; ${PATCH_FIX}"))
+            }
+        }
+    }
+    out
+}
+
+// --- Script ---
+
+priv fn script_is_internal_specifier(spec: str) -> bool {
+    let has_prefix = for i in 0..INTERNAL_PREFIXES.len() {
+        if spec.starts_with(INTERNAL_PREFIXES[i]) {
+            break true
+        }
+    } else { false }
+    if !has_prefix {
+        return false
+    }
+    let q_pos = spec.find("?") catch { NotFound { .. } => spec.len() }
+    let base = pristine.checks.core.ascii_lower_str(spec[0..q_pos].clone())
+    for i in 0..STATIC_ASSET_SUFFIXES.len() {
+        if base.ends_with(STATIC_ASSET_SUFFIXES[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test {
+        return []
+    }
+    let has_tok = for i in 0..MENTIONED_SCRIPT_TOKENS.len() {
+        if parsed.text.contains(MENTIONED_SCRIPT_TOKENS[i]) {
+            break true
+        }
+    } else { false }
+    if !has_tok || (!parsed.text.contains("vi") && !parsed.text.contains("jest")) {
+        return []
+    }
+    let has_prefix = for i in 0..INTERNAL_PREFIXES.len() {
+        if parsed.text.contains(INTERNAL_PREFIXES[i]) {
+            break true
+        }
+    } else { false }
+    if !has_prefix {
+        return []
+    }
+    let resolution = pristine.checks.testing.ScriptResolution.new(parsed)
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+            continue
+        }
+        let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, args) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, first) != "string" {
+            continue
+        }
+        let spec = pristine.checks.core.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, first))
+        if !script_is_internal_specifier(spec) {
+            continue
+        }
+        let callee = pristine.syntax.callee_of(parsed, call)
+        let tail = last_segment(callee, ".")
+        if !callee.contains(".") || pristine.checks.core.str_in(MODULE_MOCK_METHODS, tail) {
+            let q = pristine.checks.testing.ScriptResolution.qualified(mut resolution, parsed, call)
+            if pristine.checks.core.str_in(MODULE_MOCK_CALLS, q) {
+                out.push(warn_at(parsed, call, "internal module mock '${callee}(\"${spec}\")'; ${MODULE_MOCK_FIX}"))
+            }
+        }
+    }
+    out
+}
+
+// --- Rust ---
+
+priv fn rust_is_internal_name(name: str) -> bool {
+    for i in 0..INTERNAL_MARKERS.len() {
+        if name.contains(INTERNAL_MARKERS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_is_expectation(name: str) -> bool {
+    name.starts_with("expect_") && name != "expect_err" && name != "expect_none" && name != "expect_ok"
+}
+
+priv fn rust_method_of(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(str, u32)> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+        return .None
+    }
+    let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else {
+        return .None
+    }
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+        return .None
+    }
+    .Some((pristine.syntax.ParsedFile.text_of(parsed, field), recv))
+}
+
+priv fn rust_chain_expectation(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let .Some((name, recv)) = rust_method_of(parsed, node) else {
+        return .None
+    }
+    if rust_is_expectation(name) {
+        .Some(node)
+    } else {
+        rust_chain_expectation(parsed, recv)
+    }
+}
+
+priv fn rust_is_mock_ctor(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    if !pristine.syntax.ParsedFile.text_of(parsed, call).contains("Mock") {
+        return false
+    }
+    let callee = pristine.syntax.callee_of(parsed, call)
+    let method = last_segment(callee, "::")
+    if method != "new" && method != "default" {
+        return false
+    }
+    let cut = callee.len() - method.len()
+    if cut < 2 {
+        return false
+    }
+    let owner = last_segment(callee[0..(cut - 2)].clone(), "::")
+    owner.starts_with("Mock")
+}
+
+priv fn run_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let has_mockall = parsed.text.contains("mockall")
+    let has_mock = parsed.text.contains("Mock")
+    let has_exp = parsed.text.contains(".expect_")
+    if !has_mockall && !has_mock && !has_exp {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if has_mockall {
+        let invs = pristine.syntax.ParsedFile.nodes_of(parsed, "macro_invocation")
+        for i in 0..invs.len() {
+            let inv = invs[i]
+            let .Some(m) = pristine.syntax.ParsedFile.child_by_field(parsed, inv, "macro") else {
+                continue
+            }
+            let mname = pristine.syntax.ParsedFile.text_of(parsed, m)
+            if last_segment(mname, "::") != "mock" {
+                continue
+            }
+            if (!mname.starts_with("mockall::") && !parsed.text.contains("use mockall"))
+                || !pristine.checks.testing.in_rust_test_context(parsed, inv)
+            {
+                continue
+            }
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, inv)
+            for j in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "token_tree" {
+                    let tkids = pristine.syntax.ParsedFile.named_children(parsed, kids[j])
+                    for k in 0..tkids.len() {
+                        let tk = pristine.syntax.ParsedFile.kind_of(parsed, tkids[k])
+                        if tk == "identifier" || tk == "type_identifier" {
+                            let cname = pristine.syntax.ParsedFile.text_of(parsed, tkids[k])
+                            if rust_is_internal_name(cname) {
+                                out.push(warn_at(parsed, inv, "internal mock '${cname}' with mockall::mock!; ${INTERNAL_MOCK_FIX}"))
+                            }
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        let attrs = pristine.syntax.ParsedFile.nodes_of(parsed, "attribute_item")
+        for i in 0..attrs.len() {
+            let attr = attrs[i]
+            let aname = pristine.checks.testing.attribute_name(parsed, attr)
+            if last_segment(aname, "::") != "automock" {
+                continue
+            }
+            if !aname.starts_with("mockall::") && !parsed.text.contains("use mockall") {
+                continue
+            }
+            let sib = pristine.syntax.ParsedFile.next_named_sibling(parsed, attr)
+            while sib is .Some(s) {
+                let sk = pristine.syntax.ParsedFile.kind_of(parsed, s)
+                if sk != "attribute_item" && sk != "line_comment" && sk != "block_comment" {
+                    if pristine.checks.testing.in_rust_test_context(parsed, s) {
+                        let collab: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, s, "name") {
+                            .Some(n) => .Some(n),
+                            .None => pristine.syntax.ParsedFile.child_by_field(parsed, s, "type"),
+                        }
+                        if collab is .Some(cn) {
+                            let cname = pristine.syntax.ParsedFile.text_of(parsed, cn)
+                            if rust_is_internal_name(cname) {
+                                out.push(warn_at(parsed, attr, "internal mock '${cname}' with #[automock]; ${INTERNAL_MOCK_FIX}"))
+                            }
+                        }
+                    }
+                    break
+                }
+                sib = pristine.syntax.ParsedFile.next_named_sibling(parsed, s)
+            }
+        }
+    }
+    if parsed.text.contains("#") && (parsed.text.contains("test") || parsed.text.contains("quickcheck")) {
+        let mock_ctx = has_mockall || parsed.text.contains("automock") || has_mock
+        let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+        for i in 0..funcs.len() {
+            let fn_node = funcs[i]
+            if !pristine.checks.testing.is_test_function(parsed, fn_node) {
+                continue
+            }
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "body") else {
+                continue
+            }
+            let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, body, ["call_expression"])
+            let expectations: u64 = 0
+            let constructors: u64 = 0
+            let timed: Set<u32> = Set.new()
+            let chained: Set<u32> = Set.new()
+            for j in 0..calls.len() {
+                let c = calls[j]
+                if rust_is_mock_ctor(parsed, c) {
+                    constructors += 1
+                }
+                if rust_method_of(parsed, c) is .Some((mname, recv)) {
+                    if pristine.checks.core.str_in(MOCK_CHAIN_METHODS, mname) {
+                        if rust_chain_expectation(parsed, recv) is .Some(exp_id) {
+                            chained.insert(exp_id)
+                        }
+                    }
+                    if mname == "times" {
+                        if rust_chain_expectation(parsed, recv) is .Some(exp_id) {
+                            timed.insert(exp_id)
+                        }
+                    }
+                    if rust_is_expectation(mname) && (mock_ctx || chained.contains(c)) {
+                        expectations += 1
+                    }
+                }
+            }
+            let fn_name = pristine.syntax.ParsedFile.function_name(parsed, fn_node) ?? ""
+            if timed.len() >= OVER_MOCK_LIMIT {
+                out.push(warn_at(parsed, fn_node, "test '${fn_name}': over-specified .times(...) call counts across ${timed.len()} mock setups; ${OVER_MOCK_FIX}"))
+            } else if expectations >= OVER_MOCK_LIMIT || constructors >= OVER_MOCK_LIMIT {
+                let total = expectations + constructors
+                out.push(warn_at(parsed, fn_node, "test '${fn_name}': heavy mock setup across ${total} mock setups; ${OVER_MOCK_FIX}"))
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => run_rust(parsed),
+        .Python => run_python(parsed),
+        .JavaScript => run_script(parsed),
+        .TypeScript => run_script(parsed),
+        .Tsx => run_script(parsed),
+        .Blood => [],
+    }
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        "Over-Mocking and Unspecced Mocks",
+        "check",
+        "Python test modules that construct Mock/MagicMock/AsyncMock without spec=, spec_set=, or wraps=, or call patch/patch.object without autospec=True, spec=, spec_set=, wraps=, new=, new_callable=, or a positional replacement. JS/TS/JSX/TSX test files that mock relative or local internal modules with vi.mock, vi.doMock, jest.mock, or jest.unstable_mockModule. Rust test scopes flag mockall::mock! and #[automock] on internal collaborators and heavy mock setup or over-specified .times(...) call counts (4+ setups per test).",
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+

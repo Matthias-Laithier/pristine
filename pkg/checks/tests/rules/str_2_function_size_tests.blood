@@ -1,0 +1,37 @@
+namespace pristine.checks.rules.str_2_function_size
+
+priv fn make_blood_fn(body_lines: u64, blanks: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("fn long_work() {\n")
+    for i in 0..body_lines {
+        out.push_str("    let v${i} = ${i}\n")
+    }
+    for _ in 0..blanks {
+        out.push_str("\n")
+    }
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+test "str_2_short_blood_fn_passes" {
+    let src = make_blood_fn(20, 15)
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_2_flags_warning_and_error_blood_fn" {
+    let warn_src = make_blood_fn(35, 0)
+    let warn_parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/warn.blood", warn_src, false)
+    let warn_found = run(warn_parsed)
+    assert warn_found.len() == 1
+    assert warn_found[0].check_id == "STR-2"
+    assert warn_found[0].severity == .Warning
+
+    let err_src = make_blood_fn(55, 0)
+    let err_parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/err.blood", err_src, false)
+    let err_found = run(err_parsed)
+    assert err_found.len() == 1
+    assert err_found[0].check_id == "STR-2"
+    assert err_found[0].severity == .Error
+    assert err_found[0].message.contains("function 'long_work'")
+}

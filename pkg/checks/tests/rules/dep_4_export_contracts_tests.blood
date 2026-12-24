@@ -1,0 +1,31 @@
+namespace pristine.checks.rules.dep_4_export_contracts
+
+test "dep_4_flags_ts_index_star_export" {
+    let src = "export * from './orders';\nexport { Cart } from './cart';\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/index.ts", .TypeScript, src, false))
+        assert found.len() == 1
+        assert found[0].line == 1
+        assert found[0].severity == .Warning
+        assert found[0].message == "index re-exports every name of './orders'; export the public names explicitly"
+    }
+}
+
+test "dep_4_flags_rust_local_pub_wildcard_reexport" {
+    let src = "pub use crate::orders::internal::*;\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/orders/mod.rs", .Rust, src, false))
+        assert found.len() == 1
+        assert found[0].line == 1
+        assert found[0].severity == .Warning
+        assert found[0].message == "public wildcard re-export of 'crate::orders::internal::*'; re-export the public names explicitly"
+    }
+}
+
+test "dep_4_exempts_rust_prelude_and_external_crate_wildcards" {
+    let src = "pub use crate::prelude::*;\npub use serde::*;\n"
+    provide { pristine.ts_ffi.TsC } {
+        assert run(pristine.syntax.ParsedFile.parse("src/lib.rs", .Rust, src, false)).len() == 0
+        assert run(pristine.syntax.ParsedFile.parse("src/prelude.rs", .Rust, "pub use crate::foo::*;\n", false)).len() == 0
+    }
+}

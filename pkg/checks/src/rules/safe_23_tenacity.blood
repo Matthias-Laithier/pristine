@@ -1,0 +1,327 @@
+/// Bounded Tenacity Retries (`SAFE-23`).
+namespace pristine.checks.rules.safe_23_tenacity
+
+priv const CHECK_ID: str = "SAFE-23"
+priv const TITLE: str = "Bounded Tenacity Retries"
+priv const SUMMARY: str = "Python tenacity.retry, Retrying, and AsyncRetrying calls (or bare @retry decorators) missing stop=, wait=, or reraise=True (without retry_error_callback), using sync Retrying inside async def, retrying bare Exception/BaseException, or using jitterless wait_fixed/wait_exponential. Calls unpacking **kwargs are exempt from missing-argument checks; tests are exempt."
+priv const TENACITY_CALLS: [str; 4] = [
+    "tenacity.retry",
+    "tenacity.Retrying",
+    "tenacity.AsyncRetrying",
+    "tenacity.asyncio.AsyncRetrying",
+]
+priv const ASYNC_RETRYING_MSG: str = "use AsyncRetrying inside async def instead of blocking Retrying"
+priv const MISSING_RETRY_MSG: str = "pass an explicit retry= predicate (e.g. retry_if_exception_type(TimeoutError)) so non-transient bugs like ValueError/TypeError are not retried"
+priv const RERAISE_MSG: str = "pass reraise=True so callers receive the real exception instead of RetryError"
+priv const STOP_FIX: str = "pass an explicit stop= policy (such as stop_after_attempt(...) or stop_after_delay(...))"
+priv const WAIT_FIX: str = "pass an explicit wait= backoff policy (such as wait_exponential_jitter(...))"
+priv const RETRY_EXC_CALLS: [str; 2] = [
+    "tenacity.retry_if_exception_type",
+    "tenacity.retry.retry_if_exception_type",
+]
+priv const STOP_NEVER: [str; 2] = ["tenacity.stop_never", "tenacity.stop.stop_never"]
+priv const WAIT_NONE: [str; 2] = ["tenacity.wait_none", "tenacity.wait.wait_none"]
+priv const BROAD_EXCEPTIONS: [str; 4] = [
+    "Exception",
+    "BaseException",
+    "builtins.Exception",
+    "builtins.BaseException",
+]
+priv const JITTERLESS_WAITS: [str; 4] = [
+    "tenacity.wait_fixed",
+    "tenacity.wait_exponential",
+    "tenacity.wait.wait_fixed",
+    "tenacity.wait.wait_exponential",
+]
+priv const JITTER_WAITS: [str; 6] = [
+    "tenacity.wait_random",
+    "tenacity.wait_exponential_jitter",
+    "tenacity.wait_random_exponential",
+    "tenacity.wait.wait_random",
+    "tenacity.wait.wait_exponential_jitter",
+    "tenacity.wait.wait_random_exponential",
+]
+priv const BROAD_RETRY_MSG: str = "do not retry bare Exception/BaseException; narrow to transient network/timeout errors"
+priv const JITTER_MSG: str = "add jitter (wait_exponential_jitter or + wait_random) to avoid retry storms"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PYTHON_ONLY,
+        run,
+    )
+}
+
+priv fn trim_parens_spaces(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '(' || raw.byte(start) == ')' || raw.byte(start) == ' ') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '(' || raw.byte(end - 1) == ')' || raw.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    if start >= end { "" } else { raw[start..end].clone() }
+}
+
+priv fn in_async_function(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if kind == "function_definition" {
+            return pristine.checks.boundaries.async_token(parsed, anc)
+        }
+        if kind == "lambda" {
+            return false
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn called_targets(parsed: pristine.syntax.ParsedFile, expr: u32, bindings: Map<str, str>) -> Vec<Option<str>> {
+    let call_kinds: [str; 1] = ["call"]
+    let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, expr, call_kinds)
+    let out: Vec<Option<str>> = []
+    for i in 0..calls.len() {
+        out.push(pristine.checks.boundaries.qualified_call(parsed, calls[i], bindings))
+    }
+    out
+}
+
+priv fn any_target_in(targets: [Option<str>], names: [str]) -> bool {
+    for i in 0..targets.len() {
+        if targets[i] is .Some(name) {
+            if pristine.syntax.contains_str(names, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_wait_none(parsed: pristine.syntax.ParsedFile, wait_expr: u32, bindings: Map<str, str>) -> bool {
+    let called = called_targets(parsed, wait_expr, bindings)
+    if called.len() == 0 {
+        return match pristine.checks.boundaries.qualified(pristine.syntax.ParsedFile.text_of(parsed, wait_expr), bindings) {
+            .Some(name) => pristine.syntax.contains_str(WAIT_NONE, name),
+            .None => false,
+        }
+    }
+    for i in 0..called.len() {
+        match called[i] {
+            .Some(name) => {
+                if !pristine.syntax.contains_str(WAIT_NONE, name) {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn is_jitterless_wait(parsed: pristine.syntax.ParsedFile, wait_expr: u32, bindings: Map<str, str>) -> bool {
+    let called = called_targets(parsed, wait_expr, bindings)
+    any_target_in(called.view_of(), JITTERLESS_WAITS) && !any_target_in(called.view_of(), JITTER_WAITS)
+}
+
+priv fn broad_exception(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "tuple" || kind == "parenthesized_expression" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if broad_exception(parsed, kids[i]) {
+                return true
+            }
+        }
+        return false
+    }
+    pristine.syntax.contains_str(BROAD_EXCEPTIONS, pristine.syntax.ParsedFile.text_of(parsed, node))
+}
+
+priv fn call_retries_broad_exception(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(args_node) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return false
+    }
+    let raw_kids = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+    let args: Vec<u32> = []
+    for i in 0..raw_kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, raw_kids[i]) != "comment" {
+            args.push(raw_kids[i])
+        }
+    }
+    if args.len() == 0 {
+        return true
+    }
+    let candidates = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+    let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+    if kws.lookup("exception_types") is .Some(explicit) {
+        candidates.push(explicit)
+    }
+    for i in 0..candidates.len() {
+        if broad_exception(parsed, candidates[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_broad_retry(parsed: pristine.syntax.ParsedFile, retry_expr: u32, bindings: Map<str, str>) -> bool {
+    let call_kinds: [str; 1] = ["call"]
+    let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, retry_expr, call_kinds)
+    for i in 0..calls.len() {
+        if pristine.checks.boundaries.qualified_call(parsed, calls[i], bindings) is .Some(q) {
+            if pristine.syntax.contains_str(RETRY_EXC_CALLS, q) && call_retries_broad_exception(parsed, calls[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_stop_never(parsed: pristine.syntax.ParsedFile, stop_expr: u32, bindings: Map<str, str>) -> bool {
+    let raw = pristine.checks.boundaries.expression_head(parsed, stop_expr)
+    match pristine.checks.boundaries.qualified(raw, bindings) {
+        .Some(name) => pristine.syntax.contains_str(STOP_NEVER, name),
+        .None => false,
+    }
+}
+
+priv fn missing_reraise(parsed: pristine.syntax.ParsedFile, keywords: Map<str, u32>) -> bool {
+    if keywords.lookup("retry_error_callback") is .Some(cb) {
+        if trim_parens_spaces(pristine.syntax.ParsedFile.text_of(parsed, cb)) != "None" {
+            return false
+        }
+    }
+    match keywords.lookup("reraise") {
+        .Some(rr) => trim_parens_spaces(pristine.syntax.ParsedFile.text_of(parsed, rr)) == "False",
+        .None => true,
+    }
+}
+
+priv fn collect_explicit_args(
+    parsed: pristine.syntax.ParsedFile,
+    line: u64,
+    qual: str,
+    keywords: Map<str, u32>,
+    bindings: Map<str, str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    if keywords.lookup("retry") is .Some(expr) {
+        if has_broad_retry(parsed, expr, bindings) {
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, BROAD_RETRY_MSG))
+        }
+    }
+    if keywords.lookup("stop") is .Some(expr) {
+        if is_stop_never(parsed, expr, bindings) {
+            let msg = "'${qual}()' uses 'stop=stop_never' and can retry forever; ${STOP_FIX}"
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+        }
+    }
+    if keywords.lookup("wait") is .Some(wait_expr) {
+        if is_wait_none(parsed, wait_expr, bindings) {
+            let msg = "'${qual}()' uses 'wait=wait_none()' with no backoff; ${WAIT_FIX}"
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+        } else if is_jitterless_wait(parsed, wait_expr, bindings) {
+            out.push(pristine.checks.boundaries.exec_warning(parsed, CHECK_ID, line, JITTER_MSG))
+        }
+    }
+}
+
+priv fn collect_missing_policy(
+    parsed: pristine.syntax.ParsedFile,
+    qual: str,
+    line: u64,
+    keywords: Map<str, u32>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    if !keywords.contains("stop") {
+        let msg = "'${qual}()' has no 'stop=' bound and can retry forever; ${STOP_FIX}"
+        out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+    }
+    if !keywords.contains("wait") {
+        let msg = "'${qual}()' has no 'wait=' backoff and can cause retry storms; ${WAIT_FIX}"
+        out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+    }
+    if !keywords.contains("retry") {
+        out.push(pristine.checks.boundaries.exec_warning(parsed, CHECK_ID, line, MISSING_RETRY_MSG))
+    }
+    if missing_reraise(parsed, keywords) {
+        out.push(pristine.checks.boundaries.exec_warning(parsed, CHECK_ID, line, RERAISE_MSG))
+    }
+}
+
+priv fn collect_bare_decorators(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let decs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorator")
+    for i in 0..decs.len() {
+        let dec = decs[i]
+        let .Some(expr) = pristine.syntax.ParsedFile.first_named_child(parsed, dec) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call" {
+            continue
+        }
+        let raw = pristine.syntax.ParsedFile.text_of(parsed, expr)
+        if pristine.checks.boundaries.qualified(raw, bindings) is .Some(q) {
+            if q == "tenacity.retry" {
+                let msg = "bare '@${raw}' has no 'stop=' or 'wait=' policy; ${STOP_FIX} and ${WAIT_FIX}"
+                out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, dec), msg))
+            }
+        }
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language != .Python || parsed.is_test || !parsed.text.contains("tenacity") {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let has_tenacity = false
+    bindings.for_each { _, target =>
+        if target == "tenacity" || target.starts_with("tenacity.") {
+            has_tenacity = true
+        }
+    }
+    if !has_tenacity {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if pristine.syntax.ParsedFile.has_kind(parsed, "decorator") {
+        collect_bare_decorators(parsed, bindings, mut out)
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(qual) = pristine.checks.boundaries.qualified_call(parsed, call, bindings) else {
+            continue
+        }
+        if !pristine.syntax.contains_str(TENACITY_CALLS, qual) {
+            continue
+        }
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        let has_splat = for j in 0..args.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, args[j]) == "dictionary_splat" {
+                break true
+            }
+        } else { false }
+        let keywords = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+        if qual == "tenacity.Retrying" && in_async_function(parsed, call) {
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, ASYNC_RETRYING_MSG))
+        }
+        collect_explicit_args(parsed, line, qual, keywords, bindings, mut out)
+        if !has_splat {
+            collect_missing_policy(parsed, qual, line, keywords, mut out)
+        }
+    }
+    out
+}
+

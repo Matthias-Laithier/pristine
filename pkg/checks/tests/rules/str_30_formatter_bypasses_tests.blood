@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.str_30_formatter_bypasses
+
+test "str_30 flags python noqa/fmt and rust allow/rustfmt bypasses" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "x = 1  # noqa\ny = 2  # fmt: skip\nz = 3  # noqa: E501\nw = 4  # noqa: F401\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 3)
+        assert(py_hits[0].check_id == "STR-30")
+
+        let rs = pristine.syntax.ParsedFile.parse("src/bypass.rs", .Rust, "#[allow(warnings)]\n#[rustfmt::skip]\nfn run() -> u8 { 1 }\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 2)
+        assert(rs_hits[0].check_id == "STR-30")
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/ok.rs", .Rust, "#[allow(dead_code)]\nfn run() -> u8 { 1 }\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

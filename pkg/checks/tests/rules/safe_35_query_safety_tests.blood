@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.safe_35_query_safety
+
+test "safe_35 flags query safety issues" {
+    provide { pristine.ts_ffi.TsC } {
+        let inv = "queryClient.invalidateQueries()\n"
+        let p = pristine.syntax.ParsedFile.parse("src/q.ts", .TypeScript, inv, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-35")
+
+        let key = "function useUser(userId: string) {\n  return useQuery({ queryKey: ['user'], queryFn: () => fetchUser(userId) })\n}\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/q.ts", .TypeScript, key, false)
+        assert(run(p2).len() == 1)
+
+        let cb = "useQuery({ queryKey: ['x'], queryFn: getX, onSuccess: () => {} })\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/q.ts", .TypeScript, cb, false)
+        assert(run(p3).len() == 1)
+    }
+}

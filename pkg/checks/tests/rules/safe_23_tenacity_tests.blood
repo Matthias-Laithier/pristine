@@ -1,0 +1,11 @@
+namespace pristine.checks.rules.safe_23_tenacity
+
+test "safe_23 flags bare retry and missing policies" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "from tenacity import retry, stop_after_attempt, wait_exponential_jitter, retry_if_exception_type\n@retry\ndef bad():\n    pass\n@retry(stop=stop_after_attempt(3), wait=wait_exponential_jitter(), retry=retry_if_exception_type(TimeoutError), reraise=True)\ndef good():\n    pass\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("r.py", .Python, src, false))
+        assert(hits.len() == 1)
+        assert(hits[0].line == 2)
+        assert(hits[0].severity == .Error)
+    }
+}

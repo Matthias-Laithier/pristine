@@ -1,0 +1,22 @@
+namespace pristine.checks.rules.safe_39_script_pitfalls
+
+test "safe_39 flags script async, regex, array, and ts type pitfalls" {
+    provide { pristine.ts_ffi.TsC } {
+        let fe = "items.forEach(async (item) => { await work(item) })\n"
+        let p = pristine.syntax.ParsedFile.parse("src/app.ts", .TypeScript, fe, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-39")
+
+        let en = "enum Color { Red, Blue }\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/types.ts", .TypeScript, en, false)
+        assert(run(p2).len() == 1)
+
+        let srt = "const x = nums.sort()\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/nums.ts", .TypeScript, srt, false)
+        assert(run(p3).len() == 1)
+
+        let rx = "const RE = /abc/g\nfunction f(s: string) { return RE.test(s) }\n"
+        let p4 = pristine.syntax.ParsedFile.parse("src/rx.ts", .TypeScript, rx, false)
+        assert(run(p4).len() == 1)
+    }
+}

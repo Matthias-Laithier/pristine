@@ -1,0 +1,24 @@
+namespace pristine.checks.rules.str_20_empty_init
+
+test "str_20 flags statements in __init__.py and allows comments" {
+    provide { pristine.ts_ffi.TsC } {
+        let empty = pristine.syntax.ParsedFile.parse("pkg/__init__.py", .Python, "# comment only\n", false)
+        assert(run(empty).len() == 0)
+
+        let bad = pristine.syntax.ParsedFile.parse("pkg/__init__.py", .Python, "from .a import x\n", false)
+        let hits = run(bad)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-20")
+        assert(hits[0].severity == .Error)
+        assert(hits[0].line == 1)
+
+        let mig = pristine.syntax.ParsedFile.parse("migrations/__init__.py", .Python, "x = 1\n", false)
+        assert(run(mig).len() == 0)
+
+        let tested = pristine.syntax.ParsedFile.parse("pkg/__init__.py", .Python, "x = 1\n", true)
+        assert(run(tested).len() == 0)
+
+        let named = pristine.syntax.ParsedFile.parse("pkg/mod.py", .Python, "x = 1\n", false)
+        assert(run(named).len() == 0)
+    }
+}

@@ -1,0 +1,24 @@
+namespace pristine.checks.rules.dep_3_import_cycles
+
+test "dep_3_detects_two_file_cycle" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/a.rs", target: "src/b.rs", line: 1 },
+        pristine.imports.ImportEdge { source: "src/b.rs", target: "src/a.rs", line: 2 },
+    ]
+    let checked: [str; 2] = ["src/a.rs", "src/b.rs"]
+    let found = detect_from_edges(checked, edges.view_of())
+    assert found.len() == 1
+    assert found[0].path == "src/a.rs"
+    assert found[0].line == 1
+    assert found[0].severity == .Error
+    assert found[0].message.contains("import cycle src/a.rs -> src/b.rs -> src/a.rs")
+}
+
+test "dep_3_accepts_acyclic_graph" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/a.rs", target: "src/b.rs", line: 1 },
+        pristine.imports.ImportEdge { source: "src/b.rs", target: "src/c.rs", line: 1 },
+    ]
+    let checked: [str; 3] = ["src/a.rs", "src/b.rs", "src/c.rs"]
+    assert detect_from_edges(checked, edges.view_of()).len() == 0
+}

@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.test_3_nondeterministic
+
+test "test_3 flags blood Clock.now without fixed clock provider" {
+    let bad = "test \"clock\" {\n    let t = std.sys.Clock.now()\n    assert t > 0\n}\n"
+    let good = "test \"fixed\" {\n    provide { std.sys.Clock.Fixed } {\n        let t = std.sys.Clock.now()\n        assert t > 0\n    }\n}\n"
+    assert(run(pristine.syntax.ParsedFile.parse_blood_pure("a_tests.blood", bad, true)).len() == 1)
+    assert(run(pristine.syntax.ParsedFile.parse_blood_pure("a_tests.blood", good, true)).len() == 0)
+}
+
+test "test_3 flags rust sleep in tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn sleeps() {\n    std::thread::sleep(std::time::Duration::from_millis(10));\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Warning)
+    }
+}

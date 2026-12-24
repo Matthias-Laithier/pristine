@@ -1,0 +1,375 @@
+/// TEST-2: Test Placement (Python, JS/TS, Rust, and Blood).
+namespace pristine.checks.rules.test_2_test_location
+
+priv const CHECK_ID: str = "TEST-2"
+priv const SOURCE_SIBLING_TEST_FOLDERS: [str; 2] = ["test", "tests"]
+priv const PYTEST_ROOT_MARKERS: [str; 6] = [
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "pytest.ini",
+    "tox.ini",
+    ".git",
+]
+priv const MOVE_HINT: str = "move it into the component's tests/ folder, mirroring the source layout"
+priv const CONFTEST_MESSAGE: str = "conftest.py sits outside tests/ and is no pytest root conftest"
+priv const BESIDE_SOURCE_MESSAGE: str = "test file sits beside source, outside any tests/ folder"
+priv const SRC_TEST_FOLDER: str = "src"
+priv const SCRIPTS_FOLDER: str = "scripts"
+priv const RUST_SUFFIX: str = ".rs"
+priv const BLOOD_SUFFIX: str = ".blood"
+priv const RUST_MOVE_HINT: str = "move it into tests/ or a #[cfg(test)] module under src/"
+priv const BLOOD_TEST_FOLDERS: [str; 3] = ["tests", "test", "spec"]
+priv const BLOOD_OUTSIDE_TESTS_MESSAGE: str = "Blood test file sits beside source, outside any tests/ folder; move it into the component's tests/ folder, mirroring the source layout"
+priv const BLOOD_IN_SRC_MESSAGE: str = "Blood test file sits inside src/; move it into the package's tests/ folder outside src/"
+pub const BLOOD_INLINE_TEST_MESSAGE: str = "Blood inline test block sits inside source file outside tests/; move tests into the package's tests/ folder"
+priv const CARGO_NON_TEST_TARGET_FOLDERS: [str; 2] = ["benches", "examples"]
+priv const LANGUAGE_SUFFIXES: [str; 10] = [
+    ".py", ".pyi", ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+]
+
+priv fn eq_icase(a: str, b: str) -> bool {
+    pristine.checks.core.ascii_lower_str(a) == pristine.checks.core.ascii_lower_str(b)
+}
+
+priv fn str_in_icase(list: [str], needle: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(needle)
+    for i in 0..list.len() {
+        if pristine.checks.core.ascii_lower_str(list[i]) == low {
+            return true
+        }
+    }
+    false
+}
+
+priv fn directory_of(path: str, slash: Option<u64>) -> str {
+    match slash {
+        .Some(idx) => {
+            if idx == 0 {
+                "/"
+            } else {
+                path[0..idx].clone()
+            }
+        }
+        .None => "",
+    }
+}
+
+priv fn split_folders(directory: str) -> Option<Vec<str>> {
+    let parts = directory.split("/")
+    let folders: Vec<str> = []
+    for i in 0..parts.len() {
+        let f = parts[i]
+        if f.is_empty() || f == "." {
+            continue
+        }
+        if f.starts_with(".") || eq_icase(f, SCRIPTS_FOLDER) {
+            return .None
+        }
+        folders.push(f.clone())
+    }
+    .Some(folders)
+}
+
+priv struct Placement {
+    has_test_folder: bool
+    in_jest: bool
+    misplaced: Option<str>
+}
+
+priv fn placement_finding(path: str, severity: pristine.model.Severity, problem: str) -> pristine.model.Finding {
+    pristine.model.Finding.code(path, 1, CHECK_ID, severity, "${problem}; ${MOVE_HINT}")
+}
+
+priv fn rust_finding(path: str, severity: pristine.model.Severity, problem: str) -> pristine.model.Finding {
+    pristine.model.Finding.code(path, 1, CHECK_ID, severity, "${problem}; ${RUST_MOVE_HINT}")
+}
+
+priv fn sits_in_source_tree(folders: [str], test_folder: u64) -> bool {
+    let has_src = for i in 0..test_folder {
+        if eq_icase(folders[i], SRC_TEST_FOLDER) {
+            break true
+        }
+    } else { false }
+    if !has_src {
+        return false
+    }
+    let last_is_src = test_folder > 0 && eq_icase(folders[test_folder - 1], SRC_TEST_FOLDER)
+    let source_sibling = last_is_src && str_in_icase(SOURCE_SIBLING_TEST_FOLDERS, folders[test_folder])
+    !source_sibling
+}
+
+priv fn directory_placement(directory: str) -> Option<Placement> {
+    let .Some(folders) = split_folders(directory) else {
+        return .None
+    }
+    let first: Option<u64> = .None
+    let in_jest = false
+    for i in 0..folders.len() {
+        if first.is_none() && pristine.files.is_test_folder(folders[i]) {
+            first = .Some(i)
+        }
+        if folders[i] == pristine.files.JEST_TEST_FOLDER {
+            in_jest = true
+        }
+    }
+    let misplaced: Option<str> = match first {
+        .Some(idx) => {
+            if sits_in_source_tree(folders.view_of(), idx) {
+                .Some(folders[idx].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    .Some(Placement {
+        has_test_folder: first.is_some(),
+        in_jest,
+        misplaced: move misplaced,
+    })
+}
+
+priv fn is_directly_in_src_bin(folders: [str]) -> bool {
+    let n = folders.len()
+    n >= 2 && eq_icase(folders[n - 2], SRC_TEST_FOLDER) && eq_icase(folders[n - 1], "bin")
+}
+
+priv fn is_in_cargo_scope(folders: [str]) -> bool {
+    for i in 0..folders.len() {
+        let f = folders[i]
+        if eq_icase(f, SRC_TEST_FOLDER)
+            || pristine.files.is_test_folder(f)
+            || str_in_icase(CARGO_NON_TEST_TARGET_FOLDERS, f)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_location_finding(path: str, name: str, directory: str) -> Option<pristine.model.Finding> {
+    let .Some(folders) = split_folders(directory) else {
+        return .None
+    }
+    for i in 0..folders.len() {
+        if folders[i] == pristine.files.JEST_TEST_FOLDER {
+            return .Some(rust_finding(
+                path,
+                .Warning,
+                "Rust test file sits inside non-Cargo '${pristine.files.JEST_TEST_FOLDER}' folder",
+            ))
+        }
+    }
+    if !pristine.files.is_test_file_name(name) {
+        return .None
+    }
+    if is_directly_in_src_bin(folders.view_of()) {
+        return .Some(rust_finding(
+            path,
+            .Error,
+            "Rust test file sits directly in src/bin/, which Cargo compiles as a binary target",
+        ))
+    }
+    if !is_in_cargo_scope(folders.view_of()) {
+        return .Some(rust_finding(
+            path,
+            .Error,
+            "Rust test file sits outside src/ and tests/, so Cargo does not compile it as a module or integration test",
+        ))
+    }
+    .None
+}
+
+priv fn is_blood_test_file_name(name: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(name)
+    if low == "tests.blood" {
+        return true
+    }
+    (low.len() > 12 && low.ends_with("_tests.blood"))
+        || (low.len() > 11 && low.ends_with("_test.blood"))
+        || (low.len() > 11 && low.ends_with("_spec.blood"))
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn blood_inline_test_findings(path: str, mut out: Vec<pristine.model.Finding>) needs { std.sys.Fs } {
+    let .Some(text) = read_text_opt(path) else {
+        return
+    }
+    if !text.contains("test") {
+        return
+    }
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure(path, text, false)
+    let nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "test_item")
+    for i in 0..nodes.len() {
+        let line = pristine.syntax.ParsedFile.line_of(parsed, nodes[i])
+        out.push(pristine.model.Finding.code(path, line, CHECK_ID, .Error, BLOOD_INLINE_TEST_MESSAGE))
+    }
+}
+
+// In Blood, no tests are allowed in source: all test files and inline `test "..."` blocks
+// must live under a dedicated tests/ (or test/ or spec/) folder outside src/.
+priv fn blood_location_findings(
+    path: str,
+    name: str,
+    directory: str,
+    mut out: Vec<pristine.model.Finding>,
+) needs { std.sys.Fs } {
+    let parts = directory.split("/")
+    let in_src = false
+    let in_test_folder = false
+    for i in 0..parts.len() {
+        let f = parts[i]
+        if f.is_empty() || f == "." {
+            continue
+        }
+        if eq_icase(f, SRC_TEST_FOLDER) {
+            in_src = true
+        }
+        if str_in_icase(BLOOD_TEST_FOLDERS, f) {
+            in_test_folder = true
+        }
+    }
+    if in_test_folder && !in_src {
+        return
+    }
+    if in_src && in_test_folder {
+        out.push(pristine.model.Finding.code(path, 1, CHECK_ID, .Error, BLOOD_IN_SRC_MESSAGE))
+        return
+    }
+    if is_blood_test_file_name(name) {
+        let msg = if in_src { BLOOD_IN_SRC_MESSAGE } else { BLOOD_OUTSIDE_TESTS_MESSAGE }
+        out.push(pristine.model.Finding.code(path, 1, CHECK_ID, .Error, msg))
+        return
+    }
+    blood_inline_test_findings(path, mut out)
+}
+
+priv fn is_candidate(name: str, path: str) -> bool {
+    name == pristine.files.PYTEST_CONFTEST
+        || path.contains(pristine.files.JEST_TEST_FOLDER)
+        || pristine.files.is_test_file_name(name)
+}
+
+priv fn conftest_finding(path: str, directory: str, placement: Placement) -> Option<pristine.model.Finding> needs { std.sys.Fs } {
+    if placement.has_test_folder {
+        return .None
+    }
+    for i in 0..PYTEST_ROOT_MARKERS.len() {
+        let marker_path = if directory.is_empty() {
+            PYTEST_ROOT_MARKERS[i].clone()
+        } else {
+            pristine.files.join_path(directory, PYTEST_ROOT_MARKERS[i])
+        }
+        let exists = std.sys.Fs.exists(marker_path) catch { std.sys.IoError { .. } => false }
+        if exists {
+            return .None
+        }
+    }
+    .Some(placement_finding(path, .Warning, CONFTEST_MESSAGE))
+}
+
+priv fn test_folder_finding(path: str, name: str, placement: Placement) -> Option<pristine.model.Finding> {
+    if !placement.in_jest && !pristine.files.is_test_file_name(name) {
+        return .None
+    }
+    if !placement.has_test_folder {
+        return .Some(placement_finding(path, .Error, BESIDE_SOURCE_MESSAGE))
+    }
+    if placement.misplaced is .Some(misplaced) {
+        return .Some(placement_finding(
+            path,
+            .Warning,
+            "test folder '${misplaced}' sits inside src/",
+        ))
+    }
+    .None
+}
+
+priv fn location_finding(
+    path: str,
+    mut directories: Map<str, Option<Placement>>,
+) -> Option<pristine.model.Finding> needs { std.sys.Fs } {
+    let slash = pristine.checks.core.rfind_byte(path, '/')
+    let name = match slash {
+        .Some(idx) => path[(idx + 1)..path.len()].clone(),
+        .None => path.clone(),
+    }
+    if !is_candidate(name, path) {
+        return .None
+    }
+    let .Some(dot) = pristine.checks.core.rfind_byte(name, '.') else {
+        return .None
+    }
+    if dot == 0 {
+        return .None
+    }
+    let suffix = name[dot..name.len()].clone()
+    let directory = directory_of(path, slash)
+    if eq_icase(suffix, RUST_SUFFIX) {
+        return rust_location_finding(path, name, directory)
+    }
+    if eq_icase(suffix, BLOOD_SUFFIX) {
+        return .None
+    }
+    if !str_in_icase(LANGUAGE_SUFFIXES, suffix) {
+        return .None
+    }
+    let placement: Option<Placement> = match directories.lookup(directory) {
+        .Some(existing) => existing,
+        .None => {
+            let computed = directory_placement(directory)
+            directories.insert(directory.clone(), computed.clone())
+            computed
+        }
+    }
+    let .Some(p) = placement else {
+        return .None
+    }
+    if name == pristine.files.PYTEST_CONFTEST {
+        return conftest_finding(path, directory, p)
+    }
+    test_folder_finding(path, name, p)
+}
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        "Test Placement",
+        "check",
+        "Python, JavaScript/JSX and TypeScript/TSX test files outside a dedicated test folder such as tests/, test/, or spec/. For Rust, flags test files directly inside src/bin/ (compiled as binary targets), inside __tests__/, or outside src/, tests/, benches/, and examples/ while respecting inline tests, src/tests.rs, and Cargo conventions. For Blood, forbids all tests in source: flags test files (*_tests.blood, *_test.blood, *_spec.blood, test_*.blood, tests.blood) and inline test blocks outside a dedicated tests/, test/, or spec/ folder, as well as any test file or test folder placed inside src/.",
+        pristine.checks.source_languages(),
+        0,
+    )
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let directories: Map<str, Option<Placement>> = Map.new()
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..ctx.files.len() {
+        let path = ctx.files[i]
+        let slash = pristine.checks.core.rfind_byte(path, '/')
+        let name = match slash {
+            .Some(idx) => path[(idx + 1)..path.len()].clone(),
+            .None => path.clone(),
+        }
+        if pristine.checks.core.rfind_byte(name, '.') is .Some(dot) {
+            if dot > 0 && eq_icase(name[dot..name.len()].clone(), BLOOD_SUFFIX) {
+                let directory = directory_of(path, slash)
+                blood_location_findings(path, name, directory, mut out)
+                continue
+            }
+        }
+        if location_finding(path, mut directories) is .Some(f) {
+            out.push(f)
+        }
+    }
+    out
+}

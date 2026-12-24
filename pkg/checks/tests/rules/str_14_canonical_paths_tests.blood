@@ -1,0 +1,22 @@
+namespace pristine.checks.rules.str_14_canonical_paths
+
+test "str_14_spec_matches_contract" {
+    let fc = file_check()
+    assert fc.entry.check_id == "STR-14"
+    assert fc.entry.title == "Canonical Filesystem Paths"
+    assert fc.lang_mask == pristine.checks.LANGS_ALL_CORE
+}
+
+test "str_14_flags_rust_hardcoded_path_exempts_paths_module" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "use std::path::Path;\npub fn load() -> &'static Path { Path::new(\"/var/app/orders.json\") }\n"
+        let bad = pristine.syntax.ParsedFile.parse("src/orders/loader.rs", .Rust, src, false)
+        let found = run(bad)
+        assert found.len() == 1
+        assert found[0].check_id == "STR-14"
+        assert found[0].severity == .Error
+
+        let ok = pristine.syntax.ParsedFile.parse("src/paths.rs", .Rust, src, false)
+        assert run(ok).len() == 0
+    }
+}

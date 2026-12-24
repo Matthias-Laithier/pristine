@@ -1,0 +1,698 @@
+namespace pristine.app
+
+pub const TOP_HUB_LIMIT: u64 = 10
+
+@derive(Eq, Hash, Show)
+pub struct ArchEdge {
+    pub source: str,
+    pub target: str,
+    pub line: u64,
+}
+
+@derive(Eq, Show)
+pub struct ArchGraph {
+    pub sources: Vec<str>,
+    pub edges: Vec<ArchEdge>,
+}
+
+@derive(Eq, Show)
+pub struct ScopedGraph {
+    pub prod_files: Vec<str>,
+    pub test_files: Vec<str>,
+    pub prod_edges: Vec<ArchEdge>,
+}
+
+@derive(Eq, Show)
+pub struct DirEdges {
+    pub dir: str,
+    pub targets: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct HubMetric {
+    pub path: str,
+    pub in_degree: u64,
+    pub out_degree: u64,
+}
+
+@derive(Eq, Show)
+pub struct ContractSummary {
+    pub source: str,
+    pub exclude: Vec<str>,
+    pub service_dirs: Vec<str>,
+    pub layers: Vec<str>,
+    pub isolated: Vec<str>,
+    pub boundaries: u64,
+    pub forbidden_imports: u64,
+}
+
+@derive(Eq, Show)
+pub struct ArchitectureMap {
+    pub production_files: u64,
+    pub test_files: u64,
+    pub directories: u64,
+    pub edges: u64,
+    pub directory_layers: Vec<Vec<str>>,
+    pub top_hubs: Vec<HubMetric>,
+    pub cycles: Vec<Vec<str>>,
+    pub contract: Option<ContractSummary>,
+}
+
+pub fn arch_posix_parts(path: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    if path.starts_with("/") {
+        parts.push("/")
+    }
+    let raw = path.split("/")
+    for i in 0..raw.len() {
+        let p = raw[i]
+        if !p.is_empty() && p != "." {
+            parts.push(p.clone())
+        }
+    }
+    parts
+}
+
+pub fn arch_posix_parent(path: str) -> str {
+    let parts = arch_posix_parts(path)
+    if parts.is_empty() {
+        return if path.starts_with("/") { "/" } else { "." }
+    }
+    let parts = parts.slice(0, parts.len() - 1)
+    if parts.is_empty() {
+        return if path.starts_with("/") { "/" } else { "." }
+    }
+    if parts[0] != "/" {
+        return std.text.join(parts, "/")
+    }
+    if parts.len() == 1 {
+        "/"
+    } else {
+        let tail = parts.slice(1, parts.len())
+        "/${std.text.join(tail, "/")}"
+    }
+}
+
+pub fn arch_posix_name(path: str) -> str {
+    let parts = arch_posix_parts(path)
+    if parts.is_empty() {
+        return ""
+    }
+    let last = parts[parts.len() - 1]
+    if last == "/" { "" } else { last.clone() }
+}
+
+pub fn arch_display_path(raw: str) -> str {
+    let prefix = if raw.starts_with("//") && !raw.starts_with("///") {
+        "//"
+    } else if raw.starts_with("/") {
+        "/"
+    } else {
+        ""
+    }
+    let parts: Vec<str> = []
+    let split = raw.split("/")
+    for i in 0..split.len() {
+        let p = split[i]
+        if !p.is_empty() && p != "." {
+            parts.push(p.clone())
+        }
+    }
+    if parts.is_empty() {
+        return if prefix.is_empty() { "." } else { prefix }
+    }
+    "$prefix${std.text.join(parts, "/")}"
+}
+
+pub fn arch_scope_relative(path: str, root: str) -> str needs { std.sys.Fs } {
+    let resolved = pristine.files.realpath(path)
+    if resolved == root {
+        return "."
+    }
+    let trimmed = root.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    let prefix = if trimmed == "/" { "/" } else { "$trimmed/" }
+    if resolved.starts_with(prefix) {
+        resolved[prefix.len()..resolved.len()].clone()
+    } else {
+        resolved
+    }
+}
+
+pub fn arch_is_inspected_dir(name: str) -> bool {
+    !name.starts_with(".")
+        && !pristine.files.is_vendored_dir_name(name)
+        && !pristine.files.is_cache_dir_name(name)
+        && !pristine.files.holds_test_material(name)
+}
+
+pub fn arch_is_ancestor_dir(first: str, second: str) -> bool {
+    let fp = arch_posix_parts(first)
+    let sp = arch_posix_parts(second)
+    if fp.len() >= sp.len() {
+        return false
+    }
+    for i in 0..fp.len() {
+        if fp[i] != sp[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn arch_directory_graph(prod_files: Vec<str>, prod_edges: Vec<ArchEdge>) -> Vec<DirEdges> {
+    let parent_of: Map<str, str> = Map.new()
+    let targets: Map<str, Set<str>> = Map.new()
+    for i in 0..prod_files.len() {
+        let p = prod_files[i]
+        let par = arch_posix_parent(p)
+        parent_of.insert(p.clone(), par.clone())
+        if !targets.contains(par) {
+            targets.insert(par, Set.new())
+        }
+    }
+    let seen_pairs: Set<str> = Set.new()
+    for i in 0..prod_edges.len() {
+        let e = prod_edges[i]
+        let sdir = parent_of.lookup(e.source) ?? arch_posix_parent(e.source)
+        let tdir = parent_of.lookup(e.target) ?? arch_posix_parent(e.target)
+        let key = "$sdir\0$tdir"
+        let nested = arch_is_ancestor_dir(sdir, tdir) || arch_is_ancestor_dir(tdir, sdir)
+        if sdir != tdir && !nested && seen_pairs.insert(key) {
+            let sset = targets.lookup(sdir) ?? Set.new()
+            sset.insert(tdir.clone())
+            targets.insert(sdir, sset)
+            if !targets.contains(tdir) {
+                targets.insert(tdir, Set.new())
+            }
+        }
+    }
+    let keys_raw = targets.keys_view()
+    let keys: Vec<str> = []
+    for i in 0..keys_raw.len() {
+        keys.push(keys_raw[i].clone())
+    }
+    keys.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    let out: Vec<DirEdges> = []
+    for i in 0..keys.len() {
+        let d = keys[i].clone()
+        let set = targets.lookup(d) ?? Set.new()
+        let raw_items = set.items_view()
+        let list: Vec<str> = []
+        for j in 0..raw_items.len() {
+            list.push(raw_items[j].clone())
+        }
+        list.sort_by { a, b => pristine.model.cmp_str(a, b) }
+        out.push(DirEdges { dir: d, targets: list })
+    }
+    out
+}
+
+priv fn dir_graph_map(graph: Vec<DirEdges>) -> Map<str, Vec<str>> {
+    let m: Map<str, Vec<str>> = Map.new()
+    for i in 0..graph.len() {
+        m.insert(graph[i].dir.clone(), graph[i].targets.clone())
+    }
+    m
+}
+
+priv fn reachable_from(adj: Map<str, Vec<str>>, start: str) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    seen.insert(start.clone())
+    let queue: Vec<str> = [start.clone()]
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let node = queue[q_idx]
+        q_idx += 1
+        let children = adj.lookup(node) ?? []
+        for i in 0..children.len() {
+            let child = children[i]
+            if seen.insert(child.clone()) {
+                queue.push(child.clone())
+            }
+        }
+    }
+    seen
+}
+
+priv fn sorted_graph_nodes(graph: Vec<DirEdges>) -> Vec<str> {
+    let set: Set<str> = Set.new()
+    for i in 0..graph.len() {
+        set.insert(graph[i].dir.clone())
+        for j in 0..graph[i].targets.len() {
+            set.insert(graph[i].targets[j].clone())
+        }
+    }
+    let raw = set.items_view()
+    let nodes: Vec<str> = []
+    for i in 0..raw.len() {
+        nodes.push(raw[i].clone())
+    }
+    nodes.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    nodes
+}
+
+pub fn arch_cyclic_components(graph: Vec<DirEdges>) -> Vec<Vec<str>> {
+    let nodes = sorted_graph_nodes(graph)
+    let adj = dir_graph_map(graph)
+    let reachable: Map<str, Set<str>> = Map.new()
+    for i in 0..nodes.len() {
+        reachable.insert(nodes[i].clone(), reachable_from(adj, nodes[i]))
+    }
+    let assigned: Set<str> = Set.new()
+    let cycles: Vec<Vec<str>> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if assigned.contains(node) {
+            continue
+        }
+        let r_node = reachable.lookup(node) ?? Set.new()
+        let comp: Vec<str> = []
+        for j in 0..nodes.len() {
+            let other = nodes[j]
+            let r_other = reachable.lookup(other) ?? Set.new()
+            if r_node.contains(other) && r_other.contains(node) {
+                comp.push(other.clone())
+                assigned.insert(other.clone())
+            }
+        }
+        comp.sort_by { a, b => pristine.model.cmp_str(a, b) }
+        if comp.len() > 1 {
+            cycles.push(comp)
+        }
+    }
+    cycles.sort_by { a, b => pristine.model.cmp_str(a[0], b[0]) }
+    cycles
+}
+
+pub fn arch_condensed_layers(graph: Vec<DirEdges>) -> (Vec<Vec<str>>, Vec<Vec<str>>) {
+    if graph.is_empty() {
+        return ([], [])
+    }
+    let cycles = arch_cyclic_components(graph)
+    let nodes = sorted_graph_nodes(graph)
+    let scc_of: Map<str, str> = Map.new()
+    for i in 0..nodes.len() {
+        scc_of.insert(nodes[i].clone(), nodes[i].clone())
+    }
+    for i in 0..cycles.len() {
+        let rep = cycles[i][0]
+        for j in 0..cycles[i].len() {
+            scc_of.insert(cycles[i][j].clone(), rep.clone())
+        }
+    }
+    let dag: Map<str, Set<str>> = Map.new()
+    let scc_keys = scc_of.keys_view()
+    for i in 0..scc_keys.len() {
+        let rep = scc_of.lookup(scc_keys[i]) ?? scc_keys[i]
+        if !dag.contains(rep) {
+            dag.insert(rep, Set.new())
+        }
+    }
+    for i in 0..graph.len() {
+        let src_scc = scc_of.lookup(graph[i].dir) ?? graph[i].dir
+        let targets = graph[i].targets
+        for j in 0..targets.len() {
+            let tgt_scc = scc_of.lookup(targets[j]) ?? targets[j].clone()
+            if tgt_scc != src_scc {
+                let s = dag.lookup(src_scc) ?? Set.new()
+                s.insert(tgt_scc)
+                dag.insert(src_scc.clone(), s)
+            }
+        }
+    }
+
+    let dag_keys_raw = dag.keys_view()
+    let dag_keys: Vec<str> = []
+    for i in 0..dag_keys_raw.len() {
+        dag_keys.push(dag_keys_raw[i].clone())
+    }
+    dag_keys.sort_by { a, b => pristine.model.cmp_str(a, b) }
+
+    let remaining: Map<str, u64> = Map.new()
+    let depths: Map<str, u64> = Map.new()
+    for i in 0..dag_keys.len() {
+        remaining.insert(dag_keys[i].clone(), 0)
+        depths.insert(dag_keys[i].clone(), 0)
+    }
+    for i in 0..dag_keys.len() {
+        let s = dag.lookup(dag_keys[i]) ?? Set.new()
+        let kids = s.items_view()
+        for j in 0..kids.len() {
+            let k = kids[j]
+            remaining.insert(k.clone(), (remaining.lookup(k) ?? 0) + 1)
+        }
+    }
+    let queue: Vec<str> = []
+    for i in 0..dag_keys.len() {
+        if (remaining.lookup(dag_keys[i]) ?? 0) == 0 {
+            queue.push(dag_keys[i].clone())
+        }
+    }
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let node = queue[q_idx]
+        q_idx += 1
+        let next_d = (depths.lookup(node) ?? 0) + 1
+        let s = dag.lookup(node) ?? Set.new()
+        let kids = s.items_view()
+        for j in 0..kids.len() {
+            let child = kids[j]
+            let cur_d = depths.lookup(child) ?? 0
+            if next_d > cur_d {
+                depths.insert(child.clone(), next_d)
+            }
+            let rem = remaining.lookup(child) ?? 0
+            let new_rem = if rem > 0 { rem - 1 } else { 0 }
+            remaining.insert(child.clone(), new_rem)
+            if new_rem == 0 {
+                queue.push(child.clone())
+            }
+        }
+    }
+
+    let max_depth: u64 = 0
+    for i in 0..graph.len() {
+        let rep = scc_of.lookup(graph[i].dir) ?? graph[i].dir
+        let d = depths.lookup(rep) ?? 0
+        if d > max_depth {
+            max_depth = d
+        }
+    }
+    let layers: Vec<Vec<str>> = []
+    for d in 0..=max_depth {
+        let bucket: Vec<str> = []
+        for i in 0..graph.len() {
+            let dir = graph[i].dir
+            let rep = scc_of.lookup(dir) ?? dir
+            if (depths.lookup(rep) ?? 0) == d {
+                bucket.push(dir.clone())
+            }
+        }
+        if !bucket.is_empty() {
+            layers.push(bucket)
+        }
+    }
+    (layers, cycles)
+}
+
+priv fn is_graph_source_path(path: str, suffixes: [str]) -> bool {
+    for i in 0..suffixes.len() {
+        if path.ends_with(suffixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn load_live_import_graph(paths: Vec<str>) -> ArchGraph needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let suffixes = pristine.imports.graph_suffixes()
+    let source_files: Vec<pristine.imports.SourceFile> = []
+    let sources: Vec<str> = []
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if !is_graph_source_path(p, suffixes.view_of()) {
+            continue
+        }
+        let bytes = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        source_files.push(pristine.imports.SourceFile.new(p, text))
+        sources.push(p.clone())
+    }
+    let session = pristine.imports.GraphSession.new(pristine.files.current_dir())
+    let ig = pristine.imports.build_import_graph(source_files.view_of(), session)
+    let edges: Vec<ArchEdge> = []
+    for i in 0..ig.edges.len() {
+        let e = ig.edges[i]
+        edges.push(ArchEdge { source: e.source.clone(), target: e.target.clone(), line: e.line })
+    }
+    ArchGraph { sources, edges }
+}
+
+pub fn build_scoped_graph(
+    target: str,
+    excludes: Vec<str>,
+    graph: ArchGraph,
+    scope_files: Vec<str>,
+) -> ScopedGraph needs { std.sys.Fs } {
+    let scope_set: Set<str> = Set.new()
+    for i in 0..scope_files.len() {
+        scope_set.insert(scope_files[i].clone())
+    }
+    let root = pristine.files.realpath(target)
+    let relative: Map<str, str> = Map.new()
+    let prod_files: Vec<str> = []
+    let test_files: Vec<str> = []
+    for i in 0..graph.sources.len() {
+        let p = graph.sources[i]
+        if scope_set.contains(p) {
+            let rel = arch_scope_relative(p, root)
+            relative.insert(p.clone(), rel.clone())
+            if pristine.files.is_test_path(rel) {
+                test_files.push(rel)
+            } else {
+                prod_files.push(rel)
+            }
+        }
+    }
+    prod_files.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    test_files.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    let prod_set: Set<str> = Set.new()
+    for i in 0..prod_files.len() {
+        prod_set.insert(prod_files[i].clone())
+    }
+    let prod_edges: Vec<ArchEdge> = []
+    for i in 0..graph.edges.len() {
+        let e = graph.edges[i]
+        let .Some(src) = relative.lookup(e.source) else { continue }
+        let .Some(tgt) = relative.lookup(e.target) else { continue }
+        if src != tgt && prod_set.contains(src) && prod_set.contains(tgt) {
+            prod_edges.push(ArchEdge { source: src, target: tgt, line: e.line })
+        }
+    }
+    let _ = excludes
+    ScopedGraph { prod_files, test_files, prod_edges }
+}
+
+pub fn compute_hubs(prod_files: Vec<str>, prod_edges: Vec<ArchEdge>) -> Vec<HubMetric> {
+    let seen: Set<str> = Set.new()
+    let in_deg: Map<str, u64> = Map.new()
+    let out_deg: Map<str, u64> = Map.new()
+    for i in 0..prod_edges.len() {
+        let e = prod_edges[i]
+        let key = "${e.source}\0${e.target}"
+        if seen.insert(key) {
+            out_deg.insert(e.source.clone(), (out_deg.lookup(e.source) ?? 0) + 1)
+            in_deg.insert(e.target.clone(), (in_deg.lookup(e.target) ?? 0) + 1)
+        }
+    }
+    let ranked: Vec<HubMetric> = []
+    for i in 0..prod_files.len() {
+        let p = prod_files[i]
+        let ind = in_deg.lookup(p) ?? 0
+        if ind > 0 {
+            let outd = out_deg.lookup(p) ?? 0
+            ranked.push(HubMetric { path: p.clone(), in_degree: ind, out_degree: outd })
+        }
+    }
+    ranked.sort_by { a, b =>
+        let ci = pristine.model.cmp_u64(b.in_degree, a.in_degree)
+        if ci != .Equal { return ci }
+        let co = pristine.model.cmp_u64(b.out_degree, a.out_degree)
+        if co != .Equal { return co }
+        pristine.model.cmp_str(a.path, b.path)
+    }
+    if ranked.len() > TOP_HUB_LIMIT {
+        ranked.slice(0, TOP_HUB_LIMIT)
+    } else {
+        ranked
+    }
+}
+
+pub fn arch_contract_summary(contract: pristine.model.Contract) -> Option<ContractSummary> {
+    let .Some(source) = contract.source_path else {
+        return .None
+    }
+    .Some(ContractSummary {
+        source: source.clone(),
+        exclude: contract.exclude.clone(),
+        service_dirs: contract.service_dirs.clone(),
+        layers: contract.layers.clone(),
+        isolated: contract.isolated.clone(),
+        boundaries: contract.boundaries.len(),
+        forbidden_imports: contract.forbidden_imports.len(),
+    })
+}
+
+pub fn build_map_from_scoped(scoped: ScopedGraph, contract: pristine.model.Contract) -> ArchitectureMap {
+    let dirs = arch_directory_graph(scoped.prod_files, scoped.prod_edges)
+    let (directory_layers, cycles) = arch_condensed_layers(dirs)
+    ArchitectureMap {
+        production_files: scoped.prod_files.len(),
+        test_files: scoped.test_files.len(),
+        directories: dirs.len(),
+        edges: scoped.prod_edges.len(),
+        directory_layers,
+        top_hubs: compute_hubs(scoped.prod_files, scoped.prod_edges),
+        cycles,
+        contract: arch_contract_summary(contract),
+    }
+}
+
+pub fn render_map_text(atlas: ArchitectureMap) -> str {
+    let lines: Vec<str> = [
+        "Architecture map",
+        "counts: ${atlas.production_files} production files, ${atlas.test_files} test files, ${atlas.directories} directories, ${atlas.edges} edges",
+        "",
+    ]
+    if atlas.directory_layers.is_empty() {
+        lines.push("Directory layers: none")
+    } else {
+        lines.push("Directory layers (top -> down):")
+        for i in 0..atlas.directory_layers.len() {
+            lines.push("  L$i: ${std.text.join(atlas.directory_layers[i], ", ")}")
+        }
+    }
+    lines.push("")
+    if atlas.top_hubs.is_empty() {
+        lines.push("Top hubs: none")
+    } else {
+        lines.push("Top hubs (highest fan-in):")
+        for i in 0..atlas.top_hubs.len() {
+            let h = atlas.top_hubs[i]
+            lines.push("  - ${h.path} (in: ${h.in_degree}, out: ${h.out_degree})")
+        }
+    }
+    lines.push("")
+    if atlas.cycles.is_empty() {
+        lines.push("Directory cycles: none")
+    } else {
+        lines.push("Directory cycles:")
+        for i in 0..atlas.cycles.len() {
+            lines.push("  - ${std.text.join(atlas.cycles[i], " <-> ")}")
+        }
+    }
+    lines.push("")
+    match atlas.contract {
+        .None => lines.push("Contract: none"),
+        .Some(c) => {
+            lines.push("Contract (${c.source}):")
+            if !c.layers.is_empty() {
+                lines.push("  layers: ${std.text.join(c.layers, " -> ")}")
+            }
+            if !c.service_dirs.is_empty() {
+                lines.push("  service_dirs: ${std.text.join(c.service_dirs, ", ")}")
+            }
+            if !c.isolated.is_empty() {
+                lines.push("  isolated: ${std.text.join(c.isolated, ", ")}")
+            }
+            if !c.exclude.is_empty() {
+                lines.push("  exclude: ${std.text.join(c.exclude, ", ")}")
+            }
+            lines.push("  boundaries: ${c.boundaries}, forbidden_imports: ${c.forbidden_imports}")
+        },
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn render_map_json(atlas: ArchitectureMap) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"counts\": {\n")
+    out.push_str("    \"production_files\": ")
+    out.push_u64(atlas.production_files)
+    out.push_str(",\n    \"test_files\": ")
+    out.push_u64(atlas.test_files)
+    out.push_str(",\n    \"directories\": ")
+    out.push_u64(atlas.directories)
+    out.push_str(",\n    \"edges\": ")
+    out.push_u64(atlas.edges)
+    out.push_str("\n  },\n  \"directory_layers\": ")
+    if atlas.directory_layers.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..atlas.directory_layers.len() {
+            if i > 0 { out.push_str(",\n") }
+            out.push_str("    ")
+            push_str_array_ascii(mut out, atlas.directory_layers[i], "    ")
+        }
+        out.push_str("\n  ]")
+    }
+    out.push_str(",\n  \"top_hubs\": ")
+    if atlas.top_hubs.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..atlas.top_hubs.len() {
+            if i > 0 { out.push_str(",\n") }
+            let h = atlas.top_hubs[i]
+            out.push_str("    {\n      \"path\": ")
+            out.push_str(json_ascii_string(h.path))
+            out.push_str(",\n      \"in_degree\": ")
+            out.push_u64(h.in_degree)
+            out.push_str(",\n      \"out_degree\": ")
+            out.push_u64(h.out_degree)
+            out.push_str("\n    }")
+        }
+        out.push_str("\n  ]")
+    }
+    out.push_str(",\n  \"cycles\": ")
+    if atlas.cycles.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..atlas.cycles.len() {
+            if i > 0 { out.push_str(",\n") }
+            out.push_str("    ")
+            push_str_array_ascii(mut out, atlas.cycles[i], "    ")
+        }
+        out.push_str("\n  ]")
+    }
+    out.push_str(",\n  \"contract\": ")
+    match atlas.contract {
+        .None => out.push_str("null"),
+        .Some(c) => {
+            out.push_str("{\n    \"source\": ")
+            out.push_str(json_ascii_string(c.source))
+            out.push_str(",\n    \"exclude\": ")
+            push_str_array_ascii(mut out, c.exclude, "    ")
+            out.push_str(",\n    \"service_dirs\": ")
+            push_str_array_ascii(mut out, c.service_dirs, "    ")
+            out.push_str(",\n    \"layers\": ")
+            push_str_array_ascii(mut out, c.layers, "    ")
+            out.push_str(",\n    \"isolated\": ")
+            push_str_array_ascii(mut out, c.isolated, "    ")
+            out.push_str(",\n    \"boundaries\": ")
+            out.push_u64(c.boundaries)
+            out.push_str(",\n    \"forbidden_imports\": ")
+            out.push_u64(c.forbidden_imports)
+            out.push_str("\n  }")
+        },
+    }
+    out.push_str("\n}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+pub fn run_map(args: MapArgs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
+    if !pristine.files.is_dir(args.path) {
+        return CliOutput.stderr(EXIT_USAGE, "pristine: not a directory: ${arch_display_path(args.path)}\n")
+    }
+    let contract = pristine.model.load_contract(.Some(args.path.clone())) catch {
+        err => return CliOutput.stderr(EXIT_USAGE, "pristine: ${err.message}\n"),
+    }
+    let excludes = pristine.model.cwd_exclude_patterns(contract.exclude, contract.root_dir)
+    let disc = pristine.files.expand_paths([args.path.clone()], excludes)
+    let scoped = if disc.files.is_empty() {
+        ScopedGraph { prod_files: [], test_files: [], prod_edges: [] }
+    } else {
+        let graph = load_live_import_graph(disc.files)
+        build_scoped_graph(args.path, excludes, graph, disc.files)
+    }
+    let atlas = build_map_from_scoped(scoped, contract)
+    let rendered = if args.json { render_map_json(atlas) } else { render_map_text(atlas) }
+    CliOutput.stdout(EXIT_CLEAN, rendered)
+}

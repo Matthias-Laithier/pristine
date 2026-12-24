@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_3_unbounded_calls
+
+test "safe_3 flags unbounded external calls across python, script, and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/c.py", .Python, "import requests\nrequests.get(\"https://example.com\")\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/c.py", .Python, "import requests\nrequests.get(\"https://example.com\", timeout=5)\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/c.ts", .TypeScript, "fetch(\"https://example.com\")\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/client.rs", .Rust, "async fn fetch(url: &str) {\n    let _ = reqwest::get(url).await;\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/client.rs", .Rust, "fn client() -> reqwest::Client {\n    reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap()\n}\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

@@ -1,0 +1,1201 @@
+/// Security Boundary Hygiene (`SAFE-38`).
+namespace pristine.checks.rules.safe_38_security_hygiene
+
+priv const CHECK_ID: str = "SAFE-38"
+priv const TITLE: str = "Security Boundary Hygiene"
+priv const SUMMARY: str = "High-precision security boundary defects in production Python and JS/TS/JSX/TSX: hardcoded fallback secret defaults on env reads or BaseSettings, raw exception or traceback exposure in HTTP error responses, non-constant-time secret comparisons and non-cryptographic randomness for security tokens, and unvalidated path traversal joins in route handlers. Rust checks literal secret fallbacks on env reads and weak hashes for sensitive values. Blood checks hardcoded fallback secret defaults and std.crypto.md5/std.crypto.sha1 weak hashes in production code. Tests, conftest.py, and .d.ts files are exempt."
+
+priv const FALLBACK_FIX: str = "require the secret from the environment or secret manager without a hardcoded fallback"
+priv const COMPARE_FIX: str = "use crypto.timingSafeEqual() for constant-time secret comparison"
+priv const PY_COMPARE_FIX: str = "use hmac.compare_digest() for constant-time secret comparison"
+priv const RANDOM_FIX: str = "use crypto.randomBytes() or crypto.randomUUID() instead of Math.random() for security-sensitive values"
+priv const PY_RANDOM_FIX: str = "use secrets module instead of random for security-sensitive values"
+priv const WEAK_HASH_FIX: str = "use argon2/bcrypt/scrypt or SHA-256+ for password and auth material"
+priv const JWT_MSG: str = "JWT configuration allows alg='none'; enforce a strict signature algorithm allowlist"
+priv const POSTMSG_MSG: str = "window 'message' listener does not check event.origin; validate event.origin against an explicit allowlist"
+
+priv const DECLARATION_SUFFIXES: [str; 3] = [".d.ts", ".d.mts", ".d.cts"]
+priv const SAFE_PREFIXES: [str; 6] = ["has", "is", "redact", "mask", "sanitize", "scrub"]
+priv const SECRET_ENV_END_WORDS: [str; 4] = ["secret", "password", "passwd", "token"]
+priv const SECRET_ENV_COMPOUNDS: [str; 8] = [
+    "apikey", "privatekey", "jwtsecret", "signingkey", "authkey", "encryptionkey", "clientsecret", "secretkey",
+]
+priv const SECRET_ENV_PAIRS: [(str, str); 10] = [
+    ("api", "key"),
+    ("private", "key"),
+    ("jwt", "secret"),
+    ("signing", "key"),
+    ("auth", "key"),
+    ("encryption", "key"),
+    ("client", "secret"),
+    ("secret", "key"),
+    ("signing", "secret"),
+    ("webhook", "secret"),
+]
+priv const SECRET_ENV_HINTS: [str; 5] = ["secret", "key", "password", "passwd", "token"]
+
+priv const COMPARISON_SECRET_END_WORDS: [str; 2] = ["secret", "hmac"]
+priv const AMBIGUOUS_COMPARE_WORDS: [str; 2] = ["signature", "digest"]
+priv const NON_CRYPTO_COMPARE_PREFIXES: [str; 9] = [
+    "file", "link", "type", "func", "function", "method", "call", "cache", "content",
+]
+priv const ROTATION_COMPARE_PREFIXES: [str; 6] = ["stale", "prev", "previous", "cached", "prior", "last"]
+priv const COMPARISON_SECRET_COMPOUNDS: [str; 12] = [
+    "apikey",
+    "webhooksecret",
+    "authtoken",
+    "accesstoken",
+    "csrftoken",
+    "sessiontoken",
+    "signingkey",
+    "passwordhash",
+    "expectedtoken",
+    "expectedsignature",
+    "secretkey",
+    "clientsecret",
+]
+priv const COMPARISON_SECRET_PAIRS: [(str, str); 20] = [
+    ("api", "key"),
+    ("webhook", "secret"),
+    ("webhook", "signature"),
+    ("hmac", "digest"),
+    ("hmac", "signature"),
+    ("auth", "token"),
+    ("access", "token"),
+    ("csrf", "token"),
+    ("session", "token"),
+    ("signing", "key"),
+    ("password", "hash"),
+    ("expected", "token"),
+    ("expected", "signature"),
+    ("expected", "digest"),
+    ("secret", "key"),
+    ("client", "secret"),
+    ("bearer", "token"),
+    ("refresh", "token"),
+    ("verify", "token"),
+    ("reset", "token"),
+]
+priv const COMPARISON_HINTS: [str; 11] = [
+    "secret", "token", "hmac", "password", "csrf", "session", "bearer", "signature", "digest", "key", "auth",
+]
+priv const RANDOM_SECRET_WORDS: [str; 8] = [
+    "token", "secret", "password", "passwd", "nonce", "otp", "csrf", "salt",
+]
+priv const RANDOM_SECRET_PAIRS: [(str, str); 5] = [
+    ("api", "key"),
+    ("session", "id"),
+    ("reset", "code"),
+    ("verify", "code"),
+    ("verification", "code"),
+]
+priv const RANDOM_CONTEXT_HINTS: [str; 13] = [
+    "token", "secret", "password", "passwd", "nonce", "otp", "csrf", "salt", "key", "session", "reset", "verif", "code",
+]
+priv const SECRET_HINTS: [str; 12] = [
+    "password", "passwd", "secret", "token", "nonce", "otp", "csrf", "salt", "auth", "api_key", "apikey", "jwt",
+]
+priv const WEAK_HASH_ROOTS: [str; 2] = ["md5", "sha1"]
+priv const STORAGE_SET_CALLEES: [str; 4] = [
+    "localStorage.setItem",
+    "sessionStorage.setItem",
+    "window.localStorage.setItem",
+    "window.sessionStorage.setItem",
+]
+priv const AUTH_STORAGE_TOKENS: [str; 9] = [
+    "access_token",
+    "accesstoken",
+    "refresh_token",
+    "refreshtoken",
+    "id_token",
+    "auth_token",
+    "jwt",
+    "api_key",
+    "session_token",
+]
+priv const PY_ENV_GET_CALLS: [str; 2] = ["os.getenv", "os.environ.get"]
+priv const BROAD_EXCEPTIONS: [str; 2] = ["Exception", "BaseException"]
+priv const HTTP_RESPONSE_TYPES: [str; 6] = [
+    "JSONResponse",
+    "Response",
+    "PlainTextResponse",
+    "HTMLResponse",
+    "jsonify",
+    "make_response",
+]
+priv const ERROR_EXPOSURE_FIX: str = "return a generic error message and log full exception details server-side"
+priv const PY_JWT_MSG: str = "JWT decode disables signature verification or allows alg='none'; verify signatures with an explicit allowlist"
+priv const SCRIPT_EQ_OPS: [str; 4] = ["===", "!==", "==", "!="]
+priv const TRIVIAL_SCRIPT_KINDS: [str; 5] = ["null", "undefined", "true", "false", "number"]
+priv const FALLBACK_OPS: [str; 2] = ["||", "??"]
+priv const BLOOD_ENV_CALLS: [str; 5] = [
+    "std.sys.Env.get",
+    "sys.Env.get",
+    "Env.get",
+    "std.sys.env.get",
+    "env.get",
+]
+priv const BLOOD_WEAK_HASHES: [str; 2] = ["std.crypto.md5", "std.crypto.sha1"]
+priv const BROWSER_CLIENT_PATHS: [str; 6] = [
+    "/apps/web/", "/frontend/", "/client/", "/components/", "/hooks/", "/pages/",
+]
+priv const SERVER_IMPORT_SPECS: [str; 6] = [
+    "node:crypto", "crypto", "express", "fastify", "hono", "next/server",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn scan_word_end(s: str, start: u64) -> u64 {
+    let end = start + 1
+    if is_ascii_upper(s.byte(start)) {
+        while end < s.len() && is_ascii_upper(s.byte(end)) {
+            end += 1
+        }
+        if end == s.len() || !is_ascii_lower(s.byte(end)) {
+            return end
+        }
+        if end - start >= 2 {
+            return end - 1
+        }
+    }
+    let want_lower = !pristine.checks.core.is_ascii_digit(s.byte(start))
+    while end < s.len() {
+        let b = s.byte(end)
+        let ok = if want_lower { is_ascii_lower(b) } else { pristine.checks.core.is_ascii_digit(b) }
+        if !ok { break }
+        end += 1
+    }
+    end
+}
+
+priv fn split_identifier_words(name: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let idx: u64 = 0
+    while idx < name.len() {
+        if !pristine.checks.core.is_ascii_alnum(name.byte(idx)) {
+            idx += 1
+            continue
+        }
+        let end = scan_word_end(name, idx)
+        let slice = name[idx..end].clone()
+        let word = if is_ascii_upper(name.byte(idx)) { pristine.checks.core.ascii_lower_str(slice) } else { slice }
+        words.push(move word)
+        idx = end
+    }
+    words
+}
+
+priv fn safe_first_word(words: [str]) -> bool {
+    words.len() > 0 && pristine.syntax.contains_str(SAFE_PREFIXES, words[0])
+}
+
+priv fn last_word_is(words: [str], candidates: [str]) -> bool {
+    words.len() > 0 && pristine.syntax.contains_str(candidates, words[words.len() - 1])
+}
+
+priv fn last_pair_is(words: [str], pairs: [(str, str)]) -> bool {
+    if words.len() < 2 { return false }
+    let a = words[words.len() - 2]
+    let b = words[words.len() - 1]
+    for i in 0..pairs.len() {
+        let (pa, pb) = pairs[i]
+        if a == pa && b == pb {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_secret_env_key(name: str) -> bool {
+    if !pristine.checks.boundaries.mentions(name, SECRET_ENV_HINTS) {
+        return false
+    }
+    let words = split_identifier_words(name)
+    if words.len() == 0 || safe_first_word(words.view_of()) {
+        return false
+    }
+    if last_word_is(words.view_of(), SECRET_ENV_END_WORDS)
+        || last_word_is(words.view_of(), SECRET_ENV_COMPOUNDS)
+    {
+        return true
+    }
+    last_pair_is(words.view_of(), SECRET_ENV_PAIRS)
+}
+
+priv fn is_comparison_secret_name(name: str) -> bool {
+    if !pristine.checks.boundaries.mentions(name, COMPARISON_HINTS) {
+        return false
+    }
+    let words = split_identifier_words(name)
+    if words.len() == 0 || safe_first_word(words.view_of()) {
+        return false
+    }
+    if last_word_is(words.view_of(), AMBIGUOUS_COMPARE_WORDS)
+        && words.len() >= 2
+        && pristine.syntax.contains_str(NON_CRYPTO_COMPARE_PREFIXES, words[words.len() - 2])
+    {
+        return false
+    }
+    if last_word_is(words.view_of(), COMPARISON_SECRET_END_WORDS)
+        || last_word_is(words.view_of(), COMPARISON_SECRET_COMPOUNDS)
+    {
+        return true
+    }
+    last_pair_is(words.view_of(), COMPARISON_SECRET_PAIRS)
+}
+
+priv fn is_rotation_compare_name(name: str) -> bool {
+    if !pristine.checks.boundaries.mentions(name, ROTATION_COMPARE_PREFIXES) {
+        return false
+    }
+    let words = split_identifier_words(name)
+    words.len() > 0 && pristine.syntax.contains_str(ROTATION_COMPARE_PREFIXES, words[0])
+}
+
+priv fn is_random_secret_context(name: str) -> bool {
+    if !pristine.checks.boundaries.mentions(name, RANDOM_CONTEXT_HINTS) {
+        return false
+    }
+    let words = split_identifier_words(name)
+    if words.len() == 0 { return false }
+    for i in 0..words.len() {
+        if pristine.syntax.contains_str(RANDOM_SECRET_WORDS, words[i]) {
+            return true
+        }
+    }
+    if words.len() >= 2 {
+        for i in 0..(words.len() - 1) {
+            for j in 0..RANDOM_SECRET_PAIRS.len() {
+                let (pa, pb) = RANDOM_SECRET_PAIRS[j]
+                if words[i] == pa && words[i + 1] == pb {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn err_at(parsed: pristine.syntax.ParsedFile, node: u32, msg: str) -> pristine.model.Finding {
+    pristine.checks.boundaries.finding_at(parsed, node, CHECK_ID, .Error, msg)
+}
+
+priv fn warn_at(parsed: pristine.syntax.ParsedFile, node: u32, msg: str) -> pristine.model.Finding {
+    pristine.checks.boundaries.finding_at(parsed, node, CHECK_ID, .Warning, msg)
+}
+
+priv fn leaf_name(parsed: pristine.syntax.ParsedFile, node: u32, member_kind: str, field_name: str) -> str {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, node)
+    }
+    if k == member_kind {
+        return pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, field_name))
+    }
+    ""
+}
+
+priv fn secret_operand_name(parsed: pristine.syntax.ParsedFile, node: u32, member_kind: str, field_name: str) -> Option<str> {
+    let leaf = leaf_name(parsed, node, member_kind, field_name)
+    if leaf.is_empty() || !is_comparison_secret_name(leaf) {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == member_kind {
+        .Some(pristine.syntax.ParsedFile.text_of(parsed, node))
+    } else {
+        .Some(leaf)
+    }
+}
+
+priv fn comparison_secret(
+    parsed: pristine.syntax.ParsedFile,
+    left: u32,
+    right: u32,
+    member_kind: str,
+    field_name: str,
+) -> Option<str> {
+    if is_rotation_compare_name(leaf_name(parsed, left, member_kind, field_name))
+        || is_rotation_compare_name(leaf_name(parsed, right, member_kind, field_name))
+    {
+        return .None
+    }
+    match secret_operand_name(parsed, left, member_kind, field_name) {
+        .Some(s) => .Some(s),
+        .None => secret_operand_name(parsed, right, member_kind, field_name),
+    }
+}
+
+priv fn is_browser_client_file(parsed: pristine.syntax.ParsedFile) -> bool {
+    let norm = "/${parsed.path.replace("\\", "/")}"
+    if norm.ends_with(".tsx") || norm.ends_with(".jsx") {
+        return true
+    }
+    if norm.contains("/api/") {
+        return false
+    }
+    let in_dir = for i in 0..BROWSER_CLIENT_PATHS.len() {
+        if norm.contains(BROWSER_CLIENT_PATHS[i]) {
+            break true
+        }
+    } else { false }
+    if !in_dir {
+        return false
+    }
+    if !pristine.checks.boundaries.mentions_any(parsed.text, SERVER_IMPORT_SPECS) {
+        return true
+    }
+    let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+    for i in 0..imports.len() {
+        if pristine.clients.string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, imports[i], "source")) is .Some(src) {
+            if pristine.syntax.contains_str(SERVER_IMPORT_SPECS, src) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ancestor_context(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if kind == "function_definition" || kind == "function_declaration" || kind == "function_expression" || kind == "function_item" {
+            let name = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "name"))
+            return if is_random_secret_context(name) { .Some(name) } else { .None }
+        }
+        if kind == "arrow_function" {
+            if pristine.syntax.ParsedFile.parent_of(parsed, anc) is .Some(p) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, p) == "variable_declarator" {
+                    let name = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "name"))
+                    return if is_random_secret_context(name) { .Some(name) } else { .None }
+                }
+            }
+            return .None
+        }
+        let field: Option<str> = if kind == "variable_declarator" {
+            .Some("name")
+        } else if kind == "let_declaration" {
+            .Some("pattern")
+        } else if kind == "assignment_expression" || kind == "assignment" {
+            .Some("left")
+        } else {
+            .None
+        }
+        if field is .Some(f) {
+            let target = pristine.checks.boundaries.tail(
+                pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, f)),
+            )
+            if !target.is_empty() && is_random_secret_context(target) {
+                return .Some(target)
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    .None
+}
+
+// Python
+
+priv fn non_empty_py_string(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(id) = node else { return .None }
+    if pristine.syntax.ParsedFile.kind_of(parsed, id) != "string" {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, id)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "interpolation" {
+            return .None
+        }
+    }
+    let inner = pristine.checks.boundaries.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, id))
+    if inner.is_empty() { .None } else { .Some(inner) }
+}
+
+priv fn is_py_env_get_call(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call" {
+        return false
+    }
+    let callee = pristine.syntax.callee_of(parsed, node)
+    if pristine.syntax.contains_str(PY_ENV_GET_CALLS, callee) {
+        return true
+    }
+    match pristine.clients.qualified_callee(callee, bindings) {
+        .Some(q) => pristine.syntax.contains_str(PY_ENV_GET_CALLS, q),
+        .None => false,
+    }
+}
+
+priv fn is_false_keyword(parsed: pristine.syntax.ParsedFile, kws: Map<str, u32>, key: str) -> bool {
+    match kws.lookup(key) {
+        .Some(v) => pristine.syntax.ParsedFile.kind_of(parsed, v) == "false",
+        .None => false,
+    }
+}
+
+priv fn is_5xx_const_name(raw: str) -> bool {
+    let tail = pristine.checks.boundaries.tail(raw)
+    if !tail.starts_with("HTTP_5") || tail.len() < 8 {
+        return false
+    }
+    if !pristine.checks.core.is_ascii_digit(tail.byte(6)) || !pristine.checks.core.is_ascii_digit(tail.byte(7)) {
+        return false
+    }
+    tail.len() == 8 || tail.byte(8) == '_'
+}
+
+priv fn is_5xx_status(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> bool {
+    let .Some(id) = node else { return false }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, id)
+    if kind == "integer" {
+        let raw = pristine.syntax.ParsedFile.text_of(parsed, id).replace("_", "")
+        if raw.len() != 3 || raw.byte(0) != '5' {
+            return false
+        }
+        return pristine.checks.core.is_ascii_digit(raw.byte(1)) && pristine.checks.core.is_ascii_digit(raw.byte(2))
+    }
+    if kind == "identifier" || kind == "attribute" {
+        return is_5xx_const_name(pristine.syntax.ParsedFile.text_of(parsed, id))
+    }
+    false
+}
+
+priv fn is_broad_except_clause(parsed: pristine.syntax.ParsedFile, clause: u32) -> bool {
+    let .Some(value) = pristine.syntax.ParsedFile.child_by_field(parsed, clause, "value") else {
+        return true
+    }
+    let target: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, value) != "as_pattern" {
+        .Some(value)
+    } else if pristine.syntax.ParsedFile.node(parsed, value).named_child_count == 0 {
+        .None
+    } else {
+        .Some(pristine.syntax.ParsedFile.first_named_child(parsed, value) ?? value)
+    }
+    let .Some(t) = target else { return true }
+    let items: Vec<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, t) == "tuple" {
+        pristine.syntax.ParsedFile.named_children(parsed, t)
+    } else {
+        [t]
+    }
+    for i in 0..items.len() {
+        let tail = pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, items[i]))
+        if pristine.syntax.contains_str(BROAD_EXCEPTIONS, tail) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn enclosing_except_context(parsed: pristine.syntax.ParsedFile, node: u32) -> (Vec<str>, bool) {
+    let names: Vec<str> = []
+    let in_broad = false
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if kind == "function_definition" || kind == "lambda" {
+            break
+        }
+        if kind == "except_clause" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, anc)
+            for i in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "as_pattern" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "alias") is .Some(alias) {
+                        names.push(pristine.syntax.ParsedFile.text_of(parsed, alias))
+                    }
+                }
+            }
+            if is_broad_except_clause(parsed, anc) {
+                in_broad = true
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    (names, in_broad)
+}
+
+priv fn has_format_exc(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> bool {
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, node)
+    for i in 0..sub.len() {
+        let s = sub[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, s) == "call" {
+            let callee = pristine.syntax.callee_of(parsed, s)
+            if callee == "traceback.format_exc" {
+                return true
+            }
+            if pristine.clients.qualified_callee(callee, bindings) == .Some("traceback.format_exc") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn embeds_exception_var(parsed: pristine.syntax.ParsedFile, node: u32, exc_vars: [str]) -> bool {
+    if exc_vars.len() == 0 { return false }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, node)
+    for i in 0..sub.len() {
+        let s = sub[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, s) == "identifier" {
+            let name = pristine.syntax.ParsedFile.text_of(parsed, s)
+            if pristine.syntax.contains_str(exc_vars, name) {
+                let is_attr = match pristine.syntax.ParsedFile.parent_of(parsed, s) {
+                    .Some(p) => pristine.syntax.ParsedFile.kind_of(parsed, p) == "attribute"
+                        && pristine.syntax.ParsedFile.child_by_field(parsed, p, "attribute") == .Some(s),
+                    .None => false,
+                }
+                if !is_attr {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_repr_of_exc(parsed: pristine.syntax.ParsedFile, node: u32, exc_vars: [str]) -> bool {
+    if exc_vars.len() == 0 { return false }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, node)
+    for i in 0..sub.len() {
+        let s = sub[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, s) == "call" && pristine.syntax.callee_of(parsed, s) == "repr" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, s, "arguments") is .Some(args) {
+                if embeds_exception_var(parsed, args, exc_vars) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_verify_signature_false(raw: str) -> bool {
+    let idx: u64 = 0
+    while idx < raw.len() {
+        let rest = raw[idx..raw.len()].clone()
+        let pos = rest.find("verify_signature") catch { NotFound { .. } => return false }
+        let abs = idx + pos
+        let before_ok = abs > 0 && (raw.byte(abs - 1) == '\'' || raw.byte(abs - 1) == '"')
+        let after = abs + 16
+        if before_ok && after < raw.len() && (raw.byte(after) == '\'' || raw.byte(after) == '"') {
+            let p = after + 1
+            while p < raw.len() && (raw.byte(p) == ' ' || raw.byte(p) == '\t' || raw.byte(p) == '\n' || raw.byte(p) == '\r') {
+                p += 1
+            }
+            if p < raw.len() && raw.byte(p) == ':' {
+                p += 1
+                while p < raw.len() && (raw.byte(p) == ' ' || raw.byte(p) == '\t' || raw.byte(p) == '\n' || raw.byte(p) == '\r') {
+                    p += 1
+                }
+                if p + 5 <= raw.len() && raw[p..(p + 5)] == "False" {
+                    return true
+                }
+            }
+        }
+        idx = abs + 1
+    }
+    false
+}
+
+priv fn has_quoted_none_ci(raw: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(raw)
+    low.contains("'none'") || low.contains("\"none\"")
+}
+
+priv fn scan_python_http_errors(parsed: pristine.syntax.ParsedFile, bindings: Map<str, str>, mut findings: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains("format_exc") && !parsed.text.contains("except") {
+        return
+    }
+    let reported: Vec<u64> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee = pristine.syntax.callee_of(parsed, call)
+        let tail = pristine.checks.boundaries.tail(callee)
+        if tail == "HTTPException" {
+            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+            let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            let status_node: Option<u32> = match kws.lookup("status_code") {
+                .Some(s) => .Some(s),
+                .None => if pos.len() > 0 { .Some(pos[0]) } else { .None },
+            }
+            let detail_node: Option<u32> = match kws.lookup("detail") {
+                .Some(d) => .Some(d),
+                .None => if pos.len() > 1 { .Some(pos[1]) } else { .None },
+            }
+            let .Some(detail) = detail_node else { continue }
+            let (exc_vars, in_broad) = enclosing_except_context(parsed, call)
+            let exposed = has_format_exc(parsed, detail, bindings)
+                || has_repr_of_exc(parsed, detail, exc_vars.view_of())
+                || ((is_5xx_status(parsed, status_node) || in_broad) && embeds_exception_var(parsed, detail, exc_vars.view_of()))
+            if exposed {
+                let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                if !reported.contains(line) {
+                    reported.push(line)
+                    findings.push(err_at(parsed, call, "exposes raw exception details in HTTPException; ${ERROR_EXPOSURE_FIX}"))
+                }
+            }
+        } else if pristine.syntax.contains_str(HTTP_RESPONSE_TYPES, tail) {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            if has_format_exc(parsed, call, bindings) {
+                if !reported.contains(line) {
+                    reported.push(line)
+                    findings.push(err_at(parsed, call, "exposes raw traceback in '${tail}'; ${ERROR_EXPOSURE_FIX}"))
+                }
+                continue
+            }
+            let (exc_vars, in_broad) = enclosing_except_context(parsed, call)
+            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+            let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            let status_node: Option<u32> = match kws.lookup("status_code") {
+                .Some(s) => .Some(s),
+                .None => kws.lookup("status"),
+            }
+            let is_5xx = is_5xx_status(parsed, status_node)
+            let exposed = has_repr_of_exc(parsed, call, exc_vars.view_of())
+                || ((is_5xx || in_broad) && embeds_exception_var(parsed, call, exc_vars.view_of()))
+            if exposed && !reported.contains(line) {
+                reported.push(line)
+                findings.push(err_at(parsed, call, "exposes raw exception details in '${tail}'; ${ERROR_EXPOSURE_FIX}"))
+            }
+        }
+    }
+}
+
+priv fn scan_python(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let text = parsed.text
+    if text.contains("getenv") || text.contains("environ") {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if !is_py_env_get_call(parsed, call, bindings) {
+                continue
+            }
+            let args = pristine.checks.boundaries.call_arguments(parsed, call)
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            if pos.len() == 0 {
+                continue
+            }
+            let .Some(key) = non_empty_py_string(parsed, .Some(pos[0])) else {
+                continue
+            }
+            let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            let default_node: Option<u32> = if pos.len() > 1 { .Some(pos[1]) } else { kws.lookup("default") }
+            if is_secret_env_key(key) && non_empty_py_string(parsed, default_node).is_some() {
+                findings.push(err_at(parsed, call, "hardcoded fallback default for secret '${key}'; ${FALLBACK_FIX}"))
+            }
+        }
+        let bools = pristine.syntax.ParsedFile.nodes_of(parsed, "boolean_operator")
+        for i in 0..bools.len() {
+            let expr = bools[i]
+            if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "operator")) != "or" {
+                continue
+            }
+            let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "left") else { continue }
+            if !is_py_env_get_call(parsed, left, bindings) { continue }
+            if non_empty_py_string(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "right")).is_none() { continue }
+            let args = pristine.checks.boundaries.call_arguments(parsed, left)
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            if pos.len() > 0 {
+                if non_empty_py_string(parsed, .Some(pos[0])) is .Some(key) {
+                    if is_secret_env_key(key) {
+                        findings.push(err_at(parsed, expr, "hardcoded fallback default for secret '${key}'; ${FALLBACK_FIX}"))
+                    }
+                }
+            }
+        }
+    }
+    if text.contains("BaseSettings") {
+        let classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+        for i in 0..classes.len() {
+            let cls = classes[i]
+            let .Some(bases) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") else { continue }
+            let bkids = pristine.syntax.ParsedFile.named_children(parsed, bases)
+            let is_settings = for j in 0..bkids.len() {
+                let raw = pristine.syntax.ParsedFile.text_of(parsed, bkids[j])
+                let q = pristine.clients.qualified_callee(raw, bindings) ?? raw
+                if pristine.checks.boundaries.tail(q) == "BaseSettings" {
+                    break true
+                }
+            } else { false }
+            if !is_settings { continue }
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") else { continue }
+            let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+            for j in 0..stmts.len() {
+                let .Some(assign) = pristine.checks.boundaries.assignment_statement(parsed, stmts[j]) else { continue }
+                let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "left") else { continue }
+                if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" { continue }
+                let name = pristine.syntax.ParsedFile.text_of(parsed, left)
+                if !is_secret_env_key(name) { continue }
+                let right = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "right")
+                let has_default = non_empty_py_string(parsed, right).is_some()
+                if !has_default {
+                    if right is .Some(r) && pristine.syntax.ParsedFile.kind_of(parsed, r) == "call" {
+                        let tail = pristine.checks.boundaries.tail(pristine.syntax.callee_of(parsed, r))
+                        if tail == "SecretStr" || tail == "Field" {
+                            let cargs = pristine.checks.boundaries.call_arguments(parsed, r)
+                            let cpos = pristine.checks.boundaries.positional_arguments(parsed, cargs.view_of())
+                            let target: Option<u32> = if cpos.len() > 0 {
+                                .Some(cpos[0])
+                            } else if tail == "Field" {
+                                pristine.checks.boundaries.keyword_values(parsed, cargs.view_of()).lookup("default")
+                            } else {
+                                .None
+                            }
+                            has_default = non_empty_py_string(parsed, target).is_some()
+                        }
+                    }
+                }
+                if has_default {
+                    findings.push(err_at(parsed, assign, "hardcoded default on BaseSettings secret '${name}'; ${FALLBACK_FIX}"))
+                }
+            }
+        }
+    }
+    if (text.contains("==") || text.contains("!=")) && pristine.checks.boundaries.mentions(text, COMPARISON_HINTS) {
+        let cmps = pristine.syntax.ParsedFile.nodes_of(parsed, "comparison_operator")
+        for i in 0..cmps.len() {
+            let cmp = cmps[i]
+            if !pristine.checks.boundaries.has_unnamed_operator(parsed, cmp, ["==", "!="]) {
+                continue
+            }
+            let nkids = pristine.syntax.ParsedFile.named_children(parsed, cmp)
+            if nkids.len() < 2 { continue }
+            let left = nkids[0]
+            let right = nkids[1]
+            let lk = pristine.syntax.ParsedFile.kind_of(parsed, left)
+            let rk = pristine.syntax.ParsedFile.kind_of(parsed, right)
+            if lk == "none" || rk == "none" || lk == "true" || rk == "true" || lk == "false" || rk == "false" {
+                continue
+            }
+            if comparison_secret(parsed, left, right, "attribute", "attribute") is .Some(secret) {
+                findings.push(err_at(parsed, cmp, "non-constant-time comparison on '${secret}'; ${PY_COMPARE_FIX}"))
+            }
+        }
+    }
+    if text.contains("HTTPException")
+        || text.contains("format_exc")
+        || (text.contains("except")
+            && (text.contains("Response") || text.contains("jsonify") || text.contains("make_response")))
+    {
+        scan_python_http_errors(parsed, bindings, mut findings)
+    }
+    if text.contains("jwt") {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let callee = pristine.syntax.callee_of(parsed, call)
+            let q = pristine.clients.qualified_callee(callee, bindings) ?? callee
+            if q.ends_with("jwt.decode") || callee.ends_with("jwt.decode") {
+                let args = pristine.checks.boundaries.call_arguments(parsed, call)
+                let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+                let opts_text = pristine.checks.boundaries.node_text(parsed, kws.lookup("options"))
+                let algs_text = pristine.checks.boundaries.node_text(parsed, kws.lookup("algorithms"))
+                if is_false_keyword(parsed, kws, "verify")
+                    || has_verify_signature_false(opts_text)
+                    || has_quoted_none_ci(algs_text)
+                {
+                    findings.push(err_at(parsed, call, PY_JWT_MSG))
+                }
+            }
+        }
+    }
+    if text.contains("random") || text.contains("md5") || text.contains("sha1") {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let callee = pristine.syntax.callee_of(parsed, call)
+            let q = pristine.clients.qualified_callee(callee, bindings) ?? callee
+            if q == "random.random" || q == "random.randint" || q == "random.choice" || q == "random.choices" {
+                if ancestor_context(parsed, call) is .Some(ctx) {
+                    findings.push(err_at(parsed, call, "uses '${q}()' for '${ctx}'; ${PY_RANDOM_FIX}"))
+                }
+            } else if q == "hashlib.md5" || q == "hashlib.sha1" {
+                let alg = pristine.checks.boundaries.tail(q)
+                if ancestor_context(parsed, call) is .Some(ctx) {
+                    findings.push(err_at(parsed, call, "uses weak hash '${alg}()' in security-sensitive context '${ctx}'; ${WEAK_HASH_FIX}"))
+                }
+            }
+        }
+    }
+}
+
+// Script (JS / TS / TSX)
+
+priv fn script_process_env_key(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(id) = node else { return .None }
+    if pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, id, "object")) != "process.env" {
+        return .None
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, id)
+    if kind == "member_expression" {
+        return .Some(pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, id, "property")))
+    }
+    if kind == "subscript_expression" {
+        return pristine.clients.string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, id, "index"))
+    }
+    .None
+}
+
+priv fn is_trivial_script_operand(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if pristine.syntax.contains_str(TRIVIAL_SCRIPT_KINDS, kind) || kind == "unary_expression" {
+        return true
+    }
+    if kind == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, node) == "undefined"
+    }
+    if kind == "string" {
+        return match pristine.clients.string_content(parsed, .Some(node)) {
+            .Some(c) => c.is_empty(),
+            .None => false,
+        }
+    }
+    false
+}
+
+priv fn is_auth_storage_key(key: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(key)
+    for i in 0..AUTH_STORAGE_TOKENS.len() {
+        if low.contains(AUTH_STORAGE_TOKENS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_script(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    let text = parsed.text
+    if text.contains("process.env") && (text.contains("||") || text.contains("??")) {
+        let bins = pristine.syntax.ParsedFile.nodes_of(parsed, "binary_expression")
+        for i in 0..bins.len() {
+            let expr = bins[i]
+            let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "operator"))
+            if !pristine.syntax.contains_str(FALLBACK_OPS, op) { continue }
+            let .Some(key) = script_process_env_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "left")) else { continue }
+            let fallback = pristine.checks.boundaries.script_string_literal(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "right"))
+            if is_secret_env_key(key) && fallback is .Some(fb) && !fb.is_empty() {
+                findings.push(err_at(parsed, expr, "hardcoded fallback default for secret '${key}'; ${FALLBACK_FIX}"))
+            }
+        }
+    }
+    if (text.contains("==") || text.contains("!="))
+        && pristine.checks.boundaries.mentions(text, COMPARISON_HINTS)
+        && !is_browser_client_file(parsed)
+    {
+        let bins = pristine.syntax.ParsedFile.nodes_of(parsed, "binary_expression")
+        for i in 0..bins.len() {
+            let expr = bins[i]
+            let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "operator"))
+            if !pristine.syntax.contains_str(SCRIPT_EQ_OPS, op) { continue }
+            let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "left") else { continue }
+            let .Some(right) = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "right") else { continue }
+            if is_trivial_script_operand(parsed, left) || is_trivial_script_operand(parsed, right) { continue }
+            if comparison_secret(parsed, left, right, "member_expression", "property") is .Some(secret) {
+                findings.push(err_at(parsed, expr, "non-constant-time comparison on '${secret}'; ${COMPARE_FIX}"))
+            }
+        }
+    }
+    if text.contains("Math.random")
+        || text.contains("Storage.setItem")
+        || text.contains("addEventListener")
+        || text.contains("createHash")
+        || text.contains("algorithms")
+    {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let callee = pristine.syntax.callee_of(parsed, call)
+            let args = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments")
+            if callee == "Math.random" {
+                if ancestor_context(parsed, call) is .Some(ctx) {
+                    findings.push(err_at(parsed, call, "uses Math.random() for '${ctx}'; ${RANDOM_FIX}"))
+                }
+            }
+            if pristine.syntax.contains_str(STORAGE_SET_CALLEES, callee) {
+                if args is .Some(a) {
+                    if pristine.syntax.ParsedFile.first_named_child(parsed, a) is .Some(first) {
+                        if pristine.clients.string_content(parsed, .Some(first)) is .Some(key) {
+                            if is_auth_storage_key(key) {
+                                findings.push(warn_at(parsed, call, "storing auth secret/token '${key}' in Web Storage exposes it to XSS; use HttpOnly cookies instead"))
+                            }
+                        }
+                    }
+                }
+            }
+            if callee.ends_with("addEventListener") {
+                if args is .Some(a) {
+                    let akids = pristine.syntax.ParsedFile.named_children(parsed, a)
+                    if akids.len() >= 2 && pristine.clients.string_content(parsed, .Some(akids[0])) == .Some("message") {
+                        let hk = pristine.syntax.ParsedFile.kind_of(parsed, akids[1])
+                        if (hk == "arrow_function" || hk == "function_expression")
+                            && !pristine.syntax.ParsedFile.text_of(parsed, akids[1]).contains("origin")
+                        {
+                            findings.push(warn_at(parsed, call, POSTMSG_MSG))
+                        }
+                    }
+                }
+            }
+            if callee.ends_with("createHash") {
+                if args is .Some(a) {
+                    if pristine.syntax.ParsedFile.first_named_child(parsed, a) is .Some(first) {
+                        if pristine.clients.string_content(parsed, .Some(first)) is .Some(raw_alg) {
+                            let alg = pristine.checks.core.ascii_lower_str(raw_alg)
+                            if pristine.syntax.contains_str(WEAK_HASH_ROOTS, alg) {
+                                if ancestor_context(parsed, call) is .Some(ctx) {
+                                    findings.push(err_at(parsed, call, "uses weak hash '${alg}' in security-sensitive context '${ctx}'; use argon2/bcrypt/scrypt or SHA-256+"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if args is .Some(a) {
+                let atext = pristine.checks.core.ascii_lower_str(pristine.syntax.ParsedFile.text_of(parsed, a))
+                if atext.contains("algorithms") && (atext.contains("'none'") || atext.contains("\"none\"")) {
+                    findings.push(err_at(parsed, call, JWT_MSG))
+                }
+            }
+        }
+    }
+}
+
+// Rust
+
+priv fn rust_non_empty_string(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    match pristine.checks.boundaries.rust_string_value(parsed, node) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn rust_has_literal_default(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "string_literal" || kind == "raw_string_literal" {
+        return rust_non_empty_string(parsed, node).is_some()
+    }
+    if kind == "closure_expression" {
+        return match pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") {
+            .Some(b) => rust_has_literal_default(parsed, b),
+            .None => false,
+        }
+    }
+    if kind == "call_expression" {
+        let lit_arg = match pristine.checks.boundaries.rust_first_argument(parsed, node) {
+            .Some(a) => rust_has_literal_default(parsed, a),
+            .None => false,
+        }
+        let lit_recv = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") {
+            .Some(f) => match pristine.syntax.ParsedFile.child_by_field(parsed, f, "value") {
+                .Some(v) => rust_has_literal_default(parsed, v),
+                .None => false,
+            },
+            .None => false,
+        }
+        return lit_arg || lit_recv
+    }
+    false
+}
+
+priv fn scan_rust(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    let text = parsed.text
+    let check_env = text.contains("unwrap_or") && text.contains("env") && text.contains("var") && text.contains("\"")
+    let check_weak = (text.contains("md5") || text.contains("sha1")) && pristine.checks.boundaries.mentions_any(text, SECRET_HINTS)
+    if !check_env && !check_weak {
+        return
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, call) {
+            continue
+        }
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else { continue }
+        if check_env && pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+            let field = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field"))
+            if field == "unwrap_or" || field == "unwrap_or_else" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") is .Some(recv) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, recv) == "call_expression" {
+                        let callee = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, recv, "function"))
+                        if callee == "env::var" || callee.ends_with("::env::var") {
+                            if pristine.checks.boundaries.rust_first_argument(parsed, recv) is .Some(karg) {
+                                if rust_non_empty_string(parsed, karg) is .Some(key) {
+                                    if is_secret_env_key(key) {
+                                        if pristine.checks.boundaries.rust_first_argument(parsed, call) is .Some(fb) {
+                                            if rust_has_literal_default(parsed, fb) {
+                                                findings.push(err_at(parsed, call, "hardcoded fallback default for secret '${key}'; ${FALLBACK_FIX}"))
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if check_weak {
+            let callee = pristine.checks.boundaries.compact_node(parsed, func)
+            let root = callee[0..(callee.find("::") catch { NotFound { .. } => callee.len() })].clone()
+            if pristine.syntax.contains_str(WEAK_HASH_ROOTS, root) {
+                let ctx: Option<str> = .None
+                if pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") is .Some(args) {
+                    let akids = pristine.syntax.ParsedFile.named_children(parsed, args)
+                    for j in 0..akids.len() {
+                        let name = pristine.syntax.ParsedFile.text_of(parsed, akids[j])
+                        if is_random_secret_context(name) {
+                            ctx = .Some(name)
+                            break
+                        }
+                    }
+                }
+                if ctx.is_none() {
+                    ctx = ancestor_context(parsed, call)
+                }
+                if ctx is .Some(c) {
+                    findings.push(err_at(parsed, call, "uses weak hash '${root}()' in security-sensitive context '${c}'; ${WEAK_HASH_FIX}"))
+                }
+            }
+        }
+    }
+}
+
+// Blood
+
+priv fn blood_extract_quoted_after(text: str, needle: str) -> Option<str> {
+    let pos = text.find(needle) catch { NotFound { .. } => return .None }
+    let rest = text[(pos + needle.len())..text.len()].clone()
+    let q1 = rest.find("\"") catch { NotFound { .. } => return .None }
+    let after = rest[(q1 + 1)..rest.len()].clone()
+    let q2 = after.find("\"") catch { NotFound { .. } => return .None }
+    let val = after[0..q2].clone()
+    if val.is_empty() { .None } else { .Some(val) }
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r') {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn scan_blood(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    let lines = parsed.text.split("\n")
+    let in_test_block = false
+    let brace_depth: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = trim_start_ws(line)
+        if !in_test_block && trimmed.starts_with("test ") && line.contains("{") {
+            in_test_block = true
+            brace_depth = 0
+        }
+        if in_test_block {
+            for j in 0..line.len() {
+                if line.byte(j) == '{' { brace_depth += 1 }
+                else if line.byte(j) == '}' { brace_depth -= 1 }
+            }
+            if brace_depth <= 0 {
+                in_test_block = false
+            }
+            continue
+        }
+        if trimmed.starts_with("//") {
+            continue
+        }
+        let line_no = i + 1
+        // Check weak hashes: std.crypto.md5 / std.crypto.sha1
+        for h in 0..BLOOD_WEAK_HASHES.len() {
+            let wh = BLOOD_WEAK_HASHES[h]
+            if line.contains(wh) {
+                let alg = if wh.ends_with("md5") { "md5" } else { "sha1" }
+                findings.push(pristine.model.Finding.code(
+                    parsed.path,
+                    line_no,
+                    CHECK_ID,
+                    .Error,
+                    "uses weak hash '${alg}()' via '${wh}'; ${WEAK_HASH_FIX}",
+                ))
+            }
+        }
+        // Check hardcoded fallback secret defaults on env reads
+        let is_env_read = pristine.checks.boundaries.mentions_any(line, BLOOD_ENV_CALLS)
+        if is_env_read && (line.contains("??") || line.contains("unwrap_or")) {
+            let matched_env = ""
+            for e in 0..BLOOD_ENV_CALLS.len() {
+                if line.contains(BLOOD_ENV_CALLS[e]) {
+                    matched_env = BLOOD_ENV_CALLS[e].clone()
+                    break
+                }
+            }
+            if !matched_env.is_empty() {
+                if blood_extract_quoted_after(line, matched_env) is .Some(key) {
+                    if is_secret_env_key(key) {
+                        let fallback_part = if line.contains("??") {
+                            let pos = line.find("??") catch { NotFound { .. } => 0 }
+                            line[(pos + 2)..line.len()].clone()
+                        } else if line.contains("unwrap_or") {
+                            let pos = line.find("unwrap_or") catch { NotFound { .. } => 0 }
+                            line[(pos + 9)..line.len()].clone()
+                        } else {
+                            ""
+                        }
+                        if fallback_part.contains("\"") {
+                            let fq = fallback_part.find("\"") catch { NotFound { .. } => 0 }
+                            let after = fallback_part[(fq + 1)..fallback_part.len()].clone()
+                            let end = after.find("\"") catch { NotFound { .. } => 0 }
+                            if end > 0 {
+                                findings.push(pristine.model.Finding.code(
+                                    parsed.path,
+                                    line_no,
+                                    CHECK_ID,
+                                    .Error,
+                                    "hardcoded fallback default for secret '${key}'; ${FALLBACK_FIX}",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    for i in 0..DECLARATION_SUFFIXES.len() {
+        if parsed.path.ends_with(DECLARATION_SUFFIXES[i]) {
+            return []
+        }
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    if parsed.language == .Python {
+        scan_python(parsed, mut findings)
+    } else if parsed.language == .Rust {
+        scan_rust(parsed, mut findings)
+    } else if parsed.language == .Blood {
+        scan_blood(parsed, mut findings)
+    } else if pristine.checks.boundaries.is_script_lang(parsed.language) {
+        scan_script(parsed, mut findings)
+    }
+    if findings.len() > 1 {
+        findings.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    findings
+}
+

@@ -1,0 +1,14 @@
+namespace pristine.checks.rules.str_34_materialization
+
+test "str_34 flags redundant collect/to_vec/clone materialization in rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/materialize.rs", .Rust, "fn count(items: &[i32]) -> usize {\n    items.iter().collect::<Vec<_>>().len()\n}\n", false)
+        let hits = run(rs)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-34")
+        assert(hits[0].severity == .Warning)
+
+        let ok = pristine.syntax.ParsedFile.parse("src/ok.rs", .Rust, "fn count(items: &[i32]) -> usize {\n    items.len()\n}\n", false)
+        assert(run(ok).len() == 0)
+    }
+}

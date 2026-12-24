@@ -1,0 +1,52 @@
+namespace pristine.checks.rules.str_9_directory_layout
+
+priv fn make_ctx(move paths: Vec<str>) -> pristine.checks.PathCheckContext {
+    pristine.checks.PathCheckContext {
+        files: move paths,
+        outcomes: Map.new(),
+        graph_files: .None,
+        graph: .None,
+    }
+}
+
+test "str_9_flags_vague_bucket_and_split_filename" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let found = run_path(make_ctx(move [
+            "src/utils/helper.rs",
+            "src/billing/parser_part2.blood",
+        ]))
+        assert found.len() == 2
+        let saw_bucket = false
+        let saw_split = false
+        for i in 0..found.len() {
+            assert found[i].check_id == "STR-9"
+            assert found[i].severity == .Warning
+            if found[i].message.contains("vague bucket directory 'utils/'") {
+                saw_bucket = true
+            }
+            if found[i].message.contains("vague split filename 'parser_part2.blood'") {
+                saw_split = true
+            }
+        }
+        assert saw_bucket
+        assert saw_split
+    }
+}
+
+test "str_9_flags_overcrowded_directory" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let files: Vec<str> = []
+        for i in 0..10 {
+            files.push("src/domain/item_${i}.blood")
+        }
+        let found = run_path(pristine.checks.PathCheckContext {
+            files: move files,
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        })
+        assert found.len() == 1
+        assert found[0].severity == .Warning
+        assert found[0].message.contains("directory holds 10 code files")
+    }
+}

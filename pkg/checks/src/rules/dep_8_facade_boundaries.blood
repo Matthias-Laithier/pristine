@@ -1,0 +1,997 @@
+namespace pristine.checks.rules.dep_8_facade_boundaries
+
+priv const CHECK_ID: str = "DEP-8"
+priv const TITLE: str = "Public Facade and Private Internal Boundaries"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Cross-directory imports that bypass a directory's public facade (index.{ts,tsx,js,jsx} with exports, Python subpackage __init__.py re-exports in __all__, or Rust mod.rs/lib.rs pub use re-exports of private modules) or import private modules (leading underscore files or internal/_internal directories). Tests are exempt."
+
+priv const ROOT_DIRS: [str; 5] = [".", "src", "app", "packages", "apps"]
+priv const INTERNAL_FOLDERS: [str; 2] = ["internal", "_internal"]
+priv const PRIVATE_MESSAGE: str = "imports private internal module '{}' across directory boundaries; expose a public contract instead"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn stem_of(name: str) -> str {
+    let (stem, _) = pristine.imports.splitext(name)
+    if stem.is_empty() { name.clone() } else { stem }
+}
+
+priv fn is_dunder(stem: str) -> bool {
+    stem.len() >= 4 && stem.starts_with("__") && stem.ends_with("__")
+}
+
+priv fn is_ancestor(parent: str, child: str) -> bool {
+    if parent == child {
+        return false
+    }
+    if parent == "." {
+        return child != "."
+    }
+    child.starts_with("${parent}/")
+}
+
+priv fn owner_dir(prefix: str, parents: [str]) -> str {
+    if parents.len() == 0 && prefix.is_empty() {
+        return "."
+    }
+    "${prefix}${std.text.join(parents.to_vec(), "/")}"
+}
+
+pub fn private_owner(path: str) -> Option<str> {
+    if !path.contains("/_") && !path.contains("internal") && !path.starts_with("_") {
+        return .None
+    }
+    let raw_parts = path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        if !raw_parts[i].is_empty() && raw_parts[i] != "." {
+            parts.push(raw_parts[i].clone())
+        }
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    let name = parts[parts.len() - 1]
+    let parents: Vec<str> = []
+    for i in 0..(parts.len() - 1) {
+        parents.push(parts[i].clone())
+    }
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    let stem = stem_of(name)
+    if stem.starts_with("_") && !is_dunder(stem) && stem != "__root" {
+        return .Some(owner_dir(prefix, parents.view_of()))
+    }
+    if !path.contains("internal") {
+        return .None
+    }
+    let idx: Option<u64> = .None
+    for i in 0..parents.len() {
+        if pristine.syntax.contains_str(INTERNAL_FOLDERS, parents[i]) {
+            idx = .Some(i)
+        }
+    }
+    let .Some(hit) = idx else {
+        return .None
+    }
+    let before: Vec<str> = []
+    for i in 0..hit {
+        before.push(parents[i].clone())
+    }
+    let owner = owner_dir(prefix, before.view_of())
+    if pristine.syntax.contains_str(ROOT_DIRS, owner) {
+        let upto: Vec<str> = []
+        for i in 0..=hit {
+            upto.push(parents[i].clone())
+        }
+        return .Some("${prefix}${std.text.join(upto, "/")}")
+    }
+    .Some(owner)
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    b == 95 || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+priv fn has_word_export(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i + 6 <= n {
+        if text.byte(i) == 101
+            && text.byte(i + 1) == 120
+            && text.byte(i + 2) == 112
+            && text.byte(i + 3) == 111
+            && text.byte(i + 4) == 114
+            && text.byte(i + 5) == 116
+        {
+            let before_ok = i == 0 || !is_ident_byte(text.byte(i - 1))
+            let after_ok = i + 6 == n || !is_ident_byte(text.byte(i + 6))
+            if before_ok && after_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_line_export(text: str) -> bool {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let n = line.len()
+        let j: u64 = 0
+        while j < n && (line.byte(j) == 32 || line.byte(j) == 9) {
+            j += 1
+        }
+        if j + 6 <= n
+            && line.byte(j) == 101
+            && line.byte(j + 1) == 120
+            && line.byte(j + 2) == 112
+            && line.byte(j + 3) == 111
+            && line.byte(j + 4) == 114
+            && line.byte(j + 5) == 116
+        {
+            if j + 6 == n || !is_ident_byte(line.byte(j + 6)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_script_noise(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 47 && i + 1 < n && text.byte(i + 1) == 47 {
+            while i < n && text.byte(i) != 10 {
+                i += 1
+            }
+            out.push_byte(32)
+            continue
+        }
+        if b == 47 && i + 1 < n && text.byte(i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == 42 && text.byte(i + 1) == 47) {
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+            out.push_byte(32)
+            continue
+        }
+        if b == 34 || b == 39 {
+            let quote = b
+            let j = i + 1
+            let closed = false
+            while j < n {
+                let c = text.byte(j)
+                if c == 10 {
+                    break
+                }
+                if c == 92 && j + 1 < n {
+                    j += 2
+                } else if c == quote {
+                    j += 1
+                    closed = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if closed {
+                i = j
+                out.push_byte(32)
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+            continue
+        }
+        if b == 96 {
+            let j = i + 1
+            let closed = false
+            while j < n {
+                if text.byte(j) == 92 && j + 1 < n {
+                    j += 2
+                } else if text.byte(j) == 96 {
+                    j += 1
+                    closed = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if closed {
+                i = j
+                out.push_byte(32)
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let text_opt: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    match text_opt {
+        .Some(decoded) => decoded,
+        .None => "",
+    }
+}
+
+priv fn is_script_facade(text: str) -> bool {
+    if !text.contains("export") {
+        return false
+    }
+    if !text.contains("/*") && !text.contains("`") && has_line_export(text) {
+        return true
+    }
+    has_word_export(strip_script_noise(text))
+}
+
+priv fn script_facade_candidates(dir: str, sources: Map<str, pristine.imports.SourceFile>) -> Vec<str> {
+    let out: Vec<str> = []
+    if pristine.syntax.contains_str(ROOT_DIRS, dir) {
+        return out
+    }
+    let names = pristine.imports.SCRIPT_INDEX_NAMES
+    for i in 0..names.len() {
+        let candidate = if dir == "." { names[i].clone() } else { "${dir}/${names[i]}" }
+        if sources.contains(candidate) && !pristine.files.is_test_path(candidate) {
+            out.push(candidate)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn resolve_script_facade(candidates: [str], sources: Map<str, pristine.imports.SourceFile>) -> Option<str> {
+    let i = candidates.len()
+    while i > 0 {
+        i -= 1
+        let path = candidates[i]
+        if sources.get_view(path) is .Some(src) {
+            if is_script_facade(src.content) {
+                return .Some(path.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_rust_reexports_from_arg(arg: str, mut exports: Set<str>) {
+    let n = arg.len()
+    let i: u64 = 0
+    while i < n {
+        let b = arg.byte(i)
+        if b == '/' && i + 1 < n && arg.byte(i + 1) == '/' {
+            while i < n && arg.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && arg.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(arg.byte(i) == '*' && arg.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && (arg.byte(i) == '_' || (arg.byte(i) >= 'a' && arg.byte(i) <= 'z') || (arg.byte(i) >= 'A' && arg.byte(i) <= 'Z') || (arg.byte(i) >= '0' && arg.byte(i) <= '9')) {
+                i += 1
+            }
+            let ident = arg[start..i].clone()
+            let k = i
+            while k < n && (arg.byte(k) == ' ' || arg.byte(k) == '\t' || arg.byte(k) == '\n' || arg.byte(k) == '\r') {
+                k += 1
+            }
+            // Followed by `::` means path prefix, not exported leaf.
+            if k + 1 < n && arg.byte(k) == ':' && arg.byte(k + 1) == ':' {
+                continue
+            }
+            // `foo as bar`: skip `foo` and `as`, collect `bar`.
+            if ident == "as" {
+                continue
+            }
+            if k + 2 <= n && arg[k..(if k + 2 <= n { k + 2 } else { n })] == "as" {
+                let after_as = k + 2
+                if after_as >= n || arg.byte(after_as) == ' ' || arg.byte(after_as) == '\t' || arg.byte(after_as) == '\n' {
+                    continue
+                }
+            }
+            if ident != "self" && ident != "super" && ident != "crate" {
+                exports.insert(ident)
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn rust_facade_exports(text: str) -> Option<Set<str>> {
+    if !text.contains("pub") || !text.contains("use") {
+        return .None
+    }
+    let n = text.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    let exports: Set<str> = Set.new()
+    let found_pub_use = false
+    while i < n {
+        let b = text.byte(i)
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if b == '"' {
+            i += 1
+            while i < n {
+                if text.byte(i) == '\\' && i + 1 < n { i += 2 }
+                else if text.byte(i) == '"' { i += 1; break }
+                else { i += 1 }
+            }
+            continue
+        }
+        if b == '{' || b == '(' || b == '[' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' || b == ')' || b == ']' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 && (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && (text.byte(i) == '_' || (text.byte(i) >= 'a' && text.byte(i) <= 'z') || (text.byte(i) >= 'A' && text.byte(i) <= 'Z') || (text.byte(i) >= '0' && text.byte(i) <= '9')) {
+                i += 1
+            }
+            if depth == 0 && text[start..i] == "pub" {
+                let k = i
+                while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t' || text.byte(k) == '\n' || text.byte(k) == '\r') {
+                    k += 1
+                }
+                if k < n && text.byte(k) == '(' {
+                    let pd: u64 = 1
+                    k += 1
+                    while k < n && pd > 0 {
+                        if text.byte(k) == '(' { pd += 1 }
+                        else if text.byte(k) == ')' { pd -= 1 }
+                        k += 1
+                    }
+                    while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t' || text.byte(k) == '\n' || text.byte(k) == '\r') {
+                        k += 1
+                    }
+                }
+                let kw_start = k
+                while k < n && (text.byte(k) == '_' || (text.byte(k) >= 'a' && text.byte(k) <= 'z') || (text.byte(k) >= 'A' && text.byte(k) <= 'Z') || (text.byte(k) >= '0' && text.byte(k) <= '9')) {
+                    k += 1
+                }
+                let kw = text[kw_start..k].clone()
+                if kw == "mod" {
+                    return .None
+                }
+                if kw == "use" {
+                    found_pub_use = true
+                    let arg_start = k
+                    let semi = k
+                    while semi < n && text.byte(semi) != ';' {
+                        semi += 1
+                    }
+                    collect_rust_reexports_from_arg(text[arg_start..semi].clone(), mut exports)
+                    i = if semi < n { semi + 1 } else { n }
+                    continue
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    if found_pub_use { .Some(exports) } else { .None }
+}
+
+priv fn rust_module_path(directory: str) -> Option<str> {
+    if directory == "." || directory == "src" || directory.ends_with("/src") {
+        return .Some("crate")
+    }
+    let rel: Option<str> = if directory.starts_with("src/") {
+        .Some(directory[4..directory.len()].clone())
+    } else {
+        try { .Some(directory[(directory.find("/src/")? + 5)..directory.len()].clone()) } catch { NotFound { .. } => .None }
+    }
+    let .Some(relative) = rel else {
+        return .None
+    }
+    let parts = relative.split("/")
+    let module = "crate"
+    for i in 0..parts.len() {
+        module.push("::")
+        module.push(parts[i])
+    }
+    .Some(module)
+}
+
+priv fn uses_rust_facade(
+    source_path: str,
+    edge_line: u64,
+    facade_dir: str,
+    exports: Set<str>,
+    sources: Map<str, pristine.imports.SourceFile>,
+    rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>>,
+) -> bool {
+    if !source_path.ends_with(".rs") || exports.len() == 0 {
+        return false
+    }
+    let .Some(module) = rust_module_path(facade_dir) else {
+        return false
+    }
+    let prefix = "${module}::"
+    if rust_imports_by_file.get_view(source_path) is .Some(imps) {
+        for i in 0..imps.len() {
+            let imp = imps[i]
+            if imp.line == edge_line && !imp.is_mod_decl && imp.path.starts_with(prefix) {
+                let rest = imp.path[prefix.len()..imp.path.len()].clone()
+                if !rest.contains("::") && exports.contains(rest) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let .Some(src) = sources.get_view(source_path) else {
+        return false
+    }
+    let lines = src.content.lines()
+    if edge_line == 0 || edge_line > lines.len() {
+        return false
+    }
+    let line_text = lines[edge_line - 1].trim()
+    if !line_text.contains(prefix) {
+        return false
+    }
+    let idx = line_text.find(prefix) catch { NotFound { .. } => return false }
+    let rest = line_text[(idx + prefix.len())..line_text.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && (rest.byte(end) == '_' || (rest.byte(end) >= 'a' && rest.byte(end) <= 'z') || (rest.byte(end) >= 'A' && rest.byte(end) <= 'Z') || (rest.byte(end) >= '0' && rest.byte(end) <= '9')) {
+        end += 1
+    }
+    if end == 0 {
+        return false
+    }
+    if end + 1 < rest.len() && rest.byte(end) == ':' && rest.byte(end + 1) == ':' {
+        return false
+    }
+    exports.contains(rest[0..end].clone())
+}
+
+priv fn has_rust_facade(dir: str, _target: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<(str, Set<str>)> {
+    let candidates: [str; 2] = ["mod.rs", "lib.rs"]
+    for i in 0..candidates.len() {
+        let facade = if dir == "." { candidates[i].clone() } else { "${dir}/${candidates[i]}" }
+        if sources.get_view(facade) is .Some(src) {
+            if rust_facade_exports(src.content) is .Some(exports) {
+                return .Some((facade, exports))
+            }
+        }
+    }
+    .None
+}
+
+priv fn py_string_value(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 'r' || s.byte(i) == 'R' || s.byte(i) == 'u' || s.byte(i) == 'U' || s.byte(i) == 'b' || s.byte(i) == 'B') {
+        i += 1
+    }
+    let body = s[i..s.len()].clone()
+    if body.len() >= 6 && (body.starts_with("\"\"\"") && body.ends_with("\"\"\"")) {
+        return .Some(body[3..(body.len() - 3)].clone())
+    }
+    if body.len() >= 6 && (body.starts_with("'''") && body.ends_with("'''")) {
+        return .Some(body[3..(body.len() - 3)].clone())
+    }
+    if body.len() >= 2 && ((body.starts_with("\"") && body.ends_with("\"")) || (body.starts_with("'") && body.ends_with("'"))) {
+        return .Some(body[1..(body.len() - 1)].clone())
+    }
+    .None
+}
+
+priv fn py_targets_all(f: pristine.syntax.ParsedFile, assign: u32) -> bool {
+    let .Some(left) = pristine.syntax.ParsedFile.child_by_field(f, assign, "left") else {
+        return false
+    }
+    let lkind = pristine.syntax.ParsedFile.kind_of(f, left)
+    if lkind == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(f, left).trim() == "__all__"
+    }
+    if lkind == "pattern_list" || lkind == "tuple_pattern" || lkind == "expression_list" {
+        let kids = pristine.syntax.ParsedFile.named_children(f, left)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(f, kids[i]) == "identifier"
+                && pristine.syntax.ParsedFile.text_of(f, kids[i]).trim() == "__all__"
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn py_all_literal(f: pristine.syntax.ParsedFile, stmt: u32) -> Option<u32> {
+    if pristine.syntax.ParsedFile.kind_of(f, stmt) != "expression_statement" {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(f, stmt)
+    if kids.len() == 0 {
+        return .None
+    }
+    let assign = kids[0]
+    if pristine.syntax.ParsedFile.kind_of(f, assign) != "assignment" || !py_targets_all(f, assign) {
+        return .None
+    }
+    let .Some(right) = pristine.syntax.ParsedFile.child_by_field(f, assign, "right") else {
+        return .None
+    }
+    let rkind = pristine.syntax.ParsedFile.kind_of(f, right)
+    if rkind == "list" || rkind == "tuple" {
+        .Some(right)
+    } else {
+        .None
+    }
+}
+
+priv fn py_import_local_name(f: pristine.syntax.ParsedFile, name_node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(f, name_node)
+    if kind == "aliased_import" {
+        if pristine.syntax.ParsedFile.child_by_field(f, name_node, "alias") is .Some(alias) {
+            return .Some(pristine.syntax.ParsedFile.text_of(f, alias).trim())
+        }
+        return .None
+    }
+    if kind == "dotted_name" || kind == "identifier" {
+        let t = pristine.syntax.ParsedFile.text_of(f, name_node).trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn py_from_import_names(f: pristine.syntax.ParsedFile, stmt: u32, package: str, mut imported: Set<str>) {
+    let raw_module = match pristine.syntax.ParsedFile.child_by_field(f, stmt, "module_name") {
+        .Some(m) => pristine.syntax.ParsedFile.text_of(f, m).trim(),
+        .None => "",
+    }
+    let level: u64 = 0
+    while level < raw_module.len() && raw_module.byte(level) == '.' {
+        level += 1
+    }
+    let module = raw_module[level..raw_module.len()].clone()
+    let has_pkg = false
+    if !module.is_empty() {
+        let parts = module.split(".")
+        for i in 0..parts.len() {
+            if parts[i] == package {
+                has_pkg = true
+                break
+            }
+        }
+    }
+    let rel_or_pkg = level == 1 || (level == 0 && has_pkg)
+    if !rel_or_pkg {
+        return
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(f, stmt)
+    let mod_node = pristine.syntax.ParsedFile.child_by_field(f, stmt, "module_name")
+    for i in 0..kids.len() {
+        let child = kids[i]
+        if mod_node is .Some(mn) {
+            if child == mn { continue }
+        }
+        let ckind = pristine.syntax.ParsedFile.kind_of(f, child)
+        if ckind == "relative_import" || ckind == "wildcard_import" {
+            continue
+        }
+        if py_import_local_name(f, child) is .Some(local) {
+            imported.insert(local)
+        }
+    }
+}
+
+priv fn python_facade_exports(path: str, text: str, package: str) -> Option<Set<str>> needs { pristine.ts_ffi.TsC } {
+    if !text.contains("__all__") {
+        return .None
+    }
+    let f = pristine.syntax.ParsedFile.parse(path, .Python, text, false)
+    let root = pristine.syntax.ParsedFile.root(f)
+    let stmts = pristine.syntax.ParsedFile.named_children(f, root)
+    let exports: Set<str> = Set.new()
+    let imported: Set<str> = Set.new()
+    for i in 0..stmts.len() {
+        let st = stmts[i]
+        if pristine.syntax.ParsedFile.kind_of(f, st) == "import_from_statement" {
+            py_from_import_names(f, st, package, mut imported)
+            continue
+        }
+        if py_all_literal(f, st) is .Some(right) {
+            let elems = pristine.syntax.ParsedFile.named_children(f, right)
+            for j in 0..elems.len() {
+                if pristine.syntax.ParsedFile.kind_of(f, elems[j]) == "string" {
+                    if py_string_value(pristine.syntax.ParsedFile.text_of(f, elems[j])) is .Some(val) {
+                        exports.insert(val)
+                    }
+                }
+            }
+        }
+    }
+    if exports.is_empty() {
+        return .None
+    }
+    let imp_items = imported.items_view()
+    for i in 0..imp_items.len() {
+        if exports.contains(imp_items[i]) {
+            return .Some(exports)
+        }
+    }
+    .None
+}
+
+priv fn missing_py_sibling(dir: str, sources: Map<str, pristine.imports.SourceFile>) -> bool {
+    let parent = pristine.imports.dirname(dir)
+    let sibling = if parent.is_empty() { "__init__.py" } else { "${parent}/__init__.py" }
+    !sources.contains(sibling)
+}
+
+priv fn has_py_facade(dir: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<(str, Set<str>)> needs { pristine.ts_ffi.TsC } {
+    if pristine.syntax.contains_str(ROOT_DIRS, dir) {
+        return .None
+    }
+    if missing_py_sibling(dir, sources) {
+        return .None
+    }
+    let init = if dir == "." { "__init__.py" } else { "${dir}/__init__.py" }
+    if sources.get_view(init) is .Some(src) {
+        let pkg = pristine.files.basename(dir)
+        if python_facade_exports(init, src.content, pkg) is .Some(exports) {
+            return .Some((init, exports))
+        }
+    }
+    .None
+}
+
+priv fn py_facade_child(target: str, facade_dir: str) -> str {
+    let target_dir = pristine.checks.composition.dir_of(target)
+    let target_name = pristine.files.basename(target)
+    if target_dir == facade_dir {
+        return stem_of(target_name)
+    }
+    if target_name == "__init__.py" && pristine.checks.composition.dir_of(target_dir) == facade_dir {
+        return pristine.files.basename(target_dir)
+    }
+    ""
+}
+
+priv fn matches_py_facade_import(
+    rec: pristine.model.PythonImportRecord,
+    edge_line: u64,
+    child: str,
+    package: str,
+    suffix: str,
+) -> bool {
+    if rec.line != edge_line {
+        return false
+    }
+    if rec.module != package && !rec.module.ends_with(suffix) {
+        return false
+    }
+    for i in 0..rec.names.len() {
+        if rec.names[i] == child {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uses_py_facade(
+    source_path: str,
+    target_path: str,
+    edge_line: u64,
+    facade_dir: str,
+    exports: Set<str>,
+    sources: Map<str, pristine.imports.SourceFile>,
+    py_imports_by_file: Map<str, Vec<pristine.model.PythonImportRecord>>,
+) -> bool needs { pristine.ts_ffi.TsC } {
+    if !source_path.ends_with(".py") || exports.is_empty() {
+        return false
+    }
+    let child = py_facade_child(target_path, facade_dir)
+    if child.is_empty() || !exports.contains(child) {
+        return false
+    }
+    let package = pristine.files.basename(facade_dir)
+    let suffix = ".${package}"
+    if py_imports_by_file.get_view(source_path) is .Some(imps) {
+        for i in 0..imps.len() {
+            if matches_py_facade_import(imps[i], edge_line, child, package, suffix) {
+                return true
+            }
+        }
+        return false
+    }
+    let .Some(src) = sources.get_view(source_path) else {
+        return false
+    }
+    let imps = pristine.imports.python_imports(src.content)
+    for i in 0..imps.len() {
+        if matches_py_facade_import(imps[i], edge_line, child, package, suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ancestor_dirs_top_down(ddir: str) -> Vec<str> {
+    let rev: Vec<str> = []
+    let cur = ddir.clone()
+    let steps: u64 = 0
+    while cur != "." && !cur.is_empty() && steps < 10000 {
+        rev.push(cur.clone())
+        let next = pristine.checks.composition.dir_of(cur)
+        if next == cur {
+            break
+        }
+        cur = next
+        steps += 1
+    }
+    let out: Vec<str> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i].clone())
+    }
+    out
+}
+
+pub fn detect_from_edges_full(
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+    rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>>,
+    py_imports_by_file: Map<str, Vec<pristine.model.PythonImportRecord>>,
+) -> Vec<pristine.model.Finding> needs { pristine.ts_ffi.TsC } {
+    let checked_dirs: Map<str, str> = Map.new()
+    for i in 0..checked_paths.len() {
+        let p = checked_paths[i]
+        if sources.contains(p) && !pristine.files.is_test_path(p) {
+            checked_dirs.insert(p.clone(), pristine.checks.composition.dir_of(p))
+        }
+    }
+    if checked_dirs.len() == 0 {
+        return []
+    }
+    let py_facade_cache: Map<str, Option<(str, Set<str>)>> = Map.new()
+    let script_facade_cache: Map<str, (str, Option<str>)> = Map.new()
+    let out: Vec<pristine.model.Finding> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let .Some(sdir) = checked_dirs.lookup(e.source) else { continue }
+        if e.source == e.target {
+            continue
+        }
+        if !checked_dirs.contains(e.target) && pristine.files.is_test_path(e.target) {
+            continue
+        }
+        let ddir = pristine.checks.composition.dir_of(e.target)
+        if sdir == ddir {
+            continue
+        }
+        let key = "${e.source}\u{0}${e.line}\u{0}${e.target}"
+        if seen.contains(key) {
+            continue
+        }
+        if private_owner(e.target) is .Some(owner) {
+            if sdir != owner && !is_ancestor(owner, sdir) {
+                seen.insert(move key)
+                out.push(pristine.model.Finding.code(
+                    e.source,
+                    e.line,
+                    CHECK_ID,
+                    .Error,
+                    PRIVATE_MESSAGE.replace("{}", e.target),
+                ))
+                continue
+            }
+        }
+        let covers = sdir.contains("//") || sdir.starts_with("./") || e.target.contains("//") || e.target.starts_with("./")
+        if e.target.ends_with(".rs") {
+            let cdirs = ancestor_dirs_top_down(ddir)
+            for ci in 0..cdirs.len() {
+                let cdir = cdirs[ci]
+                if sdir == cdir || sdir.starts_with("${cdir}/") || (covers && is_ancestor(cdir, sdir)) {
+                    continue
+                }
+                if has_rust_facade(cdir, e.target, sources) is .Some((fac, exports)) {
+                    if e.target != fac && !uses_rust_facade(e.source, e.line, cdir, exports, sources, rust_imports_by_file) {
+                        seen.insert(move key)
+                        out.push(pristine.model.Finding.code(
+                            e.source,
+                            e.line,
+                            CHECK_ID,
+                            .Error,
+                            "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
+                        ))
+                    }
+                    break
+                }
+            }
+        } else if e.target.ends_with(".py") {
+            let cdirs = ancestor_dirs_top_down(ddir)
+            for ci in 0..cdirs.len() {
+                let cdir = cdirs[ci]
+                if sdir == cdir || sdir.starts_with("${cdir}/") || (covers && is_ancestor(cdir, sdir)) {
+                    continue
+                }
+                let fac_opt: Option<(str, Set<str>)> = match py_facade_cache.lookup(cdir) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let computed = has_py_facade(cdir, sources)
+                        py_facade_cache.insert(cdir.clone(), computed.clone())
+                        computed
+                    },
+                }
+                if fac_opt is .Some((fac, exports)) {
+                    if e.target != fac && !uses_py_facade(e.source, e.target, e.line, cdir, exports, sources, py_imports_by_file) {
+                        seen.insert(move key)
+                        out.push(pristine.model.Finding.code(
+                            e.source,
+                            e.line,
+                            CHECK_ID,
+                            .Error,
+                            "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
+                        ))
+                    }
+                    break
+                }
+            }
+        } else {
+            let cdirs = ancestor_dirs_top_down(ddir)
+            for ci in 0..cdirs.len() {
+                let cdir = cdirs[ci]
+                let entry: (str, Option<str>) = match script_facade_cache.lookup(cdir) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let cands = script_facade_candidates(cdir, sources)
+                        let only = if cands.len() == 1 { cands[0].clone() } else { "" }
+                        let resolved: Option<str> = if cands.len() > 0 {
+                            resolve_script_facade(cands.view_of(), sources)
+                        } else {
+                            .None
+                        }
+                        let computed = (only, resolved)
+                        script_facade_cache.insert(cdir.clone(), computed.clone())
+                        computed
+                    },
+                }
+                let (only, fac_opt) = entry
+                if only.is_empty() && fac_opt is .None {
+                    continue
+                }
+                if sdir == cdir || sdir.starts_with("${cdir}/") || (!only.is_empty() && e.target == only) || (covers && is_ancestor(cdir, sdir)) {
+                    continue
+                }
+                if fac_opt is .Some(fac) {
+                    if e.target != fac {
+                        seen.insert(move key)
+                        out.push(pristine.model.Finding.code(
+                            e.source,
+                            e.line,
+                            CHECK_ID,
+                            .Error,
+                            "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
+                        ))
+                    }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn detect_from_edges_with_rust_imports(
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+    rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>>,
+) -> Vec<pristine.model.Finding> needs { pristine.ts_ffi.TsC } {
+    let empty_py: Map<str, Vec<pristine.model.PythonImportRecord>> = Map.new()
+    detect_from_edges_full(checked_paths, edges, sources, rust_imports_by_file, empty_py)
+}
+
+pub fn detect_from_edges(
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+) -> Vec<pristine.model.Finding> needs { pristine.ts_ffi.TsC } {
+    let empty_rust: Map<str, Vec<pristine.model.RustImport>> = Map.new()
+    let empty_py: Map<str, Vec<pristine.model.PythonImportRecord>> = Map.new()
+    detect_from_edges_full(checked_paths, edges, sources, empty_rust, empty_py)
+}
+
+priv fn evaluate_facade_boundaries(
+    files: [str],
+    graph: pristine.imports.ImportGraph,
+    rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>>,
+    py_imports_by_file: Map<str, Vec<pristine.model.PythonImportRecord>>,
+) -> Vec<pristine.model.Finding> needs { pristine.ts_ffi.TsC } {
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
+    for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
+    detect_from_edges_full(files, edges.view_of(), graph.sources, rust_imports_by_file, py_imports_by_file)
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if ctx.files.len() == 0 {
+        return []
+    }
+    let rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>> = Map.new()
+    let py_imports_by_file: Map<str, Vec<pristine.model.PythonImportRecord>> = Map.new()
+    if ctx.graph is .Some(graph) {
+        ctx.outcomes.for_each { k, v =>
+            if v is .Checked { checked } {
+                if !checked.rust_imports.is_empty() {
+                    rust_imports_by_file.insert(k.clone(), checked.rust_imports.clone())
+                }
+                if !checked.py_imports.is_empty() {
+                    py_imports_by_file.insert(k.clone(), checked.py_imports.clone())
+                }
+            }
+        }
+        return evaluate_facade_boundaries(ctx.files.view_of(), graph, rust_imports_by_file, py_imports_by_file)
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if pristine.files.is_generated(content) {
+            continue
+        }
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            outcomes.insert(k.clone(), checked.clone())
+            if !checked.rust_imports.is_empty() {
+                rust_imports_by_file.insert(k.clone(), checked.rust_imports.clone())
+            }
+            if !checked.py_imports.is_empty() {
+                py_imports_by_file.insert(k.clone(), checked.py_imports.clone())
+            }
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    evaluate_facade_boundaries(ctx.files.view_of(), graph, rust_imports_by_file, py_imports_by_file)
+}

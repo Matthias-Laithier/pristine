@@ -1,0 +1,218 @@
+namespace pristine.project
+
+priv fn write_fixture_files(root: str, files: Vec<(str, str)>) needs { std.sys.Fs } {
+    for i in 0..files.len() {
+        let (rel, content) = files[i]
+        let full = join(root, rel)
+        let parent = dirname(full)
+        if !parent.is_empty() && parent != root {
+            let ok: bool = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            assert(ok)
+        }
+        let ok: bool = try {
+            std.sys.write_text(full, content)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(ok)
+    }
+}
+
+priv fn has_finding_containing(findings: Vec<pristine.model.Finding>, check_id: str, needle: str) -> bool {
+    for i in 0..findings.len() {
+        if findings[i].check_id == check_id && findings[i].message.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "proj 1 layout enforces makefile contract and nested makefiles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-l1-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [("README.md", "hi\n")])
+        let p = load_project(root)
+        let f = check_proj_1_layout(p)
+        assert(f.len() == 1)
+        assert(f[0].severity == .Error)
+        assert(f[0].message.contains("no Makefile at the repository root"))
+
+        let dir2 = std.r#test.TempDir.with_prefix("pristine-proj-l2-") catch { std.sys.IoError { .. } => return }
+        defer dir2.close_quiet()
+        let root2 = dir2.path()
+        write_fixture_files(root2, [
+            ("Makefile", "dev:\n\t./run\n"),
+            ("web/Makefile", "dev:\n\t./run\n"),
+            ("deploy/Dockerfile.api", "FROM python\n"),
+        ])
+        let p2 = load_project(root2)
+        let f2 = check_proj_1_layout(p2)
+        assert(has_finding_containing(f2, "PROJ-1", "no 'check' target"))
+        assert(has_finding_containing(f2, "PROJ-1", "no 'check-all' target"))
+        assert(has_finding_containing(f2, "PROJ-1", "no 'build' target"))
+        assert(has_finding_containing(f2, "PROJ-1", "component Makefiles found (web/Makefile)"))
+    }
+}
+
+test "proj 2 gates checks reach swallowed pristine and watch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-g1-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [
+            ("Makefile", "dev:\n\t./run\ncheck:\n\t-echo hi\n\tvitest\ncheck-all:\n\t@echo done\n"),
+        ])
+        let p = load_project(root)
+        let f = check_proj_2_gates(p)
+        assert(has_finding_containing(f, "PROJ-2", "'check-all' does not run 'check'"))
+        assert(has_finding_containing(f, "PROJ-2", "swallows a non-zero exit code"))
+        assert(has_finding_containing(f, "PROJ-2", "vitest without 'run'"))
+        assert(has_finding_containing(f, "PROJ-2", "does not run pristine"))
+    }
+}
+
+test "proj 3 rust and cargo shortfall" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-rs-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [
+            ("Cargo.toml", "[package]\nname = \"app\"\nrust-version = \"1.85\"\n"),
+            ("Makefile", "dev:\n\tcargo run\ncheck:\n\tcargo fmt --check\n\tcargo clippy\n\tpristine check .\ncheck-all: check\n"),
+        ])
+        let p = load_project(root)
+        let f = check_proj_3_static_analysis(p)
+        assert(has_finding_containing(f, "PROJ-3", "cargo clippy does not deny warnings"))
+
+        let dir2 = std.r#test.TempDir.with_prefix("pristine-proj-rs2-") catch { std.sys.IoError { .. } => return }
+        defer dir2.close_quiet()
+        let root2 = dir2.path()
+        write_fixture_files(root2, [
+            ("Cargo.toml", "[package]\nname = \"app\"\nrust-version = \"1.85\"\n[lints.rust]\nwarnings = \"deny\"\n"),
+            ("Makefile", "dev:\n\tcargo run\ncheck:\n\tcargo fmt --check\n\tcargo clippy\n\tpristine check .\ncheck-all: check\n"),
+        ])
+        let p2 = load_project(root2)
+        assert(check_proj_3_static_analysis(p2).is_empty())
+    }
+}
+
+test "proj 3 blood project requires check and lint" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-bl1-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [
+            ("package.blood", "Package { name: \"demo\" }\n"),
+            ("Makefile", "dev:\n\tblood run\ncheck:\n\tblood test\n\tpristine check .\ncheck-all: check\n"),
+        ])
+        let p = load_project(root)
+        assert(p.has_blood_project())
+        let f = check_proj_3_static_analysis(p)
+        assert(has_finding_containing(f, "PROJ-3", "configured: blood"))
+
+        let dir2 = std.r#test.TempDir.with_prefix("pristine-proj-bl2-") catch { std.sys.IoError { .. } => return }
+        defer dir2.close_quiet()
+        let root2 = dir2.path()
+        write_fixture_files(root2, [
+            ("package.blood", "Package { name: \"demo\" }\n"),
+            ("Makefile", "dev:\n\tblood run\ncheck:\n\tblood check\n\tblood lint src\n\tpristine check .\ncheck-all: check\n"),
+        ])
+        let p2 = load_project(root2)
+        assert(check_proj_3_static_analysis(p2).is_empty())
+    }
+}
+
+test "proj 4 runtime pins and unfrozen installs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-p4-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [
+            ("pyproject.toml", "[project]\nname = \"app\"\n"),
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("Makefile", "install:\n\tuv sync\n\tcargo build\n"),
+        ])
+        let p = load_project(root)
+        let f = check_proj_4_reproducible_deps(p)
+        assert(has_finding_containing(f, "PROJ-4", "Python version is not pinned"))
+        assert(has_finding_containing(f, "PROJ-4", "Rust version is not pinned"))
+        assert(has_finding_containing(f, "PROJ-4", "'uv sync' can rewrite the lockfile"))
+        assert(has_finding_containing(f, "PROJ-4", "'cargo build' can rewrite the lockfile"))
+    }
+}
+
+test "ruff and mypy and eslint strictness" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-str-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [
+            ("pyproject.toml", "[project]\nname = \"app\"\nrequires-python = \">=3.13\"\n[dependency-groups]\ndev = [\"ruff\", \"mypy\"]\n[tool.ruff.lint]\nselect = [\"E\"]\n"),
+            ("Makefile", "check:\n\truff check .\n\truff format --check .\n\tmypy .\n\tpristine check .\n"),
+        ])
+        let p = load_project(root)
+        let f = check_proj_3_static_analysis(p)
+        assert(has_finding_containing(f, "PROJ-3", "Ruff does not enable the required rule sets"))
+        assert(has_finding_containing(f, "PROJ-3", "mypy does not type-check in strict mode"))
+
+        assert(eslint_rule_enabled(.Str { v: "error" }))
+        assert(eslint_rule_enabled(.Int { v: 2 }))
+        assert(!eslint_rule_enabled(.Str { v: "off" }))
+        assert(!eslint_rule_enabled(.Int { v: 0 }))
+        assert(eslint_rule_enabled(.Array { items: [.Str { v: "warn" }] }))
+    }
+}
+
+test "eslint flat config static parser" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-es-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        let cfg = "import js from '@eslint/js';\nimport tseslint from 'typescript-eslint';\nexport default tseslint.config(\n  { ignores: ['dist'] },\n  { extends: [js.configs.recommended, ...tseslint.configs.strictTypeChecked], files: ['**/*.{ts,tsx}'], rules: { '@typescript-eslint/switch-exhaustiveness-check': 'error' } },\n);\n"
+        write_fixture_files(root, [("eslint.config.js", cfg)])
+        let p = load_project(root)
+        let .Ok(doc) = parse_flat_config(mut p, "eslint.config.js") else {
+            assert(false)
+            return
+        }
+        let ext = doc_string_list(doc, "extends")
+        assert(vec_contains_str(ext, ESLINT_STRICT_PRESET))
+        assert(obj_get(doc_table(doc, "rules"), "@typescript-eslint/switch-exhaustiveness-check") is .Some(.Str { v: "error" }))
+    }
+}
+
+test "contract exclude broad pattern rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-ct-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [("pristine.toml", "exclude = [\"**/*.rs\"]\n")])
+        let p = load_project(root)
+        let f = check_proj_3_static_analysis(p)
+        assert(has_finding_containing(f, "PROJ-3", "**/*.rs"))
+    }
+}
+
+test "typescript strict and advisories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-ts-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_fixture_files(root, [
+            ("package.json", "{\"devDependencies\":{\"typescript\":\"^5\"},\"engines\":{\"node\":\"22\"}}"),
+            ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true,\"verbatimModuleSyntax\":false}}"),
+            ("Makefile", "check:\n\ttsc --noEmit\n"),
+        ])
+        let p = load_project(root)
+        let advs = typescript_advisories(mut p)
+        assert(advs.len() >= 2)
+    }
+}

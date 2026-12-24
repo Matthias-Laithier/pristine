@@ -1,8 +1,0 @@
-import pytz
-import asyncio
-GLOBAL_LOCK = asyncio.Lock()
-async def bad(): return 1
-def f(items=[]):
-    import json
-    try: work()
-    except ValueError: raise RuntimeError('bad')

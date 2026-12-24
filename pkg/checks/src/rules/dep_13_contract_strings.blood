@@ -1,0 +1,216 @@
+namespace pristine.checks.rules.dep_13_contract_strings
+
+priv const CHECK_ID: str = "DEP-13"
+priv const TITLE: str = "Scattered Contract Strings"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Hardcoded contract string literals (length >= 4) duplicated across 2+ non-test Python, JS/TS, or Rust files in web storage keys, /api/ or /vN/ route/fetch paths, TanStack queryKey arrays, and emit/publish/subscribe event topics. Pure constants/contracts/endpoints/keys modules and tests are exempt."
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS | pristine.model.FACT_CONTRACTS,
+    )
+}
+
+priv fn path_family(path: str) -> str {
+    let lower = pristine.files.ascii_lower(path)
+    if lower.ends_with(".py") {
+        "python"
+    } else if lower.ends_with(".rs") {
+        "rust"
+    } else {
+        "script"
+    }
+}
+
+pub fn record_occurrence(
+    mut occ: Map<str, Map<str, u64>>,
+    occ_key: str,
+    path: str,
+    line: u64,
+) {
+    let by_file: Map<str, u64> = Map.new()
+    if occ.get_view(occ_key) is .Some(existing) {
+        existing.for_each { k, v => by_file.insert(k.clone(), v) }
+    }
+    let next_line = match by_file.lookup(path) {
+        .Some(prev) => if line < prev { line } else { prev },
+        .None => line,
+    }
+    by_file.insert(path.clone(), next_line)
+    occ.insert(occ_key.clone(), move by_file)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn starts_at(text: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > text.len() {
+        return false
+    }
+    for k in 0..nlen {
+        if text.byte(pos + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scan_multiline_query_keys(text: str) -> Vec<pristine.model.ContractHit> {
+    if !text.contains("queryKey") {
+        return []
+    }
+    let cleaned = if text.contains("//") || text.contains("/*") {
+        pristine.checks.composition.strip_js_comments(text)
+    } else {
+        text
+    }
+    let found: Vec<pristine.model.ContractHit> = []
+    let n = cleaned.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let b = cleaned.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        if b == 'q' && starts_at(cleaned, i, "queryKey") && (i == 0 || !pristine.checks.core.is_word_byte(cleaned.byte(i - 1))) {
+            let k = i + 8
+            while k < n && is_ws_byte(cleaned.byte(k)) { k += 1 }
+            if k < n && cleaned.byte(k) == ':' {
+                k += 1
+                while k < n && is_ws_byte(cleaned.byte(k)) { k += 1 }
+                if k < n && cleaned.byte(k) == '[' {
+                    k += 1
+                    while k < n && is_ws_byte(cleaned.byte(k)) { k += 1 }
+                    if k < n && (cleaned.byte(k) == '\'' || cleaned.byte(k) == '"') {
+                        let q = cleaned.byte(k)
+                        let start = k + 1
+                        let j = start
+                        while j < n && cleaned.byte(j) != q && cleaned.byte(j) != '\n' { j += 1 }
+                        if j < n && cleaned.byte(j) == q {
+                            let val = cleaned[start..j].clone()
+                            if val.len() >= 4 {
+                                found.push(pristine.model.ContractHit {
+                                    kind: "queryKey",
+                                    symbol: move val,
+                                    line: line,
+                                })
+                            }
+                            for p in i..(j + 1) {
+                                if cleaned.byte(p) == '\n' { line += 1 }
+                            }
+                            i = j + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn duplicate_findings(
+    occ: Map<str, Map<str, u64>>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    occ.for_each { occ_key, by_file =>
+        if by_file.len() < pristine.checks.composition.MIN_DUPLICATE_FILES {
+            return
+        }
+        let parts = occ_key.split("\u{0}")
+        if parts.len() < 3 {
+            return
+        }
+        let value = parts[2]
+        let count = by_file.len()
+        by_file.for_each { path, line =>
+            if checked.contains(path) {
+                out.push(pristine.model.Finding.code(
+                    path,
+                    line,
+                    CHECK_ID,
+                    .Warning,
+                    "contract literal '${value}' is hardcoded in ${count} files; define once in a shared contract module and import it",
+                ))
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.path != b.path {
+            a.path.cmp(b.path)
+        } else if a.line != b.line {
+            a.line.cmp(b.line)
+        } else {
+            a.message.cmp(b.message)
+        }
+    }
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let checked: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if pristine.checks.composition.is_contract_eligible(p) {
+            checked.insert(p.clone())
+        }
+    }
+    if checked.len() == 0 {
+        return []
+    }
+    let occ: Map<str, Map<str, u64>> = Map.new()
+    let items = checked.items_view()
+    for i in 0..items.len() {
+        let p = items[i]
+        let family = path_family(p)
+        let cached: Option<Vec<pristine.model.ContractHit>> = match ctx.outcomes.get_view(p) {
+            .Some(.Checked { checked: co }) => co.contract_hits.clone(),
+            _ => .None,
+        }
+        let hits: Vec<pristine.model.ContractHit> = match cached {
+            .Some(h) => h,
+            .None => {
+                let text = std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => continue,
+                    std.Malformed { .. } => continue,
+                }
+                pristine.checks.composition.extract_contract_hits(p, text)
+            },
+        }
+        for j in 0..hits.len() {
+            let h = hits[j]
+            let key = "${family}\u{0}${h.kind}\u{0}${h.symbol}"
+            record_occurrence(mut occ, key, p, h.line)
+        }
+        if family == "script" {
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(p)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if text_opt is .Some(text) {
+                let qk_hits = scan_multiline_query_keys(text)
+                for j in 0..qk_hits.len() {
+                    let h = qk_hits[j]
+                    let key = "${family}\u{0}${h.kind}\u{0}${h.symbol}"
+                    record_occurrence(mut occ, key, p, h.line)
+                }
+            }
+        }
+    }
+    duplicate_findings(occ, checked)
+}
+

@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.str_35_trivial_wrappers
+
+test "str_35 detects private trivial forwarding wrappers in rust and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/wrapper.rs", .Rust, "fn wrap_check(id: u64) -> bool {\n    real_check(id)\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-35")
+        assert(rs_hits[0].severity == .Warning)
+
+        let pub_rs = pristine.syntax.ParsedFile.parse("src/wrapper.rs", .Rust, "pub fn wrap_check(id: u64) -> bool {\n    real_check(id)\n}\n", false)
+        assert(run(pub_rs).len() == 0)
+    }
+
+    let b_src = "namespace demo\npriv fn wrap_check(id: u64) -> bool {\n    real_check(id)\n}\npub fn pub_wrap(id: u64) -> bool {\n    real_check(id)\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/wrapper.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-35")
+}

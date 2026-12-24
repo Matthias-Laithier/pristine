@@ -1,9 +1,0 @@
-export function queryUser(url: string): Promise<unknown> {
-  return fetch(url).then((r) => r.json());
-}
-export function outer(url: string): () => Promise<unknown> {
-  return async () => {
-    const res = await fetch(url);
-    return res.json();
-  };
-}

@@ -1,0 +1,29 @@
+namespace pristine.checks.rules.dep_2_stateless_classes
+
+test "dep_2_flags_python_stateless_class" {
+    let src = "class Parser:\n    @staticmethod\n    def parse(text):\n        return text.strip()\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/parser.py", .Python, src, false))
+        assert found.len() == 1
+        assert found[0].line == 1
+        assert found[0].severity == .Warning
+        assert found[0].message == "class 'Parser' only groups functions that need no instance; make them module-level functions"
+    }
+}
+
+test "dep_2_flags_ts_stateless_class" {
+    let src = "class Formatter {\n  static format(value: string) {\n    return value.trim();\n  }\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let found = run(pristine.syntax.ParsedFile.parse("src/fmt.ts", .TypeScript, src, false))
+        assert found.len() == 1
+        assert found[0].line == 1
+        assert found[0].message.contains("Formatter")
+    }
+}
+
+test "dep_2_allows_multiple_public_static_methods" {
+    let src = "class MathOps {\n  static add(a: number, b: number) { return a + b; }\n  static sub(a: number, b: number) { return a - b; }\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        assert run(pristine.syntax.ParsedFile.parse("src/math.ts", .TypeScript, src, false)).len() == 0
+    }
+}

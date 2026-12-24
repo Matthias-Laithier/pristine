@@ -1,0 +1,15 @@
+namespace pristine.checks.rules.safe_18_manual_retries
+
+test "safe_18 flags manual retry loops in python script and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = "import time\ndef f():\n    for _ in range(3):\n        try:\n            return call()\n        except Exception:\n            time.sleep(1)\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("r.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 3)
+
+        let rs = "async fn retry(client: &Client, url: &str) -> Result<Response, Error> {\n    for _ in 0..3 {\n        match client.get(url).send().await {\n            Ok(resp) => return Ok(resp),\n            Err(_) => { tokio::time::sleep(Duration::from_millis(50)).await; continue; }\n        }\n    }\n    Err(Error)\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/retry.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+    }
+}

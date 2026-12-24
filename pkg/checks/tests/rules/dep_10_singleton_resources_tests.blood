@@ -1,0 +1,28 @@
+namespace pristine.checks.rules.dep_10_singleton_resources
+
+test "dep_10_flags_duplicate_singleton_across_modules" {
+    let sites: Map<str, Map<str, u64>> = Map.new()
+    let mods: Map<str, u64> = Map.new()
+    mods.insert("src/one.rs", 1)
+    mods.insert("src/two.rs", 3)
+    sites.insert("rust\u{0}reqwest::Client", move mods)
+    let checked: Set<str> = Set.new()
+    checked.insert("src/one.rs")
+    checked.insert("src/two.rs")
+    let found = findings_for_sites(sites, checked)
+    assert found.len() == 2
+    assert found[0].path == "src/one.rs"
+    assert found[0].severity == .Error
+    assert found[0].message == "singleton resource 'reqwest::Client' constructed in multiple modules (also in src/two.rs); construct once in lifespan/composition root and inject it"
+    assert found[1].path == "src/two.rs"
+}
+
+test "dep_10_accepts_single_module_singleton" {
+    let sites: Map<str, Map<str, u64>> = Map.new()
+    let mods: Map<str, u64> = Map.new()
+    mods.insert("src/client.rs", 1)
+    sites.insert("rust\u{0}reqwest::Client", move mods)
+    let checked: Set<str> = Set.new()
+    checked.insert("src/client.rs")
+    assert findings_for_sites(sites, checked).len() == 0
+}

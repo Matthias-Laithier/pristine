@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.safe_33_pydantic_perf
+
+test "safe_33 flags pydantic perf and secret str issues" {
+    provide { pristine.ts_ffi.TsC } {
+        let ta = "from pydantic import TypeAdapter\ndef parse(data):\n    return TypeAdapter(int).validate_python(data)\n"
+        let p = pristine.syntax.ParsedFile.parse("src/m.py", .Python, ta, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-33")
+
+        let ok_ta = "from pydantic import TypeAdapter\nADAPTER = TypeAdapter(int)\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/m.py", .Python, ok_ta, false)
+        assert(run(p2).len() == 0)
+
+        let secret = "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n    api_key: str\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/cfg.py", .Python, secret, false)
+        assert(run(p3).len() == 1)
+    }
+}

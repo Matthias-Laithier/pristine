@@ -1,0 +1,12 @@
+namespace pristine.checks.rules.test_10_mock_discipline
+
+test "test_10 flags rust mockall::mock! on internal collaborator" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "use mockall::mock;\n#[cfg(test)]\nmod tests {\n    mockall::mock! { pub InternalService {} }\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Warning)
+        assert(found[0].message.contains("InternalService"))
+    }
+}

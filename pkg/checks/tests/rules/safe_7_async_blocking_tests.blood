@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_7_async_blocking
+
+test "safe_7 detects blocking calls inside async functions" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/b.py", .Python, "import time\nasync def go():\n    time.sleep(1)\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/b.py", .Python, "import asyncio, time\nasync def go():\n    await asyncio.to_thread(time.sleep, 1)\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/b.ts", .TypeScript, "import fs from 'node:fs'\nasync function go() {\n    return fs.readFileSync('a.txt')\n}\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/b.rs", .Rust, "async fn go() {\n    std::thread::sleep(std::time::Duration::from_secs(1));\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/b.rs", .Rust, "async fn go() {\n    tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(1)));\n}\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

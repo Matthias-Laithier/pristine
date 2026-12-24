@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.safe_36_router_and_ui
+
+test "safe_36 flags direct fetch and internal anchor in react router" {
+    provide { pristine.ts_ffi.TsC } {
+        let bad_fetch = "export function Profile() {\n  fetch('/api/me')\n  return <div />\n}\n"
+        let p = pristine.syntax.ParsedFile.parse("src/components/Profile.tsx", .Tsx, bad_fetch, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-36")
+
+        let ok_service = "export function load() {\n  return fetch('/api/me')\n}\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/services/user.tsx", .Tsx, ok_service, false)
+        assert(run(p2).len() == 0)
+
+        let bad_anchor = "import { Link } from 'react-router-dom'\nexport function Nav() { return <a href='/about'>About</a> }\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/components/Nav.tsx", .Tsx, bad_anchor, false)
+        assert(run(p3).len() == 1)
+    }
+}

@@ -1,0 +1,1122 @@
+namespace pristine.checks.rules.dep_12_dead_modules
+
+priv const CHECK_ID: str = "DEP-12"
+priv const TITLE: str = "Unreachable Production Modules"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Production modules unreachable from discovered entrypoints (pyproject scripts/entry-points, package.json main/module/bin/exports, index.html scripts, standard entrypoint filenames/folders, __main__ guards, package root __init__.py with __all__, Rust crate roots, bin/examples/benches targets and build scripts, Blood package.blood entry/main.blood, or contract.entrypoints) with zero importers or only test importers. Skips tests, pure barrels, and repositories with no discovered entrypoints."
+
+priv const ZERO_MSG: str = "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
+priv const TEST_MSG: str = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
+priv const ISLAND_MSG: str = "module belongs to an unreachable dead import island ({}); remove dead code or wire it from an entrypoint"
+
+priv const STANDARD_ENTRYPOINTS: [str; 15] = [
+    "conftest.py", "__main__.py", "main.py", "app.py", "cli.py", "wsgi.py", "asgi.py",
+    "index.tsx", "index.jsx", "main.tsx", "main.jsx", "main.ts", "main.js", "App.tsx", "App.jsx",
+]
+priv const NEXT_APP_STEMS: [str; 11] = [
+    "page", "layout", "route", "loading", "error", "not-found", "template", "default",
+    "global-error", "middleware", "instrumentation",
+]
+priv const NEXT_APP_EXTS: [str; 4] = ["ts", "tsx", "js", "jsx"]
+priv const ROOT_DIRS: [str; 5] = ["pages", "routes", "migrations", "alembic", "scripts"]
+priv const SOURCE_EXTENSIONS: [str; 11] = [
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".rs", ".blood",
+]
+priv const RUST_ROOT_NAMES: [str; 3] = ["main.rs", "lib.rs", "build.rs"]
+priv const RUST_TARGET_DIRS: [str; 4] = ["bin", "examples", "benches", "fuzz_targets"]
+priv const RUST_NON_PROD_FILES: [str; 8] = [
+    "test.rs", "testing.rs", "testutil.rs", "test_util.rs", "test_utils.rs",
+    "mocks.rs", "mocked.rs", "build.rs",
+]
+priv const RUST_NON_PROD_DIRS: [str; 4] = ["test_helpers", "benches", "examples", "fuzz_targets"]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn is_source_code_path(path: str) -> bool {
+    let lower = pristine.files.ascii_lower(path)
+    for i in 0..SOURCE_EXTENSIONS.len() {
+        if lower.ends_with(SOURCE_EXTENSIONS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_python_init(path: str) -> bool {
+    path == "__init__.py" || path.ends_with("/__init__.py")
+}
+
+priv fn is_rust_root(path: str) -> bool {
+    if !path.ends_with(".rs") {
+        return false
+    }
+    let base = pristine.files.basename(path)
+    if pristine.syntax.contains_str(RUST_ROOT_NAMES, base) {
+        return true
+    }
+    let dir = pristine.imports.dirname(path)
+    if dir.is_empty() {
+        return false
+    }
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(RUST_TARGET_DIRS, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_rust_non_production(path: str) -> bool {
+    if !path.ends_with(".rs") {
+        return false
+    }
+    if pristine.imports.is_rust_test_support(path) {
+        return true
+    }
+    if pristine.syntax.contains_str(RUST_NON_PROD_FILES, pristine.files.basename(path)) {
+        return true
+    }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(RUST_NON_PROD_DIRS, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_in_root_dir(parent: str) -> bool {
+    if parent.is_empty() {
+        return false
+    }
+    let parts = pristine.files.ascii_lower(parent).split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(ROOT_DIRS, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_in_test_dir(parent: str) -> bool {
+    if parent.is_empty() {
+        return false
+    }
+    let parts = parent.split("/")
+    for i in 0..parts.len() {
+        if parts[i] != "." && pristine.files.holds_test_material(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_blood_entrypoint(path: str) -> bool {
+    pristine.files.basename(path) == "main.blood"
+}
+
+priv fn abs_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        pristine.imports.normpath(path)
+    } else {
+        pristine.imports.normpath(pristine.imports.join(cwd, path))
+    }
+}
+
+priv fn contract_entrypoint_roots(
+    all_paths: [str],
+    sources: Map<str, pristine.imports.SourceFile>,
+    cwd: str,
+) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let start: str = cwd.clone()
+    for i in 0..all_paths.len() {
+        let full = abs_path(cwd, all_paths[i])
+        if pristine.files.path_exists(full) {
+            start = full
+            break
+        }
+    }
+    let contract = pristine.model.load_contract(.Some(start)) catch {
+        pristine.model.ContractError { .. } => return out,
+    }
+    if contract.entrypoints.is_empty() {
+        return out
+    }
+    let keys = sources.keys_view()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        let abs = abs_path(cwd, p)
+        let rel = pristine.model.contract_relative(abs, contract.root_dir)
+        for j in 0..contract.entrypoints.len() {
+            if pristine.model.matches_glob(rel, contract.entrypoints[j]) {
+                out.insert(p.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv const SCRIPT_EXTS: [str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+priv const EXTERNAL_PREFIXES: [str; 4] = ["http://", "https://", "//", "data:"]
+priv const BUILD_PREFIXES: [str; 2] = ["dist/", "build/"]
+priv const PKG_MANIFEST_KEYS: [str; 4] = ["main", "module", "bin", "exports"]
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_JSON_ITEMS: u64 = 4096
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn skip_json_ws(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let i = pos
+    while i < n && is_ws_byte(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn parse_json_string(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    if pos >= n || text.byte(pos) != 34 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = pos + 1
+    while i < n {
+        let b = text.byte(i)
+        if b == 34 {
+            let s_opt: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+            return match s_opt {
+                .Some(s) => .Some((s, i + 1)),
+                .None => .Some(("", i + 1)),
+            }
+        }
+        if b == 92 {
+            i += 1
+            if i >= n { return .None }
+            let esc = text.byte(i)
+            if esc == 34 || esc == 92 || esc == 47 {
+                out.push_byte(esc)
+            } else if esc == 98 {
+                out.push_byte(8)
+            } else if esc == 102 {
+                out.push_byte(12)
+            } else if esc == 110 {
+                out.push_byte(10)
+            } else if esc == 114 {
+                out.push_byte(13)
+            } else if esc == 116 {
+                out.push_byte(9)
+            } else if esc == 117 && i + 4 < n {
+                out.push_byte(63)
+                i += 4
+            } else {
+                out.push_byte(esc)
+            }
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_value(text: str, pos: u64, depth: u64) -> u64 {
+    if depth >= MAX_JSON_DEPTH {
+        return text.len()
+    }
+    let n = text.len()
+    let i = skip_json_ws(text, pos)
+    if i >= n { return n }
+    let b = text.byte(i)
+    if b == 34 {
+        match parse_json_string(text, i) {
+            .Some((_, next)) => return next,
+            .None => return n,
+        }
+    }
+    if b == 123 {
+        i = skip_json_ws(text, i + 1)
+        if i < n && text.byte(i) == 125 { return i + 1 }
+        while i < n {
+            i = skip_json_ws(text, i)
+            match parse_json_string(text, i) {
+                .Some((_, next)) => i = next,
+                .None => return n,
+            }
+            i = skip_json_ws(text, i)
+            if i >= n || text.byte(i) != 58 { return n }
+            i = skip_json_value(text, i + 1, depth + 1)
+            i = skip_json_ws(text, i)
+            if i < n && text.byte(i) == 44 {
+                i += 1
+                continue
+            }
+            if i < n && text.byte(i) == 125 { return i + 1 }
+            return n
+        }
+        return n
+    }
+    if b == 91 {
+        i = skip_json_ws(text, i + 1)
+        if i < n && text.byte(i) == 93 { return i + 1 }
+        while i < n {
+            i = skip_json_value(text, i, depth + 1)
+            i = skip_json_ws(text, i)
+            if i < n && text.byte(i) == 44 {
+                i += 1
+                continue
+            }
+            if i < n && text.byte(i) == 93 { return i + 1 }
+            return n
+        }
+        return n
+    }
+    while i < n {
+        let c = text.byte(i)
+        if c == 44 || c == 125 || c == 93 || is_ws_byte(c) {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn collect_json_strings(text: str, pos: u64, depth: u64, mut out: Vec<str>, mut count: u64) -> (u64, u64) {
+    let n = text.len()
+    if depth >= MAX_JSON_DEPTH || count >= MAX_JSON_ITEMS {
+        return (skip_json_value(text, pos, depth), count)
+    }
+    let i = skip_json_ws(text, pos)
+    if i >= n { return (n, count) }
+    let b = text.byte(i)
+    if b == 34 {
+        match parse_json_string(text, i) {
+            .Some((s, next)) => {
+                out.push(s)
+                return (next, count + 1)
+            },
+            .None => return (n, count),
+        }
+    }
+    if b == 123 {
+        i = skip_json_ws(text, i + 1)
+        if i < n && text.byte(i) == 125 { return (i + 1, count + 1) }
+        count += 1
+        while i < n {
+            i = skip_json_ws(text, i)
+            match parse_json_string(text, i) {
+                .Some((_, next)) => i = next,
+                .None => return (n, count),
+            }
+            i = skip_json_ws(text, i)
+            if i >= n || text.byte(i) != 58 { return (n, count) }
+            let (next_i, next_c) = collect_json_strings(text, i + 1, depth + 1, mut out, mut count)
+            i = next_i
+            count = next_c
+            i = skip_json_ws(text, i)
+            if i < n && text.byte(i) == 44 {
+                i += 1
+                continue
+            }
+            if i < n && text.byte(i) == 125 { return (i + 1, count) }
+            return (n, count)
+        }
+        return (n, count)
+    }
+    if b == 91 {
+        i = skip_json_ws(text, i + 1)
+        if i < n && text.byte(i) == 93 { return (i + 1, count + 1) }
+        count += 1
+        while i < n {
+            let (next_i, next_c) = collect_json_strings(text, i, depth + 1, mut out, mut count)
+            i = next_i
+            count = next_c
+            i = skip_json_ws(text, i)
+            if i < n && text.byte(i) == 44 {
+                i += 1
+                continue
+            }
+            if i < n && text.byte(i) == 93 { return (i + 1, count) }
+            return (n, count)
+        }
+        return (n, count)
+    }
+    (skip_json_value(text, i, depth), count + 1)
+}
+
+priv fn parse_package_json_entries(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i = skip_json_ws(text, 0)
+    if i >= n || text.byte(i) != 123 {
+        return out
+    }
+    i = skip_json_ws(text, i + 1)
+    if i < n && text.byte(i) == 125 {
+        return out
+    }
+    while i < n {
+        i = skip_json_ws(text, i)
+        let (key, after_key) = match parse_json_string(text, i) {
+            .Some(pair) => pair,
+            .None => return out,
+        }
+        i = skip_json_ws(text, after_key)
+        if i >= n || text.byte(i) != 58 {
+            return out
+        }
+        i += 1
+        if pristine.syntax.contains_str(PKG_MANIFEST_KEYS, key) {
+            let count: u64 = 0
+            let (next_i, _) = collect_json_strings(text, i, 0, mut out, mut count)
+            i = next_i
+        } else {
+            i = skip_json_value(text, i, 0)
+        }
+        i = skip_json_ws(text, i)
+        if i < n && text.byte(i) == 44 {
+            i += 1
+            continue
+        }
+        break
+    }
+    out
+}
+
+priv fn parse_index_html_scripts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = pristine.files.ascii_lower(text)
+    if !lower.contains("<script") {
+        return out
+    }
+    let n = text.len()
+    let i: u64 = 0
+    while i + 7 <= n {
+        if lower.byte(i) == 60
+            && lower.byte(i + 1) == 115
+            && lower.byte(i + 2) == 99
+            && lower.byte(i + 3) == 114
+            && lower.byte(i + 4) == 105
+            && lower.byte(i + 5) == 112
+            && lower.byte(i + 6) == 116
+        {
+            let j = i + 7
+            if j < n {
+                let nb = lower.byte(j)
+                if !is_ws_byte(nb) && nb != 62 && nb != 47 {
+                    i += 1
+                    continue
+                }
+            }
+            let gt = j
+            while gt < n && text.byte(gt) != 62 {
+                gt += 1
+            }
+            let k = j
+            while k + 3 < gt {
+                let prev_ok = k == j || is_ws_byte(lower.byte(k - 1)) || lower.byte(k - 1) == 47
+                if prev_ok
+                    && lower.byte(k) == 115
+                    && lower.byte(k + 1) == 114
+                    && lower.byte(k + 2) == 99
+                {
+                    let m = k + 3
+                    while m < gt && is_ws_byte(text.byte(m)) { m += 1 }
+                    if m < gt && text.byte(m) == 61 {
+                        m += 1
+                        while m < gt && is_ws_byte(text.byte(m)) { m += 1 }
+                        if m < gt && (text.byte(m) == 34 || text.byte(m) == 39) {
+                            let quote = text.byte(m)
+                            let start = m + 1
+                            let end = start
+                            while end < gt && text.byte(end) != quote { end += 1 }
+                            if end < gt {
+                                let val = text[start..end].clone().trim()
+                                if !val.is_empty() {
+                                    out.push(val)
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+                k += 1
+            }
+            i = gt + 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn cleaned_manifest_target(target: str) -> Option<str> {
+    if target.is_empty() {
+        return .None
+    }
+    for i in 0..EXTERNAL_PREFIXES.len() {
+        if target.starts_with(EXTERNAL_PREFIXES[i]) {
+            return .None
+        }
+    }
+    let cut = target.len()
+    let q = target.find("?") catch { std.NotFound { .. } => cut }
+    let h = target.find("#") catch { std.NotFound { .. } => cut }
+    let end = if q < h { q } else { h }
+    let no_frag = target[0..end].clone()
+    let start: u64 = 0
+    while start < no_frag.len() && no_frag.byte(start) == 47 {
+        start += 1
+    }
+    let stripped = if start > 0 { no_frag[start..no_frag.len()].clone() } else { no_frag }
+    .Some(pristine.imports.normpath(stripped))
+}
+
+priv fn expand_manifest_targets(raw_targets: [str], cur: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..raw_targets.len() {
+        let cleaned = match cleaned_manifest_target(raw_targets[i]) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let full0 = if cur.is_empty() {
+            pristine.imports.normpath(cleaned)
+        } else {
+            pristine.imports.normpath(pristine.imports.join(cur, cleaned))
+        }
+        out.push(full0)
+        for bi in 0..BUILD_PREFIXES.len() {
+            let pref = BUILD_PREFIXES[bi]
+            if cleaned.starts_with(pref) {
+                let variant = "src/${cleaned[pref.len()..cleaned.len()]}"
+                let fullv = if cur.is_empty() {
+                    pristine.imports.normpath(variant)
+                } else {
+                    pristine.imports.normpath(pristine.imports.join(cur, variant))
+                }
+                out.push(fullv)
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_script_candidate(target: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<str> {
+    let (stem, suffix) = pristine.imports.splitext(target)
+    if pristine.syntax.contains_str(SCRIPT_EXTS, suffix) && sources.contains(target) {
+        return .Some(target.clone())
+    }
+    for i in 0..SCRIPT_EXTS.len() {
+        let cand = "${target}${SCRIPT_EXTS[i]}"
+        if sources.contains(cand) {
+            return .Some(cand)
+        }
+    }
+    for i in 0..SCRIPT_EXTS.len() {
+        let cand = pristine.imports.join(target, "index${SCRIPT_EXTS[i]}")
+        if sources.contains(cand) {
+            return .Some(cand)
+        }
+    }
+    if suffix == ".js" {
+        let t1 = "${stem}.ts"
+        if sources.contains(t1) { return .Some(t1) }
+        let t2 = "${stem}.tsx"
+        if sources.contains(t2) { return .Some(t2) }
+    } else if suffix == ".jsx" {
+        let t1 = "${stem}.tsx"
+        if sources.contains(t1) { return .Some(t1) }
+    } else if suffix == ".mjs" {
+        let t1 = "${stem}.mts"
+        if sources.contains(t1) { return .Some(t1) }
+    } else if suffix == ".cjs" {
+        let t1 = "${stem}.cts"
+        if sources.contains(t1) { return .Some(t1) }
+    }
+    .None
+}
+
+priv fn manifest_roots_for_paths(
+    all_paths: [str],
+    sources: Map<str, pristine.imports.SourceFile>,
+) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let seen_dirs: Set<str> = Set.new()
+    let py_modules: Set<str> = Set.new()
+    for i in 0..all_paths.len() {
+        let dir = pristine.imports.dirname(all_paths[i])
+        let cur = dir.clone()
+        loop {
+            if !seen_dirs.insert(cur.clone()) {
+                break
+            }
+            // Blood package.blood entry:
+            let blood_manifest = if cur.is_empty() { "package.blood" } else { "${cur}/package.blood" }
+            let blood_text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(blood_manifest)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if blood_text_opt is .Some(blood_text) && !blood_text.is_empty() {
+                let lines = blood_text.lines()
+                for li in 0..lines.len() {
+                    let line = lines[li].trim()
+                    if line.starts_with("entry:") {
+                        let raw = line[6..line.len()].clone().trim()
+                        let cleaned = pristine.checks.boundaries.trim_quotes(raw)
+                        if !cleaned.is_empty() {
+                            let full = if cur.is_empty() {
+                                cleaned
+                            } else {
+                                pristine.imports.normpath(pristine.imports.join(cur, cleaned))
+                            }
+                            out.insert(move full)
+                        }
+                    }
+                }
+            }
+            // pyproject.toml [project.scripts] / [project.gui-scripts] / [project.entry-points]
+            let py_manifest = if cur.is_empty() { "pyproject.toml" } else { "${cur}/pyproject.toml" }
+            let py_text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(py_manifest)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if py_text_opt is .Some(py_text) && !py_text.is_empty() {
+                let section = ""
+                let lines = py_text.lines()
+                for li in 0..lines.len() {
+                    let line = lines[li].trim()
+                    if line.is_empty() || line.starts_with("#") { continue }
+                    if line.starts_with("[") && line.ends_with("]") {
+                        section = line[1..(line.len() - 1)].clone().trim()
+                        continue
+                    }
+                    if section == "project.scripts"
+                        || section == "project.gui-scripts"
+                        || section.starts_with("project.entry-points")
+                        || section == "tool.poetry.scripts"
+                    {
+                        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound { .. } => .None }
+                        if eq_opt is .Some(eq) {
+                            let rhs = pristine.checks.boundaries.trim_quotes(line[(eq + 1)..line.len()].clone().trim())
+                            let colon = rhs.find(":") catch { NotFound { .. } => rhs.len() }
+                            let mod_name = rhs[0..colon].clone().trim()
+                            if !mod_name.is_empty() {
+                                py_modules.insert(mod_name)
+                            }
+                        }
+                    }
+                }
+            }
+            // package.json main / module / bin / exports
+            let pkg_manifest = if cur.is_empty() { "package.json" } else { "${cur}/package.json" }
+            let pkg_text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(pkg_manifest)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if pkg_text_opt is .Some(pkg_text) && !pkg_text.is_empty() {
+                let raw_entries = parse_package_json_entries(pkg_text)
+                let expanded = expand_manifest_targets(raw_entries.view_of(), cur)
+                for ei in 0..expanded.len() {
+                    if resolve_script_candidate(expanded[ei], sources) is .Some(hit) {
+                        out.insert(move hit)
+                    }
+                }
+            }
+            // index.html <script src="...">
+            let html_manifest = if cur.is_empty() { "index.html" } else { "${cur}/index.html" }
+            let html_text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(html_manifest)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if html_text_opt is .Some(html_text) && !html_text.is_empty() {
+                let raw_entries = parse_index_html_scripts(html_text)
+                let expanded = expand_manifest_targets(raw_entries.view_of(), cur)
+                for ei in 0..expanded.len() {
+                    if resolve_script_candidate(expanded[ei], sources) is .Some(hit) {
+                        out.insert(move hit)
+                    }
+                }
+            }
+            if cur.is_empty() || cur == "/" || cur == "." {
+                break
+            }
+            let parent = pristine.imports.dirname(cur)
+            if parent == cur {
+                break
+            }
+            cur = parent
+        }
+    }
+    if py_modules.len() > 0 {
+        let skeys = sources.keys_view()
+        let mlist = py_modules.items_view()
+        for mi in 0..mlist.len() {
+            let rel = mlist[mi].replace(".", "/")
+            let f1 = "${rel}.py"
+            let f2 = "/${rel}.py"
+            let i1 = "${rel}/__init__.py"
+            let i2 = "/${rel}/__init__.py"
+            for si in 0..skeys.len() {
+                let p = skeys[si]
+                if p.ends_with(".py") && (p == f1 || p.ends_with(f2) || p == i1 || p.ends_with(i2)) {
+                    out.insert(p.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_root_init(path: str, sources: Map<str, pristine.imports.SourceFile>) -> bool {
+    if !is_python_init(path) {
+        return false
+    }
+    let dir = pristine.imports.dirname(path)
+    if dir.is_empty() || dir == "/" || dir == "." {
+        return true
+    }
+    let parent = pristine.imports.dirname(dir)
+    let parent_init = if parent.is_empty() {
+        "__init__.py"
+    } else if parent == "/" {
+        "/__init__.py"
+    } else {
+        "${parent}/__init__.py"
+    }
+    !sources.contains(parent_init)
+}
+
+priv fn assignment_has_all(f: pristine.syntax.ParsedFile, stmt: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(f, stmt)
+    let cur: u32 = if kind == "assignment" {
+        stmt
+    } else if kind == "expression_statement" {
+        let kids = pristine.syntax.ParsedFile.named_children(f, stmt)
+        if kids.len() == 1 && pristine.syntax.ParsedFile.kind_of(f, kids[0]) == "assignment" {
+            kids[0]
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    loop {
+        if pristine.syntax.ParsedFile.child_by_field(f, cur, "left") is .Some(left) {
+            if pristine.syntax.ParsedFile.kind_of(f, left) == "identifier"
+                && pristine.syntax.ParsedFile.text_of(f, left).trim() == "__all__"
+            {
+                return true
+            }
+        }
+        if pristine.syntax.ParsedFile.child_by_field(f, cur, "type") is .Some(_) {
+            return false
+        }
+        match pristine.syntax.ParsedFile.child_by_field(f, cur, "right") {
+            .Some(right) => {
+                if pristine.syntax.ParsedFile.kind_of(f, right) == "assignment" {
+                    cur = right
+                } else {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+}
+
+priv fn defines_dunder_all(path: str, content: str) -> bool needs { pristine.ts_ffi.TsC } {
+    if !content.contains("__all__") {
+        return false
+    }
+    let f = pristine.syntax.ParsedFile.parse(path, .Python, content, false)
+    let root = pristine.syntax.ParsedFile.root(f)
+    let kids = pristine.syntax.ParsedFile.named_children(f, root)
+    for i in 0..kids.len() {
+        if assignment_has_all(f, kids[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_py_main_guard(content: str) -> bool {
+    if content.starts_with("#!") {
+        return true
+    }
+    if !content.contains("__main__") {
+        return false
+    }
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("if ") || line.starts_with("if\t") {
+            let rest = line[3..line.len()].clone().trim()
+            if rest.starts_with("__name__") {
+                let after_name = rest[8..rest.len()].clone().trim()
+                if after_name.starts_with("==") {
+                    let after_eq = after_name[2..after_name.len()].clone().trim()
+                    if (after_eq.starts_with("'__main__'") || after_eq.starts_with("\"__main__\"")) {
+                        let tail = after_eq[10..after_eq.len()].clone().trim()
+                        if tail.starts_with(":") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_standard_entrypoint(path: str, content: str) -> bool {
+    let base = pristine.files.basename(path)
+    let parent = pristine.imports.dirname(path)
+    if base == "conftest.py" {
+        return parent.is_empty() || !is_in_test_dir(parent)
+    }
+    if is_rust_root(path) || is_blood_entrypoint(path) {
+        return true
+    }
+    if pristine.files.is_test_path(path) {
+        return false
+    }
+    if pristine.syntax.contains_str(STANDARD_ENTRYPOINTS, base) {
+        return true
+    }
+    let (stem, ext) = pristine.imports.splitext(base)
+    let ext_no_dot = if ext.starts_with(".") { ext[1..ext.len()].clone() } else { ext }
+    if pristine.syntax.contains_str(NEXT_APP_STEMS, stem) && pristine.syntax.contains_str(NEXT_APP_EXTS, ext_no_dot) {
+        return true
+    }
+    if !ext_no_dot.is_empty() && stem.contains(".") && pristine.files.ascii_lower(base).contains(".config.") {
+        return true
+    }
+    if is_in_root_dir(parent) {
+        return true
+    }
+    if path.ends_with(".py") && has_py_main_guard(content) {
+        return true
+    }
+    false
+}
+
+priv fn push_adj(mut map: Map<str, Vec<str>>, key: str, value: str) {
+    let list: Vec<str> = match map.get_view(key) {
+        .Some(existing) => {
+            let v: Vec<str> = Vec.with_capacity(existing.len() + 1)
+            for i in 0..existing.len() {
+                v.push(existing[i].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    if !list.contains(value) {
+        list.push(value.clone())
+        map.insert(key.clone(), move list)
+    }
+}
+
+priv fn expand_reachable(
+    starts: [str],
+    outgoing: Map<str, Vec<str>>,
+    dir_inits: Map<str, str>,
+) -> Set<str> {
+    let reachable: Set<str> = Set.new()
+    let stack: Vec<str> = []
+    for i in 0..starts.len() {
+        if reachable.insert(starts[i].clone()) {
+            stack.push(starts[i].clone())
+        }
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        if outgoing.get_view(cur) is .Some(nexts) {
+            for i in 0..nexts.len() {
+                if reachable.insert(nexts[i].clone()) {
+                    stack.push(nexts[i].clone())
+                }
+            }
+        }
+        if dir_inits.len() > 0 && cur.ends_with(".py") {
+            let directory = pristine.imports.dirname(cur)
+            while !directory.is_empty() && directory != "/" {
+                if dir_inits.lookup(directory) is .Some(init) {
+                    if reachable.insert(init.clone()) {
+                        stack.push(init)
+                    }
+                }
+                let next_dir = pristine.imports.dirname(directory)
+                if next_dir == directory {
+                    break
+                }
+                directory = next_dir
+            }
+            if dir_inits.lookup("") is .Some(init) {
+                if reachable.insert(init.clone()) {
+                    stack.push(init)
+                }
+            }
+        }
+    }
+    reachable
+}
+
+pub fn detect_dead_modules(
+    all_paths: [str],
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+    extra_roots: Set<str>,
+    barrels: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let dir_inits: Map<str, str> = Map.new()
+    let skeys = sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        if is_python_init(p) {
+            dir_inits.insert(pristine.imports.dirname(p), p.clone())
+        }
+    }
+    let starts: Vec<str> = []
+    for i in 0..all_paths.len() {
+        let p = all_paths[i]
+        if !sources.contains(p) {
+            continue
+        }
+        let content = match sources.get_view(p) {
+            .Some(s) => s.content,
+            .None => "",
+        }
+        if extra_roots.contains(p) || is_standard_entrypoint(p, content) {
+            starts.push(p.clone())
+        }
+    }
+    if starts.len() == 0 {
+        return []
+    }
+    let outgoing: Map<str, Vec<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.source != e.target {
+            push_adj(mut outgoing, e.source, e.target)
+        }
+    }
+    let reachable = expand_reachable(starts.view_of(), outgoing, dir_inits)
+    let checked: Set<str> = Set.new()
+    for i in 0..checked_paths.len() {
+        checked.insert(checked_paths[i].clone())
+    }
+    let unreached: Vec<str> = []
+    let unreached_set: Set<str> = Set.new()
+    for i in 0..all_paths.len() {
+        let p = all_paths[i]
+        let name = pristine.files.basename(p)
+        if reachable.contains(p)
+            || !is_source_code_path(p)
+            || pristine.syntax.contains_str(pristine.imports.SCRIPT_INDEX_NAMES, name)
+            || pristine.checks.composition.is_declaration_name(name)
+            || pristine.files.is_test_path(p)
+            || is_rust_non_production(p)
+            || (is_python_init(p) && barrels.contains(p))
+        {
+            continue
+        }
+        if sources.contains(p) && unreached_set.insert(p.clone()) {
+            unreached.push(p.clone())
+        }
+    }
+    if unreached.len() == 0 {
+        return []
+    }
+    let has_any: Set<str> = Set.new()
+    let prod_importers: Map<str, Set<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.source == e.target || !unreached_set.contains(e.target) {
+            continue
+        }
+        has_any.insert(e.target.clone())
+        if !pristine.files.is_test_path(e.source) && !is_rust_non_production(e.source) {
+            let s: Set<str> = match prod_importers.get_view(e.target) {
+                .Some(existing) => {
+                    let ns: Set<str> = Set.new()
+                    let items = existing.items_view()
+                    for j in 0..items.len() { ns.insert(items[j].clone()) }
+                    ns
+                },
+                .None => Set.new(),
+            }
+            s.insert(e.source.clone())
+            prod_importers.insert(e.target.clone(), move s)
+        }
+    }
+    // Detect closed dead import islands
+    let islands: Map<str, str> = Map.new()
+    if prod_importers.len() >= 2 {
+        let island_g: Map<str, Vec<str>> = Map.new()
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if e.source != e.target && unreached_set.contains(e.source) && unreached_set.contains(e.target) {
+                push_adj(mut island_g, e.source, e.target)
+            }
+        }
+        let comps = pristine.imports.cyclic_components(island_g)
+        for c in 0..comps.len() {
+            let comp = comps[c]
+            if comp.len() < 2 { continue }
+            let items = comp.items_view()
+            let is_closed = true
+            for j in 0..items.len() {
+                if prod_importers.get_view(items[j]) is .Some(imps) {
+                    let ii = imps.items_view()
+                    for k in 0..ii.len() {
+                        if !comp.contains(ii[k]) {
+                            is_closed = false
+                            break
+                        }
+                    }
+                }
+                if !is_closed { break }
+            }
+            if is_closed {
+                for j in 0..items.len() {
+                    let node = items[j]
+                    let peers: Vec<str> = []
+                    for k in 0..items.len() {
+                        if items[k] != node && peers.len() < 3 {
+                            peers.push(items[k].clone())
+                        }
+                    }
+                    peers.sort()
+                    islands.insert(node.clone(), std.text.join(peers, ", "))
+                }
+            }
+        }
+    }
+    unreached.sort()
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..unreached.len() {
+        let p = unreached[i]
+        if !checked.contains(p) {
+            continue
+        }
+        let msg: Option<str> = if islands.lookup(p) is .Some(peers) {
+            .Some(ISLAND_MSG.replace("{}", peers))
+        } else if prod_importers.contains(p) {
+            .None
+        } else if has_any.contains(p) {
+            .Some(TEST_MSG)
+        } else {
+            .Some(ZERO_MSG)
+        }
+        if msg is .Some(m) {
+            out.push(pristine.model.Finding.code(p, 1, CHECK_ID, .Warning, m))
+        }
+    }
+    out
+}
+
+priv fn evaluate_dead_modules(
+    files: [str],
+    source_paths: [str],
+    graph: pristine.imports.ImportGraph,
+) -> Vec<pristine.model.Finding> needs { std.sys.Env, std.sys.Fs, pristine.ts_ffi.TsC } {
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
+    for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
+    let cwd = pristine.files.realpath(pristine.files.current_dir())
+    let extra_roots = manifest_roots_for_paths(source_paths, graph.sources)
+    let c_roots = contract_entrypoint_roots(source_paths, graph.sources, cwd)
+    let c_items = c_roots.items_view()
+    for i in 0..c_items.len() {
+        extra_roots.insert(c_items[i].clone())
+    }
+    let skeys = graph.sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        if is_python_init(p) && !pristine.files.is_test_path(p) && is_root_init(p, graph.sources) {
+            if graph.sources.get_view(p) is .Some(src) {
+                if defines_dunder_all(p, src.content) {
+                    extra_roots.insert(p.clone())
+                }
+            }
+        }
+    }
+    let barrels = pristine.imports.pure_barrels(graph.sources)
+    detect_dead_modules(source_paths, files, edges.view_of(), graph.sources, extra_roots, barrels)
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Env, std.sys.Fs, pristine.ts_ffi.TsC } {
+    if ctx.graph is .Some(graph) {
+        let source_paths: Vec<str> = []
+        for i in 0..graph.files.len() {
+            let p = graph.files[i]
+            if is_source_code_path(p) {
+                source_paths.push(p.clone())
+            }
+        }
+        if source_paths.len() == 0 {
+            return []
+        }
+        return evaluate_dead_modules(ctx.files.view_of(), source_paths.view_of(), graph)
+    }
+    let graph_paths = match ctx.graph_files {
+        .Some(gf) => gf,
+        .None => ctx.files.clone(),
+    }
+    if graph_paths.len() == 0 {
+        return []
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
+    let source_paths: Vec<str> = []
+    for i in 0..graph_paths.len() {
+        let p = graph_paths[i]
+        if !is_source_code_path(p) {
+            continue
+        }
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if pristine.files.is_generated(content) {
+            continue
+        }
+        source_paths.push(p.clone())
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    if sources.len() == 0 {
+        return []
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            outcomes.insert(k.clone(), checked.clone())
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    evaluate_dead_modules(ctx.files.view_of(), source_paths.view_of(), graph)
+}

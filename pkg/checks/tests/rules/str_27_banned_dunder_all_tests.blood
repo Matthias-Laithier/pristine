@@ -1,0 +1,14 @@
+namespace pristine.checks.rules.str_27_banned_dunder_all
+
+test "str_27 flags __all__ definitions, mutations, deletions, and imports" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "__all__ = ['foo']\n__all__.append('bar')\ndel __all__\nfrom m import __all__\n"
+        let bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, src, false)
+        let hits = run(bad)
+        assert(hits.len() == 4)
+        assert(hits[0].check_id == "STR-27")
+
+        let ok = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def foo():\n    return 1\n", false)
+        assert(run(ok).len() == 0)
+    }
+}

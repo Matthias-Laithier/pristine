@@ -1,0 +1,1766 @@
+/// Shared architecture helpers: Python/JS/Rust singleton facts, contract strings, and Rust backend routes.
+namespace pristine.checks.composition
+
+pub const CONTRACT_CHECK_ID: str = "DEP-13"
+pub const RUST_ROUTE_CHECK_ID: str = "DEP-14"
+pub const MIN_DUPLICATE_FILES: u64 = 2
+pub const MIN_LITERAL_LENGTH: u64 = 4
+pub const PACKED_LINE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv const DECLARATION_SUFFIXES: [str; 3] = [".d.ts", ".d.mts", ".d.cts"]
+priv const SCRIPT_SUFFIXES: [str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]
+priv const PY_EXEMPT_DIRS: [str; 4] = ["tests", "migrations", "alembic", "scripts"]
+priv const SCRIPT_EXEMPT_DIRS: [str; 5] = ["tests", "migrations", "scripts", "stories", "storybook"]
+priv const CONTRACT_ELIGIBLE_SUFFIXES: [str; 6] = [".py", ".ts", ".tsx", ".js", ".jsx", ".rs"]
+priv const CONTRACT_EXEMPT_STEMS: [str; 4] = ["constants", "contracts", "endpoints", "keys"]
+priv const RUST_EXEMPT_DIRS: [str; 3] = ["benches", "examples", "test_helpers"]
+priv const RUST_EXEMPT_FILES: [str; 4] = ["testutil.rs", "test_util.rs", "test_utils.rs", "testing.rs"]
+priv const RUST_HTTP_METHODS: [str; 5] = ["get", "post", "put", "patch", "delete"]
+priv const RUST_BACKEND_SIGNALS: [str; 12] = [
+    "axum",
+    "actix_web",
+    "rocket",
+    "warp",
+    ".route(",
+    "#[get(",
+    "#[post(",
+    "#[put(",
+    "#[patch(",
+    "#[delete(",
+    "std::env::var",
+    "env::var",
+]
+priv const RUST_SINGLETON_CONSTRUCTORS: [(str, str); 11] = [
+    ("reqwest::Client::new", "reqwest::Client"),
+    ("reqwest::Client::builder", "reqwest::Client"),
+    ("reqwest::ClientBuilder::new", "reqwest::Client"),
+    ("PgPoolOptions::new", "sqlx::PgPool"),
+    ("MySqlPoolOptions::new", "sqlx::MySqlPool"),
+    ("SqlitePoolOptions::new", "sqlx::SqlitePool"),
+    ("PgPool::connect", "sqlx::PgPool"),
+    ("SqlitePool::connect", "sqlx::SqlitePool"),
+    ("redis::Client::open", "redis::Client"),
+    ("tokio::runtime::Runtime::new", "tokio::runtime::Runtime"),
+    ("Builder::new_multi_thread", "tokio::runtime::Runtime"),
+]
+priv const PY_SINGLETON_FACTORIES: [str; 25] = [
+    "sqlalchemy.create_engine",
+    "sqlalchemy.ext.asyncio.create_async_engine",
+    "asyncpg.create_pool",
+    "redis.Redis",
+    "psycopg_pool.ConnectionPool",
+    "psycopg_pool.AsyncConnectionPool",
+    "pymongo.MongoClient",
+    "redis.from_url",
+    "motor.motor_asyncio.AsyncIOMotorClient",
+    "redis.ConnectionPool",
+    "redis.asyncio.Redis",
+    "httpx.AsyncClient",
+    "redis.asyncio.from_url",
+    "httpx.Client",
+    "aiohttp.ClientSession",
+    "requests.Session",
+    "openai.OpenAI",
+    "openai.AsyncOpenAI",
+    "anthropic.Anthropic",
+    "anthropic.AsyncAnthropic",
+    "mistralai.Mistral",
+    "boto3.Session",
+    "boto3.client",
+    "qdrant_client.QdrantClient",
+    "qdrant_client.AsyncQdrantClient",
+]
+
+// ── architecture_a common helpers ──────────────────────────────────────
+
+pub fn dotted_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "identifier" {
+        return .Some(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    if kind == "attribute" {
+        let .Some(obj) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "object") else {
+            return .None
+        }
+        let .Some(attr) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") else {
+            return .None
+        }
+        let .Some(prefix) = dotted_name(parsed, obj) else {
+            return .None
+        }
+        return .Some("${prefix}.${pristine.syntax.ParsedFile.text_of(parsed, attr)}")
+    }
+    .None
+}
+
+pub fn import_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<(str, str)> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "aliased_import" {
+        let name = pristine.syntax.ParsedFile.text_of(parsed, node)
+        return .Some((name.clone(), name))
+    }
+    let .Some(imported) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+        return .None
+    }
+    let .Some(alias) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "alias") else {
+        return .None
+    }
+    .Some((
+        pristine.syntax.ParsedFile.text_of(parsed, alias),
+        pristine.syntax.ParsedFile.text_of(parsed, imported),
+    ))
+}
+
+pub fn import_name_pairs(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<(str, str)> {
+    let names = pristine.syntax.ParsedFile.children_by_field(parsed, node, "name")
+    let out: Vec<(str, str)> = []
+    for i in 0..names.len() {
+        if import_name(parsed, names[i]) is .Some((local, orig)) {
+            if local != "*" {
+                out.push((local, orig))
+            }
+        }
+    }
+    out
+}
+
+pub fn python_module_prefix(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    let raw = if pristine.syntax.ParsedFile.kind_of(parsed, node) == "future_import_statement" {
+        "__future__"
+    } else {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, node, "module_name") {
+            .Some(m) => pristine.syntax.ParsedFile.text_of(parsed, m),
+            .None => "",
+        }
+    }
+    let level: u64 = 0
+    while level < raw.len() && raw.byte(level) == '.' {
+        level += 1
+    }
+    let mod_name = raw[level..raw.len()].clone()
+    if level == 0 && !mod_name.is_empty() {
+        "${mod_name}."
+    } else {
+        ""
+    }
+}
+
+pub fn dir_of(path: str) -> str {
+    let dir = pristine.imports.dirname(path)
+    if dir.is_empty() { "." } else { dir }
+}
+
+pub fn qualify(name: str, bindings: Map<str, str>) -> Option<str> {
+    let dot = name.find(".") catch { NotFound { .. } => name.len() }
+    let head = name[0..dot].clone()
+    let .Some(base) = bindings.lookup(head) else {
+        return .None
+    }
+    if dot >= name.len() {
+        .Some(base)
+    } else {
+        .Some("${base}.${name[(dot + 1)..name.len()]}")
+    }
+}
+
+// ── architecture_b common helpers ──────────────────────────────────────
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn ends_with_ignore_ascii_case(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() {
+        return false
+    }
+    let offset = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower_byte(text.byte(offset + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_declaration_name(name: str) -> bool {
+    for i in 0..DECLARATION_SUFFIXES.len() {
+        if ends_with_ignore_ascii_case(name, DECLARATION_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn production_text_at(current: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = if path.starts_with("/") {
+        pristine.imports.normpath(path)
+    } else {
+        pristine.imports.normpath(pristine.imports.join(current, path))
+    }
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => return .None,
+        Malformed { .. } => return .None,
+    }
+    if pristine.files.is_generated(text) {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+priv fn push_newlines_only(mut out: str, text: str, start: u64, end: u64) {
+    for i in start..end {
+        if text.byte(i) == '\n' {
+            out.push("\n")
+        }
+    }
+}
+
+pub fn strip_js_comments(text: str) -> str {
+    if !text.contains("//") && !text.contains("/*") {
+        return text.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' || b == '\'' || b == '`' {
+            let quote = b
+            let start = i
+            i += 1
+            while i < n {
+                let c = text.byte(i)
+                if c == '\\' && i + 1 < n {
+                    i += 2
+                } else if c == quote {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            out.push(text[start..i])
+        } else if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+        } else if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            let start = i
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                i += 1
+            }
+            let end = if i + 1 < n { i + 2 } else { n }
+            push_newlines_only(mut out, text, start, end)
+            i = end
+        } else {
+            let dec = std.text.decode_char(text, i)
+            let step = if dec.len > 0 { dec.len } else { 1 }
+            out.push(text[i..(i + step)])
+            i += step
+        }
+    }
+    out
+}
+
+priv fn strip_python_comments(text: str) -> str {
+    if !text.contains("#") {
+        return text.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' || b == '\'' {
+            let start = i
+            let triple = i + 2 < n && text.byte(i + 1) == b && text.byte(i + 2) == b
+            if triple {
+                i += 3
+                while i + 2 < n && !(text.byte(i) == b && text.byte(i + 1) == b && text.byte(i + 2) == b) {
+                    if text.byte(i) == '\\' && i + 1 < n {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                i = if i + 2 < n { i + 3 } else { n }
+            } else {
+                i += 1
+                while i < n && text.byte(i) != b && text.byte(i) != '\n' {
+                    if text.byte(i) == '\\' && i + 1 < n {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if i < n && text.byte(i) == b {
+                    i += 1
+                }
+            }
+            out.push(text[start..i])
+        } else if b == '#' {
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+        } else {
+            let dec = std.text.decode_char(text, i)
+            let step = if dec.len > 0 { dec.len } else { 1 }
+            out.push(text[i..(i + step)])
+            i += step
+        }
+    }
+    out
+}
+
+// ── singleton_facts extraction ─────────────────────────────────────────
+
+priv fn is_exempt_directory(directory: str, exempt_dirs: [str]) -> bool {
+    let parts = directory.split("/")
+    for i in 0..parts.len() {
+        let p = pristine.files.ascii_lower(parts[i])
+        if pristine.syntax.contains_str(exempt_dirs, p) || pristine.files.holds_test_material(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_py_singleton_eligible(path: str) -> bool {
+    let (dir, name) = pristine.imports.split(path)
+    name.ends_with(".py")
+        && name != "conftest.py"
+        && name != "__main__.py"
+        && !is_exempt_directory(dir, PY_EXEMPT_DIRS)
+        && !pristine.files.is_test_file_name(name)
+}
+
+pub fn is_script_singleton_eligible(path: str) -> bool {
+    let (dir, name) = pristine.imports.split(path)
+    let lowered = pristine.files.ascii_lower(name)
+    let has_suffix = for i in 0..SCRIPT_SUFFIXES.len() {
+        if lowered.ends_with(SCRIPT_SUFFIXES[i]) {
+            break true
+        }
+    } else { false }
+    if !has_suffix || is_declaration_name(lowered) {
+        return false
+    }
+    if lowered.contains(".config.") || lowered.contains(".stories.") || pristine.files.is_test_file_name(name) {
+        return false
+    }
+    !is_exempt_directory(dir, SCRIPT_EXEMPT_DIRS)
+}
+
+pub fn is_rust_singleton_eligible(path: str) -> bool {
+    if !path.ends_with(".rs") || pristine.files.is_test_path(path) || pristine.imports.is_rust_test_support(path) {
+        return false
+    }
+    let (dir, name) = pristine.imports.split(path)
+    if pristine.syntax.contains_str(RUST_EXEMPT_FILES, name) {
+        return false
+    }
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(RUST_EXEMPT_DIRS, parts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upsert_singleton_min(
+    mut items: Vec<pristine.model.ScriptSpecifierRecord>,
+    key: str,
+    line: u64,
+) {
+    for i in 0..items.len() {
+        if items[i].specifier == key {
+            if line < items[i].line {
+                items[i].line = line
+            }
+            return
+        }
+    }
+    items.push(pristine.model.ScriptSpecifierRecord { specifier: key.clone(), line: line })
+}
+
+priv fn rust_path_suffix_matches(callee: str, pattern: str) -> bool {
+    if callee == pattern {
+        return true
+    }
+    if callee.ends_with(pattern) && callee.len() > pattern.len() + 1 {
+        let pe = callee.len() - pattern.len()
+        return callee.byte(pe - 1) == ':' && callee.byte(pe - 2) == ':'
+    }
+    false
+}
+
+priv fn extract_rust_singletons(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.ScriptSpecifierRecord> {
+    let items: Vec<pristine.model.ScriptSpecifierRecord> = []
+    if parsed.is_test {
+        return items
+    }
+    let sem = pristine.syntax.RustFileSemantics.build(parsed)
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, call) {
+            continue
+        }
+        let callee = pristine.syntax.callee_of(parsed, call)
+        for j in 0..RUST_SINGLETON_CONSTRUCTORS.len() {
+            let (pat, key) = RUST_SINGLETON_CONSTRUCTORS[j]
+            if rust_path_suffix_matches(callee, pat) {
+                upsert_singleton_min(mut items, key, pristine.syntax.ParsedFile.line_of(parsed, call))
+                break
+            }
+        }
+    }
+    items
+}
+
+pub fn py_string_literal_value(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 114 || b == 82 || b == 117 || b == 85 || b == 98 || b == 66 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let body = s[i..s.len()].clone()
+    if body.len() >= 6 && ((body.starts_with("\"\"\"") && body.ends_with("\"\"\"")) || (body.starts_with("'''") && body.ends_with("'''"))) {
+        return .Some(body[3..(body.len() - 3)].clone())
+    }
+    if body.len() >= 2 && ((body.starts_with("\"") && body.ends_with("\"")) || (body.starts_with("'") && body.ends_with("'"))) {
+        return .Some(body[1..(body.len() - 1)].clone())
+    }
+    .None
+}
+
+priv fn boto3_service_name(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    for i in 0..kids.len() {
+        let kid = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, kid) != "keyword_argument" {
+            let raw = pristine.syntax.ParsedFile.text_of(parsed, kid)
+            if py_string_literal_value(raw) is .Some(svc) {
+                return .Some(svc)
+            }
+        }
+    }
+    for i in 0..kids.len() {
+        let kid = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, kid) == "keyword_argument" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, kid, "name") is .Some(name_node) {
+                if pristine.syntax.ParsedFile.text_of(parsed, name_node).trim() == "service_name" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, kid, "value") is .Some(val_node) {
+                        if py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, val_node)) is .Some(svc) {
+                            return .Some(svc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn py_from_imported_map(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    let imported: Map<str, str> = Map.new()
+    let from_nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "import_from_statement")
+    for i in 0..from_nodes.len() {
+        let pairs = import_name_pairs(parsed, from_nodes[i])
+        for j in 0..pairs.len() {
+            let (local, orig) = pairs[j]
+            imported.insert(local.clone(), orig.clone())
+        }
+    }
+    let fut_nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "future_import_statement")
+    for i in 0..fut_nodes.len() {
+        let pairs = import_name_pairs(parsed, fut_nodes[i])
+        for j in 0..pairs.len() {
+            let (local, orig) = pairs[j]
+            imported.insert(local.clone(), orig.clone())
+        }
+    }
+    imported
+}
+
+priv fn py_dotted_root_and_tail(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<(str, str)> {
+    let .Some(attr_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") else {
+        return .None
+    }
+    let tail = pristine.syntax.ParsedFile.text_of(parsed, attr_node)
+    let .Some(cur) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "object") else {
+        return .None
+    }
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "attribute" {
+        let .Some(next) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "object") else {
+            return .None
+        }
+        cur = next
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, cur) == "identifier" {
+        .Some((pristine.syntax.ParsedFile.text_of(parsed, cur), tail))
+    } else {
+        .None
+    }
+}
+
+priv fn py_last_segment(dotted: str) -> str {
+    let dot = dotted.rfind(".") catch { std.NotFound { .. } => return dotted.clone() }
+    dotted[(dot + 1)..dotted.len()].clone()
+}
+
+priv fn extract_py_singletons(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.ScriptSpecifierRecord> {
+    let items: Vec<pristine.model.ScriptSpecifierRecord> = []
+    if !parsed.text.contains("(") {
+        return items
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let imported = py_from_imported_map(parsed)
+    let local_classes: Set<str> = Set.new()
+    let classes: Vec<u32> = []
+    if parsed.text.contains("class ") {
+        classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+        for i in 0..classes.len() {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, classes[i], "name") is .Some(n) {
+                local_classes.insert(pristine.syntax.ParsedFile.text_of(parsed, n))
+            }
+        }
+    }
+    let has_pydantic = parsed.text.contains("pydantic_settings") && parsed.text.contains("BaseSettings")
+    for i in 0..classes.len() {
+        let cls = classes[i]
+        let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "name") else {
+            continue
+        }
+        let .Some(supers) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") else {
+            continue
+        }
+        let cls_name = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+        let base_nodes = pristine.syntax.ParsedFile.named_children(parsed, supers)
+        for bi in 0..base_nodes.len() {
+            let .Some(base) = dotted_name(parsed, base_nodes[bi]) else {
+                continue
+            }
+            if has_pydantic {
+                if qualify(base, bindings) is .Some(qb) {
+                    if qb == "pydantic_settings.BaseSettings" {
+                        items.push(pristine.model.ScriptSpecifierRecord {
+                            specifier: "D:${cls_name}",
+                            line: 0,
+                        })
+                    }
+                }
+            }
+            if local_classes.contains(base) {
+                items.push(pristine.model.ScriptSpecifierRecord {
+                    specifier: "L:${cls_name}:${base}",
+                    line: 0,
+                })
+            } else {
+                let tail = py_last_segment(base)
+                items.push(pristine.model.ScriptSpecifierRecord {
+                    specifier: "E:${cls_name}:${tail}",
+                    line: 0,
+                })
+                if imported.lookup(base) is .Some(orig) {
+                    items.push(pristine.model.ScriptSpecifierRecord {
+                        specifier: "E:${cls_name}:${orig}",
+                        line: 0,
+                    })
+                }
+            }
+        }
+    }
+    let settings_calls: Map<str, u64> = Map.new()
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+        let handled_factory = false
+        if dotted_name(parsed, func) is .Some(callee) {
+            if qualify(callee, bindings) is .Some(raw_canon) {
+                let canon = if raw_canon == "redis.Redis.from_url" {
+                    "redis.from_url"
+                } else if raw_canon == "redis.asyncio.Redis.from_url" {
+                    "redis.asyncio.from_url"
+                } else {
+                    raw_canon
+                }
+                if canon == "boto3.client" {
+                    if boto3_service_name(parsed, call) is .Some(svc) {
+                        upsert_singleton_min(mut items, "boto3.client(\"${svc}\")", line)
+                    }
+                    handled_factory = true
+                } else if pristine.syntax.contains_str(PY_SINGLETON_FACTORIES, canon) {
+                    upsert_singleton_min(mut items, canon, line)
+                    handled_factory = true
+                }
+            }
+        }
+        if handled_factory {
+            continue
+        }
+        let fkind = pristine.syntax.ParsedFile.kind_of(parsed, func)
+        if fkind == "identifier" {
+            let callee = pristine.syntax.ParsedFile.text_of(parsed, func)
+            let base = imported.lookup(callee) ?? callee.clone()
+            let marker = if local_classes.contains(callee) { callee.clone() } else { "" }
+            let k = "${base}:${marker}"
+            match settings_calls.lookup(k) {
+                .None => { settings_calls.insert(k, line) },
+                .Some(prev) => { if line < prev { settings_calls.insert(k, line) } },
+            }
+        } else if fkind == "attribute" {
+            if py_dotted_root_and_tail(parsed, func) is .Some((root_name, tail)) {
+                if bindings.contains(root_name) || imported.contains(root_name) {
+                    let k = "${tail}:"
+                    match settings_calls.lookup(k) {
+                        .None => { settings_calls.insert(k, line) },
+                        .Some(prev) => { if line < prev { settings_calls.insert(k, line) } },
+                    }
+                }
+            }
+        }
+    }
+    if settings_calls.len() > 0 {
+        let skeys = settings_calls.keys_view()
+        let packed_parts: Vec<str> = []
+        for i in 0..skeys.len() {
+            let k = skeys[i]
+            let l = settings_calls.lookup(k) ?? 0
+            packed_parts.push("${k}:${l}")
+        }
+        items.push(pristine.model.ScriptSpecifierRecord {
+            specifier: std.text.join(packed_parts, "\n"),
+            line: PACKED_LINE,
+        })
+    }
+    items
+}
+
+priv fn js_singleton_key(pkg: str, name: str) -> Option<(str, bool)> {
+    if pkg == "@prisma/client" && name == "PrismaClient" { return .Some(("PrismaClient", true)) }
+    if pkg == "ioredis" && (name == "default" || name == "Redis") { return .Some(("ioredis.Redis", true)) }
+    if pkg == "redis" && name == "createClient" { return .Some(("redis.createClient", false)) }
+    if pkg == "@supabase/supabase-js" && name == "createClient" { return .Some(("supabase.createClient", false)) }
+    if pkg == "@tanstack/react-query" && name == "QueryClient" { return .Some(("QueryClient", true)) }
+    if pkg == "openai" && (name == "default" || name == "OpenAI") { return .Some(("openai.OpenAI", true)) }
+    if pkg == "@anthropic-ai/sdk" && (name == "default" || name == "Anthropic") { return .Some(("Anthropic", true)) }
+    if pkg == "@mistralai/mistralai" && name == "Mistral" { return .Some(("Mistral", true)) }
+    if pkg == "@aws-sdk/client-s3" && name == "S3Client" { return .Some(("S3Client", true)) }
+    if pkg == "@aws-sdk/client-dynamodb" && name == "DynamoDBClient" { return .Some(("DynamoDBClient", true)) }
+    if pkg == "mongodb" && name == "MongoClient" { return .Some(("MongoClient", true)) }
+    if pkg == "pg" && name == "Pool" { return .Some(("pg.Pool", true)) }
+    if (pkg == "mysql2" || pkg == "mysql2/promise") && name == "createPool" { return .Some(("mysql2.createPool", false)) }
+    .None
+}
+
+priv fn count_newlines_before(text: str, pos: u64) -> u64 {
+    let lines: u64 = 1
+    let limit = if pos < text.len() { pos } else { text.len() }
+    for i in 0..limit {
+        if text.byte(i) == '\n' {
+            lines += 1
+        }
+    }
+    lines
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn find_script_singleton_line(cleaned: str, local: str, is_constructor: bool) -> Option<u64> {
+    if local.is_empty() {
+        return .None
+    }
+    let from: u64 = 0
+    while from < cleaned.len() {
+        let pos = cleaned.find_from(local, from) catch { NotFound { .. } => return .None }
+        let after = pos + local.len()
+        let j = after
+        while j < cleaned.len() && (cleaned.byte(j) == ' ' || cleaned.byte(j) == '\t' || cleaned.byte(j) == '\n' || cleaned.byte(j) == '\r') {
+            j += 1
+        }
+        if j < cleaned.len() && cleaned.byte(j) == '(' {
+            if is_constructor {
+                let k = pos
+                while k > 0 && (cleaned.byte(k - 1) == ' ' || cleaned.byte(k - 1) == '\t' || cleaned.byte(k - 1) == '\n' || cleaned.byte(k - 1) == '\r') {
+                    k -= 1
+                }
+                if k < pos && k >= 3 && cleaned.byte(k - 3) == 'n' && cleaned.byte(k - 2) == 'e' && cleaned.byte(k - 1) == 'w' {
+                    let ok = k == 3 || !is_word_byte(cleaned.byte(k - 4))
+                    if ok {
+                        return .Some(count_newlines_before(cleaned, k - 3))
+                    }
+                }
+            } else {
+                let prev_word = pos > 0 && is_word_byte(cleaned.byte(pos - 1))
+                let first_word = is_word_byte(local.byte(0))
+                if prev_word != first_word {
+                    return .Some(count_newlines_before(cleaned, pos))
+                }
+            }
+        }
+        from = after
+    }
+    .None
+}
+
+priv fn extract_script_singletons(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.ScriptSpecifierRecord> {
+    let items: Vec<pristine.model.ScriptSpecifierRecord> = []
+    let cleaned = strip_js_comments(parsed.text)
+    let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+    for i in 0..imports.len() {
+        let stmt = imports[i]
+        let stmt_text = pristine.syntax.ParsedFile.text_of(parsed, stmt)
+        if stmt_text.starts_with("import type ") {
+            continue
+        }
+        let .Some(source_node) = pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "source") else {
+            continue
+        }
+        let pkg = match pristine.clients.string_content(parsed, .Some(source_node)) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "import_clause" {
+                let ckids = pristine.syntax.ParsedFile.named_children(parsed, kids[j])
+                for k in 0..ckids.len() {
+                    let ck = pristine.syntax.ParsedFile.kind_of(parsed, ckids[k])
+                    if ck == "identifier" {
+                        let local = pristine.syntax.ParsedFile.text_of(parsed, ckids[k])
+                        if js_singleton_key(pkg, "default") is .Some((key, is_ctor)) {
+                            if find_script_singleton_line(cleaned, local, is_ctor) is .Some(line) {
+                                upsert_singleton_min(mut items, key, line)
+                            }
+                        }
+                    } else if ck == "named_imports" {
+                        let specs = pristine.syntax.ParsedFile.named_children(parsed, ckids[k])
+                        for s in 0..specs.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, specs[s]) == "import_specifier" {
+                                let name_node = pristine.syntax.ParsedFile.child_by_field(parsed, specs[s], "name")
+                                let alias_node = pristine.syntax.ParsedFile.child_by_field(parsed, specs[s], "alias")
+                                let orig = match name_node {
+                                    .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+                                    .None => "",
+                                }
+                                let local = match alias_node {
+                                    .Some(a) => pristine.syntax.ParsedFile.text_of(parsed, a),
+                                    .None => orig.clone(),
+                                }
+                                if js_singleton_key(pkg, orig) is .Some((key, is_ctor)) {
+                                    if find_script_singleton_line(cleaned, local, is_ctor) is .Some(line) {
+                                        upsert_singleton_min(mut items, key, line)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+pub fn extract_singleton_facts_from_parsed(parsed: pristine.syntax.ParsedFile) -> Option<pristine.model.SingletonFacts> {
+    match parsed.language {
+        .Python => if is_py_singleton_eligible(parsed.path) {
+            .Some(pristine.model.SingletonFacts { items: extract_py_singletons(parsed) })
+        } else {
+            .None
+        },
+        .Rust => if is_rust_singleton_eligible(parsed.path) && !parsed.is_test {
+            .Some(pristine.model.SingletonFacts { items: extract_rust_singletons(parsed) })
+        } else {
+            .None
+        },
+        .JavaScript | .TypeScript | .Tsx => if is_script_singleton_eligible(parsed.path) {
+            .Some(pristine.model.SingletonFacts { items: extract_script_singletons(parsed) })
+        } else {
+            .None
+        },
+        .Blood => .None,
+    }
+}
+
+// ── contract_strings extraction ────────────────────────────────────────
+
+pub fn is_contract_eligible(path: str) -> bool {
+    let (_, name) = pristine.imports.split(path)
+    let (stem, ext) = pristine.imports.splitext(name)
+    let lower_ext = pristine.files.ascii_lower(ext)
+    if !pristine.syntax.contains_str(CONTRACT_ELIGIBLE_SUFFIXES, lower_ext) {
+        return false
+    }
+    if ends_with_ignore_ascii_case(path, ".d.ts") {
+        return false
+    }
+    if lower_ext == ".rs" && pristine.imports.is_rust_test_support(path) {
+        return false
+    }
+    if pristine.syntax.contains_str(CONTRACT_EXEMPT_STEMS, pristine.files.ascii_lower(stem)) {
+        return false
+    }
+    !pristine.files.is_test_path(path)
+}
+
+priv fn record_contract_hit(
+    mut found: Vec<pristine.model.ContractHit>,
+    kind: str,
+    symbol: str,
+    line: u64,
+) {
+    if symbol.len() < MIN_LITERAL_LENGTH {
+        return
+    }
+    for i in 0..found.len() {
+        if found[i].kind == kind && found[i].symbol == symbol {
+            if line < found[i].line {
+                found[i].line = line
+            }
+            return
+        }
+    }
+    found.push(pristine.model.ContractHit {
+        kind: kind.clone(),
+        symbol: symbol.clone(),
+        line: line,
+    })
+}
+
+priv fn is_route_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '/'
+        || b == '{'
+        || b == '}'
+        || b == '-'
+}
+
+priv fn is_route_value(s: str) -> bool {
+    if !s.starts_with("/") {
+        return false
+    }
+    let after: u64 = 0
+    if s.starts_with("/api/") {
+        after = 5
+    } else if s.starts_with("/v") {
+        let i: u64 = 2
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+        }
+        if i == 2 || i >= s.len() || s.byte(i) != '/' {
+            return false
+        }
+        after = i + 1
+    } else {
+        return false
+    }
+    if after >= s.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_route_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_event_value(s: str) -> bool {
+    if s.len() < 4 {
+        return false
+    }
+    let first = s.byte(0)
+    if !(first >= 'a' && first <= 'z') {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+            || b == ':'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_quoted_arg(text: str, pos: u64) -> Option<(str, u64)> {
+    let i = pos
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    if i >= text.len() || text.byte(i) != '(' {
+        return .None
+    }
+    i += 1
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    if i >= text.len() {
+        return .None
+    }
+    let q = text.byte(i)
+    if q != '\'' && q != '"' && q != '`' {
+        return .None
+    }
+    let start = i + 1
+    let j = start
+    while j < text.len() && text.byte(j) != q && text.byte(j) != '\n' {
+        j += 1
+    }
+    if j >= text.len() || text.byte(j) != q {
+        return .None
+    }
+    .Some((text[start..j].clone(), j + 1))
+}
+
+priv fn starts_with_at(text: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > text.len() {
+        return false
+    }
+    for k in 0..nlen {
+        if text.byte(pos + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.model.ContractHit> {
+    let found: Vec<pristine.model.ContractHit> = []
+    let i: u64 = 0
+    let n = cleaned.len()
+    let line: u64 = 1
+    while i < n {
+        let b = cleaned.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        if b >= 128 {
+            i += 1
+            continue
+        }
+        // Storage keys: localStorage/sessionStorage.(getItem|setItem|removeItem)('key')
+        if !is_python && (b == 'l' || b == 's') && (starts_with_at(cleaned, i, "localStorage.") || starts_with_at(cleaned, i, "sessionStorage.")) {
+            let is_prev_word = i > 0 && is_word_byte(cleaned.byte(i - 1))
+            if !is_prev_word {
+                let prefix_len: u64 = if b == 'l' { 13 } else { 15 }
+                let mlen: u64 = if starts_with_at(cleaned, i + prefix_len, "getItem") || starts_with_at(cleaned, i + prefix_len, "setItem") {
+                    7
+                } else if starts_with_at(cleaned, i + prefix_len, "removeItem") {
+                    10
+                } else {
+                    0
+                }
+                if mlen > 0 {
+                    if read_quoted_arg(cleaned, i + prefix_len + mlen) is .Some((val, next_pos)) {
+                        record_contract_hit(mut found, "storage", val, line)
+                        i = next_pos
+                        continue
+                    }
+                }
+            }
+        }
+        // queryKey: ['key']
+        if !is_python && b == 'q' && starts_with_at(cleaned, i, "queryKey") {
+            let is_prev_word = i > 0 && is_word_byte(cleaned.byte(i - 1))
+            if !is_prev_word {
+                let k = i + 8
+                while k < n && (cleaned.byte(k) == ' ' || cleaned.byte(k) == '\t') { k += 1 }
+                if k < n && cleaned.byte(k) == ':' {
+                    k += 1
+                    while k < n && (cleaned.byte(k) == ' ' || cleaned.byte(k) == '\t') { k += 1 }
+                    if k < n && cleaned.byte(k) == '[' {
+                        k += 1
+                        while k < n && (cleaned.byte(k) == ' ' || cleaned.byte(k) == '\t') { k += 1 }
+                        if k < n && (cleaned.byte(k) == '\'' || cleaned.byte(k) == '"') {
+                            let q = cleaned.byte(k)
+                            let start = k + 1
+                            let j = start
+                            while j < n && cleaned.byte(j) != q && cleaned.byte(j) != '\n' { j += 1 }
+                            if j < n && cleaned.byte(j) == q {
+                                record_contract_hit(mut found, "queryKey", cleaned[start..j].clone(), line)
+                                i = j + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // fetch('/api/...')
+        if b == 'f' && starts_with_at(cleaned, i, "fetch") && (i == 0 || !is_word_byte(cleaned.byte(i - 1))) {
+            if read_quoted_arg(cleaned, i + 5) is .Some((val, _)) {
+                if is_route_value(val) {
+                    record_contract_hit(mut found, "route", val, line)
+                }
+            }
+        }
+        // @router.get('/api/...')
+        if b == '@' {
+            let k = i + 1
+            while k < n && (is_word_byte(cleaned.byte(k)) || cleaned.byte(k) == '.') { k += 1 }
+            let deco = cleaned[(i + 1)..k].clone()
+            let dot_idx: Option<u64> = .None
+            for d in 0..deco.len() {
+                if deco.byte(d) == '.' { dot_idx = .Some(d) }
+            }
+            if dot_idx is .Some(di) {
+                let verb = deco[(di + 1)..deco.len()].clone()
+                if pristine.syntax.contains_str(RUST_HTTP_METHODS, verb) {
+                    if read_quoted_arg(cleaned, k) is .Some((val, _)) {
+                        if is_route_value(val) {
+                            record_contract_hit(mut found, "route", val, line)
+                        }
+                    }
+                }
+            }
+        }
+        // emit/publish/subscribe('event.name')
+        let ev_len: u64 = if b == 'e' && starts_with_at(cleaned, i, "emit") {
+            4
+        } else if b == 'p' && starts_with_at(cleaned, i, "publish") {
+            7
+        } else if b == 's' && starts_with_at(cleaned, i, "subscribe") {
+            9
+        } else {
+            0
+        }
+        if ev_len > 0 && (i == 0 || !is_word_byte(cleaned.byte(i - 1))) {
+            if read_quoted_arg(cleaned, i + ev_len) is .Some((val, _)) {
+                if is_event_value(val) {
+                    record_contract_hit(mut found, "event", val, line)
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn rust_contract_has_marker(text: str) -> bool {
+    text.contains("/api/")
+        || text.contains("/v")
+        || text.contains("emit")
+        || text.contains("publish")
+        || text.contains("subscribe")
+}
+
+priv fn read_rust_string_at(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    let i = pos
+    if i >= n {
+        return .None
+    }
+    if text.byte(i) == '"' {
+        let start = i + 1
+        let j = start
+        while j < n {
+            let c = text.byte(j)
+            if c == '\\' && j + 1 < n {
+                return .None
+            }
+            if c == '"' {
+                return .Some((text[start..j].clone(), j + 1))
+            }
+            j += 1
+        }
+        return .None
+    }
+    if text.byte(i) == 'r' {
+        let hashes: u64 = 0
+        let j = i + 1
+        while j < n && text.byte(j) == '#' {
+            hashes += 1
+            j += 1
+        }
+        if j >= n || text.byte(j) != '"' {
+            return .None
+        }
+        let start = j + 1
+        let k = start
+        while k < n {
+            if text.byte(k) == '"' {
+                let matched = for h in 0..hashes {
+                    if k + 1 + h >= n || text.byte(k + 1 + h) != '#' {
+                        break false
+                    }
+                } else { true }
+                if matched {
+                    return .Some((text[start..k].clone(), k + 1 + hashes))
+                }
+            }
+            k += 1
+        }
+    }
+    .None
+}
+
+priv fn read_rust_first_string_arg(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    let i = pos
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    if i >= n || text.byte(i) != '(' {
+        return .None
+    }
+    i += 1
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    read_rust_string_at(text, i)
+}
+
+priv fn rust_contract_kind(name: str) -> Option<str> {
+    if name == "get" || name == "post" || name == "put" || name == "patch" || name == "delete" || name == "route" || name == "fetch" {
+        .Some("route")
+    } else if name == "emit" || name == "publish" || name == "subscribe" {
+        .Some("event")
+    } else {
+        .None
+    }
+}
+
+priv fn rust_is_test_attr_body(body: str) -> bool {
+    let trimmed = body.trim()
+    trimmed == "test"
+        || trimmed.starts_with("test(")
+        || trimmed.contains("test)")
+        || (trimmed.starts_with("cfg(") && trimmed.contains("test") && !trimmed.contains("not(test)"))
+}
+
+priv fn scan_rust_contract_literals(text: str) -> Vec<pristine.model.ContractHit> {
+    let found: Vec<pristine.model.ContractHit> = []
+    if !rust_contract_has_marker(text) {
+        return found
+    }
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let depth: u64 = 0
+    let pending_test = false
+    let skip_depth: Option<u64> = .None
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        // Line comment
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        // Block comment
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                if text.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        // Attribute #[...] or #![...]
+        if b == '#' && i + 1 < n && (text.byte(i + 1) == '[' || (text.byte(i + 1) == '!' && i + 2 < n && text.byte(i + 2) == '[')) {
+            let is_inner = text.byte(i + 1) == '!'
+            let attr_line = line
+            let j = if is_inner { i + 3 } else { i + 2 }
+            let attr_start = j
+            let bdepth: u64 = 1
+            while j < n && bdepth > 0 {
+                let c = text.byte(j)
+                if c == '[' { bdepth += 1 }
+                else if c == ']' { bdepth -= 1 }
+                else if c == '\n' { line += 1 }
+                j += 1
+            }
+            let attr_end = if j > attr_start { j - 1 } else { attr_start }
+            let body = text[attr_start..attr_end].clone()
+            if rust_is_test_attr_body(body) {
+                if is_inner {
+                    if skip_depth.is_none() {
+                        if depth == 0 {
+                            return found
+                        }
+                        skip_depth = .Some(depth - 1)
+                    }
+                } else {
+                    pending_test = true
+                }
+            } else if skip_depth.is_none() && !pending_test {
+                // Route attributes like #[get("/api/v1/orders")] or #[actix_web::get("/api/v1/orders")]
+                let p_idx = body.find("(") catch { NotFound { .. } => body.len() }
+                let head = body[0..p_idx].clone().trim()
+                let name = head.clone()
+                let s: u64 = 0
+                while s + 1 < head.len() {
+                    if head.byte(s) == ':' && head.byte(s + 1) == ':' {
+                        name = head[(s + 2)..head.len()].clone()
+                        s += 2
+                    } else {
+                        s += 1
+                    }
+                }
+                if name == "get" || name == "post" || name == "put" || name == "patch" || name == "delete" || name == "route" {
+                    if p_idx < body.len() {
+                        if read_rust_first_string_arg(body, p_idx) is .Some((val, _)) {
+                            if is_route_value(val) {
+                                record_contract_hit(mut found, "route", val, attr_line)
+                            }
+                        }
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        // Skip string literals so keywords/braces inside strings don't corrupt depth
+        if b == '"' {
+            i += 1
+            while i < n {
+                let c = text.byte(i)
+                if c == '\\' && i + 1 < n {
+                    if text.byte(i + 1) == '\n' { line += 1 }
+                    i += 2
+                } else if c == '"' {
+                    i += 1
+                    break
+                } else {
+                    if c == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == 'r' && i + 1 < n && (text.byte(i + 1) == '#' || text.byte(i + 1) == '"') {
+            if i == 0 || !is_word_byte(text.byte(i - 1)) {
+                if read_rust_string_at(text, i) is .Some((val, next_i)) {
+                    for p in i..next_i {
+                        if text.byte(p) == '\n' { line += 1 }
+                    }
+                    let _ = val
+                    i = next_i
+                    continue
+                }
+            }
+        }
+        // Track braces for test module skipping
+        if b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            if skip_depth is .Some(sd) {
+                if depth <= sd {
+                    skip_depth = .None
+                }
+            }
+            i += 1
+            continue
+        }
+        if b == ';' && pending_test {
+            pending_test = false
+            i += 1
+            continue
+        }
+        // Char literal
+        if b == '\'' {
+            if i + 2 < n && text.byte(i + 1) == '\\' {
+                i += 4
+                continue
+            }
+            if i + 2 < n && text.byte(i + 2) == '\'' {
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        // Identifiers: check `mod test(s)` and contract calls
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && is_word_byte(text.byte(i)) { i += 1 }
+            let ident = text[start..i].clone()
+            if skip_depth.is_some() {
+                continue
+            }
+            if pending_test {
+                if ident == "mod" || ident == "fn" || ident == "impl" || ident == "struct" || ident == "enum" || ident == "trait" || ident == "const" || ident == "static" {
+                    skip_depth = .Some(depth)
+                    pending_test = false
+                }
+                continue
+            }
+            if ident == "mod" {
+                let k = i
+                while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t') { k += 1 }
+                let ns = k
+                while k < n && is_word_byte(text.byte(k)) { k += 1 }
+                let mname = text[ns..k].clone()
+                if mname == "test" || mname == "tests" {
+                    let bpos = k
+                    while bpos < n && (text.byte(bpos) == ' ' || text.byte(bpos) == '\t' || text.byte(bpos) == '\n' || text.byte(bpos) == '\r') {
+                        bpos += 1
+                    }
+                    if bpos < n && text.byte(bpos) == '{' {
+                        skip_depth = .Some(depth)
+                    }
+                }
+                continue
+            }
+            if rust_contract_kind(ident) is .Some(kind) {
+                if read_rust_first_string_arg(text, i) is .Some((val, _)) {
+                    let valid = if kind == "route" { is_route_value(val) } else { is_event_value(val) }
+                    if valid {
+                        record_contract_hit(mut found, kind, val, line)
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn extract_contract_hits(path: str, text: str) -> Vec<pristine.model.ContractHit> {
+    if !is_contract_eligible(path) {
+        return []
+    }
+    if path.ends_with(".rs") {
+        return scan_rust_contract_literals(text)
+    }
+    let is_python = path.ends_with(".py")
+    let cleaned = if is_python {
+        strip_python_comments(text)
+    } else {
+        strip_js_comments(text)
+    }
+    scan_contract_literals(cleaned, is_python)
+}
+
+// ── rust_backend extraction & duplicate route findings ─────────────────
+
+priv fn rust_route_param_norm(segment: str) -> str {
+    if (segment.starts_with(":") && segment.len() > 1)
+        || (segment.starts_with("<") && segment.ends_with(">") && segment.len() > 2)
+        || (segment.starts_with("{") && segment.ends_with("}") && segment.len() >= 2)
+        || (segment.len() >= 3 && segment.byte(0) == 36 && segment.byte(1) == 123 && segment.byte(segment.len() - 1) == 125)
+        || (segment.starts_with("[") && segment.ends_with("]") && segment.len() >= 2)
+    {
+        "{}"
+    } else {
+        segment.clone()
+    }
+}
+
+pub fn norm_route(parts: [str]) -> str {
+    let segs: Vec<str> = []
+    for i in 0..parts.len() {
+        let raw = parts[i]
+        if raw.is_empty() {
+            continue
+        }
+        let q = raw.find("?") catch { NotFound { .. } => raw.len() }
+        let no_q = raw[0..q].clone()
+        let pieces = no_q.split("/")
+        for j in 0..pieces.len() {
+            if !pieces[j].is_empty() {
+                segs.push(rust_route_param_norm(pieces[j]))
+            }
+        }
+    }
+    if segs.len() == 0 {
+        return "/"
+    }
+    let out = ""
+    for i in 0..segs.len() {
+        out.push("/")
+        out.push(segs[i])
+    }
+    out
+}
+
+priv fn has_rust_backend_signal(text: str) -> bool {
+    for i in 0..RUST_BACKEND_SIGNALS.len() {
+        if text.contains(RUST_BACKEND_SIGNALS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_backend_is_test_file(path: str) -> bool {
+    let name = pristine.files.basename(path)
+    pristine.files.is_test_path(path)
+        || name == "tests.rs"
+        || name == "tests_support.rs"
+        || name.ends_with("_tests.rs")
+}
+
+priv fn rust_http_method_upper(name: str) -> Option<str> {
+    let short = name.clone()
+    let i: u64 = 0
+    while i + 1 < name.len() {
+        if name.byte(i) == ':' && name.byte(i + 1) == ':' {
+            short = name[(i + 2)..name.len()].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if short == "get" { .Some("GET") }
+    else if short == "post" { .Some("POST") }
+    else if short == "put" { .Some("PUT") }
+    else if short == "patch" { .Some("PATCH") }
+    else if short == "delete" { .Some("DELETE") }
+    else { .None }
+}
+
+priv fn rust_backend_call_name(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+        return match pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") {
+            .Some(f) => .Some(pristine.syntax.ParsedFile.text_of(parsed, f)),
+            .None => .None,
+        }
+    }
+    .Some(pristine.syntax.ParsedFile.compact_text(parsed, func))
+}
+
+priv fn rust_backend_arg(parsed: pristine.syntax.ParsedFile, call: u32, index: u64) -> Option<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    if index < kids.len() {
+        .Some(kids[index])
+    } else {
+        .None
+    }
+}
+
+priv fn rust_backend_str_val(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind != "string_literal" && kind != "raw_string_literal" {
+        return .None
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let quote = raw.find("\"") catch { NotFound { .. } => return .None }
+    let hashes: u64 = 0
+    for i in 0..quote {
+        if raw.byte(i) == '#' { hashes += 1 }
+    }
+    if raw.len() < quote + 2 + hashes {
+        return .None
+    }
+    let end = raw.len() - 1 - hashes
+    if end <= quote + 1 {
+        return .None
+    }
+    .Some(raw[(quote + 1)..end].clone())
+}
+
+priv fn rust_backend_path_arg(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(arg) = rust_backend_arg(parsed, call, 0) else {
+        return .None
+    }
+    let .Some(val) = rust_backend_str_val(parsed, arg) else {
+        return .None
+    }
+    if val.starts_with("/") { .Some(val) } else { .None }
+}
+
+priv fn rust_handler_methods(parsed: pristine.syntax.ParsedFile, handler: u32) -> Vec<str> {
+    let methods: Vec<str> = []
+    let cur = handler
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "call_expression" {
+        if rust_backend_call_name(parsed, cur) is .Some(n) {
+            if rust_http_method_upper(n) is .Some(m) {
+                methods.push(m)
+            }
+        }
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "function") else {
+            break
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+            break
+        }
+        let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+            break
+        }
+        cur = val
+    }
+    let rev: Vec<str> = []
+    let idx = methods.len()
+    while idx > 0 {
+        idx -= 1
+        rev.push(methods[idx].clone())
+    }
+    rev
+}
+
+priv fn rust_router_key_for_call(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let cur = call
+    while pristine.syntax.ParsedFile.parent_of(parsed, cur) is .Some(parent) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if pk == "field_expression" {
+            if pristine.syntax.ParsedFile.parent_of(parsed, parent) is .Some(outer_call) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, outer_call) == "call_expression" {
+                    cur = outer_call
+                    continue
+                }
+            }
+        }
+        break
+    }
+    let root = cur
+    while pristine.syntax.ParsedFile.kind_of(parsed, root) == "call_expression" {
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, root, "function") else {
+            break
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+            break
+        }
+        let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+            break
+        }
+        root = val
+    }
+    let scope_start: u64 = 0
+    let anc = pristine.syntax.ParsedFile.parent_of(parsed, cur)
+    while anc is .Some(a) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, a)
+        if ak == "function_item" || ak == "closure_expression" {
+            scope_start = pristine.syntax.ParsedFile.node(parsed, a).start_byte.to_u64()
+            break
+        }
+        anc = pristine.syntax.ParsedFile.parent_of(parsed, a)
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, root) == "identifier" {
+        .Some("var:${scope_start}:${pristine.syntax.ParsedFile.text_of(parsed, root)}")
+    } else {
+        .Some("chain:${scope_start}:${pristine.syntax.ParsedFile.node(parsed, root).start_byte}")
+    }
+}
+
+pub fn extract_rust_backend(parsed: pristine.syntax.ParsedFile) -> pristine.model.RustBackendFacts {
+    let routes: Vec<pristine.model.BackendRoute> = []
+    let env_keys: Vec<pristine.model.BackendEnvEntry> = []
+    let has_unresolved = false
+    if rust_backend_is_test_file(parsed.path) || !has_rust_backend_signal(parsed.text) {
+        return pristine.model.RustBackendFacts {
+            routes: routes,
+            env_keys: env_keys,
+            has_unresolved_mount: false,
+        }
+    }
+    let sem = pristine.syntax.RustFileSemantics.build(parsed)
+    let attrs = pristine.syntax.ParsedFile.nodes_of(parsed, "attribute_item")
+    for i in 0..attrs.len() {
+        let attr_item = attrs[i]
+        if pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, attr_item) {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, attr_item)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "attribute" {
+                let .Some(name_node) = pristine.syntax.ParsedFile.first_named_child(parsed, kids[j]) else {
+                    continue
+                }
+                let .Some(method) = rust_http_method_upper(pristine.syntax.ParsedFile.compact_text(parsed, name_node)) else {
+                    continue
+                }
+                let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, kids[j], "arguments") else {
+                    continue
+                }
+                let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, args)
+                for s in 0..sub.len() {
+                    if rust_backend_str_val(parsed, sub[s]) is .Some(raw) {
+                        if raw.starts_with("/") {
+                            let parts: [str; 1] = [raw]
+                            routes.push(pristine.model.BackendRoute {
+                                path: norm_route(parts),
+                                method: .Some(method),
+                                line: pristine.syntax.ParsedFile.line_of(parsed, attr_item),
+                                router_key: .None,
+                                branch_path: [],
+                            })
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, call) {
+            continue
+        }
+        let .Some(name) = rust_backend_call_name(parsed, call) else {
+            continue
+        }
+        if (name == "nest" || name == "mount") && rust_backend_arg(parsed, call, 1).is_some() && rust_backend_path_arg(parsed, call).is_none() {
+            has_unresolved = true
+        }
+        if name == "route" {
+            if rust_backend_path_arg(parsed, call) is .Some(raw) {
+                if rust_backend_arg(parsed, call, 1) is .Some(handler) {
+                    let methods = rust_handler_methods(parsed, handler)
+                    if methods.len() > 0 {
+                        let parts: [str; 1] = [raw]
+                        let norm = norm_route(parts)
+                        let line = pristine.syntax.ParsedFile.line_of(
+                            parsed,
+                            pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") ?? call,
+                        )
+                        let rkey = rust_router_key_for_call(parsed, call)
+                        for m in 0..methods.len() {
+                            routes.push(pristine.model.BackendRoute {
+                                path: norm.clone(),
+                                method: .Some(methods[m].clone()),
+                                line: line,
+                                router_key: rkey.clone(),
+                                branch_path: [],
+                            })
+                        }
+                    }
+                }
+            }
+        } else if name.ends_with("web::resource") {
+            if rust_backend_path_arg(parsed, call) is .Some(raw) {
+                let parts: [str; 1] = [raw]
+                routes.push(pristine.model.BackendRoute {
+                    path: norm_route(parts),
+                    method: .None,
+                    line: pristine.syntax.ParsedFile.line_of(parsed, call),
+                    router_key: .None,
+                    branch_path: [],
+                })
+            }
+        } else {
+            let trimmed = if name.starts_with("::") { name[2..name.len()].clone() } else { name }
+            if trimmed == "env::var" || trimmed == "std::env::var" {
+                if rust_backend_arg(parsed, call, 0) is .Some(arg0) {
+                    if rust_backend_str_val(parsed, arg0) is .Some(key) {
+                        let exists = for e in 0..env_keys.len() {
+                            if env_keys[e].key == key {
+                                break true
+                            }
+                        } else { false }
+                        if !exists {
+                            env_keys.push(pristine.model.BackendEnvEntry {
+                                key: key.clone(),
+                                line: pristine.syntax.ParsedFile.line_of(parsed, call),
+                                source: key,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pristine.model.RustBackendFacts {
+        routes: move routes,
+        env_keys: move env_keys,
+        has_unresolved_mount: has_unresolved,
+    }
+}
+
+pub fn analyze_rust(path: str, text: str) -> Option<pristine.model.RustBackendFacts> needs { pristine.ts_ffi.TsC } {
+    if rust_backend_is_test_file(path) || !has_rust_backend_signal(text) {
+        return .None
+    }
+    let parsed = pristine.syntax.ParsedFile.parse(path, .Rust, text, false)
+    let facts = extract_rust_backend(parsed)
+    if facts.routes.len() == 0 && facts.env_keys.len() == 0 && !facts.has_unresolved_mount {
+        .None
+    } else {
+        .Some(facts)
+    }
+}
+
+pub fn rust_route_findings(
+    facts: Map<str, pristine.model.RustBackendFacts>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let findings: Vec<pristine.model.Finding> = []
+    facts.for_each { path, info =>
+        if !checked.contains(path) {
+            return
+        }
+        let grouped: Map<str, Vec<u64>> = Map.new()
+        let meta: Map<str, (str, str)> = Map.new()
+        for i in 0..info.routes.len() {
+            let route = info.routes[i]
+            if route.router_key is .Some(key) {
+                if route.method is .Some(method) {
+                    let gkey = "${key}\u{0}${method}\u{0}${route.path}"
+                    let lines: Vec<u64> = grouped.lookup(gkey) ?? []
+                    if !lines.contains(route.line) {
+                        lines.push(route.line)
+                    }
+                    grouped.insert(gkey.clone(), move lines)
+                    meta.insert(move gkey, (method.clone(), route.path.clone()))
+                }
+            }
+        }
+        grouped.for_each { gkey, lines =>
+            if lines.len() > 1 {
+                if meta.lookup(gkey) is .Some((method, route_path)) {
+                    for j in 0..lines.len() {
+                        findings.push(pristine.model.Finding.code(
+                            path,
+                            lines[j],
+                            RUST_ROUTE_CHECK_ID,
+                            .Error,
+                            "duplicate Rust route '${method} ${route_path}' on the same router",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    findings
+}

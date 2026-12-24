@@ -1,17 +1,19 @@
-.PHONY: dev install check check-all format format-check lint typecheck test selfcheck binaries
+.PHONY: dev install sync-rules check check-all format format-check lint typecheck test selfcheck binaries
 export UV_NO_ENV_FILE := 1
 
-dev:
-	cargo run --locked -- check src build.rs tests benchmarks
+dev: binaries
+	target/release/pristine check tests benchmarks
 
 install:
 	uv sync --locked
+	blood pkg fetch
 
-format:
-	uv run ruff format tests benchmarks
-	uv run ruff check --fix tests benchmarks
-	cargo fmt
-	rustfmt --edition 2024 src/checks/rules/*.rs $(wildcard src/checks/rules/*/mod.rs)
+sync-rules:
+	python3 tools/sync_rules.py
+
+format: sync-rules
+	uv run ruff format tests benchmarks tools
+	uv run ruff check --fix tests benchmarks tools
 
 check: format-check lint typecheck test selfcheck
 
@@ -19,25 +21,26 @@ check-all: check
 	gitleaks git --redact --no-banner .
 
 format-check:
-	uv run ruff format --check tests benchmarks
-	cargo fmt --check
-	rustfmt --edition 2024 --check src/checks/rules/*.rs $(wildcard src/checks/rules/*/mod.rs)
+	python3 tools/sync_rules.py --check
+	uv run ruff format --check tests benchmarks tools
 
 lint:
-	uv run ruff check tests benchmarks
-	cargo clippy --locked --lib --bins -- -D warnings
+	uv run ruff check tests benchmarks tools
+	blood check
+	blood lint app/src pkg/*/src
 
 typecheck:
-	uv run ty check tests benchmarks
+	uv run ty check tests benchmarks tools
 
 binaries:
-	cargo build --locked
-	cargo build --locked --release
+	mkdir -p target/debug target/release
+	blood build --dev pristine.app.main -o target/debug/pristine
+	blood build pristine.app.main -o target/release/pristine
 
 test: binaries
-	cargo test --locked --lib -q
+	blood test --all-reaching
 	uv run python -m pytest -q tests benchmarks/tests
 
 selfcheck: binaries
-	target/release/pristine check src build.rs tests benchmarks --fail-on-warning
+	target/release/pristine check tests benchmarks --fail-on-warning
 	target/release/pristine project .

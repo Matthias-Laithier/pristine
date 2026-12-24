@@ -1,0 +1,14 @@
+namespace pristine.checks.rules.safe_12_migrations
+
+test "safe_12 recognizes supported migration layouts and skips non-migrations" {
+    assert(is_migration("alembic/versions/0001_init.py"))
+    assert(!is_migration("alembic/versions/__init__.py"))
+    assert(is_migration("app/migrations/0002_add_users.py"))
+    assert(is_migration("db/migrations/001_schema.sql"))
+    assert(is_migration("prisma/migrations/20240101_init/migration.sql"))
+    assert(is_migration("migrations/2024-01-01-120000_init/up.sql"))
+    assert(is_migration("migration/src/m20240101_000001_create_users.rs"))
+    assert(!is_migration("tests/migrations/0001_init.py"))
+    assert(!is_migration("src/migrations/helper.rs"))
+    assert(path_spec().entry.check_id == "SAFE-12")
+}

@@ -1,0 +1,1531 @@
+namespace pristine.checks.rules.dep_14_fullstack_parity
+
+priv const CHECK_ID: str = "DEP-14"
+priv const TITLE: str = "Full-Stack API and Settings Parity"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Unregistered FastAPI APIRouters, duplicate FastAPI routes, duplicate Rust routes proven on the same router (Axum/Actix/Rocket), mismatched /api/ frontend fetches against FastAPI or Rust backend routes, and duplicate BaseSettings or Rust env::var keys. Fetch comparisons are skipped when a Rust mount prefix cannot be resolved."
+
+priv const PY_HTTP_METHODS: [str; 5] = ["get", "post", "put", "patch", "delete"]
+priv const LEGACY_ROUTE_MARKERS: [str; 6] = [".get(", ".post(", ".put(", ".patch(", ".delete(", ".api_route("]
+priv const SCRIPT_SUFFIXES: [str; 4] = [".ts", ".tsx", ".js", ".jsx"]
+priv const FETCH_METHODS: [str; 8] = ["get", "post", "put", "patch", "delete", "head", "options", "request"]
+priv const BARREL_MARKERS: [str; 5] = ["import", "__all__", "\"", "'", "#"]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH | pristine.model.FACT_RUST_BACKEND,
+    )
+}
+
+priv struct PyRoute {
+    pub receiver: str
+    pub method: str
+    pub raw: str
+    pub line: u64
+}
+
+priv struct PyMount {
+    pub target: str
+    pub prefix: str
+}
+
+priv struct PyImportInfo {
+    pub line: u64
+    pub symbol: Option<str>
+}
+
+priv struct PySetting {
+    pub line: u64
+    pub raw: str
+}
+
+priv struct PyRouter {
+    pub line: u64
+    pub prefix: str
+}
+
+priv struct PyFacts {
+    pub routers: Map<str, PyRouter>
+    pub routes: Vec<PyRoute>
+    pub has_include: bool
+    pub mounts: Vec<PyMount>
+    pub imports: Map<str, PyImportInfo>
+    pub settings: Map<str, PySetting>
+}
+
+priv fn PyFacts.empty() -> PyFacts {
+    PyFacts {
+        routers: Map.new(),
+        routes: [],
+        has_include: false,
+        mounts: [],
+        imports: Map.new(),
+        settings: Map.new(),
+    }
+}
+
+priv fn is_skipped(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
+    match outcomes.get_view(path) {
+        .Some(.Checked { .. }) => false,
+        .None => false,
+        _ => true,
+    }
+}
+
+priv fn is_script_path(path: str) -> bool {
+    let lower = pristine.files.ascii_lower(path)
+    let matched = for i in 0..SCRIPT_SUFFIXES.len() {
+        if lower.ends_with(SCRIPT_SUFFIXES[i]) {
+            break true
+        }
+    } else { false }
+    if !matched || path.ends_with(".d.ts") {
+        return false
+    }
+    let base = pristine.files.basename(path)
+    let i: u64 = 0
+    while i < base.len() && base.byte(i) == 46 {
+        i += 1
+    }
+    base[i..base.len()].contains(".")
+}
+
+priv fn is_python_test(path: str) -> bool {
+    let (dir, name) = pristine.imports.split(path)
+    if name == "conftest.py" || pristine.files.is_test_file_name(name) {
+        return true
+    }
+    if !dir.is_empty() {
+        let parts = dir.split("/")
+        for i in 0..parts.len() {
+            if pristine.files.holds_test_material(parts[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn kw_node(parsed: pristine.syntax.ParsedFile, call: u32, name: str) -> Option<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    for i in 0..kids.len() {
+        let kid = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, kid) == "keyword_argument" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, kid, "name") is .Some(n) {
+                if pristine.syntax.ParsedFile.text_of(parsed, n) == name {
+                    return .Some(kid)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn kw_string(parsed: pristine.syntax.ParsedFile, call: u32, name: str) -> str {
+    let .Some(kw) = kw_node(parsed, call, name) else {
+        return ""
+    }
+    let val = pristine.syntax.ParsedFile.child_by_field(parsed, kw, "value") ?? kw
+    pristine.checks.composition.py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, val)) ?? ""
+}
+
+priv fn positional_args(parsed: pristine.syntax.ParsedFile, call: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return out
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "keyword_argument" {
+            out.push(kids[i])
+        }
+    }
+    out
+}
+
+priv fn has_py_signal(text: str) -> bool {
+    if text.contains("APIRouter") || text.contains("include_router") || text.contains("BaseSettings") {
+        return true
+    }
+    if !text.contains("@") {
+        return false
+    }
+    for i in 0..LEGACY_ROUTE_MARKERS.len() {
+        if text.contains(LEGACY_ROUTE_MARKERS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unwrap_stmt(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "decorated_definition" {
+        return pristine.syntax.ParsedFile.child_by_field(parsed, node, "definition") ?? node
+    }
+    node
+}
+
+priv fn stmt_assignment(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let st = unwrap_stmt(parsed, node)
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, st)
+    if kind == "assignment" {
+        return .Some(st)
+    }
+    if kind == "expression_statement" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, st)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "assignment" {
+                return .Some(kids[i])
+            }
+        }
+    }
+    .None
+}
+
+priv fn router_value_node(parsed: pristine.syntax.ParsedFile, val: u32, annotated: bool) -> u32 {
+    if annotated {
+        return val
+    }
+    let cur = val
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "assignment" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, cur, "right") {
+            .Some(r) => cur = r,
+            .None => break,
+        }
+    }
+    cur
+}
+
+priv fn try_router_decl(parsed: pristine.syntax.ParsedFile, stmt: u32) -> Option<(str, u64, str)> {
+    let .Some(assign) = stmt_assignment(parsed, stmt) else {
+        return .None
+    }
+    let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "left") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" {
+        return .None
+    }
+    let annotated = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "type") is .Some(_)
+    let .Some(right) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "right") else {
+        return .None
+    }
+    let val = router_value_node(parsed, right, annotated)
+    if pristine.syntax.ParsedFile.kind_of(parsed, val) != "call" {
+        return .None
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, val, "function") else {
+        return .None
+    }
+    let .Some(name) = pristine.checks.composition.dotted_name(parsed, func) else {
+        return .None
+    }
+    if !name.ends_with("APIRouter") {
+        return .None
+    }
+    let rname = pristine.syntax.ParsedFile.text_of(parsed, left)
+    let line = pristine.syntax.ParsedFile.line_of(parsed, stmt)
+    let prefix = kw_string(parsed, val, "prefix")
+    .Some((rname, line, prefix))
+}
+
+priv fn decorator_call_node(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let cur = node
+    loop {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if kind == "call" {
+            return .Some(cur)
+        }
+        if kind == "decorator" || kind == "parenthesized_expression" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+            if kids.len() == 0 {
+                return .None
+            }
+            cur = kids[0]
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn api_route_methods(parsed: pristine.syntax.ParsedFile, call: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(kw) = kw_node(parsed, call, "methods") else {
+        return out
+    }
+    let val = pristine.syntax.ParsedFile.child_by_field(parsed, kw, "value") ?? kw
+    let vkind = pristine.syntax.ParsedFile.kind_of(parsed, val)
+    if vkind != "list" && vkind != "tuple" && vkind != "set" {
+        return out
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, val)
+    for i in 0..kids.len() {
+        if pristine.checks.composition.py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, kids[i])) is .Some(m) {
+            if !m.is_empty() {
+                out.push(m)
+            }
+        }
+    }
+    out
+}
+
+priv fn record_decorator_routes(parsed: pristine.syntax.ParsedFile, dec: u32, mut out: Vec<PyRoute>) {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, dec) else {
+        return
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "decorated_definition" {
+        return
+    }
+    let .Some(defn) = pristine.syntax.ParsedFile.child_by_field(parsed, parent, "definition") else {
+        return
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, defn) != "function_definition" {
+        return
+    }
+    let .Some(call) = decorator_call_node(parsed, dec) else {
+        return
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" {
+        return
+    }
+    let .Some(obj) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") else {
+        return
+    }
+    let .Some(receiver) = pristine.checks.composition.dotted_name(parsed, obj) else {
+        return
+    }
+    let .Some(attr) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute") else {
+        return
+    }
+    let method = pristine.syntax.ParsedFile.text_of(parsed, attr)
+    let pos = positional_args(parsed, call)
+    let raw = ""
+    if pos.len() > 0 {
+        if pristine.checks.composition.py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, pos[0])) is .Some(r) {
+            if !r.is_empty() {
+                raw = r
+            }
+        }
+    }
+    if raw.is_empty() {
+        raw = kw_string(parsed, call, "path")
+    }
+    let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+    if pristine.syntax.contains_str(PY_HTTP_METHODS, method) {
+        out.push(PyRoute {
+            receiver: receiver,
+            method: ascii_upper_str(method),
+            raw: raw,
+            line: line,
+        })
+    } else if method == "api_route" {
+        let methods = api_route_methods(parsed, call)
+        for i in 0..methods.len() {
+            out.push(PyRoute {
+                receiver: receiver.clone(),
+                method: ascii_upper_str(methods[i]),
+                raw: raw.clone(),
+                line: line,
+            })
+        }
+    }
+}
+
+priv fn settings_assign_pair(parsed: pristine.syntax.ParsedFile, stmt: u32) -> Option<(str, Option<u32>)> {
+    let .Some(assign) = stmt_assignment(parsed, stmt) else {
+        return .None
+    }
+    let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "left") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" {
+        return .None
+    }
+    let right = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "right")
+    let annotated = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "type") is .Some(_)
+    if !annotated {
+        if right is .Some(r) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, r) == "assignment" {
+                return .None
+            }
+        }
+    }
+    .Some((pristine.syntax.ParsedFile.text_of(parsed, left), right))
+}
+
+priv fn class_env_prefix(parsed: pristine.syntax.ParsedFile, cls: u32) -> str {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") else {
+        return ""
+    }
+    let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..stmts.len() {
+        let st = unwrap_stmt(parsed, stmts[i])
+        if pristine.syntax.ParsedFile.kind_of(parsed, st) == "class_definition" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, st, "name") is .Some(n) {
+                if pristine.syntax.ParsedFile.text_of(parsed, n) == "Config" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, st, "body") is .Some(cbody) {
+                        let cstmts = pristine.syntax.ParsedFile.named_children(parsed, cbody)
+                        for j in 0..cstmts.len() {
+                            if settings_assign_pair(parsed, cstmts[j]) is .Some((aname, aval)) {
+                                if aname == "env_prefix" {
+                                    if aval is .Some(v) {
+                                        if pristine.checks.composition.py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, v)) is .Some(p) {
+                                            if !p.is_empty() {
+                                                return p
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if settings_assign_pair(parsed, st) is .Some((aname, aval)) {
+            if aname == "model_config" {
+                if aval is .Some(v) {
+                    let vkind = pristine.syntax.ParsedFile.kind_of(parsed, v)
+                    if vkind == "call" {
+                        return kw_string(parsed, v, "env_prefix")
+                    } else if vkind == "dictionary" {
+                        let pairs = pristine.syntax.ParsedFile.named_children(parsed, v)
+                        for j in 0..pairs.len() {
+                            let pair = pairs[j]
+                            if pristine.syntax.ParsedFile.kind_of(parsed, pair) == "pair" {
+                                if pristine.syntax.ParsedFile.child_by_field(parsed, pair, "key") is .Some(k) {
+                                    if pristine.checks.composition.py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, k)) is .Some(ks) {
+                                        if ks == "env_prefix" {
+                                            if pristine.syntax.ParsedFile.child_by_field(parsed, pair, "value") is .Some(dv) {
+                                                return pristine.checks.composition.py_string_literal_value(pristine.syntax.ParsedFile.text_of(parsed, dv)) ?? ""
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn annotation_is_class_var(parsed: pristine.syntax.ParsedFile, ann: u32) -> bool {
+    let unwrapped = if pristine.syntax.ParsedFile.kind_of(parsed, ann) == "type" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, ann)
+        if kids.len() > 0 { kids[0] } else { ann }
+    } else {
+        ann
+    }
+    let ukind = pristine.syntax.ParsedFile.kind_of(parsed, unwrapped)
+    let base = if ukind == "subscript" || ukind == "generic_type" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, unwrapped, "object") {
+            .Some(n) => n,
+            .None => match pristine.syntax.ParsedFile.child_by_field(parsed, unwrapped, "type") {
+                .Some(n) => n,
+                .None => match pristine.syntax.ParsedFile.child_by_field(parsed, unwrapped, "value") {
+                    .Some(n) => n,
+                    .None => {
+                        let kids = pristine.syntax.ParsedFile.named_children(parsed, unwrapped)
+                        if kids.len() > 0 { kids[0] } else { unwrapped }
+                    },
+                },
+            },
+        }
+    } else {
+        unwrapped
+    }
+    if pristine.checks.composition.dotted_name(parsed, base) is .Some(d) {
+        let dot = d.rfind(".") catch { std.NotFound { .. } => 0 }
+        let last = if d.contains(".") { d[(dot + 1)..d.len()].clone() } else { d }
+        if last == "ClassVar" {
+            return true
+        }
+    }
+    pristine.syntax.ParsedFile.text_of(parsed, base).trim_end().ends_with("ClassVar")
+}
+
+priv fn is_settings_class(parsed: pristine.syntax.ParsedFile, cls: u32) -> bool {
+    let .Some(supers) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") else {
+        return false
+    }
+    let bases = pristine.syntax.ParsedFile.named_children(parsed, supers)
+    for i in 0..bases.len() {
+        if pristine.checks.composition.dotted_name(parsed, bases[i]) is .Some(name) {
+            if name.ends_with("BaseSettings") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn record_settings_class(parsed: pristine.syntax.ParsedFile, cls: u32, mut settings: Map<str, PySetting>) {
+    if !is_settings_class(parsed, cls) {
+        return
+    }
+    let prefix = class_env_prefix(parsed, cls)
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") else {
+        return
+    }
+    let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..stmts.len() {
+        let st = stmts[i]
+        let .Some(assign) = stmt_assignment(parsed, st) else {
+            continue
+        }
+        let .Some(ann) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "type") else {
+            continue
+        }
+        let .Some(target) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "left") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, target) != "identifier" {
+            continue
+        }
+        let name = pristine.syntax.ParsedFile.text_of(parsed, target)
+        if annotation_is_class_var(parsed, ann) || name.starts_with("_") || name == "model_config" {
+            continue
+        }
+        let key = pristine.files.ascii_lower("${prefix}${name}")
+        if !settings.contains(key) {
+            settings.insert(key, PySetting {
+                line: pristine.syntax.ParsedFile.line_of(parsed, st),
+                raw: name,
+            })
+        }
+    }
+}
+
+priv fn record_py_import(parsed: pristine.syntax.ParsedFile, stmt: u32, mut imports: Map<str, PyImportInfo>) {
+    let line = pristine.syntax.ParsedFile.line_of(parsed, stmt)
+    let from_import = pristine.syntax.ParsedFile.kind_of(parsed, stmt) != "import_statement"
+    let names = pristine.syntax.ParsedFile.children_by_field(parsed, stmt, "name")
+    for i in 0..names.len() {
+        let n = names[i]
+        let imported_node = n
+        let alias_opt: Option<u32> = .None
+        if pristine.syntax.ParsedFile.kind_of(parsed, n) == "aliased_import" {
+            imported_node = pristine.syntax.ParsedFile.child_by_field(parsed, n, "name") ?? n
+            alias_opt = pristine.syntax.ParsedFile.child_by_field(parsed, n, "alias")
+        }
+        let imported = pristine.syntax.ParsedFile.text_of(parsed, imported_node)
+        if from_import && imported == "*" {
+            continue
+        }
+        let local = match alias_opt {
+            .Some(a) => pristine.syntax.ParsedFile.text_of(parsed, a),
+            .None => if !from_import {
+                let dot = imported.find(".") catch { std.NotFound { .. } => imported.len() }
+                imported[0..dot].clone()
+            } else {
+                imported.clone()
+            },
+        }
+        let symbol: Option<str> = if from_import { .Some(imported) } else { .None }
+        imports.insert(local, PyImportInfo { line: line, symbol: symbol })
+    }
+}
+
+priv fn record_py_include(parsed: pristine.syntax.ParsedFile, call: u32, mut facts: PyFacts) {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return
+    }
+    let .Some(name) = pristine.checks.composition.dotted_name(parsed, func) else {
+        return
+    }
+    if !name.ends_with("include_router") {
+        return
+    }
+    facts.has_include = true
+    let pos = positional_args(parsed, call)
+    let arg_opt: Option<u32> = if pos.len() > 0 {
+        .Some(pos[0])
+    } else {
+        match kw_node(parsed, call, "router") {
+            .Some(kw) => .Some(pristine.syntax.ParsedFile.child_by_field(parsed, kw, "value") ?? kw),
+            .None => .None,
+        }
+    }
+    if arg_opt is .Some(arg) {
+        if pristine.checks.composition.dotted_name(parsed, arg) is .Some(target) {
+            facts.mounts.push(PyMount {
+                target: target,
+                prefix: kw_string(parsed, call, "prefix"),
+            })
+        }
+    }
+}
+
+priv fn analyze_python(path: str, text: str) -> Option<PyFacts> needs { pristine.ts_ffi.TsC } {
+    if !has_py_signal(text) {
+        return .None
+    }
+    let parsed = pristine.syntax.ParsedFile.parse(path, .Python, text, false)
+    let facts = PyFacts.empty()
+    if text.contains("APIRouter") {
+        let root = pristine.syntax.ParsedFile.root(parsed)
+        let stmts = pristine.syntax.ParsedFile.named_children(parsed, root)
+        for i in 0..stmts.len() {
+            if try_router_decl(parsed, stmts[i]) is .Some((name, line, prefix)) {
+                facts.routers.insert(name, PyRouter { line: line, prefix: prefix })
+            }
+        }
+    }
+    if text.contains("@") {
+        let decs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorator")
+        for i in 0..decs.len() {
+            record_decorator_routes(parsed, decs[i], mut facts.routes)
+        }
+    }
+    if text.contains("BaseSettings") {
+        let classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+        for i in 0..classes.len() {
+            record_settings_class(parsed, classes[i], mut facts.settings)
+        }
+    }
+    if text.contains("include_router") {
+        let imps = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+        for i in 0..imps.len() {
+            record_py_import(parsed, imps[i], mut facts.imports)
+        }
+        let froms = pristine.syntax.ParsedFile.nodes_of(parsed, "import_from_statement")
+        for i in 0..froms.len() {
+            record_py_import(parsed, froms[i], mut facts.imports)
+        }
+        let futs = pristine.syntax.ParsedFile.nodes_of(parsed, "future_import_statement")
+        for i in 0..futs.len() {
+            record_py_import(parsed, futs[i], mut facts.imports)
+        }
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            record_py_include(parsed, calls[i], mut facts)
+        }
+    }
+    if facts.routes.len() == 0 && !facts.has_include && facts.settings.len() == 0 {
+        return .None
+    }
+    .Some(facts)
+}
+
+priv fn nearest_manifest_root(path: str, manifest_name: str) -> str needs { std.sys.Fs } {
+    let cur = pristine.imports.dirname(path)
+    loop {
+        if cur.is_empty() {
+            return if pristine.files.is_file(manifest_name) { cur } else { "" }
+        }
+        let cand = "${cur}/${manifest_name}"
+        if pristine.files.is_file(cand) {
+            return cur
+        }
+        let git_path = "${cur}/.git"
+        if pristine.files.path_exists(git_path) {
+            return ""
+        }
+        if cur == "/" || cur == "." {
+            return ""
+        }
+        let parent = pristine.imports.dirname(cur)
+        if parent == cur {
+            return ""
+        }
+        cur = parent
+    }
+}
+
+priv fn file_router_prefix(path: str) -> Option<str> {
+    let norm = if path.starts_with("/") { path.clone() } else { "/${path}" }
+    let marker = "/routers/api/"
+    let idx_opt: Option<u64> = try { .Some(norm.find(marker)?) } catch { std.NotFound { .. } => .None }
+    if idx_opt is .Some(idx) {
+        let tail = norm[(idx + marker.len())..norm.len()].clone()
+        let (stem, _) = pristine.imports.splitext(tail)
+        let raw_parts = stem.split("/")
+        let parts: Vec<str> = ["api"]
+        for i in 0..raw_parts.len() {
+            if !raw_parts[i].is_empty() && raw_parts[i] != "." {
+                parts.push(raw_parts[i].clone())
+            }
+        }
+        if parts.len() > 1 && parts[parts.len() - 1] == "route" {
+            let trimmed: Vec<str> = []
+            for i in 0..(parts.len() - 1) {
+                trimmed.push(parts[i].clone())
+            }
+            return .Some(pristine.checks.composition.norm_route(trimmed.view_of()))
+        }
+        return .Some(pristine.checks.composition.norm_route(parts.view_of()))
+    }
+    let raw_parts = path.split("/")
+    let parts: Vec<str> = []
+    let has_dynamic = false
+    for i in 0..raw_parts.len() {
+        let p = raw_parts[i]
+        if !p.is_empty() && p != "." {
+            parts.push(p.clone())
+            if p.starts_with("[") && p.ends_with("]") {
+                has_dynamic = true
+            }
+        }
+    }
+    if (parts.len() > 0 && parts[parts.len() - 1] == "route.py") || has_dynamic {
+        let (stem, _) = pristine.imports.splitext(path)
+        let sraw = stem.split("/")
+        let sparts: Vec<str> = []
+        for i in 0..sraw.len() {
+            if !sraw[i].is_empty() && sraw[i] != "." {
+                sparts.push(sraw[i].clone())
+            }
+        }
+        return .Some(pristine.checks.composition.norm_route(sparts.view_of()))
+    }
+    .None
+}
+
+priv fn is_py_barrel(
+    path: str,
+    sources: Map<str, pristine.imports.SourceFile>,
+    barrels: Set<str>,
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> bool {
+    if pristine.files.basename(path) != "__init__.py" || is_skipped(outcomes, path) || !barrels.contains(path) {
+        return false
+    }
+    let .Some(src) = sources.get_view(path) else {
+        return false
+    }
+    if src.content.trim().is_empty() {
+        return true
+    }
+    for i in 0..BARREL_MARKERS.len() {
+        if src.content.contains(BARREL_MARKERS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_str_set(mut map: Map<str, Set<str>>, key: str, value: str) {
+    let s: Set<str> = Set.new()
+    if map.get_view(key) is .Some(existing) {
+        let items = existing.items_view()
+        for i in 0..items.len() {
+            s.insert(items[i].clone())
+        }
+    }
+    s.insert(value.clone())
+    map.insert(key.clone(), move s)
+}
+
+priv fn split_arg(arg: str) -> (str, Option<str>) {
+    let dot_opt: Option<u64> = try { .Some(arg.find(".")?) } catch { std.NotFound { .. } => .None }
+    match dot_opt {
+        .Some(dot) => (arg[0..dot].clone(), .Some(arg[(dot + 1)..arg.len()].clone())),
+        .None => (arg.clone(), .None),
+    }
+}
+
+priv fn last_dotted(s: str) -> str {
+    let dot = s.rfind(".") catch { std.NotFound { .. } => return s.clone() }
+    s[(dot + 1)..s.len()].clone()
+}
+
+priv fn duplicate_settings_findings(
+    py_facts: Map<str, PyFacts>,
+    roots: Map<str, str>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let by_key: Map<str, Map<str, PySetting>> = Map.new()
+    let paths = py_facts.keys_view()
+    for pi in 0..paths.len() {
+        let path = paths[pi]
+        let .Some(info) = py_facts.get_view(path) else { continue }
+        let root = roots.lookup(path) ?? ""
+        let skeys = info.settings.keys_view()
+        for si in 0..skeys.len() {
+            let key = skeys[si]
+            let .Some(entry) = info.settings.lookup(key) else { continue }
+            let composite = "${root}\u{0}${key}"
+            let files: Map<str, PySetting> = Map.new()
+            if by_key.get_view(composite) is .Some(existing) {
+                existing.for_each { k, v => files.insert(k.clone(), v.clone()) }
+            }
+            files.insert(path.clone(), entry)
+            by_key.insert(composite, move files)
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    by_key.for_each { _, files =>
+        if files.len() < 2 {
+            return
+        }
+        let fkeys = files.keys_view().to_vec()
+        fkeys.sort()
+        for i in 0..fkeys.len() {
+            let path = fkeys[i]
+            if !checked.contains(path) {
+                continue
+            }
+            let .Some(entry) = files.lookup(path) else { continue }
+            let others: Vec<str> = []
+            for j in 0..fkeys.len() {
+                if fkeys[j] != path {
+                    others.push(fkeys[j].clone())
+                }
+            }
+            out.push(pristine.model.Finding.code(
+                path,
+                entry.line,
+                CHECK_ID,
+                .Warning,
+                "BaseSettings field '${entry.raw}' is also declared in ${std.text.join(others, ", ")}; consolidate env settings",
+            ))
+        }
+    }
+    out
+}
+
+priv fn python_route_and_router_findings(
+    py_facts: Map<str, PyFacts>,
+    roots: Map<str, str>,
+    sources: Map<str, pristine.imports.SourceFile>,
+    edges: [pristine.imports.ImportEdge],
+    barrels: Set<str>,
+    outcomes: Map<str, pristine.model.Outcome>,
+    checked: Set<str>,
+) -> (Vec<pristine.model.Finding>, Set<str>) {
+    let apps: Set<str> = Set.new()
+    let mount_apps: Set<str> = Set.new()
+    let static_apps: Set<str> = Set.new()
+    let py_paths = py_facts.keys_view()
+    for i in 0..py_paths.len() {
+        let p = py_paths[i]
+        if py_facts.get_view(p) is .Some(info) {
+            if info.has_include {
+                apps.insert(p.clone())
+                static_apps.insert(roots.lookup(p) ?? "")
+            }
+            if info.mounts.len() > 0 {
+                mount_apps.insert(p.clone())
+            }
+        }
+    }
+    let registered: Set<str> = Set.new()
+    let reg_barrels: Set<str> = Set.new()
+    if apps.len() > 0 {
+        for i in 0..edges.len() {
+            if apps.contains(edges[i].source) {
+                registered.insert(edges[i].target.clone())
+            }
+        }
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if registered.contains(e.source) && is_py_barrel(e.source, sources, barrels, outcomes) {
+                registered.insert(e.target.clone())
+            }
+        }
+        let ritems = registered.items_view()
+        for i in 0..ritems.len() {
+            if is_py_barrel(ritems[i], sources, barrels, outcomes) {
+                reg_barrels.insert(ritems[i].clone())
+            }
+        }
+    }
+    let by_line: Map<str, Set<str>> = Map.new()
+    let barrel_out: Map<str, Set<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if mount_apps.contains(e.source) {
+            add_str_set(mut by_line, "${e.source}\u{0}${e.line}", e.target)
+        }
+        if reg_barrels.contains(e.source) {
+            add_str_set(mut barrel_out, e.source, e.target)
+        }
+    }
+    let mounted: Map<str, Set<str>> = Map.new()
+    for pi in 0..py_paths.len() {
+        let path = py_paths[pi]
+        let .Some(info) = py_facts.get_view(path) else { continue }
+        for mi in 0..info.mounts.len() {
+            let m = info.mounts[mi]
+            let (head, tail) = split_arg(m.target)
+            if tail is .None && info.routers.contains(head) {
+                add_str_set(mut mounted, "${path}\u{0}${head}", m.prefix)
+            }
+            if info.imports.lookup(head) is .Some(imp) {
+                let symbol: Option<str> = match tail {
+                    .Some(t) => .Some(last_dotted(t)),
+                    .None => imp.symbol.clone(),
+                }
+                let expanded: Set<str> = Set.new()
+                if by_line.get_view("${path}\u{0}${imp.line}") is .Some(tgts) {
+                    let titems = tgts.items_view()
+                    for ti in 0..titems.len() {
+                        let t = titems[ti]
+                        expanded.insert(t.clone())
+                        if barrel_out.get_view(t) is .Some(bouts) {
+                            let bitems = bouts.items_view()
+                            for bi in 0..bitems.len() {
+                                expanded.insert(bitems[bi].clone())
+                            }
+                        }
+                    }
+                }
+                let eitems = expanded.items_view()
+                for ei in 0..eitems.len() {
+                    let module = eitems[ei]
+                    let key = "*"
+                    if symbol is .Some(sym) {
+                        if py_facts.get_view(module) is .Some(minfo) {
+                            if minfo.routers.contains(sym) {
+                                key = sym.clone()
+                            }
+                        }
+                    }
+                    add_str_set(mut mounted, "${module}\u{0}${key}", m.prefix)
+                }
+            }
+        }
+    }
+    let sites: Map<str, Vec<(str, u64)>> = Map.new()
+    let backend_paths: Set<str> = Set.new()
+    for pi in 0..py_paths.len() {
+        let path = py_paths[pi]
+        let .Some(info) = py_facts.get_view(path) else { continue }
+        if info.routes.len() == 0 {
+            continue
+        }
+        let root = roots.lookup(path) ?? ""
+        let fp_opt = file_router_prefix(path)
+        for ri in 0..info.routes.len() {
+            let route = info.routes[ri]
+            let router_prefix = match info.routers.lookup(route.receiver) {
+                .Some(rr) => rr.prefix,
+                .None => "",
+            }
+            let prefixes: Vec<str> = []
+            if fp_opt is .Some(fp) {
+                prefixes.push(fp.clone())
+            } else {
+                let found_m = false
+                if mounted.get_view("${path}\u{0}${route.receiver}") is .Some(ms) {
+                    if ms.len() > 0 {
+                        let items = ms.items_view()
+                        for k in 0..items.len() { prefixes.push(items[k].clone()) }
+                        found_m = true
+                    }
+                }
+                if !found_m {
+                    if mounted.get_view("${path}\u{0}*") is .Some(ms) {
+                        if ms.len() > 0 {
+                            let items = ms.items_view()
+                            for k in 0..items.len() { prefixes.push(items[k].clone()) }
+                            found_m = true
+                        }
+                    }
+                }
+                if !found_m {
+                    prefixes.push("")
+                }
+            }
+            for pxi in 0..prefixes.len() {
+                let mount = prefixes[pxi]
+                if !route.raw.starts_with("/")
+                    && !router_prefix.starts_with("/")
+                    && !mount.starts_with("/")
+                    && fp_opt is .None
+                {
+                    continue
+                }
+                let parts: [str; 3] = [mount.clone(), router_prefix.clone(), route.raw.clone()]
+                let norm = pristine.checks.composition.norm_route(parts)
+                backend_paths.insert(norm.clone())
+                let skey = "${root}\u{0}${route.method}\u{0}${norm}"
+                let entries: Vec<(str, u64)> = []
+                if sites.get_view(skey) is .Some(existing) {
+                    for k in 0..existing.len() {
+                        entries.push(existing[k].clone())
+                    }
+                }
+                entries.push((path.clone(), route.line))
+                sites.insert(skey, move entries)
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    sites.for_each { skey, entries =>
+        if entries.len() < 2 {
+            return
+        }
+        let sparts = skey.split("\u{0}")
+        if sparts.len() < 3 {
+            return
+        }
+        let method = sparts[1]
+        let route = sparts[2]
+        for i in 0..entries.len() {
+            let (path, line) = entries[i]
+            if !checked.contains(path) {
+                continue
+            }
+            let others: Set<str> = Set.new()
+            for j in 0..entries.len() {
+                let (other, _) = entries[j]
+                if other != path {
+                    others.insert(other.clone())
+                }
+            }
+            if others.len() == 0 {
+                others.insert(path.clone())
+            }
+            let olist = others.items_view().to_vec()
+            olist.sort()
+            out.push(pristine.model.Finding.code(
+                path,
+                line,
+                CHECK_ID,
+                .Error,
+                "duplicate FastAPI route '${method} ${route}' (also defined in ${std.text.join(olist, ", ")})",
+            ))
+        }
+    }
+    // Unregistered APIRouters
+    for pi in 0..py_paths.len() {
+        let path = py_paths[pi]
+        let .Some(info) = py_facts.get_view(path) else { continue }
+        let root = roots.lookup(path) ?? ""
+        if !checked.contains(path)
+            || info.routers.len() == 0
+            || info.has_include
+            || registered.contains(path)
+            || !static_apps.contains(root)
+            || file_router_prefix(path) is .Some(_)
+        {
+            continue
+        }
+        let rkeys = info.routers.keys_view()
+        for ri in 0..rkeys.len() {
+            let rname = rkeys[ri]
+            let has_route = for j in 0..info.routes.len() {
+                if info.routes[j].receiver == rname {
+                    break true
+                }
+            } else { false }
+            if has_route {
+                if info.routers.lookup(rname) is .Some(rr) {
+                    out.push(pristine.model.Finding.code(
+                        path,
+                        rr.line,
+                        CHECK_ID,
+                        .Error,
+                        "APIRouter '${rname}' defines routes but is never registered with include_router()",
+                    ))
+                }
+            }
+        }
+    }
+    (out, backend_paths)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    b == 95 || b == 36 || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    b == 95 || b == 36 || (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+priv fn is_tpl_seg_byte(b: u8) -> bool {
+    b == 95 || b == 45 || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+priv fn count_line(text: str, pos: u64) -> u64 {
+    let line: u64 = 1
+    let lim = if pos < text.len() { pos } else { text.len() }
+    for i in 0..lim {
+        if text.byte(i) == 10 {
+            line += 1
+        }
+    }
+    line
+}
+
+priv fn starts_with_bytes_at(text: str, pos: u64, needle: str) -> bool {
+    let n = needle.len()
+    if pos + n > text.len() {
+        return false
+    }
+    for k in 0..n {
+        if text.byte(pos + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_fetch_callee(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if pos > 0 && is_ident_byte(text.byte(pos - 1)) {
+        return .None
+    }
+    if starts_with_bytes_at(text, pos, "fetch") {
+        let after = pos + 5
+        if after >= n || !is_ident_byte(text.byte(after)) {
+            return .Some(after)
+        }
+    }
+    let prefixes: [str; 2] = ["axios.", "ky."]
+    for pi in 0..prefixes.len() {
+        let pref = prefixes[pi]
+        if starts_with_bytes_at(text, pos, pref) {
+            let mstart = pos + pref.len()
+            for mi in 0..FETCH_METHODS.len() {
+                let m = FETCH_METHODS[mi]
+                if starts_with_bytes_at(text, mstart, m) {
+                    let after = mstart + m.len()
+                    if after >= n || !is_ident_byte(text.byte(after)) {
+                        return .Some(after)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_script_fetches(text: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if !text.contains("/api/") || (!text.contains("fetch") && !text.contains("axios") && !text.contains("ky.")) {
+        return out
+    }
+    let cleaned = pristine.checks.composition.strip_js_comments(text)
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i < n {
+        let after_opt = match_fetch_callee(cleaned, i)
+        let .Some(j) = after_opt else {
+            i += 1
+            continue
+        }
+        let start = i
+        while j < n && is_ws_byte(cleaned.byte(j)) { j += 1 }
+        if j < n && cleaned.byte(j) == 60 {
+            let g = j + 1
+            while g < n && cleaned.byte(g) != 62 && cleaned.byte(g) != 10 {
+                g += 1
+            }
+            if g < n && cleaned.byte(g) == 62 {
+                j = g + 1
+                while j < n && is_ws_byte(cleaned.byte(j)) { j += 1 }
+            }
+        }
+        if j >= n || cleaned.byte(j) != 40 {
+            i += 1
+            continue
+        }
+        j += 1
+        while j < n && is_ws_byte(cleaned.byte(j)) { j += 1 }
+        if j >= n {
+            break
+        }
+        let quote = cleaned.byte(j)
+        if quote == 39 || quote == 34 {
+            let sstart = j + 1
+            if !starts_with_bytes_at(cleaned, sstart, "/api/") {
+                i += 1
+                continue
+            }
+            let k = sstart
+            let has_q = false
+            let bad = false
+            while k < n && cleaned.byte(k) != quote {
+                let c = cleaned.byte(k)
+                if c == 63 {
+                    has_q = true
+                    break
+                }
+                if is_ws_byte(c) || c == 39 || c == 34 {
+                    bad = true
+                    break
+                }
+                k += 1
+            }
+            if bad || k == sstart {
+                i += 1
+                continue
+            }
+            let raw = cleaned[sstart..k].clone()
+            if has_q {
+                while k < n && cleaned.byte(k) != quote { k += 1 }
+            }
+            if k >= n || cleaned.byte(k) != quote {
+                i += 1
+                continue
+            }
+            let after_q = k + 1
+            // Check for concat: '/api/.../' + var [,)]
+            let cpos = after_q
+            while cpos < n && is_ws_byte(cleaned.byte(cpos)) { cpos += 1 }
+            let is_concat = false
+            if cpos < n && cleaned.byte(cpos) == 43 {
+                let vpos = cpos + 1
+                while vpos < n && is_ws_byte(cleaned.byte(vpos)) { vpos += 1 }
+                if vpos < n && is_ident_start_byte(cleaned.byte(vpos)) {
+                    vpos += 1
+                    while vpos < n && is_ident_byte(cleaned.byte(vpos)) { vpos += 1 }
+                    while vpos < n && is_ws_byte(cleaned.byte(vpos)) { vpos += 1 }
+                    if vpos < n && (cleaned.byte(vpos) == 44 || cleaned.byte(vpos) == 41) {
+                        is_concat = true
+                    }
+                }
+            }
+            let line = count_line(cleaned, start)
+            if is_concat && !has_q && raw.ends_with("/") {
+                let parts: [str; 1] = ["${raw}{}"]
+                out.push((pristine.checks.composition.norm_route(parts), line))
+            } else {
+                let parts: [str; 1] = [raw]
+                out.push((pristine.checks.composition.norm_route(parts), line))
+            }
+            i = after_q
+            continue
+        } else if quote == 96 {
+            let sstart = j + 1
+            if !starts_with_bytes_at(cleaned, sstart, "/api/") {
+                i += 1
+                continue
+            }
+            let k = sstart + 5
+            let seg_len: u64 = 0
+            while k < n && is_tpl_seg_byte(cleaned.byte(k)) {
+                k += 1
+                seg_len += 1
+            }
+            if seg_len == 0 {
+                i += 1
+                continue
+            }
+            let raw_end = k
+            let ok = true
+            while k < n && cleaned.byte(k) == 47 {
+                let p = k + 1
+                if p + 1 < n && cleaned.byte(p) == 36 && cleaned.byte(p + 1) == 123 {
+                    let b = p + 2
+                    while b < n && cleaned.byte(b) != 125 { b += 1 }
+                    if b >= n || b == p + 2 {
+                        ok = false
+                        break
+                    }
+                    k = b + 1
+                    raw_end = k
+                } else {
+                    let sl: u64 = 0
+                    while p < n && is_tpl_seg_byte(cleaned.byte(p)) {
+                        p += 1
+                        sl += 1
+                    }
+                    if sl == 0 {
+                        ok = false
+                        break
+                    }
+                    k = p
+                    raw_end = k
+                }
+            }
+            if !ok {
+                i += 1
+                continue
+            }
+            let raw = cleaned[sstart..raw_end].clone()
+            if k < n && cleaned.byte(k) == 63 {
+                while k < n && cleaned.byte(k) != 96 { k += 1 }
+            }
+            if k >= n || cleaned.byte(k) != 96 {
+                i += 1
+                continue
+            }
+            let line = count_line(cleaned, start)
+            let parts: [str; 1] = [raw]
+            out.push((pristine.checks.composition.norm_route(parts), line))
+            i = k + 1
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn matches_backend_route(norm: str, backend_paths: Set<str>) -> bool {
+    if backend_paths.contains(norm) {
+        return true
+    }
+    if norm.starts_with("/api/") {
+        let stripped = norm[4..norm.len()].clone()
+        if backend_paths.contains(stripped) || backend_paths.contains("/v1${stripped}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_settings_findings(
+    rust_facts: Map<str, pristine.model.RustBackendFacts>,
+    roots: Map<str, str>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    if roots.len() < 2 {
+        return []
+    }
+    let by_key: Map<str, Map<str, (u64, str)>> = Map.new()
+    rust_facts.for_each { path, info =>
+        let root = roots.lookup(path) ?? ""
+        for i in 0..info.env_keys.len() {
+            let entry = info.env_keys[i]
+            let composite = "${root}\u{0}${entry.key}"
+            let files: Map<str, (u64, str)> = Map.new()
+            if by_key.get_view(composite) is .Some(existing) {
+                existing.for_each { k, v => files.insert(k.clone(), v.clone()) }
+            }
+            files.insert(path.clone(), (entry.line, entry.source.clone()))
+            by_key.insert(composite, move files)
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    by_key.for_each { _, files =>
+        if files.len() < 2 {
+            return
+        }
+        let fkeys = files.keys_view().to_vec()
+        fkeys.sort()
+        for i in 0..fkeys.len() {
+            let p = fkeys[i]
+            if !checked.contains(p) {
+                continue
+            }
+            let .Some((line, raw)) = files.lookup(p) else { continue }
+            let others: Vec<str> = []
+            for j in 0..fkeys.len() {
+                if fkeys[j] != p {
+                    others.push(fkeys[j].clone())
+                }
+            }
+            out.push(pristine.model.Finding.code(
+                p,
+                line,
+                CHECK_ID,
+                .Warning,
+                "environment variable '${raw}' is also read in ${std.text.join(others, ", ")}; consolidate env settings",
+            ))
+        }
+    }
+    out
+}
+
+priv fn sort_findings(mut findings: Vec<pristine.model.Finding>) {
+    findings.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) }
+        else if a.line != b.line { a.line.cmp(b.line) }
+        else if a.check_id != b.check_id { a.check_id.cmp(b.check_id) }
+        else { a.message.cmp(b.message) }
+    }
+}
+
+pub fn detect_rust_parity(
+    rust_facts: Map<str, pristine.model.RustBackendFacts>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out = pristine.checks.composition.rust_route_findings(rust_facts, checked)
+    let roots: Map<str, str> = Map.new()
+    rust_facts.for_each { path, info =>
+        if info.env_keys.len() > 0 {
+            roots.insert(path.clone(), "")
+        }
+    }
+    let env_out = rust_settings_findings(rust_facts, roots, checked)
+    for i in 0..env_out.len() {
+        out.push(env_out[i].clone())
+    }
+    sort_findings(mut out)
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let graph_paths = match ctx.graph_files {
+        .Some(gf) => gf,
+        .None => ctx.files.clone(),
+    }
+    let has_any_lang = for i in 0..graph_paths.len() {
+        let p = graph_paths[i]
+        if !is_skipped(ctx.outcomes, p) && (p.ends_with(".py") || p.ends_with(".rs") || is_script_path(p)) {
+            break true
+        }
+    } else { false }
+    if !has_any_lang {
+        return []
+    }
+    let checked: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if !is_skipped(ctx.outcomes, p) {
+            checked.insert(p.clone())
+        }
+    }
+    if checked.len() == 0 {
+        return []
+    }
+    let need_graph = ctx.graph is .None
+    let rust_facts: Map<str, pristine.model.RustBackendFacts> = Map.new()
+    let py_facts: Map<str, PyFacts> = Map.new()
+    let py_roots: Map<str, str> = Map.new()
+    let source_list: Vec<pristine.imports.SourceFile> = []
+    let checked_outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    if need_graph {
+        ctx.outcomes.for_each { k, v =>
+            if v is .Checked { checked: co } {
+                checked_outcomes.insert(k.clone(), co.clone())
+            }
+        }
+    }
+    for i in 0..graph_paths.len() {
+        let p = graph_paths[i]
+        if is_skipped(ctx.outcomes, p) {
+            continue
+        }
+        let is_py = p.ends_with(".py")
+        let is_rs = p.ends_with(".rs")
+        let is_sc = is_script_path(p)
+        if !is_py && !is_rs && !is_sc {
+            continue
+        }
+        let text = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if pristine.files.is_generated(text) {
+            continue
+        }
+        if need_graph {
+            source_list.push(pristine.imports.SourceFile.new(p, text))
+        }
+        if is_rs {
+            let cached: Option<pristine.model.RustBackendFacts> = match ctx.outcomes.get_view(p) {
+                .Some(.Checked { checked: co }) => co.rust_backend.clone(),
+                _ => .None,
+            }
+            let facts_opt: Option<pristine.model.RustBackendFacts> = match cached {
+                .Some(f) => .Some(f),
+                .None => pristine.checks.composition.analyze_rust(p, text),
+            }
+            if facts_opt is .Some(f) {
+                rust_facts.insert(p.clone(), move f)
+            }
+        } else if is_py && !is_python_test(p) {
+            if analyze_python(p, text) is .Some(pf) {
+                py_roots.insert(p.clone(), nearest_manifest_root(p, "pyproject.toml"))
+                py_facts.insert(p.clone(), move pf)
+            }
+        }
+    }
+    let graph = match ctx.graph {
+        .Some(g) => g,
+        .None => pristine.imports.repository_import_graph(source_list.view_of(), checked_outcomes),
+    }
+    let barrels = pristine.imports.pure_barrels(graph.sources)
+    let (py_findings, backend_paths) = python_route_and_router_findings(
+        py_facts,
+        py_roots,
+        graph.sources,
+        graph.edges.view_of(),
+        barrels,
+        ctx.outcomes,
+        checked,
+    )
+    let has_python_routes = backend_paths.len() > 0
+    let has_unresolved_rust_mount = false
+    rust_facts.for_each { _, info =>
+        if info.has_unresolved_mount {
+            has_unresolved_rust_mount = true
+        }
+        for i in 0..info.routes.len() {
+            let parts: [str; 1] = [info.routes[i].path.clone()]
+            backend_paths.insert(pristine.checks.composition.norm_route(parts))
+        }
+    }
+    let rust_env_paths: Vec<str> = []
+    rust_facts.for_each { path, info =>
+        if info.env_keys.len() > 0 {
+            rust_env_paths.push(path.clone())
+        }
+    }
+    let rust_roots: Map<str, str> = Map.new()
+    if rust_env_paths.len() >= 2 {
+        for i in 0..rust_env_paths.len() {
+            let p = rust_env_paths[i]
+            rust_roots.insert(p.clone(), nearest_manifest_root(p, "Cargo.toml"))
+        }
+    }
+    let out = duplicate_settings_findings(py_facts, py_roots, checked)
+    let r_routes = pristine.checks.composition.rust_route_findings(rust_facts, checked)
+    for i in 0..r_routes.len() { out.push(r_routes[i].clone()) }
+    let r_env = rust_settings_findings(rust_facts, rust_roots, checked)
+    for i in 0..r_env.len() { out.push(r_env[i].clone()) }
+    for i in 0..py_findings.len() { out.push(py_findings[i].clone()) }
+    if !has_unresolved_rust_mount && backend_paths.len() > 0 {
+        let target_label = if has_python_routes { "backend FastAPI route" } else { "backend route" }
+        let skeys = graph.sources.keys_view().to_vec()
+        skeys.sort()
+        for i in 0..skeys.len() {
+            let p = skeys[i]
+            if !checked.contains(p) || !is_script_path(p) || pristine.files.is_test_path(p) {
+                continue
+            }
+            if graph.sources.get_view(p) is .Some(src) {
+                let fetches = extract_script_fetches(src.content)
+                for j in 0..fetches.len() {
+                    let (norm, line) = fetches[j]
+                    if !matches_backend_route(norm, backend_paths) {
+                        out.push(pristine.model.Finding.code(
+                            p,
+                            line,
+                            CHECK_ID,
+                            .Warning,
+                            "frontend fetch('${norm}') does not match any ${target_label}",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    sort_findings(mut out)
+    out
+}
+

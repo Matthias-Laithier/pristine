@@ -1,0 +1,13 @@
+namespace pristine.checks.rules.safe_24_pydantic_v1
+
+test "safe_24 flags pydantic v1 apis and field default none" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "from pydantic import BaseModel, Field, validator\nclass User(BaseModel):\n    name: str = Field(default=None)\n    class Config:\n        orm_mode = True\n    @validator('name')\n    def check_name(cls, v):\n        return v\ndef dump(u: User):\n    return u.dict()\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("models.py", .Python, src, false))
+        assert(hits.len() == 4)
+        assert(hits[0].line == 3)
+        assert(hits[1].line == 4)
+        assert(hits[2].line == 6)
+        assert(hits[3].line == 10)
+    }
+}

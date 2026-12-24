@@ -1,0 +1,1208 @@
+/// Injection Patterns (`SAFE-6`).
+namespace pristine.checks.rules.safe_6_injection
+
+priv const CHECK_ID: str = "SAFE-6"
+priv const TITLE: str = "Injection Patterns"
+priv const SUMMARY: str = "Injection-prone construction: Python SQL built by formatting or concatenation, shell commands, eval, pickle, and unsafe yaml.load; JS/TS/JSX/TSX non-literal markup, child_process exec of built strings, Prisma raw unsafe queries, and eval; Rust SQL format!() queries and shell -c chains with dynamic arguments."
+
+priv const REQUEST_ATTRS: [str; 6] = ["GET", "POST", "META", "FILES", "COOKIES", "REQUEST"]
+priv const SQL_FUNCTIONS: [str; 10] = [
+    "execute", "executemany", "executescript", "fetch", "fetchrow",
+    "fetchval", "fetch_all", "fetch_one", "text", "raw",
+]
+priv const SQL_KWARGS: [str; 3] = ["sql", "statement", "query"]
+priv const SQL_VERBS: [str; 8] = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "CREATE", "DROP", "ALTER"]
+priv const SHELL_FUNCTIONS: [str; 5] = [
+    "os.system", "os.popen", "subprocess.getoutput",
+    "subprocess.getstatusoutput", "asyncio.create_subprocess_shell",
+]
+priv const EVAL_BUILTINS: [str; 2] = ["eval", "exec"]
+priv const UNSAFE_DESERIALIZERS: [str; 4] = [
+    "pickle.load", "pickle.loads", "yaml.unsafe_load", "yaml.unsafe_load_all",
+]
+priv const LOADER_DESERIALIZERS: [str; 2] = ["yaml.load", "yaml.load_all"]
+priv const UNSAFE_LOADERS: [str; 6] = [
+    "Loader", "FullLoader", "UnsafeLoader", "CLoader", "CFullLoader", "CUnsafeLoader",
+]
+priv const PY_LITERAL_KINDS: [str; 5] = ["integer", "float", "true", "false", "none"]
+priv const PY_BUILTIN_CONVS: [str; 4] = ["int", "float", "len", "bool"]
+priv const PY_SQL_ESCAPES: [str; 5] = [
+    "psycopg.sql.Identifier", "psycopg.sql.Literal",
+    "psycopg2.sql.Identifier", "psycopg2.sql.Literal", "psycopg2.extensions.quote_ident",
+]
+priv const PY_SHELL_ESCAPES: [str; 1] = ["shlex.quote"]
+priv const PY_PREPARER_METHODS: [str; 3] = ["quote", "quote_identifier", "quote_schema"]
+priv const PY_COMPREHENSION_KINDS: [str; 4] = [
+    "list_comprehension", "set_comprehension", "generator_expression", "dictionary_comprehension",
+]
+priv const PY_ASSIGN_KINDS: [str; 2] = ["assignment", "augmented_assignment"]
+priv const PY_MUTATING_METHODS: [str; 6] = ["append", "extend", "insert", "add", "update", "setdefault"]
+priv const PY_SCOPE_BREAKS: [str; 3] = ["function_definition", "class_definition", "lambda"]
+
+priv const SQL_FIX: str = "pass values as bound parameters, and map identifiers through a fixed literal mapping"
+priv const SHELL_FIX: str = "pass an argument list without a shell"
+priv const EVAL_FIX: str = "parse the value into data, such as with ast.literal_eval or json.loads"
+priv const DESER_FIX: str = "load a data format such as JSON, or yaml.safe_load"
+
+priv const JS_SQL_METHODS: [str; 3] = ["query", "execute", "raw"]
+priv const JS_MARKUP_PROPS: [str; 2] = ["innerHTML", "outerHTML"]
+priv const JS_RAW_UNSAFE: [str; 2] = ["$$queryRawUnsafe", "$$executeRawUnsafe"]
+priv const JS_SHELL_EXECS: [str; 2] = ["exec", "execSync"]
+priv const JS_EVAL_FIX: str = "parse the value into data, such as with JSON.parse"
+priv const JS_MARKUP_FIX: str = "render text through the framework or textContent, or sanitize the markup at one owning boundary"
+priv const JS_RAW_FIX: str = "use the tagged $$queryRaw or $$executeRaw template, which binds every value"
+priv const JS_SHELL_FIX: str = "pass an argument list to execFile or spawn without a shell"
+priv const JS_SQL_FIX: str = "use parameterized placeholders ($$1 / ?) instead of interpolating values into a SQL template literal"
+
+priv const RUST_SQL_KEYWORDS: [str; 7] = ["SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "WHERE", "FROM"]
+priv const RUST_SHELLS: [str; 4] = ["sh", "bash", "/bin/sh", "/bin/bash"]
+priv const RUST_SQL_MSG: str = "SQL built with format!() is passed to a query; use bound parameters instead of interpolating values"
+priv const RUST_SHELL_MSG: str = "shell command chains '-c' with a dynamic argument; use a fixed program and direct arguments instead"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ub = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        out.push_byte(ub)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    b == '_' || b == '$' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+priv fn has_identifier(text: str, name: str) -> bool {
+    if name.is_empty() || name.len() > text.len() {
+        return false
+    }
+    let start: u64 = 0
+    while start + name.len() <= text.len() {
+        let rel = text[start..text.len()].find(name) catch { NotFound { .. } => break }
+        let pos = start + rel
+        let end = pos + name.len()
+        let left_ok = pos == 0 || !is_ident_byte(text.byte(pos - 1))
+        let right_ok = end >= text.len() || !is_ident_byte(text.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        start = pos + 1
+    }
+    false
+}
+
+priv fn is_const_name_str(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '_' { i += 1 }
+    if i >= s.len() {
+        return false
+    }
+    let first = s.byte(i)
+    if !(first >= 'A' && first <= 'Z') {
+        return false
+    }
+    for j in (i + 1)..s.len() {
+        let b = s.byte(j)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_constant_reference(text: str) -> bool {
+    let tail = pristine.checks.boundaries.tail(text)
+    if !is_const_name_str(tail) || pristine.syntax.contains_str(REQUEST_ATTRS, tail) {
+        return false
+    }
+    if !text.contains(".") {
+        return true
+    }
+    !text.is_empty() && text.byte(0) >= 'A' && text.byte(0) <= 'Z'
+}
+
+priv fn starts_with_sql_verb(lead: str) -> bool {
+    let up = ascii_upper_str(lead.trim())
+    let cur = up.clone()
+    while cur.starts_with("--") {
+        let nl = cur.find("\n") catch { NotFound { .. } => cur.len() }
+        if nl >= cur.len() {
+            return false
+        }
+        cur = cur[(nl + 1)..cur.len()].trim()
+    }
+    let end: u64 = 0
+    while end < cur.len() && cur.byte(end) >= 'A' && cur.byte(end) <= 'Z' {
+        end += 1
+    }
+    if end == 0 {
+        return false
+    }
+    pristine.syntax.contains_str(SQL_VERBS, cur[0..end].clone())
+}
+
+priv fn py_is_fstring(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "string" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "interpolation" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_built_sql_template(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<(u32, Vec<u32>)> {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "parenthesized_expression" {
+        return match pristine.syntax.ParsedFile.first_named_child(parsed, node) {
+            .Some(inner) => py_built_sql_template(parsed, inner),
+            .None => .None,
+        }
+    }
+    if py_is_fstring(parsed, node) {
+        let vals: Vec<u32> = []
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "interpolation" {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, kids[i]) is .Some(v) {
+                    vals.push(v)
+                }
+            }
+        }
+        return .Some((node, vals))
+    }
+    if k == "concatenated_string" {
+        let vals: Vec<u32> = []
+        let has_interp = false
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if py_is_fstring(parsed, kids[i]) {
+                has_interp = true
+                let skids = pristine.syntax.ParsedFile.named_children(parsed, kids[i])
+                for j in 0..skids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, skids[j]) == "interpolation" {
+                        if pristine.syntax.ParsedFile.first_named_child(parsed, skids[j]) is .Some(v) {
+                            vals.push(v)
+                        }
+                    }
+                }
+            }
+        }
+        return if has_interp { .Some((node, vals)) } else { .None }
+    }
+    if k == "binary_operator" {
+        let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator"))
+        let left_opt = pristine.syntax.ParsedFile.child_by_field(parsed, node, "left")
+        let right_opt = pristine.syntax.ParsedFile.child_by_field(parsed, node, "right")
+        if left_opt is .Some(l) {
+            if right_opt is .Some(r) {
+                let lk = pristine.syntax.ParsedFile.kind_of(parsed, l)
+                if op == "%" && (lk == "string" || lk == "concatenated_string") {
+                    return .Some((l, [r]))
+                }
+                if op == "+" && (lk == "string" || lk == "concatenated_string") {
+                    return .Some((l, [r]))
+                }
+            }
+        }
+        return .None
+    }
+    if k == "call" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") is .Some(func) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, func) == "attribute" {
+                if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute")) == "format" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") is .Some(obj) {
+                        let ok = pristine.syntax.ParsedFile.kind_of(parsed, obj)
+                        if ok == "string" || ok == "concatenated_string" {
+                            let args = pristine.checks.boundaries.call_arguments(parsed, node)
+                            return .Some((obj, args))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn py_enclosing_scope(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if ak == "function_definition" || ak == "class_definition" || ak == "lambda" || ak == "module" {
+            return anc
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    pristine.syntax.ParsedFile.root(parsed)
+}
+
+priv fn py_scope_param_names(parsed: pristine.syntax.ParsedFile, scope: u32) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if pristine.syntax.ParsedFile.kind_of(parsed, scope) != "function_definition"
+        && pristine.syntax.ParsedFile.kind_of(parsed, scope) != "lambda"
+    {
+        return out
+    }
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameters") else {
+        return out
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    for i in 0..kids.len() {
+        let c = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, c)
+        if ck == "identifier" {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, c))
+        } else if ck == "typed_parameter" || ck == "list_splat_pattern" || ck == "dictionary_splat_pattern" {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, c) is .Some(first) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, first) == "identifier" {
+                    out.insert(pristine.syntax.ParsedFile.text_of(parsed, first))
+                }
+            }
+        } else if ck == "default_parameter" || ck == "typed_default_parameter" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, c, "name") is .Some(nm) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, nm) == "identifier" {
+                    out.insert(pristine.syntax.ParsedFile.text_of(parsed, nm))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn py_store_target(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if pristine.syntax.contains_str(PY_ASSIGN_KINDS, nk) {
+        let .Some(target) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") else { return .None }
+        let holder = if pristine.syntax.ParsedFile.kind_of(parsed, target) == "subscript" {
+            pristine.syntax.ParsedFile.child_by_field(parsed, target, "value") ?? target
+        } else {
+            target
+        }
+        return if pristine.syntax.ParsedFile.kind_of(parsed, holder) == "identifier" {
+            .Some(pristine.syntax.ParsedFile.text_of(parsed, holder))
+        } else {
+            .None
+        }
+    }
+    if nk == "call" {
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else { return .None }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" { return .None }
+        let method = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute"))
+        if !pristine.syntax.contains_str(PY_MUTATING_METHODS, method) { return .None }
+        let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") else { return .None }
+        return if pristine.syntax.ParsedFile.kind_of(parsed, recv) == "identifier" {
+            .Some(pristine.syntax.ParsedFile.text_of(parsed, recv))
+        } else {
+            .None
+        }
+    }
+    .None
+}
+
+priv fn py_assigned_values(parsed: pristine.syntax.ParsedFile, scope: u32, name: str, before: u32) -> Vec<u32> {
+    let before_start = pristine.syntax.ParsedFile.node(parsed, before).start_byte
+    let store_kinds: [str; 3] = ["assignment", "augmented_assignment", "call"]
+    let own = pristine.syntax.own_nodes_in_scope(parsed, scope, PY_SCOPE_BREAKS, .Some(store_kinds))
+    let stored: Vec<u32> = []
+    let calls: Vec<u32> = []
+    for i in 0..own.len() {
+        let n = own[i]
+        if pristine.syntax.ParsedFile.node(parsed, n).end_byte >= before_start {
+            continue
+        }
+        if py_store_target(parsed, n) == .Some(name.clone()) {
+            let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+            if pristine.syntax.contains_str(PY_ASSIGN_KINDS, nk) {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, n, "right") is .Some(r) {
+                    stored.push(r)
+                }
+            } else {
+                calls.push(n)
+            }
+        }
+    }
+    if stored.len() == 0 {
+        return stored
+    }
+    for i in 0..calls.len() {
+        let args = pristine.checks.boundaries.call_arguments(parsed, calls[i])
+        for j in 0..args.len() {
+            stored.push(args[j])
+        }
+    }
+    stored
+}
+
+priv fn py_is_identifier_preparer(parsed: pristine.syntax.ParsedFile, receiver: u32, depth: u32) -> bool {
+    if depth > 6 { return false }
+    let rk = pristine.syntax.ParsedFile.kind_of(parsed, receiver)
+    if rk == "attribute" {
+        return pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, receiver, "attribute")) == "identifier_preparer"
+    }
+    if rk != "identifier" { return false }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, receiver)
+    let values = py_assigned_values(parsed, py_enclosing_scope(parsed, receiver), name, receiver)
+    if values.len() == 0 { return false }
+    for i in 0..values.len() {
+        if !py_is_identifier_preparer(parsed, values[i], depth + 1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_is_trusted_d(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>, context: str, depth: u32) -> bool {
+    if depth > 12 { return false }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if pristine.syntax.contains_str(PY_LITERAL_KINDS, k) {
+        return true
+    }
+    if k == "string" || k == "concatenated_string" {
+        let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, node)
+        for i in 0..sub.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, sub[i]) == "interpolation" {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, sub[i]) is .Some(v) {
+                    if !py_is_trusted_d(parsed, v, bindings, context, depth + 1) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if k == "parenthesized_expression" || k == "list" || k == "tuple" || k == "set" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if !py_is_trusted_d(parsed, kids[i], bindings, context, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if pristine.syntax.contains_str(PY_COMPREHENSION_KINDS, k) {
+        return match pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") {
+            .Some(b) => py_is_trusted_d(parsed, b, bindings, context, depth + 1),
+            .None => false,
+        }
+    }
+    if k == "subscript" {
+        return match pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") {
+            .Some(v) => py_is_trusted_d(parsed, v, bindings, context, depth + 1),
+            .None => false,
+        }
+    }
+    if k == "attribute" {
+        return is_constant_reference(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    if k == "identifier" {
+        let name = pristine.syntax.ParsedFile.text_of(parsed, node)
+        // Check enclosing for loops / comprehensions
+        let node_start = pristine.syntax.ParsedFile.node(parsed, node).start_byte
+        let node_end = pristine.syntax.ParsedFile.node(parsed, node).end_byte
+        let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+        while cur is .Some(anc) {
+            let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+            let clauses: Vec<u32> = if pristine.syntax.contains_str(PY_COMPREHENSION_KINDS, ak) {
+                pristine.syntax.ParsedFile.named_children(parsed, anc)
+            } else {
+                [anc]
+            }
+            for i in 0..clauses.len() {
+                let cl = clauses[i]
+                let clk = pristine.syntax.ParsedFile.kind_of(parsed, cl)
+                if clk == "for_statement" || clk == "for_in_clause" {
+                    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, cl, "left")) == name {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, cl, "right") is .Some(src) {
+                            let sn = pristine.syntax.ParsedFile.node(parsed, src)
+                            if !(sn.start_byte <= node_start && node_end <= sn.end_byte) {
+                                if py_is_trusted_d(parsed, src, bindings, context, depth + 1) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+        }
+        let scope = py_enclosing_scope(parsed, node)
+        if py_scope_param_names(parsed, scope).contains(name) {
+            return false
+        }
+        let values = py_assigned_values(parsed, scope, name, node)
+        if values.len() > 0 {
+            for i in 0..values.len() {
+                if !py_is_trusted_d(parsed, values[i], bindings, context, depth + 1) {
+                    return false
+                }
+            }
+            return true
+        }
+        return is_constant_reference(name)
+    }
+    if k == "binary_operator" {
+        if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator")) != "*" {
+            return false
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") is .Some(l) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, l) == "list" && py_is_trusted_d(parsed, l, bindings, context, depth + 1) {
+                return true
+            }
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "right") is .Some(r) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, r) == "list" && py_is_trusted_d(parsed, r, bindings, context, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == "call" {
+        let cn = pristine.syntax.callee_of(parsed, node)
+        if pristine.syntax.contains_str(PY_BUILTIN_CONVS, cn) {
+            return true
+        }
+        if pristine.checks.boundaries.qualified(cn, bindings) is .Some(q) {
+            if context == "sql" && pristine.syntax.contains_str(PY_SQL_ESCAPES, q) { return true }
+            if context == "shell" && pristine.syntax.contains_str(PY_SHELL_ESCAPES, q) { return true }
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") is .Some(func) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, func) == "attribute" {
+                let attr = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute"))
+                let recv_opt = pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")
+                if attr == "join" && recv_opt is .Some(recv) {
+                    if py_is_trusted_d(parsed, recv, bindings, context, depth + 1) {
+                        let args = pristine.checks.boundaries.call_arguments(parsed, node)
+                        let all_ok = for i in 0..args.len() {
+                            if !py_is_trusted_d(parsed, args[i], bindings, context, depth + 1) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_ok { return true }
+                    }
+                }
+                if (context == "sql" || context == "any") && pristine.syntax.contains_str(PY_PREPARER_METHODS, attr) {
+                    if recv_opt is .Some(recv) && py_is_identifier_preparer(parsed, recv, depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+        if py_is_escaping_helper(parsed, node, bindings, context, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_trusted(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>, context: str) -> bool {
+    py_is_trusted_d(parsed, node, bindings, context, 0)
+}
+
+priv fn py_local_helper(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "identifier" {
+        return .None
+    }
+    let target_name = pristine.syntax.ParsedFile.text_of(parsed, func)
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    let fns = pristine.syntax.ParsedFile.nodes_of(parsed, "function_definition")
+    for i in 0..fns.len() {
+        let fn_node = fns[i]
+        let p = pristine.syntax.ParsedFile.parent_of(parsed, fn_node)
+        let in_root = match p {
+            .Some(parent) => parent == root || (pristine.syntax.ParsedFile.kind_of(parsed, parent) == "decorated_definition" && pristine.syntax.ParsedFile.parent_of(parsed, parent) == .Some(root)),
+            .None => false,
+        }
+        if in_root && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "name")) == target_name {
+            return .Some(fn_node)
+        }
+    }
+    .None
+}
+
+priv fn py_helper_returned_values(parsed: pristine.syntax.ParsedFile, helper: u32) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    let rkind: [str; 1] = ["return_statement"]
+    let own = pristine.syntax.own_nodes_in_scope(parsed, helper, PY_SCOPE_BREAKS, .Some(rkind))
+    for i in 0..own.len() {
+        out.push(pristine.syntax.ParsedFile.first_named_child(parsed, own[i]))
+    }
+    out
+}
+
+priv fn py_is_escaping_helper(parsed: pristine.syntax.ParsedFile, call: u32, bindings: Map<str, str>, context: str, depth: u32) -> bool {
+    let .Some(helper) = py_local_helper(parsed, call) else {
+        return false
+    }
+    let hn = pristine.syntax.ParsedFile.node(parsed, helper)
+    let cn = pristine.syntax.ParsedFile.node(parsed, call)
+    if hn.start_byte <= cn.start_byte && cn.start_byte < hn.end_byte {
+        return false
+    }
+    let returned = py_helper_returned_values(parsed, helper)
+    if returned.len() == 0 {
+        return false
+    }
+    for i in 0..returned.len() {
+        let .Some(val) = returned[i] else {
+            return false
+        }
+        let ckind: [str; 1] = ["call"]
+        let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, val, ckind)
+        for j in 0..calls.len() {
+            if py_local_helper(parsed, calls[j]).is_some() {
+                return false
+            }
+        }
+        if !py_is_trusted_d(parsed, val, bindings, context, depth + 1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_is_dynamic_sql_arg(parsed: pristine.syntax.ParsedFile, arg: u32, bindings: Map<str, str>) -> bool {
+    if py_is_built_sql(parsed, arg, bindings) {
+        return true
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, arg) != "identifier" {
+        return false
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, arg)
+    if name.is_empty() {
+        return false
+    }
+    let values = py_assigned_values(parsed, py_enclosing_scope(parsed, arg), name, arg)
+    for i in 0..values.len() {
+        if py_is_built_sql(parsed, values[i], bindings) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_built_sql(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> bool {
+    let .Some((tmpl, vals)) = py_built_sql_template(parsed, node) else {
+        return false
+    }
+    let head = if pristine.syntax.ParsedFile.kind_of(parsed, tmpl) == "concatenated_string" {
+        pristine.syntax.ParsedFile.first_named_child(parsed, tmpl) ?? tmpl
+    } else {
+        tmpl
+    }
+    let lead = ""
+    if pristine.syntax.ParsedFile.kind_of(parsed, head) == "string" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, head)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "string_content" {
+                lead = pristine.syntax.ParsedFile.text_of(parsed, kids[i])
+                break
+            }
+        }
+    }
+    if !starts_with_sql_verb(lead) {
+        return false
+    }
+    for i in 0..vals.len() {
+        if !py_is_trusted(parsed, vals[i], bindings, "sql") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee_name = pristine.syntax.callee_of(parsed, call)
+        let tail = pristine.checks.boundaries.tail(callee_name)
+        let qualified = pristine.checks.boundaries.qualified(callee_name, bindings) ?? ""
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+
+        // SQL injection
+        if pristine.syntax.contains_str(SQL_FUNCTIONS, tail) && text.contains("string") || pristine.syntax.contains_str(SQL_FUNCTIONS, tail) {
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            let kw = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            let target_opt: Option<u32> = if pos.len() > 0 {
+                .Some(pos[0])
+            } else {
+                let found: Option<u32> = .None
+                for j in 0..SQL_KWARGS.len() {
+                    if kw.lookup(SQL_KWARGS[j]) is .Some(v) {
+                        found = .Some(v)
+                        break
+                    }
+                }
+                found
+            }
+            if target_opt is .Some(tgt) {
+                if py_is_dynamic_sql_arg(parsed, tgt, bindings) {
+                    out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${callee_name}' receives SQL built from non-literal values; ${SQL_FIX}"))
+                }
+            }
+        }
+
+        // Shell & eval
+        let sub_shell = if qualified.starts_with("subprocess.") {
+            let kw = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            match kw.lookup("shell") {
+                .Some(v) => pristine.syntax.ParsedFile.text_of(parsed, v) == "True",
+                .None => false,
+            }
+        } else {
+            false
+        }
+        let is_shell = pristine.syntax.contains_str(SHELL_FUNCTIONS, qualified) || sub_shell
+        let is_eval = pristine.syntax.contains_str(EVAL_BUILTINS, callee_name) && qualified.is_empty()
+        if is_shell || is_eval {
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            if pos.len() > 0 {
+                let ctx = if is_shell { "shell" } else { "eval" }
+                if !py_is_trusted(parsed, pos[0], bindings, ctx) {
+                    let msg = if is_shell {
+                        "'${callee_name}' runs a shell command built from non-literal values; ${SHELL_FIX}"
+                    } else {
+                        "'${callee_name}' evaluates a non-literal value as code; ${EVAL_FIX}"
+                    }
+                    out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, msg))
+                }
+            }
+        }
+
+        // Unsafe deserializers
+        if pristine.syntax.contains_str(UNSAFE_DESERIALIZERS, qualified) {
+            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${callee_name}' can construct arbitrary objects from its input; ${DESER_FIX}"))
+        } else if pristine.syntax.contains_str(LOADER_DESERIALIZERS, qualified) {
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            let kw = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            let loader_opt: Option<u32> = match kw.lookup("Loader") {
+                .Some(v) => .Some(v),
+                .None => if pos.len() > 1 { .Some(pos[1]) } else { .None },
+            }
+            let unsafe_loader = match loader_opt {
+                .Some(l) => pristine.syntax.contains_str(UNSAFE_LOADERS, pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, l))),
+                .None => true,
+            }
+            if unsafe_loader {
+                out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${callee_name}' can construct arbitrary objects from its input; ${DESER_FIX}"))
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn js_is_pure_literal(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> bool {
+    let .Some(node) = node_opt else { return false }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k != "template_string" {
+        return k == "string" || k == "number" || k == "true" || k == "false" || k == "null" || k == "undefined"
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if ck != "string_fragment" && ck != "escape_sequence" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn js_is_module_literal_name(parsed: pristine.syntax.ParsedFile, name: str) -> bool {
+    let top = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    for i in 0..top.len() {
+        let stmt = top[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, stmt) != "lexical_declaration" {
+            continue
+        }
+        let first_tok = match pristine.syntax.ParsedFile.children(parsed, stmt) {
+            kids if kids.len() > 0 => pristine.syntax.ParsedFile.kind_of(parsed, kids[0]),
+            _ => "",
+        }
+        if first_tok != "const" {
+            continue
+        }
+        let decls = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+        for j in 0..decls.len() {
+            let d = decls[j]
+            if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "name")) == name {
+                if js_is_pure_literal(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn js_is_script_param(parsed: pristine.syntax.ParsedFile, node: u32, name: str) -> bool {
+    let fn_kinds: [str; 8] = [
+        "function_definition", "function_declaration", "generator_function_declaration",
+        "method_definition", "lambda", "arrow_function", "function_expression", "generator_function",
+    ]
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        if pristine.syntax.contains_str(fn_kinds, pristine.syntax.ParsedFile.kind_of(parsed, anc)) {
+            let params_opt: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameters") {
+                .Some(p) => .Some(p),
+                .None => pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameter"),
+            }
+            if params_opt is .Some(params) {
+                let ptext = pristine.syntax.ParsedFile.text_of(parsed, params)
+                if has_identifier(ptext, name) {
+                    return true
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn js_declared_values(parsed: pristine.syntax.ParsedFile, use_node: u32) -> Vec<u32> {
+    let use_name = pristine.syntax.ParsedFile.text_of(parsed, use_node)
+    let use_start = pristine.syntax.ParsedFile.node(parsed, use_node).start_byte
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, use_node)
+    while cur is .Some(scope) {
+        let out: Vec<u32> = []
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, scope)
+        for i in 0..kids.len() {
+            let stmt = kids[i]
+            if pristine.syntax.ParsedFile.kind_of(parsed, stmt) != "lexical_declaration" {
+                continue
+            }
+            if pristine.syntax.ParsedFile.node(parsed, stmt).end_byte >= use_start {
+                continue
+            }
+            let first_tok = match pristine.syntax.ParsedFile.children(parsed, stmt) {
+                sk if sk.len() > 0 => pristine.syntax.ParsedFile.kind_of(parsed, sk[0]),
+                _ => "",
+            }
+            if first_tok != "const" {
+                continue
+            }
+            let decls = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+            for j in 0..decls.len() {
+                let d = decls[j]
+                if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "name")) == use_name {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, d, "value") is .Some(v) {
+                        out.push(v)
+                    }
+                }
+            }
+        }
+        if out.len() > 0 {
+            return out
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, scope)
+    }
+    []
+}
+
+priv fn js_is_trusted_d(parsed: pristine.syntax.ParsedFile, node: u32, depth: u32) -> bool {
+    if depth > 12 { return false }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "string" || k == "number" || k == "true" || k == "false" || k == "null" || k == "undefined" {
+        return true
+    }
+    if k == "identifier" {
+        let text = pristine.syntax.ParsedFile.text_of(parsed, node)
+        if js_is_module_literal_name(parsed, text) {
+            return true
+        }
+        if js_is_script_param(parsed, node, text) {
+            return false
+        }
+        let values = js_declared_values(parsed, node)
+        if values.len() > 0 {
+            for i in 0..values.len() {
+                if !js_is_trusted_d(parsed, values[i], depth + 1) {
+                    return false
+                }
+            }
+            return true
+        }
+        return is_constant_reference(text)
+    }
+    if k == "member_expression" {
+        return is_constant_reference(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    if k == "call_expression" {
+        let cn = pristine.syntax.callee_of(parsed, node)
+        let tl = pristine.checks.boundaries.tail(cn)
+        if cn == "DOMPurify.sanitize" || cn == "dompurify.sanitize" || (tl == "sanitize" && cn.contains("DOMPurify")) {
+            return true
+        }
+        return false
+    }
+    if k == "template_string" || k == "template_substitution" || k == "array" || k == "parenthesized_expression" || k == "binary_expression" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+            if ck == "string_fragment" || ck == "escape_sequence" {
+                continue
+            }
+            if !js_is_trusted_d(parsed, kids[i], depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn js_is_trusted(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    js_is_trusted_d(parsed, node, 0)
+}
+
+priv fn js_is_built(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "template_string" || k == "binary_expression" {
+        return !js_is_trusted(parsed, node)
+    }
+    if k != "identifier" {
+        return false
+    }
+    let values = js_declared_values(parsed, node)
+    for i in 0..values.len() {
+        let vk = pristine.syntax.ParsedFile.kind_of(parsed, values[i])
+        if (vk == "template_string" || vk == "binary_expression") && !js_is_trusted(parsed, values[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn js_has_template_substitution(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "template_substitution" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn js_has_sql_keyword(text: str) -> bool {
+    let up = ascii_upper_str(text)
+    up.contains("SELECT") || up.contains("INSERT INTO") || up.contains("DELETE FROM")
+        || up.contains("DROP TABLE") || up.contains("ALTER TABLE")
+        || (up.contains("UPDATE ") && up.contains(" SET"))
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    let out: Vec<pristine.model.Finding> = []
+    if text.contains("InnerHTML") && pristine.syntax.ParsedFile.has_kind(parsed, "jsx_attribute") {
+        let attrs = pristine.syntax.ParsedFile.nodes_of(parsed, "jsx_attribute")
+        for i in 0..attrs.len() {
+            let attr = attrs[i]
+            if pristine.syntax.ParsedFile.first_named_child(parsed, attr) is .Some(name_node) {
+                if pristine.syntax.ParsedFile.text_of(parsed, name_node) == "dangerouslySetInnerHTML" {
+                    let unsafe_found = false
+                    let akids = pristine.syntax.ParsedFile.named_children(parsed, attr)
+                    for j in 0..akids.len() {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, akids[j]) != "jsx_expression" {
+                            continue
+                        }
+                        let ekids = pristine.syntax.ParsedFile.named_children(parsed, akids[j])
+                        for k in 0..ekids.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, ekids[k]) != "object" {
+                                continue
+                            }
+                            let okids = pristine.syntax.ParsedFile.named_children(parsed, ekids[k])
+                            for m in 0..okids.len() {
+                                if pristine.syntax.ParsedFile.kind_of(parsed, okids[m]) == "pair" {
+                                    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, okids[m], "key")) == "__html" {
+                                        if pristine.syntax.ParsedFile.child_by_field(parsed, okids[m], "value") is .Some(v) {
+                                            if !js_is_trusted(parsed, v) {
+                                                unsafe_found = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if unsafe_found {
+                        let line = pristine.syntax.ParsedFile.line_of(parsed, attr)
+                        out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'dangerouslySetInnerHTML' renders non-literal markup; ${JS_MARKUP_FIX}"))
+                    }
+                }
+            }
+        }
+    }
+    if text.contains("innerHTML") || text.contains("outerHTML") {
+        let akinds: [str; 2] = ["assignment_expression", "augmented_assignment_expression"]
+        let assigns = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+        for i in 0..assigns.len() {
+            let a = assigns[i]
+            if pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") is .Some(left) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, left) == "member_expression" {
+                    let prop = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, left, "property"))
+                    if pristine.syntax.contains_str(JS_MARKUP_PROPS, prop) {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, a, "right") is .Some(right) {
+                            if !js_is_trusted(parsed, right) {
+                                let line = pristine.syntax.ParsedFile.line_of(parsed, a)
+                                out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${prop}' receives non-literal markup; ${JS_MARKUP_FIX}"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cp_execs: Set<str> = Set.new()
+    if text.contains("child_process") && (has_identifier(text, "exec") || has_identifier(text, "execSync")) {
+        let bindings = pristine.clients.script_bindings(parsed)
+        let keys = bindings.keys_view()
+        for i in 0..keys.len() {
+            if bindings.lookup(keys[i]) is .Some(t) {
+                if t == "child_process/exec" || t == "node:child_process/exec"
+                    || t == "child_process/execSync" || t == "node:child_process/execSync"
+                {
+                    cp_execs.insert(keys[i].clone())
+                } else if t == "child_process" || t == "node:child_process" {
+                    cp_execs.insert("${keys[i]}.exec")
+                    cp_execs.insert("${keys[i]}.execSync")
+                }
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee_name = pristine.syntax.callee_of(parsed, call)
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+        if cp_execs.contains(callee_name) && args.len() > 0 && js_is_built(parsed, args[0]) {
+            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${callee_name}' runs a shell command built from non-literal values; ${JS_SHELL_FIX}"))
+        } else if callee_name == "eval" && args.len() > 0 && !js_is_trusted(parsed, args[0]) {
+            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'eval' evaluates a non-literal value as code; ${JS_EVAL_FIX}"))
+        } else {
+            let prop = pristine.checks.boundaries.tail(callee_name)
+            if pristine.syntax.contains_str(JS_RAW_UNSAFE, prop) && args.len() > 0 && !js_is_trusted(parsed, args[0]) {
+                out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${prop}' runs SQL built from non-literal values; ${JS_RAW_FIX}"))
+            } else if pristine.syntax.contains_str(JS_SQL_METHODS, prop) && args.len() > 0 {
+                if pristine.syntax.ParsedFile.kind_of(parsed, args[0]) == "template_string"
+                    && js_has_template_substitution(parsed, args[0])
+                    && js_has_sql_keyword(pristine.syntax.ParsedFile.text_of(parsed, args[0]))
+                {
+                    out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'${prop}()' runs SQL built with template literal interpolation; ${JS_SQL_FIX}"))
+                }
+            }
+        }
+    }
+    if has_identifier(text, "Function") && pristine.syntax.ParsedFile.has_kind(parsed, "new_expression") {
+        let news = pristine.syntax.ParsedFile.nodes_of(parsed, "new_expression")
+        for i in 0..news.len() {
+            let n = news[i]
+            if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "constructor")) == "Function" {
+                let args = pristine.checks.boundaries.call_arguments(parsed, n)
+                let all_ok = for j in 0..args.len() {
+                    if !js_is_trusted(parsed, args[j]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !all_ok {
+                    let line = pristine.syntax.ParsedFile.line_of(parsed, n)
+                    out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "'Function' evaluates a non-literal value as code; ${JS_EVAL_FIX}"))
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.line < b.line { .Less }
+        else if a.line > b.line { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn rust_str_value(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "string_literal" {
+        return .None
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        .Some(raw[1..(raw.len() - 1)].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn rust_sql_format(parsed: pristine.syntax.ParsedFile, raw_node: u32) -> bool {
+    let cur = raw_node
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "reference_expression"
+        || pristine.syntax.ParsedFile.kind_of(parsed, cur) == "parenthesized_expression"
+    {
+        let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, cur) else {
+            break
+        }
+        cur = inner
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, cur) != "macro_invocation" {
+        return false
+    }
+    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, cur, "macro")) != "format" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "token_tree" {
+            let tkids = pristine.syntax.ParsedFile.named_children(parsed, kids[i])
+            for j in 0..tkids.len() {
+                let tk = pristine.syntax.ParsedFile.kind_of(parsed, tkids[j])
+                if tk == "string_literal" || tk == "raw_string_literal" {
+                    let up = ascii_upper_str(pristine.syntax.ParsedFile.text_of(parsed, tkids[j]))
+                    for w in 0..RUST_SQL_KEYWORDS.len() {
+                        if has_identifier(up, RUST_SQL_KEYWORDS[w]) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    let may_sql = text.contains("!") && text.contains("\"") && text.contains("format")
+        && (text.contains("query") || text.contains("execute") || text.contains("query_as"))
+    let may_shell = text.contains("\"-c\"") && has_identifier(text, "Command")
+    if !may_sql && !may_shell {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, call) {
+            continue
+        }
+        if may_sql {
+            let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+                continue
+            }
+            let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+            let is_sql = if fk == "field_expression" {
+                let m = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field"))
+                m == "query" || m == "execute" || m == "query_as"
+            } else if fk == "scoped_identifier" {
+                let cf = pristine.checks.boundaries.compact_node(parsed, func)
+                let norm = if cf.starts_with("::") { cf[2..cf.len()].clone() } else { cf }
+                norm == "sqlx::query" || norm == "sqlx::query_as"
+            } else {
+                false
+            }
+            if is_sql {
+                let args = pristine.checks.boundaries.call_arguments(parsed, call)
+                for j in 0..args.len() {
+                    if rust_sql_format(parsed, args[j]) {
+                        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                        out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, RUST_SQL_MSG))
+                        break
+                    }
+                }
+            }
+        }
+        if may_shell {
+            let is_chained = match pristine.syntax.ParsedFile.parent_of(parsed, call) {
+                .Some(p) => {
+                    pristine.syntax.ParsedFile.kind_of(parsed, p) == "field_expression"
+                        && match pristine.syntax.ParsedFile.child_by_field(parsed, p, "value") {
+                            .Some(v) => v == call,
+                            .None => false,
+                        }
+                }
+                .None => false,
+            }
+            if !is_chained {
+                let cur = call
+                let dash_c = false
+                let dynamic = false
+                loop {
+                    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "function") else {
+                        break
+                    }
+                    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+                        let cf = pristine.checks.boundaries.compact_node(parsed, func)
+                        let norm = if cf.starts_with("::") { cf[2..cf.len()].clone() } else { cf }
+                        if (norm == "Command::new" || norm.ends_with("::Command::new")) && dash_c && dynamic {
+                            if pristine.checks.boundaries.rust_nth_argument(parsed, cur, 0) is .Some(prog) {
+                                if rust_str_value(parsed, prog) is .Some(ps) {
+                                    if pristine.syntax.contains_str(RUST_SHELLS, ps) {
+                                        let line = pristine.syntax.ParsedFile.line_of(parsed, cur)
+                                        out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, RUST_SHELL_MSG))
+                                    }
+                                }
+                            }
+                        }
+                        break
+                    }
+                    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field")) == "arg" {
+                        if pristine.checks.boundaries.rust_nth_argument(parsed, cur, 0) is .Some(arg) {
+                            if rust_str_value(parsed, arg) is .Some("-c") {
+                                dash_c = true
+                            } else {
+                                let ak = pristine.syntax.ParsedFile.kind_of(parsed, arg)
+                                if ak != "string_literal" && ak != "raw_string_literal" {
+                                    dynamic = true
+                                }
+                            }
+                        }
+                    }
+                    let .Some(next) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+                        break
+                    }
+                    if pristine.syntax.ParsedFile.kind_of(parsed, next) != "call_expression" {
+                        break
+                    }
+                    cur = next
+                }
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+        .Blood => []
+    }
+}
+

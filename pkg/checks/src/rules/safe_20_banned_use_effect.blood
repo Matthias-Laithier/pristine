@@ -1,0 +1,188 @@
+/// Banned useEffect and useLayoutEffect (`SAFE-20`).
+namespace pristine.checks.rules.safe_20_banned_use_effect
+
+priv const CHECK_ID: str = "SAFE-20"
+priv const TITLE: str = "Banned useEffect and useLayoutEffect"
+priv const SUMMARY: str = "Calls to React useEffect and useLayoutEffect (direct, aliased from react/preact, or via React.*) in JS/TS/JSX/TSX. Derive state during render, handle actions in event handlers, or use query/external-store primitives."
+priv const REACT_MODULES: [str; 3] = ["react", "preact/hooks", "preact/compat"]
+priv const BANNED_EFFECTS: [str; 2] = ["useEffect", "useLayoutEffect"]
+priv const OTHER_IMPORT_TOKENS: [str; 3] = ["useEffect", "useLayoutEffect", "React"]
+priv const USE_EFFECT_FIX: str = "derive state during render, run side effects in event handlers, or use query/external-store primitives (useSyncExternalStore, TanStack Query, router loaders) — do NOT move side effects into the render body"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv struct EffectBindings {
+    direct: Set<str>
+    namespaces: Set<str>
+    other_imports: Set<str>
+    has_react_import: bool
+}
+
+priv fn absorb_node(parsed: pristine.syntax.ParsedFile, mut b: EffectBindings, node: u32) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "import_specifier" {
+        let name_opt = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name")
+        let alias_opt: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "alias") {
+            .Some(a) => .Some(a),
+            .None => name_opt,
+        }
+        if name_opt is .Some(n) {
+            let name = pristine.syntax.ParsedFile.text_of(parsed, n)
+            if pristine.syntax.contains_str(BANNED_EFFECTS, name) {
+                if alias_opt is .Some(a) {
+                    let _ = b.direct.insert(pristine.syntax.ParsedFile.text_of(parsed, a))
+                }
+            }
+        }
+    }
+    if kind == "import_clause" || kind == "namespace_import" {
+        let kids = pristine.checks.boundaries.non_comment_children(parsed, node)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "identifier" {
+                let _ = b.namespaces.insert(pristine.syntax.ParsedFile.text_of(parsed, kids[i]))
+            }
+        }
+    }
+}
+
+priv fn absorb_statement(parsed: pristine.syntax.ParsedFile, mut b: EffectBindings, stmt: u32) {
+    let nodes = pristine.syntax.ParsedFile.subtree_nodes(parsed, stmt)
+    for i in 0..nodes.len() {
+        absorb_node(parsed, mut b, nodes[i])
+    }
+}
+
+priv fn build_bindings(parsed: pristine.syntax.ParsedFile) -> EffectBindings {
+    let b = EffectBindings {
+        direct: Set.new(),
+        namespaces: Set.new(),
+        other_imports: Set.new(),
+        has_react_import: false,
+    }
+    let stmts = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        let source_raw = pristine.checks.boundaries.node_text(
+            parsed,
+            pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "source"),
+        )
+        let source = pristine.checks.boundaries.trim_quotes(source_raw)
+        let raw = pristine.syntax.ParsedFile.text_of(parsed, stmt)
+        let mentioned = for j in 0..OTHER_IMPORT_TOKENS.len() {
+            if raw.contains(OTHER_IMPORT_TOKENS[j]) {
+                break true
+            }
+        } else { false }
+        if pristine.syntax.contains_str(REACT_MODULES, source) {
+            b.has_react_import = true
+            absorb_statement(parsed, mut b, stmt)
+        } else if mentioned {
+            let names = pristine.clients.script_imported_names(parsed, stmt)
+            let items = names.items_view()
+            for j in 0..items.len() {
+                let _ = b.other_imports.insert(items[j].clone())
+            }
+        }
+    }
+    b
+}
+
+priv fn assume_react(mut b: EffectBindings, has_jsx: bool) {
+    if b.has_react_import || has_jsx {
+        for i in 0..BANNED_EFFECTS.len() {
+            let eff = BANNED_EFFECTS[i]
+            if !b.other_imports.contains(eff) {
+                let _ = b.direct.insert(eff.clone())
+            }
+        }
+    }
+    if !b.other_imports.contains("React") {
+        let _ = b.namespaces.insert("React")
+    }
+}
+
+priv fn count_occurrences_capped(text: str, needle: str, cap: u64) -> u64 {
+    if needle.is_empty() || cap == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= text.len() && count < cap {
+        let found = text.find_from(needle, pos) catch { NotFound { .. } => break }
+        count += 1
+        pos = found + needle.len()
+    }
+    count
+}
+
+priv fn split_first_dot(s: str) -> Option<(str, str)> {
+    let idx = s.find(".") catch { NotFound { .. } => return .None }
+    .Some((s[0..idx].clone(), s[(idx + 1)..s.len()].clone()))
+}
+
+priv fn head_of_callee(s: str) -> str {
+    let idx = s.find(".") catch { NotFound { .. } => return s.clone() }
+    s[0..idx].clone()
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let mentions = parsed.text.contains("useEffect") || parsed.text.contains("useLayoutEffect")
+    if !mentions || !pristine.checks.boundaries.is_eligible(parsed, false) {
+        return []
+    }
+    let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+    let bindings = build_bindings(parsed)
+    let imported: Set<str> = Set.new()
+    let d_items = bindings.direct.items_view()
+    for i in 0..d_items.len() {
+        let _ = imported.insert(d_items[i].clone())
+    }
+    let ns_items = bindings.namespaces.items_view()
+    for i in 0..ns_items.len() {
+        let _ = imported.insert(ns_items[i].clone())
+    }
+    assume_react(mut bindings, ctx.has_jsx)
+
+    let counts: Map<str, u64> = Map.new()
+    let candidates: Vec<(u32, str, str)> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee = pristine.checks.boundaries.callee_text(parsed, call)
+        let is_qual = match split_first_dot(callee) {
+            .Some((space, eff)) => bindings.namespaces.contains(space) && pristine.syntax.contains_str(BANNED_EFFECTS, eff),
+            .None => false,
+        }
+        if !bindings.direct.contains(callee) && !is_qual {
+            continue
+        }
+        let head = head_of_callee(callee)
+        let prev = counts.lookup(head) ?? 0
+        counts.insert(head.clone(), prev + 1)
+        candidates.push((call, callee, head))
+    }
+
+    let scopes = pristine.clients.ScriptScopes.new()
+    let found: Vec<pristine.model.Finding> = []
+    for i in 0..candidates.len() {
+        let (call, callee, head) = candidates[i]
+        let accounted = (counts.lookup(head) ?? 0) + (if imported.contains(head) { 1 } else { 0 })
+        if count_occurrences_capped(parsed.text, head, accounted + 1) > accounted
+            && pristine.clients.ScriptScopes.is_shadowed(mut scopes, parsed, call, head, false)
+        {
+            continue
+        }
+        let msg = "do not use '${callee}'; ${USE_EFFECT_FIX}"
+        found.push(pristine.checks.boundaries.frontend_finding(parsed, call, CHECK_ID, .Error, msg))
+    }
+    found
+}

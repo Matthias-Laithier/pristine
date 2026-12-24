@@ -1,0 +1,41 @@
+namespace pristine.checks.rules.str_23_duplicate_types
+
+test "str_23 detects duplicate types from facts across rust and blood" {
+    let spec = path_spec()
+    assert(spec.entry.check_id == "STR-23")
+    assert(spec.facts == pristine.model.FACT_TYPES)
+
+    let f1 = pristine.model.TypeRecordFact {
+        name: "Account",
+        line: 1,
+        fields: ["email", "id", "tier"],
+        methods: [],
+    }
+    let f2 = pristine.model.TypeRecordFact {
+        name: "Account",
+        line: 5,
+        fields: ["email", "id", "tier"],
+        methods: [],
+    }
+    let c1 = pristine.model.CheckedOutcome.new([])
+    c1.type_records = .Some([f1])
+    let c2 = pristine.model.CheckedOutcome.new([])
+    c2.type_records = .Some([f2])
+
+    let outcomes: Map<str, pristine.model.Outcome> = Map.new()
+    outcomes.insert("src/a.blood", .Checked { checked: c1 })
+    outcomes.insert("src/b.blood", .Checked { checked: c2 })
+
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: ["src/a.blood", "src/b.blood"],
+            outcomes: outcomes,
+            graph_files: .None,
+            graph: .None,
+        }
+        let hits = run_path(ctx)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-23")
+        assert(hits[0].severity == .Warning)
+    }
+}

@@ -1,0 +1,363 @@
+namespace pristine.checks.rules.dep_6_directory_direction
+
+priv const CHECK_ID: str = "DEP-6"
+priv const TITLE: str = "Unidirectional Directory Imports"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Mutual or cyclic import dependencies between non-ancestor directories and bidirectional parent-child directory coupling in Python, JS, TS, and Rust (excluding pure barrels and acyclic top-down layered flows). Catches cross-directory back-imports even when no single-file cycle exists. Tests are exempt."
+priv const DIRECTION_FIX: str = "keep imports flowing one way from broader modules to more specific ones; extract shared contracts into a lower-level directory or invert one dependency through an interface"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn is_test_dir(dir: str) -> bool {
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        if pristine.files.holds_test_material(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn production_dir(path: str) -> Option<str> {
+    let (dir, name) = pristine.imports.split(path)
+    let is_test = name == "conftest.py"
+        || pristine.files.is_test_file_name(name)
+        || ((name.is_empty() || name == ".") && pristine.files.is_test_path(path))
+        || is_test_dir(dir)
+    if is_test {
+        return .None
+    }
+    let out = if !dir.is_empty() { dir } else { "." }
+    .Some(out)
+}
+
+priv fn is_ancestor(parent: str, child: str) -> bool {
+    if parent == child {
+        return false
+    }
+    if parent == "." {
+        return child != "."
+    }
+    child.starts_with("${parent}/")
+}
+
+priv fn push_edge(mut map: Map<str, Vec<pristine.imports.ImportEdge>>, key: str, edge: pristine.imports.ImportEdge) {
+    let list: Vec<pristine.imports.ImportEdge> = match map.get_view(key) {
+        .Some(existing) => {
+            let v: Vec<pristine.imports.ImportEdge> = Vec.with_capacity(existing.len() + 1)
+            for i in 0..existing.len() {
+                v.push(existing[i].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    list.push(edge.clone())
+    map.insert(key.clone(), move list)
+}
+
+priv fn push_str(mut map: Map<str, Vec<str>>, key: str, value: str) {
+    let list: Vec<str> = match map.get_view(key) {
+        .Some(existing) => {
+            let v: Vec<str> = Vec.with_capacity(existing.len() + 1)
+            for i in 0..existing.len() {
+                v.push(existing[i].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    if !list.contains(value) {
+        list.push(value.clone())
+        map.insert(key.clone(), move list)
+    }
+}
+
+priv fn rep_edge(edges: [pristine.imports.ImportEdge], checked: Set<str>) -> Option<pristine.imports.ImportEdge> {
+    let best: Option<pristine.imports.ImportEdge> = .None
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !checked.contains(e.source) {
+            continue
+        }
+        let take = match best {
+            .None => true,
+            .Some(cur) => {
+                if e.source != cur.source {
+                    e.source < cur.source
+                } else if e.line != cur.line {
+                    e.line < cur.line
+                } else {
+                    e.target < cur.target
+                }
+            },
+        }
+        if take {
+            best = .Some(e.clone())
+        }
+    }
+    best
+}
+
+priv fn reaches_any(starts: Set<str>, goals: Set<str>, outgoing: Map<str, Vec<str>>) -> bool {
+    let seen: Set<str> = Set.new()
+    let stack: Vec<str> = []
+    let s_items = starts.items_view()
+    for i in 0..s_items.len() {
+        stack.push(s_items[i].clone())
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        if !seen.insert(cur.clone()) {
+            continue
+        }
+        if outgoing.get_view(cur) is .Some(nexts) {
+            for i in 0..nexts.len() {
+                if goals.contains(nexts[i]) {
+                    return true
+                }
+                if !seen.contains(nexts[i]) {
+                    stack.push(nexts[i].clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn cycle_message(cycle: [str], witness: pristine.imports.ImportEdge) -> pristine.model.Finding {
+    let chain = std.text.join(cycle.to_vec(), " -> ")
+    pristine.model.Finding.code(
+        witness.source,
+        witness.line,
+        CHECK_ID,
+        .Error,
+        "bidirectional directory dependency ${chain} (${witness.source} imports ${witness.target}); ${DIRECTION_FIX}",
+    )
+}
+
+pub fn detect_from_edges(
+    checked_paths: [str],
+    all_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    barrels: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let checked: Set<str> = Set.new()
+    let checked_dirs: Set<str> = Set.new()
+    let dirs: Map<str, str> = Map.new()
+    for i in 0..checked_paths.len() {
+        let p = checked_paths[i]
+        checked.insert(p.clone())
+        if production_dir(p) is .Some(d) {
+            checked_dirs.insert(d.clone())
+            dirs.insert(p.clone(), move d)
+        }
+    }
+    if checked_dirs.len() == 0 {
+        return []
+    }
+    for i in 0..all_paths.len() {
+        let p = all_paths[i]
+        if !dirs.contains(p) {
+            if production_dir(p) is .Some(d) {
+                dirs.insert(p.clone(), move d)
+            }
+        }
+    }
+    let dir_graph: Map<str, Vec<str>> = Map.new()
+    let by_pair: Map<str, Vec<pristine.imports.ImportEdge>> = Map.new()
+    let anc_pairs: Map<str, Vec<pristine.imports.ImportEdge>> = Map.new()
+    let same_dir: Map<str, Vec<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if barrels.contains(e.source) {
+            continue
+        }
+        let .Some(sd) = dirs.lookup(e.source) else { continue }
+        let .Some(td) = dirs.lookup(e.target) else { continue }
+        if sd == td {
+            push_str(mut same_dir, e.source, e.target)
+            continue
+        }
+        let key = "${sd}\u{0}${td}"
+        if is_ancestor(sd, td) || is_ancestor(td, sd) {
+            push_edge(mut anc_pairs, key, e)
+        } else {
+            push_str(mut dir_graph, sd, td)
+            push_edge(mut by_pair, key, e)
+        }
+    }
+    let dir_keys: Vec<str> = []
+    let raw_keys = dir_graph.keys_view()
+    for i in 0..raw_keys.len() {
+        dir_keys.push(raw_keys[i].clone())
+    }
+    for i in 0..dir_keys.len() {
+        let dk = dir_keys[i]
+        if dir_graph.get_view(dk) is .Some(existing) {
+            let sorted: Vec<str> = Vec.with_capacity(existing.len())
+            for j in 0..existing.len() {
+                sorted.push(existing[j].clone())
+            }
+            sorted.sort()
+            dir_graph.insert(dk.clone(), move sorted)
+        }
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    let comps = pristine.imports.cyclic_components(dir_graph)
+    for i in 0..comps.len() {
+        let comp = comps[i]
+        let items = comp.items_view()
+        let touches = false
+        for j in 0..items.len() {
+            if checked_dirs.contains(items[j]) {
+                touches = true
+                break
+            }
+        }
+        if !touches {
+            continue
+        }
+        let members: Vec<str> = []
+        for j in 0..items.len() {
+            members.push(items[j].clone())
+        }
+        members.sort()
+        let first_pair: Option<(str, str)> = .None
+        for j in 0..members.len() {
+            let src = members[j]
+            if dir_graph.get_view(src) is .Some(targets) {
+                for t in 0..targets.len() {
+                    let dst = targets[t]
+                    if comp.contains(dst) {
+                        let pk = "${src}\u{0}${dst}"
+                        if by_pair.get_view(pk) is .Some(el) {
+                            if rep_edge(el.view_of(), checked).is_some() {
+                                first_pair = .Some((src.clone(), dst.clone()))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if first_pair.is_some() {
+                break
+            }
+        }
+        if first_pair is .Some((fs, ft)) {
+            let cycle = pristine.imports.shortest_cycle(dir_graph, comp, fs)
+            let emitted = false
+            if cycle.len() > 1 {
+                for idx in 0..(cycle.len() - 1) {
+                    let pk = "${cycle[idx]}\u{0}${cycle[idx + 1]}"
+                    if by_pair.get_view(pk) is .Some(el) {
+                        if rep_edge(el.view_of(), checked) is .Some(witness) {
+                            let rotated: Vec<str> = []
+                            for r in idx..(cycle.len() - 1) {
+                                rotated.push(cycle[r].clone())
+                            }
+                            for r in 0..=idx {
+                                rotated.push(cycle[r].clone())
+                            }
+                            findings.push(cycle_message(rotated.view_of(), witness))
+                            emitted = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !emitted {
+                let pk = "${fs}\u{0}${ft}"
+                if by_pair.get_view(pk) is .Some(el) {
+                    if rep_edge(el.view_of(), checked) is .Some(witness) {
+                        let fallback: Vec<str> = [fs, ft]
+                        findings.push(cycle_message(fallback.view_of(), witness))
+                    }
+                }
+            }
+        }
+    }
+    let akeys = anc_pairs.keys_view()
+    for i in 0..akeys.len() {
+        let k = akeys[i]
+        let sep = k.find("\u{0}") catch { NotFound { .. } => continue }
+        let pd = k[0..sep].clone()
+        let cd = k[(sep + 1)..k.len()].clone()
+        if !is_ancestor(pd, cd) || (!checked_dirs.contains(pd) && !checked_dirs.contains(cd)) {
+            continue
+        }
+        let rev_k = "${cd}\u{0}${pd}"
+        let .Some(down) = anc_pairs.get_view(k) else { continue }
+        let .Some(up) = anc_pairs.get_view(rev_k) else { continue }
+        let p_out: Set<str> = Set.new()
+        let p_in: Set<str> = Set.new()
+        let combined: Vec<pristine.imports.ImportEdge> = []
+        for j in 0..down.len() {
+            p_out.insert(down[j].source.clone())
+            combined.push(down[j].clone())
+        }
+        for j in 0..up.len() {
+            p_in.insert(up[j].target.clone())
+            combined.push(up[j].clone())
+        }
+        let overlap = false
+        let in_items = p_in.items_view()
+        for j in 0..in_items.len() {
+            if p_out.contains(in_items[j]) {
+                overlap = true
+                break
+            }
+        }
+        if !overlap && !reaches_any(p_in, p_out, same_dir) {
+            continue
+        }
+        if rep_edge(combined.view_of(), checked) is .Some(witness) {
+            findings.push(pristine.model.Finding.code(
+                witness.source,
+                witness.line,
+                CHECK_ID,
+                .Error,
+                "bidirectional parent-child directory dependency ${pd} <-> ${cd} (${witness.source} imports ${witness.target}); ${DIRECTION_FIX}",
+            ))
+        }
+    }
+    findings
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if ctx.graph is .Some(graph) {
+        let barrels = pristine.imports.pure_barrels(graph.sources)
+        return detect_from_edges(ctx.files.view_of(), graph.files.view_of(), graph.edges.view_of(), barrels)
+    }
+    let graph_paths = match ctx.graph_files {
+        .Some(gf) => gf,
+        .None => ctx.files.clone(),
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..graph_paths.len() {
+        let p = graph_paths[i]
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            outcomes.insert(k.clone(), checked.clone())
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    let barrels = pristine.imports.pure_barrels(graph.sources)
+    detect_from_edges(ctx.files.view_of(), graph.files.view_of(), graph.edges.view_of(), barrels)
+}

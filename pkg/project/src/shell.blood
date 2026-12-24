@@ -1,0 +1,849 @@
+namespace pristine.project
+
+// Shell tokenizer, wrapper unwrapping, script expansion, and interactive test runner detection.
+// Mirrors src/project/commands/{shell/*,runners,expansion}.rs.
+
+pub fn script_runners() -> Vec<str> {
+    ["npm", "pnpm", "yarn", "bun"]
+}
+
+priv fn is_shell_punct(b: u8) -> bool {
+    b == '(' || b == ')' || b == ';' || b == '<' || b == '>' || b == '|' || b == '&'
+}
+
+priv fn is_shell_op_byte(b: u8) -> bool {
+    b == '(' || b == ')' || b == ';' || b == '&' || b == '|'
+}
+
+priv fn comment_end(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n && text.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_ignored_shell(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if is_ascii_ws(b) {
+            i += 1
+            continue
+        }
+        if b != '#' {
+            break
+        }
+        i = comment_end(text, i)
+    }
+    i
+}
+
+priv fn operator_run(text: str, start: u64) -> (str, u64) {
+    let end = start
+    let n = text.len()
+    while end < n && is_shell_punct(text.byte(end)) {
+        end += 1
+    }
+    (text[start..end].clone(), end)
+}
+
+priv fn shlex_words(command: str) -> Result<Vec<str>, ()> {
+    let n = command.len()
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        i = skip_ignored_shell(command, i)
+        if i >= n {
+            break
+        }
+        let tok = std.bytes.Bytes.new()
+        while i < n {
+            let b = command.byte(i)
+            if b == '\\' {
+                if i + 1 >= n {
+                    return .Err(())
+                }
+                tok.push_byte(command.byte(i + 1))
+                i += 2
+            } else if b == '\'' {
+                i += 1
+                let closed = false
+                while i < n {
+                    let sb = command.byte(i)
+                    i += 1
+                    if sb == '\'' {
+                        closed = true
+                        break
+                    }
+                    tok.push_byte(sb)
+                }
+                if !closed {
+                    return .Err(())
+                }
+            } else if b == '"' {
+                i += 1
+                let closed = false
+                while i < n {
+                    let db = command.byte(i)
+                    if db == '"' {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    if db == '\\' {
+                        if i + 1 >= n {
+                            return .Err(())
+                        }
+                        let esc = command.byte(i + 1)
+                        if esc == '"' || esc == '\\' {
+                            tok.push_byte(esc)
+                            i += 2
+                        } else {
+                            tok.push_byte('\\')
+                            i += 1
+                        }
+                    } else {
+                        tok.push_byte(db)
+                        i += 1
+                    }
+                }
+                if !closed {
+                    return .Err(())
+                }
+            } else if b == '#' {
+                i = comment_end(command, i)
+                break
+            } else if is_ascii_ws(b) {
+                break
+            } else if is_shell_punct(b) {
+                if tok.is_empty() {
+                    let (op, next) = operator_run(command, i)
+                    words.push(op)
+                    i = next
+                    tok.clear()
+                    break
+                }
+                break
+            } else {
+                tok.push_byte(b)
+                i += 1
+            }
+        }
+        if !tok.is_empty() {
+            let s = tok.to_str() catch { std.Malformed { .. } => return .Err(()) }
+            words.push(s)
+        }
+    }
+    .Ok(words)
+}
+
+pub fn words_of(command: str) -> Vec<str> {
+    match shlex_words(command) {
+        .Ok(ws) => ws,
+        .Err(_) => split_ws(command),
+    }
+}
+
+pub fn is_operator(word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    for i in 0..word.len() {
+        if !is_shell_op_byte(word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn command_segments(command: str) -> Vec<Vec<str>> {
+    let words = words_of(command)
+    let segments: Vec<Vec<str>> = []
+    let current: Vec<str> = []
+    for i in 0..words.len() {
+        if is_operator(words[i]) {
+            if !current.is_empty() {
+                segments.push(move current)
+                current = []
+            }
+        } else {
+            current.push(words[i].clone())
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current)
+    }
+    segments
+}
+
+pub fn program_name(word: str) -> str {
+    match pristine.files.rsplit_once(word, '/') {
+        .Some((_, name)) => name,
+        .None => word.clone(),
+    }
+}
+
+// Wrappers (npx, uv, uvx, poetry).
+priv const NPX_FLAGS: str = "-c --call -w --workspace --workspaces --include-workspace-root --strict-allow-scripts --dangerously-allow-all-scripts"
+priv const NPX_OPTIONS: str = "-p --package"
+priv const UV_OPTIONS: str = "-C --config-setting -P --upgrade-package -i --index-url -p --python -w --with --extra --upgrade-group --no-group --only-group --group --no-editable-package --env-file --with-editable --with-requirements --package --python-platform --index --default-index --extra-index-url -f --find-links --index-strategy --keyring-provider --resolution --prerelease --prerelease-package --fork-strategy --exclude-newer --exclude-newer-package --no-sources-package --link-mode --config-settings-package --no-build-isolation-package --no-build-package --no-binary-package --cache-dir --refresh-package --color --allow-insecure-host --directory --project --config-file"
+priv const UV_FLAGS: str = "-m --module -s --script --gui-script -U --upgrade --all-extras --all-groups --all-packages --no-default-groups --no-dev --only-dev --no-editable --exact --isolated --active --no-sync --locked --frozen --no-project --no-index --no-sources --no-build-isolation --no-build --no-binary --compile-bytecode -n --no-cache --refresh --managed-python --no-managed-python --no-python-downloads --system-certs --offline --no-progress --no-config -q --quiet -v --verbose -h --help"
+priv const UVX_EXTRA_OPTIONS: str = "--from"
+priv const POETRY_OPTIONS: str = "-P --project -C --directory"
+priv const POETRY_FLAGS: str = "--no-plugins --no-cache"
+
+priv struct WrapperSpec {
+    options: str,
+    extra_options: str,
+    flags: str,
+    consumes_run: bool,
+}
+
+priv fn wrapper_spec(wrapper: str) -> Option<WrapperSpec> {
+    if wrapper == "npx" {
+        .Some(WrapperSpec { options: NPX_OPTIONS, extra_options: "", flags: NPX_FLAGS, consumes_run: false })
+    } else if wrapper == "uv" {
+        .Some(WrapperSpec { options: UV_OPTIONS, extra_options: "", flags: UV_FLAGS, consumes_run: true })
+    } else if wrapper == "uvx" {
+        .Some(WrapperSpec { options: UV_OPTIONS, extra_options: UVX_EXTRA_OPTIONS, flags: UV_FLAGS, consumes_run: false })
+    } else if wrapper == "poetry" {
+        .Some(WrapperSpec { options: POETRY_OPTIONS, extra_options: "", flags: POETRY_FLAGS, consumes_run: true })
+    } else {
+        .None
+    }
+}
+
+pub fn is_wrapper(wrapper: str) -> bool {
+    wrapper_spec(wrapper).is_some()
+}
+
+priv fn wrapper_is_option(spec: WrapperSpec, name: str) -> bool {
+    contains_word(spec.options, name) || contains_word(spec.extra_options, name)
+}
+
+priv fn wrapper_option_step(spec: WrapperSpec, argument: str) -> Option<u64> {
+    match split_once_byte(argument, '=') {
+        .Some((name, _val)) => {
+            if wrapper_is_option(spec, name) { .Some(1) } else { .None }
+        },
+        .None => {
+            if contains_word(spec.flags, argument) || (argument == "run" && spec.consumes_run) {
+                .Some(1)
+            } else if wrapper_is_option(spec, argument) {
+                .Some(2)
+            } else if argument.starts_with("-") {
+                .None
+            } else {
+                .Some(0)
+            }
+        },
+    }
+}
+
+pub fn wrapper_child(wrapper: str, arguments: Vec<str>) -> Option<Vec<str>> {
+    let .Some(spec) = wrapper_spec(wrapper) else {
+        return .None
+    }
+    let idx: u64 = 0
+    while idx < arguments.len() {
+        match wrapper_option_step(spec, arguments[idx]) {
+            .Some(0) => return .Some(arguments.slice(idx, arguments.len())),
+            .Some(count) => {
+                if idx + count <= arguments.len() {
+                    idx += count
+                } else {
+                    return .None
+                }
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+// Program calls & swallowed failure detection.
+pub struct ProgramCall {
+    pub name: str,
+    pub arguments: Vec<str>,
+}
+
+priv fn call_words(words: Vec<str>) -> Vec<ProgramCall> {
+    if words.is_empty() {
+        return []
+    }
+    let name = program_name(words[0])
+    let arguments = words.slice(1, words.len())
+    let calls: Vec<ProgramCall> = [ProgramCall { name: name.clone(), arguments: arguments.clone() }]
+    let .Some(child) = wrapper_child(name, arguments) else {
+        return calls
+    }
+    if !child.is_empty() {
+        calls.push(ProgramCall {
+            name: program_name(child[0]),
+            arguments: child.slice(1, child.len()),
+        })
+    }
+    calls
+}
+
+priv fn strip_make_prefix(command: str) -> (str, bool) {
+    let stripped = trim_start_ws(command)
+    let i: u64 = 0
+    let ignores = false
+    while i < stripped.len() {
+        let b = stripped.byte(i)
+        if b == '@' || b == '-' || b == '+' {
+            if b == '-' {
+                ignores = true
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+    (stripped[i..stripped.len()].clone(), ignores)
+}
+
+priv fn is_swallow_fallback(segment: Vec<str>) -> bool {
+    if segment.is_empty() {
+        return false
+    }
+    let head = program_name(segment[0])
+    if head == "true" || head == ":" {
+        return true
+    }
+    head == "exit" && segment.len() > 1 && segment[1] == "0"
+}
+
+priv fn segment_after(words: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < words.len() {
+        if is_operator(words[i]) {
+            break
+        }
+        out.push(words[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn command_swallows_failure(command: str) -> bool {
+    let (cleaned, ignores_exit) = strip_make_prefix(command)
+    if ignores_exit {
+        return true
+    }
+    let words = words_of(cleaned)
+    for i in 0..words.len() {
+        if words[i] == "||" && is_swallow_fallback(segment_after(words, i + 1)) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct ShellSegment {
+    words: Vec<str>,
+    operator: str,
+}
+
+priv fn split_shell_segments(words: Vec<str>) -> Vec<ShellSegment> {
+    let out: Vec<ShellSegment> = []
+    let cur: Vec<str> = []
+    for i in 0..words.len() {
+        if is_operator(words[i]) {
+            out.push(ShellSegment { words: move cur, operator: words[i].clone() })
+            cur = []
+        } else {
+            cur.push(words[i].clone())
+        }
+    }
+    out.push(ShellSegment { words: cur, operator: "" })
+    out
+}
+
+priv fn unescaped_segments(command: str) -> Vec<Vec<str>> {
+    let (cleaned, ignores_exit) = strip_make_prefix(command)
+    if ignores_exit {
+        return []
+    }
+    let segs = split_shell_segments(words_of(cleaned))
+    let out: Vec<Vec<str>> = []
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.words.is_empty() {
+            continue
+        }
+        if seg.operator == "||" {
+            let next_words: Vec<str> = if i + 1 < segs.len() { segs[i + 1].words.clone() } else { [] }
+            if is_swallow_fallback(next_words) {
+                continue
+            }
+        }
+        out.push(seg.words.clone())
+    }
+    out
+}
+
+pub fn program_calls(command: str, programs: Vec<str>) -> Vec<ProgramCall> {
+    let segs = unescaped_segments(command)
+    let out: Vec<ProgramCall> = []
+    for i in 0..segs.len() {
+        let calls = call_words(segs[i])
+        for j in 0..calls.len() {
+            if vec_contains_str(programs, calls[j].name) {
+                out.push(calls[j].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn guarded_body(word: str) -> Option<str> {
+    let s = word.clone()
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2 {
+        s = s[1..(s.len() - 1)].clone()
+    }
+    if s.starts_with(r"$$(") && s.ends_with(")") && s.len() >= 4 {
+        .Some(s[3..(s.len() - 1)].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn guarded_program_calls(command: str, programs: Vec<str>) -> Vec<ProgramCall> {
+    if !command.contains(r"$$(") {
+        return []
+    }
+    let words = words_of(command)
+    if words.len() != 3 || words[0] != "test" || words[1] != "-z" {
+        return []
+    }
+    let .Some(body) = guarded_body(words[2]) else {
+        return []
+    }
+    program_calls(body, programs)
+}
+
+// Scripts & make target extraction.
+priv const OTHER_PACKAGE_OPTIONS: str = "--prefix -C --dir --cwd --filter -F -w --workspace -r --recursive"
+
+pub fn positionals(arguments: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..arguments.len() {
+        if !arguments[i].starts_with("-") {
+            out.push(arguments[i].clone())
+        }
+    }
+    out
+}
+
+priv fn starts_with_any_word(arguments: Vec<str>, options: str) -> bool {
+    let opts = split_ws(options)
+    for i in 0..arguments.len() {
+        for j in 0..opts.len() {
+            if arguments[i].starts_with(opts[j]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn invoked_script(runner: str, arguments: Vec<str>) -> Option<str> {
+    let words = positionals(arguments)
+    if words.is_empty() || starts_with_any_word(arguments, OTHER_PACKAGE_OPTIONS) {
+        return .None
+    }
+    if words[0] == "run" || words[0] == "run-script" {
+        return words.get_cloned(1)
+    }
+    if runner == "pnpm" || runner == "yarn" {
+        return .Some(words[0].clone())
+    }
+    if runner == "npm" {
+        if words[0] == "test" || words[0] == "t" {
+            return .Some("test")
+        }
+        if words[0] == "start" {
+            return .Some("start")
+        }
+    }
+    .None
+}
+
+priv fn redirects_make(arguments: Vec<str>) -> bool {
+    let prefixes: Vec<str> = ["-C", "--directory", "-f", "--file", "--makefile"]
+    for i in 0..arguments.len() {
+        for j in 0..prefixes.len() {
+            if arguments[i].starts_with(prefixes[j]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn invoked_make_targets(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let calls = program_calls(command, ["make", "gmake"])
+    for i in 0..calls.len() {
+        let args = calls[i].arguments
+        if redirects_make(args) {
+            continue
+        }
+        let pos = positionals(args)
+        for j in 0..pos.len() {
+            if !pos[j].contains("=") {
+                out.push(pos[j].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn invoked_scripts_in(command: str, scripts: Map<str, str>, visited: Set<str>) -> Vec<str> {
+    let calls = program_calls(command, script_runners())
+    let names: Vec<str> = []
+    for i in 0..calls.len() {
+        match invoked_script(calls[i].name, calls[i].arguments) {
+            .Some(name) => {
+                if scripts.contains(name) && !visited.contains(name) {
+                    names.push(name)
+                }
+            },
+            .None => {},
+        }
+    }
+    vec_dedup_sorted(mut names)
+}
+
+pub fn with_package_scripts(commands: Vec<str>, scripts: Map<str, str>) -> Vec<str> {
+    let result = commands.clone()
+    if scripts.is_empty() {
+        return result
+    }
+    let visited: Set<str> = Set.new()
+    let pending = commands.clone()
+    while !pending.is_empty() {
+        let cmd = pending.pop() catch { NotFound => break }
+        let names = invoked_scripts_in(cmd, scripts, visited)
+        for i in 0..names.len() {
+            let n = names[i]
+            let _ = visited.insert(n.clone())
+            match scripts.lookup(n) {
+                .Some(body) => pending.push(body),
+                .None => {},
+            }
+        }
+    }
+    let invoked: Vec<str> = []
+    let items = visited.items_view()
+    for i in 0..items.len() {
+        invoked.push(items[i].clone())
+    }
+    invoked.sort()
+    for i in 0..invoked.len() {
+        match scripts.lookup(invoked[i]) {
+            .Some(body) => result.push(body),
+            .None => {},
+        }
+    }
+    result
+}
+
+// Interactive test runner detection (vitest / jest).
+pub const VITEST_HANG_MESSAGE: str = "make check runs vitest without 'run', '--run', or CI=true/CI=1, which launches interactive watch mode and can hang automated runs"
+pub const JEST_HANG_MESSAGE: str = "make check runs jest in watch mode (--watch/--watchAll), which hangs automated runs; remove watch flags or pass --watchAll=false"
+
+priv const VITEST_SAFE: str = "--run --run=true --watch=false --no-watch --version -v --help -h run list"
+priv const VITEST_WATCH_ENABLE: str = "--watch --watch=true --run=false"
+priv const WATCH_DISABLE: str = "--watch=false --no-watch"
+priv const JEST_WATCH_FLAGS: str = "--watch --watch=true"
+priv const JEST_WATCH_ALL_FLAGS: str = "--watchAll --watchAll=true"
+priv const JEST_WATCH_ALL_DISABLE: str = "--watchAll=false --no-watchAll"
+
+pub struct TestRunnerCall {
+    pub name: str,
+    pub arguments: Vec<str>,
+    pub ci_enabled: bool,
+}
+
+priv fn is_test_runner(name: str) -> bool {
+    name == "vitest" || name == "jest"
+}
+
+priv fn env_assignment(word: str) -> Option<(str, str)> {
+    let .Some((name, value)) = split_once_byte(word, '=') else {
+        return .None
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let first = name.byte(0)
+    if !(is_ascii_alpha(first) || first == '_') {
+        return .None
+    }
+    for i in 1..name.len() {
+        if !is_word_byte(name.byte(i)) {
+            return .None
+        }
+    }
+    .Some((name, value))
+}
+
+priv fn strip_env_prefix(words: Vec<str>) -> (bool, Vec<str>) {
+    let ci = false
+    let idx: u64 = 0
+    while idx < words.len() {
+        let w = words[idx]
+        let prog = program_name(w)
+        if prog == "env" || prog == "cross-env" {
+            idx += 1
+            continue
+        }
+        match env_assignment(w) {
+            .Some((name, value)) => {
+                if name == "CI" {
+                    ci = value == "true" || value == "1"
+                }
+                idx += 1
+            },
+            .None => break,
+        }
+    }
+    (ci, words.slice(idx, words.len()))
+}
+
+priv fn unwrap_exec_runner(arguments: Vec<str>) -> Option<(str, Vec<str>)> {
+    let idx: u64 = 0
+    while idx < arguments.len() {
+        let arg = arguments[idx]
+        if arg == "-p" || arg == "--package" {
+            idx += 2
+            continue
+        }
+        if !arg.starts_with("-") {
+            let name = program_name(arg)
+            if is_test_runner(name) {
+                return .Some((name, arguments.slice(idx + 1, arguments.len())))
+            }
+            return .None
+        }
+        idx += 1
+    }
+    .None
+}
+
+priv fn unwrap_script_runner_exec(arguments: Vec<str>) -> Option<(str, Vec<str>)> {
+    let idx: u64 = 0
+    while idx < arguments.len() {
+        if !arguments[idx].starts_with("-") || arguments[idx] == "--" {
+            break
+        }
+        idx += 1
+    }
+    if idx < arguments.len() && (arguments[idx] == "exec" || arguments[idx] == "dlx" || arguments[idx] == "x") {
+        idx += 1
+    }
+    if idx < arguments.len() && arguments[idx] == "--" {
+        idx += 1
+    }
+    if idx >= arguments.len() {
+        return .None
+    }
+    let name = program_name(arguments[idx])
+    if is_test_runner(name) {
+        .Some((name, arguments.slice(idx + 1, arguments.len())))
+    } else {
+        .None
+    }
+}
+
+priv fn unwrap_test_runner(words: Vec<str>) -> Option<(str, Vec<str>)> {
+    if words.is_empty() {
+        return .None
+    }
+    let name = program_name(words[0])
+    let rest = words.slice(1, words.len())
+    if is_test_runner(name) {
+        return .Some((name, rest))
+    }
+    if is_wrapper(name) {
+        let .Some(child) = wrapper_child(name, rest) else {
+            return .None
+        }
+        if child.is_empty() {
+            return .None
+        }
+        let target = program_name(child[0])
+        if is_test_runner(target) {
+            return .Some((target, child.slice(1, child.len())))
+        }
+        return .None
+    }
+    if name == "pnpx" || name == "bunx" {
+        return unwrap_exec_runner(rest)
+    }
+    if vec_contains_str(script_runners(), name) {
+        return unwrap_script_runner_exec(rest)
+    }
+    .None
+}
+
+priv fn vec_index_of(items: Vec<str>, target: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn forwarded_script_args(runner: str, arguments: Vec<str>, script: str) -> Vec<str> {
+    match vec_index_of(arguments, "--") {
+        .Some(idx) => return arguments.slice(idx + 1, arguments.len()),
+        .None => {},
+    }
+    if runner != "pnpm" && runner != "yarn" && runner != "bun" {
+        return []
+    }
+    match vec_index_of(arguments, script) {
+        .Some(idx) => arguments.slice(idx + 1, arguments.len()),
+        .None => [],
+    }
+}
+
+priv struct ExpansionItem {
+    command: str,
+    ci_enabled: bool,
+    extra_args: Vec<str>,
+}
+
+priv fn expansion_key(name: str, ci: bool, args: Vec<str>) -> str {
+    let flag = if ci { "1" } else { "0" }
+    "${flag}\u{0}${name}\u{0}${std.text.join(args, "\u{1}")}"
+}
+
+priv fn mentions_test_runner(commands: Vec<str>, scripts: Map<str, str>) -> bool {
+    for i in 0..commands.len() {
+        if commands[i].contains("vitest") || commands[i].contains("jest") {
+            return true
+        }
+    }
+    let keys = scripts.keys_view()
+    for i in 0..keys.len() {
+        match scripts.lookup(keys[i]) {
+            .Some(v) => {
+                if v.contains("vitest") || v.contains("jest") {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+pub fn test_runner_calls(commands: Vec<str>, scripts: Map<str, str>) -> Vec<TestRunnerCall> {
+    let calls: Vec<TestRunnerCall> = []
+    if !mentions_test_runner(commands, scripts) {
+        return calls
+    }
+    let visited: Set<str> = Set.new()
+    let pending: Vec<ExpansionItem> = []
+    for i in 0..commands.len() {
+        pending.push(ExpansionItem { command: commands[i].clone(), ci_enabled: false, extra_args: [] })
+    }
+    let head: u64 = 0
+    while head < pending.len() {
+        let item = pending[head].clone()
+        head += 1
+        let segs = command_segments(item.command)
+        let last = if segs.is_empty() { 0 } else { segs.len() - 1 }
+        let empty_extra: Vec<str> = []
+        for i in 0..segs.len() {
+            let extra: view Vec<str> = if i == last { item.extra_args } else { empty_extra }
+            let (prefix_ci, stripped) = strip_env_prefix(segs[i])
+            let ci = item.ci_enabled || prefix_ci
+            let handled = false
+            if !stripped.is_empty() {
+                let runner = program_name(stripped[0])
+                if vec_contains_str(script_runners(), runner) {
+                    let r_args = stripped.slice(1, stripped.len())
+                    match invoked_script(runner, r_args) {
+                        .Some(script) => {
+                            if scripts.contains(script) {
+                                let fwd = forwarded_script_args(runner, r_args, script)
+                                for k in 0..extra.len() {
+                                    fwd.push(extra[k].clone())
+                                }
+                                let key = expansion_key(script, ci, fwd)
+                                if visited.insert(key) {
+                                    match scripts.lookup(script) {
+                                        .Some(body) => {
+                                            pending.push(ExpansionItem { command: body, ci_enabled: ci, extra_args: fwd })
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                                handled = true
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            if !handled {
+                match unwrap_test_runner(stripped) {
+                    .Some((name, args)) => {
+                        let full_args = args.clone()
+                        for k in 0..extra.len() {
+                            full_args.push(extra[k].clone())
+                        }
+                        calls.push(TestRunnerCall { name, arguments: full_args, ci_enabled: ci })
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    calls
+}
+
+priv fn last_flag_state(arguments: Vec<str>, enable: str, disable: str) -> Option<bool> {
+    let state: Option<bool> = .None
+    for i in 0..arguments.len() {
+        if contains_word(enable, arguments[i]) {
+            state = .Some(true)
+        } else if contains_word(disable, arguments[i]) {
+            state = .Some(false)
+        }
+    }
+    state
+}
+
+pub fn hanging_reason(call: TestRunnerCall) -> Option<str> {
+    if call.name != "vitest" {
+        let watch = last_flag_state(call.arguments, JEST_WATCH_FLAGS, WATCH_DISABLE) == .Some(true)
+        let watch_all = last_flag_state(call.arguments, JEST_WATCH_ALL_FLAGS, JEST_WATCH_ALL_DISABLE) == .Some(true)
+        if watch || watch_all {
+            return .Some(JEST_HANG_MESSAGE)
+        }
+        return .None
+    }
+    if last_flag_state(call.arguments, VITEST_WATCH_ENABLE, WATCH_DISABLE) == .Some(true) {
+        return .Some(VITEST_HANG_MESSAGE)
+    }
+    let safe = call.ci_enabled
+    for i in 0..call.arguments.len() {
+        if contains_word(VITEST_SAFE, call.arguments[i]) {
+            safe = true
+            break
+        }
+    }
+    if safe { .None } else { .Some(VITEST_HANG_MESSAGE) }
+}

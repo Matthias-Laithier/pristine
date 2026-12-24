@@ -1,0 +1,464 @@
+/// React Render Purity, Context Stability, and Allocations (`SAFE-34`).
+namespace pristine.checks.rules.safe_34_render_safety
+
+priv const CHECK_ID: str = "SAFE-34"
+priv const TITLE: str = "React Render Purity, Context Stability, and Allocations"
+priv const SUMMARY: str = "Unstable Context Provider values (inline or unmemoized local objects/arrays/functions/new expressions), stateful or expensive allocations in component/hook render bodies (QueryClient, routers, createContext, Zod schemas, Intl formatters, axios.create, WebSocket/EventSource/Worker/BroadcastChannel), direct render-body side effects (fetch, mutate, web storage writes, timers, scrollTo, document.title), reading or writing useRef().current during render, unconditional render useState setters, and useInsertionEffect in JS/TS/JSX/TSX. Tests and .d.ts are exempt."
+
+priv const CREATE_CONTEXT_CALLEES: [str; 2] = ["createContext", "React.createContext"]
+priv const INSERTION_CALLEES: [str; 2] = ["useInsertionEffect", "React.useInsertionEffect"]
+priv const PROVIDER_FIX: str = "memoize the Context Provider value with useMemo/useCallback or lift static values to module scope"
+priv const ALLOC_FIX: str = "move this allocation to module scope, a lazy useState initializer, or useMemo"
+priv const EFFECT_FIX: str = "move render-body side effects into event handlers or a dedicated data/store primitive"
+priv const INSERTION_FIX: str = "avoid useInsertionEffect in application code; reserve it for CSS-in-JS libraries"
+priv const REF_FIX: str = "do not read or write ref.current during render; move ref access into an event handler, ref callback, or external-store subscriber (never useEffect)"
+priv const SETTER_FIX: str = "do not call a useState setter unconditionally during render; derive state or guard the update"
+
+priv const UNSTABLE_KINDS: [str; 5] = ["object", "array", "arrow_function", "function_expression", "new_expression"]
+priv const NEW_TOKENS: [str; 6] = ["QueryClient", "WebSocket", "EventSource", "Worker", "BroadcastChannel", "Intl"]
+priv const NEW_ALLOCATION_CTORS: [str; 9] = [
+    "QueryClient",
+    "WebSocket",
+    "EventSource",
+    "Worker",
+    "BroadcastChannel",
+    "Intl.NumberFormat",
+    "Intl.DateTimeFormat",
+    "Intl.Collator",
+    "Intl.RelativeTimeFormat",
+]
+priv const CALL_ALLOCATION_CALLEES: [str; 8] = [
+    "createContext",
+    "React.createContext",
+    "createBrowserRouter",
+    "createHashRouter",
+    "axios.create",
+    "z.object",
+    "z.union",
+    "z.discriminatedUnion",
+]
+priv const SIDE_EFFECT_CALLEES: [str; 10] = [
+    "setTimeout",
+    "window.setTimeout",
+    "queueMicrotask",
+    "window.scrollTo",
+    "localStorage.setItem",
+    "localStorage.removeItem",
+    "localStorage.clear",
+    "sessionStorage.setItem",
+    "sessionStorage.removeItem",
+    "sessionStorage.clear",
+]
+priv const ALL_FUNCTION_KINDS: [str; 7] = [
+    "function_definition",
+    "function_declaration",
+    "arrow_function",
+    "function_expression",
+    "method_definition",
+    "generator_function_declaration",
+    "generator_function",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv fn err(parsed: pristine.syntax.ParsedFile, node: u32, message: str) -> pristine.model.Finding {
+    pristine.checks.boundaries.frontend_finding(parsed, node, CHECK_ID, .Error, message)
+}
+
+priv fn fn_role(ctx: pristine.checks.boundaries.ScriptContext, parsed: pristine.syntax.ParsedFile, func: u32) -> pristine.checks.boundaries.ScopeRole {
+    let ok = pristine.syntax.contains_str(pristine.checks.boundaries.SCRIPT_FN_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, func))
+    if !ok {
+        return pristine.checks.boundaries.ScopeRole.default()
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else {
+        return pristine.checks.boundaries.ScopeRole.default()
+    }
+    if pristine.syntax.contains_str(ALL_FUNCTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, body)) {
+        return pristine.checks.boundaries.ScopeRole.default()
+    }
+    pristine.checks.boundaries.ScriptContext.scope_role(ctx, parsed, func, true)
+}
+
+priv fn is_side_effect(callee: str) -> bool {
+    pristine.syntax.contains_str(pristine.checks.boundaries.FETCH_CALLEES, callee)
+        || pristine.syntax.contains_str(SIDE_EFFECT_CALLEES, callee)
+        || callee.ends_with(".mutate")
+        || callee.ends_with(".mutateAsync")
+}
+
+priv fn is_ref_write(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else { return false }
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    if pk == "update_expression" { return true }
+    (pk == "assignment_expression" || pk == "augmented_assignment_expression")
+        && pristine.syntax.ParsedFile.child_by_field(parsed, parent, "left") == .Some(node)
+}
+
+priv fn ref_current_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "member_expression" {
+        return .None
+    }
+    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "property")) != "current" {
+        return .None
+    }
+    let .Some(obj) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "object") else { return .None }
+    if pristine.syntax.ParsedFile.kind_of(parsed, obj) != "identifier" { return .None }
+    .Some(pristine.syntax.ParsedFile.text_of(parsed, obj))
+}
+
+priv fn null_check_ref(parsed: pristine.syntax.ParsedFile, cond_opt: Option<u32>) -> Option<(str, u32)> {
+    let .Some(expr) = pristine.checks.boundaries.unwrap_parens_opt(parsed, cond_opt) else { return .None }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+    if kind == "unary_expression" && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "operator")) == "!" {
+        let .Some(arg) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "argument")) else { return .None }
+        let .Some(name) = ref_current_name(parsed, arg) else { return .None }
+        return .Some((name, arg))
+    }
+    if kind != "binary_expression" { return .None }
+    let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "operator"))
+    if op != "==" && op != "===" { return .None }
+    let .Some(left) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "left")) else { return .None }
+    let .Some(right) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, expr, "right")) else { return .None }
+    if ref_current_name(parsed, left) is .Some(name) {
+        let ot = pristine.syntax.ParsedFile.text_of(parsed, right)
+        if ot == "null" || ot == "undefined" { return .Some((name, left)) }
+    } else if ref_current_name(parsed, right) is .Some(name) {
+        let ot = pristine.syntax.ParsedFile.text_of(parsed, left)
+        if ot == "null" || ot == "undefined" { return .Some((name, right)) }
+    }
+    .None
+}
+
+priv fn single_statement(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> Option<u32> {
+    let .Some(node) = node_opt else { return .None }
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "statement_block" {
+        return .Some(node)
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    let found: Option<u32> = .None
+    let count: u64 = 0
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "comment" { continue }
+        found = .Some(kids[i])
+        count += 1
+    }
+    if count == 1 { found } else { .None }
+}
+
+priv fn lazy_init_ids(parsed: pristine.syntax.ParsedFile, refs_by_fn: Map<u32, Set<str>>) -> Set<u32> {
+    let exempt: Set<u32> = Set.new()
+    let ifs = pristine.syntax.ParsedFile.nodes_of(parsed, "if_statement")
+    for i in 0..ifs.len() {
+        let stmt = ifs[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "alternative") is .Some(_) { continue }
+        let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, stmt) else { continue }
+        let .Some(rset) = refs_by_fn.lookup(func) else { continue }
+        let .Some((name, checked)) = null_check_ref(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "condition")) else { continue }
+        if !rset.contains(name) { continue }
+        let .Some(inner) = single_statement(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "consequence")) else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, inner) != "expression_statement" { continue }
+        let inner_kids = pristine.syntax.ParsedFile.named_children(parsed, inner)
+        if inner_kids.len() != 1 { continue }
+        let .Some(expr) = pristine.checks.boundaries.unwrap_parens_opt(parsed, .Some(inner_kids[0])) else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, expr) != "assignment_expression" { continue }
+        let .Some(lhs) = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "left") else { continue }
+        if ref_current_name(parsed, lhs) is .Some(lhs_name) && lhs_name == name {
+            exempt.insert(checked)
+            exempt.insert(lhs)
+        }
+    }
+    exempt
+}
+
+priv fn second_array_slot(parsed: pristine.syntax.ParsedFile, pattern: u32) -> Option<u32> {
+    let kids = pristine.syntax.ParsedFile.children(parsed, pattern)
+    let slot: u64 = 0
+    for i in 0..kids.len() {
+        let c = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, c)
+        if ck == "," {
+            slot += 1
+        } else if slot == 1
+            && pristine.syntax.SyntaxNode.is_named(pristine.syntax.ParsedFile.node(parsed, c))
+            && ck != "comment"
+        {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn unstable_locals(parsed: pristine.syntax.ParsedFile, func: u32) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { return out }
+    if pristine.syntax.ParsedFile.kind_of(parsed, body) == "statement_block" {
+        let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+        for i in 0..stmts.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, stmts[i]) == "function_declaration" {
+                let n = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmts[i], "name"))
+                if !n.is_empty() { out.insert(move n) }
+            }
+        }
+    }
+    let bn = pristine.syntax.ParsedFile.node(parsed, body)
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let dn = pristine.syntax.ParsedFile.node(parsed, d)
+        if dn.start_byte < bn.start_byte || dn.end_byte > bn.end_byte { continue }
+        if pristine.checks.boundaries.enclosing_body_function(parsed, d) != .Some(func) { continue }
+        let .Some(target) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, target) != "identifier" { continue }
+        let .Some(val) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")) else { continue }
+        if pristine.syntax.contains_str(UNSTABLE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, val)) {
+            let n = pristine.syntax.ParsedFile.text_of(parsed, target)
+            if !n.is_empty() { out.insert(move n) }
+        }
+    }
+    out
+}
+
+priv fn owning_render_fn(ctx: pristine.checks.boundaries.ScriptContext, parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(p) {
+        if pristine.syntax.contains_str(pristine.checks.boundaries.SCRIPT_FN_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, p))
+            && pristine.checks.boundaries.ScopeRole.identified(fn_role(ctx, parsed, p))
+        {
+            return .Some(p)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, p)
+    }
+    .None
+}
+
+priv fn length_leak_findings(parsed: pristine.syntax.ParsedFile, mut out: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains(".length") || !parsed.text.contains("&&") {
+        return
+    }
+    let exprs = pristine.syntax.ParsedFile.nodes_of(parsed, "jsx_expression")
+    for i in 0..exprs.len() {
+        let ex = exprs[i]
+        if pristine.syntax.ParsedFile.node(parsed, ex).named_child_count != 1 { continue }
+        if pristine.syntax.ParsedFile.parent_of(parsed, ex) is .Some(p) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, p) == "jsx_attribute" { continue }
+        }
+        let .Some(inner) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, ex)) else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, inner) != "binary_expression" { continue }
+        if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, inner, "operator")) != "&&" { continue }
+        let .Some(left) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, inner, "left")) else { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, left) != "member_expression" { continue }
+        if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, left, "property")) != "length" { continue }
+        let val = pristine.checks.boundaries.node_text_or(parsed, left, "items.length")
+        out.push(pristine.checks.boundaries.frontend_finding(
+            parsed,
+            ex,
+            CHECK_ID,
+            .Warning,
+            "JSX '${val} && ...' renders literal '0' when empty; write '${val} > 0 && ...' or use a ternary",
+        ))
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.eligible_script(parsed) {
+        return []
+    }
+    let text = parsed.text
+    let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+    let has_jsx = text.contains("<") && ctx.has_jsx
+    let findings: Vec<pristine.model.Finding> = []
+    if !has_jsx && !pristine.checks.boundaries.has_hook_token(parsed) {
+        return []
+    }
+    // 1. new allocations in render body
+    if text.contains("new") && pristine.checks.boundaries.mentions_any(text, NEW_TOKENS) {
+        let news = pristine.syntax.ParsedFile.nodes_of(parsed, "new_expression")
+        for i in 0..news.len() {
+            let n = news[i]
+            let ctor = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "constructor"))
+            if pristine.syntax.contains_str(NEW_ALLOCATION_CTORS, ctor) {
+                if pristine.checks.boundaries.enclosing_body_function(parsed, n) is .Some(func) {
+                    let role = fn_role(ctx, parsed, func)
+                    if role.component || role.hook {
+                        findings.push(err(parsed, n, "allocates 'new ${ctor}()' during render; ${ALLOC_FIX}"))
+                    }
+                }
+            }
+        }
+    }
+    // 2. call allocations, useInsertionEffect, side effects
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let c = calls[i]
+        let callee = pristine.checks.boundaries.callee_text(parsed, c)
+        let msg = ""
+        let comp_only = false
+        let is_fetch = pristine.syntax.contains_str(pristine.checks.boundaries.FETCH_CALLEES, callee)
+        if pristine.syntax.contains_str(CALL_ALLOCATION_CALLEES, callee) {
+            msg = "calls '${callee}()' during render; ${ALLOC_FIX}"
+        } else if pristine.syntax.contains_str(INSERTION_CALLEES, callee) {
+            msg = "calls '${callee}'; ${INSERTION_FIX}"
+        } else if has_jsx && is_side_effect(callee) {
+            msg = "runs side effect '${callee}()' during render; ${EFFECT_FIX}"
+            comp_only = true
+        }
+        if !msg.is_empty() {
+            if pristine.checks.boundaries.enclosing_body_function(parsed, c) is .Some(func) {
+                if is_fetch && pristine.syntax.ParsedFile.is_async(parsed, func) {
+                    continue
+                }
+                let role = fn_role(ctx, parsed, func)
+                if role.component || (role.hook && !comp_only) {
+                    findings.push(err(parsed, c, msg))
+                }
+            }
+        }
+    }
+    // 3. document.title mutation
+    if has_jsx && text.contains("document") && text.contains("title") {
+        let akinds: [str; 2] = ["assignment_expression", "augmented_assignment_expression"]
+        let assigns = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+        for i in 0..assigns.len() {
+            let a = assigns[i]
+            if pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, a, "left")) == "document.title" {
+                if pristine.checks.boundaries.enclosing_body_function(parsed, a) is .Some(func) {
+                    if fn_role(ctx, parsed, func).component {
+                        findings.push(err(parsed, a, "mutates 'document.title' during render; ${EFFECT_FIX}"))
+                    }
+                }
+            }
+        }
+    }
+    // 4. useRef().current read/write during render
+    if text.contains("useRef") && text.contains(".current") {
+        let refs_by_fn: Map<u32, Set<str>> = Map.new()
+        let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+        for i in 0..decls.len() {
+            let d = decls[i]
+            let .Some(target) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, target) != "identifier" { continue }
+            let .Some(val) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")) else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, val) != "call_expression" { continue }
+            let c = pristine.checks.boundaries.callee_text(parsed, val)
+            if c != "useRef" && c != "React.useRef" { continue }
+            let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, d) else { continue }
+            if !pristine.checks.boundaries.ScopeRole.identified(fn_role(ctx, parsed, func)) { continue }
+            let name = pristine.syntax.ParsedFile.text_of(parsed, target)
+            if !name.is_empty() {
+                let s = refs_by_fn.lookup(func) ?? Set.new()
+                s.insert(move name)
+                refs_by_fn.insert(func, move s)
+            }
+        }
+        if refs_by_fn.len() > 0 {
+            let exempt = lazy_init_ids(parsed, refs_by_fn)
+            let seen: Set<str> = Set.new()
+            let members = pristine.syntax.ParsedFile.nodes_of(parsed, "member_expression")
+            for i in 0..members.len() {
+                let m = members[i]
+                if exempt.contains(m) { continue }
+                let .Some(name) = ref_current_name(parsed, m) else { continue }
+                let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, m) else { continue }
+                let .Some(rset) = refs_by_fn.lookup(func) else { continue }
+                if !rset.contains(name) { continue }
+                let line = pristine.syntax.ParsedFile.line_of(parsed, m)
+                let key = "${func}:${line}:${name}"
+                if seen.contains(key) { continue }
+                seen.insert(move key)
+                let verb = if is_ref_write(parsed, m) { "writes" } else { "reads" }
+                findings.push(err(parsed, m, "${verb} '${name}.current' during render; ${REF_FIX}"))
+            }
+        }
+    }
+    // 5. Unconditional useState setter in render body
+    if has_jsx && text.contains("useState") {
+        let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+        for i in 0..decls.len() {
+            let d = decls[i]
+            let .Some(pat) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, pat) != "array_pattern" { continue }
+            let .Some(val) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")) else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, val) != "call_expression" { continue }
+            let c = pristine.checks.boundaries.callee_text(parsed, val)
+            if c != "useState" && c != "React.useState" { continue }
+            let .Some(slot) = second_array_slot(parsed, pat) else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, slot) != "identifier" { continue }
+            let setter_name = pristine.syntax.ParsedFile.text_of(parsed, slot)
+            let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, d) else { continue }
+            if !fn_role(ctx, parsed, func).component { continue }
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, body) != "statement_block" { continue }
+            let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+            for j in 0..stmts.len() {
+                let st = stmts[j]
+                if pristine.syntax.ParsedFile.kind_of(parsed, st) == "expression_statement"
+                    && pristine.syntax.ParsedFile.node(parsed, st).named_child_count == 1
+                {
+                    if pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, st)) is .Some(expr) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call_expression"
+                            && pristine.checks.boundaries.callee_text(parsed, expr) == setter_name
+                        {
+                            findings.push(err(parsed, expr, "unconditional '${setter_name}()' call in render body; ${SETTER_FIX}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 6. Unstable Context Provider values
+    if has_jsx && (text.contains("Provider") || text.contains("createContext")) {
+        let contexts: Set<str> = if text.contains("createContext") {
+            pristine.checks.boundaries.assigned_call_names(parsed, CREATE_CONTEXT_CALLEES, true)
+        } else {
+            Set.new()
+        }
+        let locals_cache: Map<u32, Set<str>> = Map.new()
+        for i in 0..ctx.jsx_openings.len() {
+            let el = ctx.jsx_openings[i]
+            let tag = pristine.checks.boundaries.tag_name(parsed, el)
+            if !tag.ends_with(".Provider") && !contexts.contains(tag) { continue }
+            let .Some(attr) = pristine.checks.boundaries.jsx_attr(parsed, el, "value") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, attr) != "jsx_expression"
+                || pristine.syntax.ParsedFile.node(parsed, attr).named_child_count != 1
+            {
+                continue
+            }
+            let .Some(expr) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, attr)) else { continue }
+            let .Some(owner) = owning_render_fn(ctx, parsed, el) else { continue }
+            let unstable = if pristine.syntax.ParsedFile.kind_of(parsed, expr) != "identifier" {
+                pristine.syntax.contains_str(UNSTABLE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, expr))
+            } else {
+                let locals = match locals_cache.lookup(owner) {
+                    .Some(s) => s,
+                    .None => {
+                        let built = unstable_locals(parsed, owner)
+                        locals_cache.insert(owner, built.clone())
+                        move built
+                    },
+                }
+                locals.contains(pristine.syntax.ParsedFile.text_of(parsed, expr))
+            }
+            if unstable {
+                findings.push(err(parsed, el, "unstable value passed to '${tag}'; ${PROVIDER_FIX}"))
+            }
+        }
+    }
+    // 7. JSX .length && leak
+    if has_jsx {
+        length_leak_findings(parsed, mut findings)
+    }
+    if findings.len() > 1 {
+        findings.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    findings
+}
+

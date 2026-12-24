@@ -1,0 +1,32 @@
+namespace pristine.checks.rules.str_22_structural_clones
+
+test "str_22 detects structural clones from precomputed facts including blood" {
+    let spec = path_spec()
+    assert(spec.entry.check_id == "STR-22")
+    assert(spec.facts == pristine.model.FACT_STRUCTURAL)
+
+    let r1 = pristine.checks.core.encode_record(1, "hash_s", "hash_e1", "settle_copy", ["active", "base"])
+    let r2 = pristine.checks.core.encode_record(1, "hash_s", "hash_e2", "settle_order", ["enabled", "amount"])
+    let c1 = pristine.model.CheckedOutcome.new([])
+    c1.structural_blocks = [r1]
+    let c2 = pristine.model.CheckedOutcome.new([])
+    c2.structural_blocks = [r2]
+
+    let outcomes: Map<str, pristine.model.Outcome> = Map.new()
+    outcomes.insert("src/a.blood", .Checked { checked: c1 })
+    outcomes.insert("src/b.blood", .Checked { checked: c2 })
+
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: ["src/a.blood", "src/b.blood"],
+            outcomes: outcomes,
+            graph_files: .None,
+            graph: .None,
+        }
+        let hits = run_path(ctx)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-22")
+        assert(hits[0].severity == .Warning)
+        assert(hits[0].message.contains("renamed: active->enabled"))
+    }
+}

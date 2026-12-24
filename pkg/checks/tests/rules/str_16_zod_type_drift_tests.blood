@@ -1,0 +1,38 @@
+namespace pristine.checks.rules.str_16_zod_type_drift
+
+test "str_16_flags_stem_matched_interface_and_object_type_alias" {
+    let src = "import { z } from 'zod';\nexport const UserSchema = z.object({ id: z.string(), email: z.string(), name: z.string() });\nexport interface User { id: string; email: string; role?: string; }\nconst orderSchema = z.object({ total: z.number(), currency: z.string() }).strict();\nexport type Order = { total: number; currency: string };\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/models.ts", .TypeScript, src, false)
+        let found = run(parsed)
+        assert found.len() == 2
+        assert found[0].line == 3
+        assert found[0].severity == .Error
+        assert found[0].message == "duplicates Zod schema 'UserSchema'; derive the type with 'type User = z.infer<typeof UserSchema>'"
+        assert found[1].line == 5
+        assert found[1].message == "duplicates Zod schema 'orderSchema'; derive the type with 'type Order = z.infer<typeof orderSchema>'"
+    }
+}
+
+test "str_16_flags_exact_three_key_match" {
+    let src = "import { z } from 'zod';\nconst PayloadSchema = z.object({ id: z.string(), email: z.string(), role: z.string() });\nexport interface AccountRecord { id: string; email: string; role: string; }\nexport interface SmallRecord { id: string; email: string; }\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/account.ts", .TypeScript, src, false)
+        let found = run(parsed)
+        assert found.len() == 1
+        assert found[0].line == 3
+        assert found[0].message.contains("PayloadSchema")
+    }
+}
+
+test "str_16_exempts_coupled_derived_props_tests_and_dts" {
+    let src = "import { z } from 'zod';\nexport interface Coupled { a: string; b: number; c: boolean; }\nexport const CoupledSchema: z.ZodType<Coupled> = z.object({ a: z.string(), b: z.number(), c: z.boolean() });\nexport interface Sat { x: string; y: number; z: boolean; }\nexport const SatSchema = z.object({ x: z.string(), y: z.number(), z: z.boolean() }) satisfies z.ZodType<Sat>;\nexport const ItemSchema = z.object({ id: z.string(), title: z.string(), price: z.number() });\nexport type Item = z.infer<typeof ItemSchema>;\nexport interface ItemProps { id: string; title: string; price: number; }\n"
+    provide { pristine.ts_ffi.TsC } {
+        let p1 = pristine.syntax.ParsedFile.parse("src/items.ts", .TypeScript, src, false)
+        assert run(p1).len() == 0
+        let p2 = pristine.syntax.ParsedFile.parse("src/Form.test.ts", .TypeScript, src, false)
+        assert run(p2).len() == 0
+        let p3 = pristine.syntax.ParsedFile.parse("src/Form.d.ts", .TypeScript, src, false)
+        assert run(p3).len() == 0
+    }
+}

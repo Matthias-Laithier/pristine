@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_43_lossy_casts
+
+test "safe_43 flags lossy casts at external boundaries" {
+    provide { pristine.ts_ffi.TsC } {
+        let bad = "fn decode(val: &serde_json::Value) -> u32 {\n    val.as_i64().unwrap_or(0) as u32\n}\n"
+        let p = pristine.syntax.ParsedFile.parse("src/casts.rs", .Rust, bad, false)
+        let hits = run(p)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "SAFE-43")
+        assert(hits[0].severity == .Warning)
+
+        let ok_widen = "fn widen(val: &serde_json::Value) -> u128 {\n    val.as_u64().unwrap_or(0) as u128\n}\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/casts.rs", .Rust, ok_widen, false)
+        assert(run(p2).len() == 0)
+
+        let ok_masked = "fn masked(val: &serde_json::Value) -> u8 {\n    (val.as_u64().unwrap_or(0) & 0xff) as u8\n}\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/casts.rs", .Rust, ok_masked, false)
+        assert(run(p3).len() == 0)
+    }
+}

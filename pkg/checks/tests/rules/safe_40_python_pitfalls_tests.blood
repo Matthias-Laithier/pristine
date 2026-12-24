@@ -1,0 +1,22 @@
+namespace pristine.checks.rules.safe_40_python_pitfalls
+
+test "safe_40 flags python async, mutable defaults, legacy imports, and unchained raises" {
+    provide { pristine.ts_ffi.TsC } {
+        let mut_def = "def add(x, items=[]):\n    items.append(x)\n    return items\n"
+        let p = pristine.syntax.ParsedFile.parse("src/m.py", .Python, mut_def, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-40")
+
+        let legacy = "import pytz\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/m.py", .Python, legacy, false)
+        assert(run(p2).len() == 1)
+
+        let cc_async = "async def foo():\n    return 1\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/m.py", .Python, cc_async, false)
+        assert(run(p3).len() == 1)
+
+        let redundant = "try:\n    work()\nexcept Exception:\n    raise\n"
+        let p4 = pristine.syntax.ParsedFile.parse("src/m.py", .Python, redundant, false)
+        assert(run(p4).len() == 1)
+    }
+}

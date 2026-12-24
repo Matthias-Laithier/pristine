@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.test_4_dependent_oracles
+
+test "test_4 detects blood tautological assertions" {
+    let src = "test \"taut\" {\n    let x = 1\n    assert true\n    assert x == x\n    assert x == 1\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("foo_tests.blood", src, true)
+    let found = run(parsed)
+    assert(found.len() == 2)
+    assert(found[0].severity == .Error)
+    assert(found[0].line == 3)
+    assert(found[1].line == 4)
+}
+
+test "test_4 detects rust tautological assertions" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn taut() {\n    assert!(true);\n    assert_eq!(x, x);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 2)
+        assert(found[0].check_id == "TEST-4")
+    }
+}

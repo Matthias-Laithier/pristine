@@ -1,0 +1,38 @@
+Package {
+    name: "pristine_imports"
+    version: "0.26.0"
+    src: "."
+    batches: [
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["pkg/imports/tests/**"]
+        }
+        Batch {
+            name: "lib"
+            include: ["pkg/imports/src/**"]
+        }
+    ]
+    caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "pristine_model" }
+        Dep { name: "pristine_ts_ffi", allow_ffi: true }
+        Dep { name: "pristine_syntax", allow_ffi: true }
+        Dep { name: "pristine_files", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pts_parse"
+            "pts_result_node_count"
+            "pts_result_copy_nodes"
+            "pts_result_free"
+            "pts_symbol_count"
+            "pts_symbol_name"
+            "pts_symbol_is_named"
+            "pts_field_count"
+            "pts_field_name"
+            "pts_id_for_kind"
+        ]
+    }
+}

@@ -1,0 +1,27 @@
+namespace pristine.checks.rules.test_9_reachability
+
+priv fn twenty_two_lines() -> str {
+    let lines: Vec<str> = []
+    for i in 1..=22 {
+        lines.push("pub fn step_${i}(v: u64) -> u64 { v + ${i} }")
+    }
+    std.text.join(lines, "\n")
+}
+
+test "test_9 treats blood inline test_item as self-tested" {
+    provide { pristine.ts_ffi.TsC } {
+        let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+        sources.insert("src/covered.blood", pristine.imports.SourceFile.new("src/covered.blood", "${twenty_two_lines()}\ntest \"smoke\" { assert 1 == 1 }\n"))
+        sources.insert("src/untested.blood", pristine.imports.SourceFile.new("src/untested.blood", twenty_two_lines()))
+        let graph = pristine.imports.ImportGraph.from_parts(
+            ["src/covered.blood", "src/untested.blood"],
+            [],
+            [],
+            sources,
+        )
+        let found = evaluate_with_graph(["src/covered.blood", "src/untested.blood"], graph, Map.new())
+        assert(found.len() == 1)
+        assert(found[0].path == "src/untested.blood")
+        assert(found[0].severity == .Warning)
+    }
+}

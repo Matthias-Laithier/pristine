@@ -1,0 +1,114 @@
+namespace pristine.checks.rules.proj_3_static_analysis
+
+priv const CHECK_ID: str = "PROJ-3"
+priv const TITLE: str = "Static Analysis"
+priv const CHECKED_BY: str = "project"
+priv const SUMMARY: str = "Supported formatter, lint, type-checker configuration and gate commands."
+
+pub fn project_spec() -> pristine.checks.ProjectCheckSpec {
+    pristine.checks.make_project_spec(CHECK_ID, TITLE, CHECKED_BY, SUMMARY)
+}
+
+priv fn push_unique_glob(mut out: Vec<(str, str)>, section: str, pattern: str) {
+    for i in 0..out.len() {
+        let (s, p) = out[i]
+        if s == section && p == pattern {
+            return
+        }
+    }
+    out.push((section.clone(), pattern.clone()))
+}
+
+priv fn contract_globs(contract: pristine.project.RepoContract) -> Vec<(str, str)> {
+    let globs: Vec<(str, str)> = []
+    for i in 0..contract.boundaries.len() {
+        let b = contract.boundaries[i]
+        push_unique_glob(mut globs, "boundaries.from", b.source)
+        for j in 0..b.forbid.len() {
+            push_unique_glob(mut globs, "boundaries.forbid", b.forbid[j])
+        }
+    }
+    for i in 0..contract.isolated.len() {
+        push_unique_glob(mut globs, "isolated", contract.isolated[i])
+    }
+    for i in 0..contract.ownership.len() {
+        let o = contract.ownership[i]
+        for j in 0..o.only_in.len() {
+            push_unique_glob(mut globs, "ownership.only_in", o.only_in[j])
+        }
+    }
+    globs
+}
+
+priv fn trim_end_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn glob_matches_any_file(files: [str], pattern: str) -> bool {
+    let cleaned = trim_end_slash(pattern)
+    if cleaned.is_empty() {
+        return false
+    }
+    let prefix = "${cleaned}/**"
+    for i in 0..files.len() {
+        let path = files[i]
+        if pristine.model.matches_glob(path, cleaned) || pristine.model.matches_glob(path, prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stale_contract_globs(
+    proj: pristine.project.Project,
+    contract: pristine.project.RepoContract,
+) -> Vec<pristine.model.Finding> {
+    let .Some(source_path) = contract.source_path else {
+        return []
+    }
+    let norm_root = proj.root.replace("\\", "/")
+    let root_matches = match contract.root_dir {
+        .Some(rd) => rd == norm_root,
+        .None => false,
+    }
+    if proj.files.len() == 0 || !root_matches {
+        return []
+    }
+    let globs = contract_globs(contract)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..globs.len() {
+        let (section, pattern) = globs[i]
+        if !glob_matches_any_file(proj.files.view_of(), pattern) {
+            out.push(pristine.model.Finding.code(
+                source_path,
+                1,
+                CHECK_ID,
+                .Warning,
+                "stale contract glob '${pattern}' in ${section} matches no files in the repository",
+            ))
+        }
+    }
+    out
+}
+
+priv fn contract_findings(proj: pristine.project.Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    match pristine.project.load_contract(proj.root) {
+        .Err(err) => [pristine.model.Finding.verification(err.path, 1, CHECK_ID, .Error, err.message)],
+        .Ok(contract) => stale_contract_globs(proj, contract),
+    }
+}
+
+pub fn run_project(
+    proj: pristine.project.Project,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let findings = pristine.project.check_proj_3_static_analysis(proj)
+    let extra = contract_findings(proj)
+    for i in 0..extra.len() {
+        findings.push(extra[i].clone())
+    }
+    findings
+}

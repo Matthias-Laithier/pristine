@@ -1,0 +1,194 @@
+namespace pristine.project
+
+test "ini merges defaults and continuations" {
+    let text = "[DEFAULT]\nstrict = True\n[mypy]\nwarn_return_any = True\ninclude = a\n b\n[mypy-legacy.*]\ndisallow_untyped_defs = False\n"
+    let .Ok(ini) = Ini.parse(text) else {
+        assert(false)
+        return
+    }
+    assert(ini.has_section("mypy"))
+    let mypy = ini.section("mypy")
+    assert(mypy.lookup("strict") == .Some("True"))
+    assert(mypy.lookup("include") == .Some("a\nb"))
+    let secs = ini.section_pairs()
+    assert(secs.len() == 2)
+    assert(secs[1].0 == "mypy-legacy.*")
+    assert(secs[1].1.lookup("disallow_untyped_defs") == .Some("False"))
+}
+
+test "ini rejects invalid documents" {
+    assert(Ini.parse("strict = true\n").is_err())
+    assert(Ini.parse("[mypy]\nnot an option\n").is_err())
+    assert(Ini.parse("[mypy]\nstrict = true\n[mypy]\nx = 1\n").is_err())
+}
+
+test "jsonc strips comments trailing commas and bom" {
+    let text = "\u{feff}{\n  // shared settings\n  \"extends\": [\"./config/base.json\"], /* trailing */\n  \"compilerOptions\": {\"outDir\": \"dist\",},\n}"
+    let .Ok(.Object { fields }) = parse_jsonc(text) else {
+        assert(false)
+        return
+    }
+    assert(obj_contains(fields, "extends"))
+    assert(obj_contains(doc_table(fields, "compilerOptions"), "outDir"))
+
+    let .Ok(.Object { fields: f2 }) = parse_jsonc("{\"url\": \"http://x/*y*/\", \"comma\": \"a,]\"}") else {
+        assert(false)
+        return
+    }
+    assert(obj_get(f2, "url") is .Some(.Str { v: "http://x/*y*/" }))
+    assert(obj_get(f2, "comma") is .Some(.Str { v: "a,]" }))
+    assert(parse_jsonc("{\"a\": }").is_err())
+}
+
+test "shlex and swallowed failures" {
+    assert(words_of("test -z \"$$$$(prettier --check .)\"") == ["test", "-z", r"$$(prettier --check .)"])
+    assert(words_of("a&&b") == ["a", "&&", "b"])
+    assert(words_of("echo 'a b'") == ["echo", "a b"])
+    assert(words_of("a@#comment") == ["a@"])
+    assert(words_of("echo \"unterminated") == ["echo", "\"unterminated"])
+    assert(words_of("") == [])
+
+    assert(command_swallows_failure("-ruff check ."))
+    assert(command_swallows_failure("ruff check . || true"))
+    assert(command_swallows_failure("ruff check . || :"))
+    assert(command_swallows_failure("ruff check . || exit 0"))
+    assert(!command_swallows_failure("ruff check . || exit 1"))
+    assert(!command_swallows_failure("ruff check ."))
+}
+
+test "wrappers guards scripts and make targets" {
+    let calls = program_calls("uv run pristine check .", ["pristine"])
+    assert(calls.len() == 1)
+    assert(calls[0].name == "pristine")
+    assert(calls[0].arguments == ["check", "."])
+
+    let g_cmd = "test -z \"$$$$(prettier --check .)\""
+    let guarded = guarded_program_calls(g_cmd, ["prettier"])
+    assert(guarded.len() == 1)
+    assert(guarded[0].name == "prettier")
+    assert(guarded[0].arguments == ["--check", "."])
+    assert(guarded_program_calls("ruff check .", ["ruff"]).is_empty())
+
+    assert(wrapper_child("uv", ["run", "--project", "app", "mypy", "."]) == .Some(["mypy", "."]))
+    assert(wrapper_child("npx", ["--package", "typescript", "tsc", "--noEmit"]) == .Some(["tsc", "--noEmit"]))
+    assert(wrapper_child("uvx", ["--from", "pristine-cli", "pristine", "check", "."]) == .Some(["pristine", "check", "."]))
+    assert(wrapper_child("poetry", ["--version"]) == .None)
+
+    assert(invoked_make_targets("@$(MAKE) --no-print-directory check").is_empty())
+    assert(invoked_make_targets("make check-all") == ["check-all"])
+    assert(invoked_make_targets("make -C sub check").is_empty())
+
+    let scripts: Map<str, str> = Map.new()
+    scripts.insert("lint", "eslint .")
+    scripts.insert("verify", "npm run lint")
+    let expanded = with_package_scripts(["npm run verify"], scripts)
+    assert(expanded == ["npm run verify", "eslint .", "npm run lint"])
+}
+
+test "interactive test runners detected" {
+    let scripts: Map<str, str> = Map.new()
+    scripts.insert("test", "vitest")
+    scripts.insert("check", "vitest && eslint .")
+
+    let c1 = test_runner_calls(["vitest"], scripts)
+    assert(c1.len() == 1)
+    assert(hanging_reason(c1[0]).is_some())
+
+    let c2 = test_runner_calls(["CI=true vitest"], scripts)
+    assert(c2.len() == 1)
+    assert(hanging_reason(c2[0]).is_none())
+
+    let c3 = test_runner_calls(["npm test -- --run"], scripts)
+    assert(c3.len() == 1)
+    assert(hanging_reason(c3[0]).is_none())
+
+    let c4 = test_runner_calls(["jest --watch --watchAll=false"], scripts)
+    assert(c4.len() == 1)
+    assert(hanging_reason(c4[0]) == .Some(JEST_HANG_MESSAGE))
+
+    let c5 = test_runner_calls(["jest --watchAll --watchAll=false"], scripts)
+    assert(c5.len() == 1)
+    assert(hanging_reason(c5[0]).is_none())
+}
+
+test "makefile parsing variables and reach" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pristine-proj-mk-") catch { std.sys.IoError { .. } => return }
+        defer dir.close_quiet()
+        let root = dir.path()
+        let mk_text = "TOOL = pytest\nEXTRA := -q\nEXTRA += -x\nDEF ?= ignored\ncheck: test-unit\n\t$(TOOL) $(EXTRA)\ncheck-all: check\n\t$(MAKE) extra\ntest-unit:\n\t@echo ok\nextra:\n\t-echo swallow\n"
+        let ok: bool = try {
+            std.sys.write_text("${root}/Makefile", mk_text)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(ok)
+        let reader = SourceReader.new(root)
+        let .Some(mk) = load_makefile(mut reader, "Makefile") else {
+            assert(false)
+            return
+        }
+        assert(mk.has_rule("check"))
+        assert(mk.has_rule("check-all"))
+        assert(mk.expand("$(TOOL) $(EXTRA)") == "pytest -q -x")
+        let r = reach(mk, "check-all")
+        assert(r.targets.contains("check"))
+        assert(r.targets.contains("test-unit"))
+        assert(r.targets.contains("extra"))
+    }
+}
+
+test "manifests python js rust and blood" {
+    let .Ok(py) = read_pyproject(
+        "pyproject.toml",
+        "[project]\nname = \"app\"\nrequires-python = \">=3.13\"\n[dependency-groups]\ndev = [\"Ruff>=0.6\", \"My_Py>=1.0\"]\n",
+    ) else {
+        assert(false)
+        return
+    }
+    assert(py.pins_runtime)
+    assert(py.dependencies.contains("ruff"))
+    assert(py.dependencies.contains("my-py"))
+
+    let .Ok(js) = read_package_json(
+        "package.json",
+        "{\"scripts\":{\"build\":\"vite build\"},\"devDependencies\":{\"typescript\":\"^5\"},\"packageManager\":\"bun@1.3.0\"}",
+    ) else {
+        assert(false)
+        return
+    }
+    assert(js.pins_runtime)
+    assert(js.dependencies.contains("typescript"))
+    assert(js.scripts.lookup("build") == .Some("vite build"))
+
+    let .Ok(rs) = read_cargo_toml(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nrust-version = \"1.85\"\n[workspace.lints.clippy]\nall = \"deny\"\n",
+    ) else {
+        assert(false)
+        return
+    }
+    assert(rs.pins_runtime)
+    assert(has_lint_configuration(rs))
+
+    let .Ok(bl) = read_blood_manifest("package.blood", "Package { name: \"demo\" }") else {
+        assert(false)
+        return
+    }
+    assert(bl.path == "package.blood")
+}
+
+test "tool table has expected entries and blood" {
+    assert(all_tools().len() == 23)
+    assert(tool_by_name("ruff").is_some())
+    assert(tool_by_name("cargo").is_some())
+    let .Some(blood_tool) = tool_by_name("blood") else {
+        assert(false)
+        return
+    }
+    assert(blood_tool.ecosystem == .Blood)
+    assert(blood_tool.matches(.Linter, ["lint", "src"]))
+    assert(blood_tool.matches(.TypeChecker, ["check", "."]))
+    assert(!blood_tool.matches(.Linter, ["check", "."]))
+}

@@ -1,0 +1,28 @@
+namespace pristine.checks.rules.str_24_production_stubs
+
+test "str_24 flags stubs across python, rust, script, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/stub.rs", .Rust, "fn pending() -> usize { todo!() }\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-24")
+        assert(rs_hits[0].severity == .Error)
+
+        let py = pristine.syntax.ParsedFile.parse("src/stub.py", .Python, "def f():\n    raise NotImplementedError()\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-24")
+
+        let ts = pristine.syntax.ParsedFile.parse("src/stub.ts", .TypeScript, "function f() { throw new Error('not implemented'); }\n", false)
+        let ts_hits = run(ts)
+        assert(ts_hits.len() == 1)
+        assert(ts_hits[0].check_id == "STR-24")
+    }
+
+    let b_src = "namespace demo\npub fn pending() -> u64 { ?0 }\ntest \"allow hole\" { let x = ?1 }\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/stub.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-24")
+    assert(b_hits[0].line == 2)
+}

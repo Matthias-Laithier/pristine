@@ -1,0 +1,13 @@
+namespace pristine.checks.rules.str_13_nested_components
+
+test "str_13_spec_matches_contract" {
+    let fc = file_check()
+    assert fc.entry.check_id == "STR-13"
+    assert fc.entry.title == "Nested React Components"
+    assert fc.lang_mask == pristine.checks.LANGS_SCRIPT_ONLY
+}
+
+test "str_13_skips_non_jsx_languages" {
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/app.blood", "fn Outer() {}\n", false)
+    assert run(parsed).len() == 0
+}

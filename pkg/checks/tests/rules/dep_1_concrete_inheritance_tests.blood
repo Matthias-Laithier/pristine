@@ -1,0 +1,32 @@
+namespace pristine.checks.rules.dep_1_concrete_inheritance
+
+test "dep_1_flags_python_concrete_override" {
+    let src = "class Sender:\n    def send(self, msg):\n        data = msg.strip()\n        return data\n\nclass RetrySender(Sender):\n    def send(self, msg):\n        return msg\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/sender.py", .Python, src, false)
+        let found = run(parsed)
+        assert found.len() == 1
+        assert found[0].line == 6
+        assert found[0].severity == .Warning
+        assert found[0].message == "class 'RetrySender' subclasses concrete 'Sender' and overrides 'send'; wrap the base in a new class that delegates to it"
+    }
+}
+
+test "dep_1_flags_ts_concrete_override" {
+    let src = "class Sender {\n  send(msg: string) {\n    const data = msg.trim();\n    return data;\n  }\n}\nclass RetrySender extends Sender {\n  send(msg: string) {\n    return msg;\n  }\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/sender.ts", .TypeScript, src, false)
+        let found = run(parsed)
+        assert found.len() == 1
+        assert found[0].line == 7
+        assert found[0].severity == .Warning
+        assert found[0].message.contains("RetrySender")
+    }
+}
+
+test "dep_1_exempts_base_suffix_and_stub_methods" {
+    let src = "class SenderBase:\n    def send(self, msg):\n        data = msg.strip()\n        return data\n\nclass RetrySender(SenderBase):\n    def send(self, msg):\n        return msg\n"
+    provide { pristine.ts_ffi.TsC } {
+        assert run(pristine.syntax.ParsedFile.parse("src/sender.py", .Python, src, false)).len() == 0
+    }
+}

@@ -1,0 +1,15 @@
+namespace pristine.checks.rules.str_31_encoded_data
+
+test "str_31 flags static json decode and delimiter-packed split records" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/encoded.rs", .Rust, "fn config() -> serde_json::Value {\n    serde_json::from_str(r#\"{\"host\":\"localhost\",\"port\":8080}\"#).unwrap()\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-31")
+
+        let py = pristine.syntax.ParsedFile.parse("src/encoded.py", .Python, "import json\ndata = json.loads('{\"a\": 1}')\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-31")
+    }
+}

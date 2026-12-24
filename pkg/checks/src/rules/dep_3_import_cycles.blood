@@ -1,0 +1,137 @@
+namespace pristine.checks.rules.dep_3_import_cycles
+
+priv const CHECK_ID: str = "DEP-3"
+priv const TITLE: str = "Import Cycles"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Import cycles between files. Python imports (including lazy, dynamic with literal names, and TYPE_CHECKING ones), relative TS and JS imports (including type-only ones), and Rust crate-internal use imports that resolve with certainty to a file of the repository. Cycles are reported when they pass through a checked file."
+priv const CYCLE_FIXES: str = "move the shared contract into a lower-level module that depends on neither side, invert one dependency through a contract wired at the composition root, or merge modules that cannot be separated"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn has_graph_file(paths: [str]) -> bool {
+    let suffixes = pristine.imports.graph_suffixes()
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let ext = pristine.imports.path_suffix(p)
+        if !ext.is_empty() && pristine.syntax.contains_str(suffixes.view_of(), ext) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn load_sources(paths: [str]) -> Vec<pristine.imports.SourceFile> needs { std.sys.Fs } {
+    let out: Vec<pristine.imports.SourceFile> = []
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        out.push(pristine.imports.SourceFile.new(p, content))
+    }
+    out
+}
+
+priv fn checked_outcomes(outcomes: Map<str, pristine.model.Outcome>) -> Map<str, pristine.model.CheckedOutcome> {
+    let out: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            out.insert(k.clone(), checked.clone())
+        }
+    }
+    out
+}
+
+priv fn edge_lines(edges: [pristine.imports.ImportEdge]) -> Map<str, u64> {
+    let lines: Map<str, u64> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let key = "${e.source}\u{0}${e.target}"
+        let prev = lines.lookup(key)
+        match prev {
+            .None => { lines.insert(move key, e.line) },
+            .Some(cur) => {
+                if e.line < cur {
+                    lines.insert(move key, e.line)
+                }
+            },
+        }
+    }
+    lines
+}
+
+priv fn cycle_finding(cycle: pristine.imports.ImportCycle, line: u64) -> pristine.model.Finding {
+    let chain = std.text.join(cycle.path, " -> ")
+    let description = if cycle.component_size != (if cycle.path.len() > 0 { cycle.path.len() - 1 } else { 0 }) {
+        "${chain}, one of the cycles among ${cycle.component_size} mutually dependent files"
+    } else {
+        chain
+    }
+    pristine.model.Finding.code(
+        cycle.path[0].clone(),
+        line,
+        CHECK_ID,
+        .Error,
+        "import cycle ${description}; ${CYCLE_FIXES}",
+    )
+}
+
+pub fn detect_from_edges(
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+) -> Vec<pristine.model.Finding> {
+    let dep_graph = pristine.imports.dependency_graph(edges)
+    let checked: Set<str> = Set.new()
+    for i in 0..checked_paths.len() {
+        checked.insert(checked_paths[i].clone())
+    }
+    let found = pristine.imports.import_cycles(dep_graph, checked)
+    if found.len() == 0 {
+        return []
+    }
+    found.sort_by { a, b =>
+        let sa = if a.path.len() > 0 { a.path[0] } else { "" }
+        let sb = if b.path.len() > 0 { b.path[0] } else { "" }
+        sa.cmp(sb)
+    }
+    let lines = edge_lines(edges)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..found.len() {
+        let cycle = found[i]
+        if cycle.path.len() < 2 {
+            continue
+        }
+        let key = "${cycle.path[0]}\u{0}${cycle.path[1]}"
+        if lines.lookup(key) is .Some(line) {
+            out.push(cycle_finding(cycle, line))
+        }
+    }
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if ctx.graph is .Some(graph) {
+        return detect_from_edges(ctx.files.view_of(), graph.edges.view_of())
+    }
+    let graph_paths = match ctx.graph_files {
+        .Some(gf) => gf,
+        .None => ctx.files.clone(),
+    }
+    if !has_graph_file(graph_paths.view_of()) {
+        return []
+    }
+    let sources = load_sources(graph_paths.view_of())
+    let outcomes = checked_outcomes(ctx.outcomes)
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    detect_from_edges(ctx.files.view_of(), graph.edges.view_of())
+}

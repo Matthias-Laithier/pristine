@@ -1,0 +1,446 @@
+/// Shared AST value, Rust quality, and Python readability helpers for checks.
+namespace pristine.checks.core
+
+/// Script function node kinds matching `core/readability_python/contract.rs`.
+pub const SCRIPT_FUNCTION_KINDS: [str; 4] = [
+    "function_declaration",
+    "method_definition",
+    "arrow_function",
+    "function_expression",
+]
+
+priv const PLACEHOLDER_RETURN_PREFIX: str = "production function returns placeholder string "
+priv const PLACEHOLDER_RETURN_SUFFIX: str = "; implement the real logic instead of shipping a stub"
+priv const PLACEHOLDER_WORDS: [str; 7] = [
+    "todo",
+    "fixme",
+    "tbd",
+    "placeholder",
+    "not implemented",
+    "unimplemented",
+    "stub",
+]
+
+/// Whether `needle` equals any element of `list`.
+pub fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Lowercases a single ASCII byte (`'A'..'Z'` -> `'a'..'z'`).
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Returns a copy of `s` with ASCII uppercase bytes converted to lowercase.
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Whether `b` is an ASCII letter (`'a'..'z'` or `'A'..'Z'`).
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Whether `b` is an ASCII decimal digit (`'0'..'9'`).
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Whether `b` is an ASCII letter or decimal digit.
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Whether `b` is an ASCII identifier byte (alphanumeric or `'_'`).
+pub fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+/// Trims leading and trailing `'`, `"`, and `` ` `` quote bytes.
+pub fn trim_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && (s.byte(start) == '\'' || s.byte(start) == '"' || s.byte(start) == '`') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == '\'' || s.byte(end - 1) == '"' || s.byte(end - 1) == '`') {
+        end -= 1
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+/// Returns the index of the last occurrence of `target` in `s`, if present.
+pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            break
+        }
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Builds a code finding anchored to `parsed.path`.
+pub fn finding(
+    parsed: pristine.syntax.ParsedFile,
+    line: u64,
+    check_id: str,
+    severity: pristine.model.Severity,
+    message: str,
+) -> pristine.model.Finding {
+    pristine.model.Finding.code(parsed.path, line, check_id, severity, message)
+}
+
+/// Builds a code finding anchored to `node`'s 1-based start line.
+pub fn finding_at(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    check_id: str,
+    severity: pristine.model.Severity,
+    message: str,
+) -> pristine.model.Finding {
+    let line = pristine.syntax.ParsedFile.line_of(parsed, node)
+    pristine.model.Finding.code(parsed.path, line, check_id, severity, message)
+}
+
+/// Returns the last named direct child of `node`, if any.
+pub fn last_named_child(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    if kids.len() == 0 {
+        .None
+    } else {
+        .Some(kids[kids.len() - 1])
+    }
+}
+
+/// Returns all ancestor nodes of `node` whose kind matches any entry in `kinds`.
+pub fn scopes_of(parsed: pristine.syntax.ParsedFile, node: u32, kinds: [str]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(ancestor) {
+        if str_in(kinds, pristine.syntax.ParsedFile.kind_of(parsed, ancestor)) {
+            out.push(ancestor)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, ancestor)
+    }
+    out
+}
+
+/// Returns the nearest ancestor node of `node` whose kind matches any entry in `kinds`.
+pub fn scope_of(parsed: pristine.syntax.ParsedFile, node: u32, kinds: [str]) -> Option<u32> {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(ancestor) {
+        if str_in(kinds, pristine.syntax.ParsedFile.kind_of(parsed, ancestor)) {
+            return .Some(ancestor)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, ancestor)
+    }
+    .None
+}
+
+/// Repeatedly descends into the first named child while `node`'s kind is in `kinds`.
+pub fn unwrapped(parsed: pristine.syntax.ParsedFile, node: u32, kinds: [str]) -> u32 {
+    let cur = node
+    while str_in(kinds, pristine.syntax.ParsedFile.kind_of(parsed, cur)) {
+        let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, cur) else {
+            break
+        }
+        cur = inner
+    }
+    cur
+}
+
+/// Unwraps enclosing `parenthesized_expression` nodes.
+pub fn unwrap_parens(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let paren: [str; 1] = ["parenthesized_expression"]
+    unwrapped(parsed, node, paren)
+}
+
+/// Unwraps an optional node through enclosing `parenthesized_expression` nodes.
+pub fn unparenthesized(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<u32> {
+    let .Some(id) = node else {
+        return .None
+    }
+    .Some(unwrap_parens(parsed, id))
+}
+
+/// Whether `node` unwraps to an `identifier` whose text equals `name`.
+pub fn is_name(parsed: pristine.syntax.ParsedFile, node: Option<u32>, name: str) -> bool {
+    let .Some(id) = unparenthesized(parsed, node) else {
+        return false
+    }
+    pristine.syntax.ParsedFile.kind_of(parsed, id) == "identifier"
+        && pristine.syntax.ParsedFile.text_of(parsed, id) == name
+}
+
+/// Whether `node` has a direct unnamed child whose kind is in `operators`.
+pub fn has_operator(parsed: pristine.syntax.ParsedFile, node: u32, operators: [str]) -> bool {
+    let kids = pristine.syntax.ParsedFile.children(parsed, node)
+    for i in 0..kids.len() {
+        let cid = kids[i]
+        let cn = pristine.syntax.ParsedFile.node(parsed, cid)
+        if !pristine.syntax.SyntaxNode.is_named(cn)
+            && str_in(operators, pristine.syntax.ParsedFile.kind_of(parsed, cid))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the source text for an optional node ID.
+pub fn text_at(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(id) = node else {
+        return .None
+    }
+    .Some(pristine.syntax.ParsedFile.text_of(parsed, id))
+}
+
+/// Collects all unique `identifier` texts within the subtree rooted at `node`.
+pub fn names_in(parsed: pristine.syntax.ParsedFile, node: u32) -> Set<str> {
+    let ident_kinds: [str; 1] = ["identifier"]
+    let found = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, node, ident_kinds)
+    let out: Set<str> = Set.new()
+    for i in 0..found.len() {
+        out.insert(pristine.syntax.ParsedFile.text_of(parsed, found[i]))
+    }
+    out
+}
+
+/// Whether `parsed` is exempt from production Rust quality checks.
+pub fn is_exempt_rust_file(parsed: pristine.syntax.ParsedFile) -> bool {
+    parsed.language != .Rust
+        || parsed.is_test
+        || pristine.files.is_non_production_rust_target(parsed.path)
+}
+
+/// Whether `parsed` is inside a Rust test scope (re-exports `syntax.is_in_rust_test_scope`).
+pub fn is_in_test(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    pristine.syntax.is_in_rust_test_scope(parsed, node)
+}
+
+/// Sorts findings by `(line, message)` and removes duplicate `(line, check_id, message)` items.
+pub fn sort_and_dedup(mut findings: Vec<pristine.model.Finding>) -> Vec<pristine.model.Finding> {
+    findings.sort_by { a, b =>
+        if a.line != b.line {
+            if a.line < b.line { .Less } else { .Greater }
+        } else if a.message < b.message {
+            .Less
+        } else if a.message > b.message {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..findings.len() {
+        let cur = findings[i]
+        let dup = if out.len() > 0 {
+            let prev = out[out.len() - 1]
+            prev.line == cur.line && prev.check_id == cur.check_id && prev.message == cur.message
+        } else {
+            false
+        }
+        if !dup {
+            out.push(cur.clone())
+        }
+    }
+    out
+}
+
+priv fn only_named_child(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    if kids.len() == 1 {
+        .Some(kids[0])
+    } else {
+        .None
+    }
+}
+
+/// Repeatedly unwraps single-child `expression_statement` nodes.
+pub fn unwrap_expression(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "expression_statement" {
+        let .Some(child) = only_named_child(parsed, cur) else {
+            break
+        }
+        cur = child
+    }
+    cur
+}
+
+/// Whether `node` is a Python docstring node or an `expression_statement` wrapping one.
+pub fn is_docstring_statement(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "docstring" {
+        return true
+    }
+    let inner = unwrap_expression(parsed, node)
+    if inner == node {
+        return false
+    }
+    let ik = pristine.syntax.ParsedFile.kind_of(parsed, inner)
+    (ik == "string" || ik == "docstring") && pristine.syntax.ParsedFile.is_docstring(parsed, inner)
+}
+
+/// Whether `node` is an `ellipsis` (possibly wrapped in `expression_statement`/`parenthesized_expression`).
+pub fn is_ellipsis(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = node
+    loop {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if k != "expression_statement" && k != "parenthesized_expression" {
+            return k == "ellipsis"
+        }
+        let .Some(child) = only_named_child(parsed, cur) else {
+            return false
+        }
+        cur = child
+    }
+}
+
+/// Returns the sole non-comment, non-docstring statement in `body`, if there is exactly one.
+pub fn sole_statement(parsed: pristine.syntax.ParsedFile, body: u32) -> Option<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let found: Option<u32> = .None
+    for i in 0..kids.len() {
+        let cid = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, cid)
+        if ck == "comment" || is_docstring_statement(parsed, cid) {
+            continue
+        }
+        if found.is_some() {
+            return .None
+        }
+        found = .Some(cid)
+    }
+    found
+}
+
+/// Whether `parsed.path` has a parent directory component named `alembic`/`migrate` or containing `migration`.
+pub fn migration_exempt(parsed: pristine.syntax.ParsedFile) -> bool {
+    let parts = pristine.files.pure_posix_parts(parsed.path)
+    if parts.len() <= 1 {
+        return false
+    }
+    for i in 0..(parts.len() - 1) {
+        let low = ascii_lower_str(parts[i])
+        if low == "alembic" || low == "migrate" || low.contains("migration") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `parsed` is a Python `__init__.py` module.
+pub fn is_python_init(parsed: pristine.syntax.ParsedFile) -> bool {
+    if parsed.language != .Python {
+        return false
+    }
+    let idx = parsed.path.len()
+    while idx > 0 {
+        idx -= 1
+        let b = parsed.path.byte(idx)
+        if b == '/' || b == '\\' {
+            return parsed.path[(idx + 1)..parsed.path.len()] == "__init__.py"
+        }
+    }
+    parsed.path == "__init__.py"
+}
+
+/// Whether `node` is a Python `from __future__ import ...` statement.
+pub fn is_future_import(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "future_import_statement" {
+        return true
+    }
+    if kind != "import_from_statement" {
+        return false
+    }
+    let .Some(module_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "module_name") else {
+        return false
+    }
+    pristine.syntax.ParsedFile.text_of(parsed, module_node) == "__future__"
+}
+
+priv fn strip_quotes(raw: str) -> Option<str> {
+    if raw.len() >= 6 {
+        if (raw.starts_with("\"\"\"") && raw.ends_with("\"\"\""))
+            || (raw.starts_with("'''") && raw.ends_with("'''"))
+        {
+            return .Some(raw[3..(raw.len() - 3)].clone())
+        }
+    }
+    if raw.len() >= 2 {
+        let first = raw.byte(0)
+        let last = raw.byte(raw.len() - 1)
+        if first == last && (first == '\'' || first == '"' || first == '`') {
+            return .Some(raw[1..(raw.len() - 1)].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_placeholder_text(text: str) -> bool {
+    let low = trim_start_ws(ascii_lower_str(text))
+    for i in 0..PLACEHOLDER_WORDS.len() {
+        let word = PLACEHOLDER_WORDS[i]
+        if low == word {
+            return true
+        }
+        if low.starts_with(word) && low.len() > word.len() {
+            let next = low.byte(word.len())
+            if next == ':' || next == '!' || is_ws_byte(next) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a return statement returns a placeholder string literal (`STR-24`).
+pub fn placeholder_return(
+    parsed: pristine.syntax.ParsedFile,
+    ret: u32,
+    kinds: [str],
+) -> Option<pristine.model.Finding> {
+    let .Some(value) = only_named_child(parsed, ret) else {
+        return .None
+    }
+    if !str_in(kinds, pristine.syntax.ParsedFile.kind_of(parsed, value)) {
+        return .None
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, value)
+    let .Some(inner) = strip_quotes(raw) else {
+        return .None
+    }
+    if !is_placeholder_text(inner) {
+        return .None
+    }
+    let msg = "${PLACEHOLDER_RETURN_PREFIX}${raw}${PLACEHOLDER_RETURN_SUFFIX}"
+    .Some(finding_at(parsed, ret, "STR-24", .Error, msg))
+}

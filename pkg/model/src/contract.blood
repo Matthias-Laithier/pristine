@@ -1,0 +1,92 @@
+namespace pristine.model
+
+pub const CONTRACT_FILE: str = "pristine.toml"
+pub const PYPROJECT_FILE: str = "pyproject.toml"
+
+@derive(Eq, Show)
+pub struct ContractError {
+    pub path: str,
+    pub message: str,
+}
+
+pub fn ContractError.new(path: str, message: str) -> ContractError {
+    ContractError { path: path.clone(), message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct BoundaryRule {
+    pub source: str,
+    pub forbid: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct ForbiddenImportRule {
+    pub module: str,
+    pub reason: str,
+    pub allow_in: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct OwnershipRule {
+    pub only_in: Vec<str>,
+    pub calls: Vec<str>,
+    pub imports: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct Contract {
+    pub source_path: Option<str>,
+    pub root_dir: Option<str>,
+    pub exclude: Vec<str>,
+    pub service_dirs: Vec<str>,
+    pub layers: Vec<str>,
+    pub isolated: Vec<str>,
+    pub boundaries: Vec<BoundaryRule>,
+    pub forbidden_imports: Vec<ForbiddenImportRule>,
+    pub path_files: Vec<str>,
+    pub entrypoints: Vec<str>,
+    pub ownership: Vec<OwnershipRule>,
+}
+
+@derive(Eq, Show)
+pub struct RepoContract {
+    pub raw: Contract,
+}
+
+pub fn Contract.default() -> Contract {
+    Contract {
+        source_path: .None,
+        root_dir: .None,
+        exclude: [],
+        service_dirs: [],
+        layers: [],
+        isolated: [],
+        boundaries: [],
+        forbidden_imports: [],
+        path_files: [],
+        entrypoints: [],
+        ownership: [],
+    }
+}
+
+pub fn Contract.has_architecture_rules(c: Contract) -> bool {
+    !(c.layers.is_empty()
+        && c.isolated.is_empty()
+        && c.boundaries.is_empty()
+        && c.forbidden_imports.is_empty()
+        && c.ownership.is_empty())
+}
+
+pub fn contract_relative(path: str, root_dir: Option<str>) -> str {
+    let .Some(root) = root_dir else {
+        return path.clone()
+    }
+    relative_to(std.path.normalize(path), std.path.normalize(root))
+}
+
+pub fn cwd_exclude_patterns(patterns: Vec<str>, root_dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    cwd_exclude_patterns_at(patterns, root_dir, cwd)
+}

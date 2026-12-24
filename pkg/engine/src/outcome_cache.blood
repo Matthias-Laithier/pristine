@@ -1,0 +1,614 @@
+namespace pristine.engine
+
+pub const CACHE_DIRECTORY: str = ".pristine_cache"
+pub const RACY_WINDOW_NS: i64 = 2000000000
+
+priv const CACHE_DIR_ENV: str = "PRISTINE_CACHE_DIR"
+priv const GITIGNORE_BODY: str = "*\n"
+
+pub fn cache_directory_with_override(root: str, configured: Option<str>) -> str {
+    match configured {
+        .Some(v) => {
+            if !v.is_empty() {
+                v.clone()
+            } else {
+                pristine.files.join_path(root, CACHE_DIRECTORY)
+            }
+        },
+        .None => pristine.files.join_path(root, CACHE_DIRECTORY),
+    }
+}
+
+pub fn cache_directory(root: str) -> str needs { std.sys.Env } {
+    cache_directory_with_override(root, std.sys.Env.var(CACHE_DIR_ENV))
+}
+
+pub fn partitioned_store_name(canonical_cwd: str, canonical_root: str) -> str {
+    let payload = "pristine-outcome-cache-partition-v1\0${canonical_cwd}\0${canonical_root}"
+    let payload_bytes = std.bytes.of_str(payload)
+    let digest = std.hash.blake3(payload_bytes.view_of())
+    let hex = bytes_to_hex(digest)
+    let prefix = hex[0..16].clone()
+    "outcomes-${prefix}.bin"
+}
+
+pub fn delta_store_path(store_path: str) -> str {
+    let dir = pristine.files.dirname(store_path)
+    let name = pristine.files.basename(store_path)
+    let (stem, _ext) = pristine.files.splitext(name)
+    let delta_name = "${stem}.delta.bin"
+    if dir.is_empty() {
+        delta_name
+    } else {
+        pristine.files.join_path(dir, delta_name)
+    }
+}
+
+pub fn lock_store_path(store_path: str) -> str {
+    let dir = pristine.files.dirname(store_path)
+    let name = pristine.files.basename(store_path)
+    let lock_name = ".${name}.lock"
+    if dir.is_empty() {
+        lock_name
+    } else {
+        pristine.files.join_path(dir, lock_name)
+    }
+}
+
+priv fn sig_from_file_stat(st: pristine.files.FileStat) -> pristine.model.FileSignature {
+    pristine.model.FileSignature {
+        device: st.dev,
+        inode: st.ino,
+        size: st.size,
+        mtime_ns: st.mtime_ns,
+        ctime_ns: st.ctime_ns,
+    }
+}
+
+priv fn push_u64_le_bytes(mut buf: std.bytes.Bytes, v: u64) {
+    for i in 0..8 {
+        buf.push_byte(((v >> (i * 8)) & 0xFF).to_u8())
+    }
+}
+
+priv fn push_i64_le_bytes(mut buf: std.bytes.Bytes, v: i64) {
+    push_u64_le_bytes(mut buf, v.to_u64())
+}
+
+pub fn binary_toolchain_fingerprint() -> str needs { std.sys.Fs, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    let header = "pristine-outcome-cache-v1\0pristine\00.26.0\0blood"
+    buf.push_str(header)
+    let exe_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if exe_opt is .Some(exe) {
+        buf.push_str("\0binary\0")
+        buf.push_str(exe)
+        if pristine.files.stat_path(exe) is .Some(st) {
+            push_u64_le_bytes(mut buf, st.dev)
+            push_u64_le_bytes(mut buf, st.ino)
+            push_u64_le_bytes(mut buf, st.size)
+            push_i64_le_bytes(mut buf, st.mtime_ns)
+            push_i64_le_bytes(mut buf, st.ctime_ns)
+        }
+    }
+    let digest = std.hash.blake3(buf.view_of())
+    bytes_to_hex(digest)
+}
+
+pub fn is_valid_cache_key(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0 {
+            return false
+        }
+    }
+    if !path.contains("..") {
+        return true
+    }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn resolve_against_base(base: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else {
+        pristine.files.join_path(base, path)
+    }
+}
+
+priv fn lookup_stat_signature(
+    path: str,
+    location: str,
+    cached_stats: Map<str, pristine.files.FileStat>,
+) -> Option<pristine.model.FileSignature> needs { std.sys.Fs } {
+    if cached_stats.lookup(path) is .Some(st) {
+        if st.is_file {
+            return .Some(sig_from_file_stat(st))
+        }
+    }
+    if path != location {
+        if cached_stats.lookup(location) is .Some(st) {
+            if st.is_file {
+                return .Some(sig_from_file_stat(st))
+            }
+        }
+    }
+    match pristine.files.stat_path(location) {
+        .Some(st) => {
+            if st.is_file {
+                .Some(sig_from_file_stat(st))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+// Hashes the nearest contract file (`pristine.toml` or `pyproject.toml`) above `location`,
+// stopping at `.git` or filesystem root.
+pub fn contract_hash_for_location(location: str) -> [u8; 32] needs { std.sys.Fs } {
+    let dir = pristine.files.dirname(location)
+    if dir.is_empty() {
+        dir = "."
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("pristine-contract-v1\0")
+    loop {
+        let contract_path = pristine.files.join_path(dir, pristine.model.CONTRACT_FILE)
+        if pristine.files.is_file(contract_path) {
+            buf.push_str(contract_path)
+            buf.push_byte(0)
+            let maybe_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(contract_path)?) } catch { std.sys.IoError { .. } => .None }
+            if maybe_bytes is .Some(bytes) {
+                for i in 0..bytes.len() {
+                    buf.push_byte(bytes[i])
+                }
+            }
+            return std.hash.blake3(buf.view_of())
+        }
+        let pyproject_path = pristine.files.join_path(dir, pristine.model.PYPROJECT_FILE)
+        if pristine.files.is_file(pyproject_path) {
+            buf.push_str(pyproject_path)
+            buf.push_byte(0)
+            let maybe_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(pyproject_path)?) } catch { std.sys.IoError { .. } => .None }
+            if maybe_bytes is .Some(bytes) {
+                for i in 0..bytes.len() {
+                    buf.push_byte(bytes[i])
+                }
+            }
+            return std.hash.blake3(buf.view_of())
+        }
+        let git_path = pristine.files.join_path(dir, ".git")
+        if pristine.files.path_exists(git_path) {
+            buf.push_str("git-root\0")
+            buf.push_str(dir)
+            return std.hash.blake3(buf.view_of())
+        }
+        let parent = pristine.files.dirname(dir)
+        if parent.is_empty() || parent == dir {
+            break
+        }
+        dir = parent
+    }
+    buf.push_str("default")
+    std.hash.blake3(buf.view_of())
+}
+
+priv fn is_stat_clean(sig: pristine.model.FileSignature, recorded_ns: i64, lookup_now_ns: i64) -> bool {
+    if recorded_ns <= RACY_WINDOW_NS || lookup_now_ns <= RACY_WINDOW_NS {
+        return false
+    }
+    let min_ns = if recorded_ns < lookup_now_ns { recorded_ns } else { lookup_now_ns }
+    let safe_before = min_ns - RACY_WINDOW_NS
+    sig.mtime_ns <= safe_before && sig.ctime_ns <= safe_before
+}
+
+priv fn digests_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_file_content_hash(
+    location: str,
+    expected: [u8; 32],
+    allow_head: bool,
+) -> bool needs { std.sys.Fs } {
+    if allow_head {
+        if read_head_bytes(location, pristine.files.BINARY_SNIFF_BYTES) is .Ok(head) {
+            if digests_equal(std.hash.blake3(head.view_of()), expected) {
+                return true
+            }
+            if head.len() < pristine.files.BINARY_SNIFF_BYTES {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    let content = std.sys.Fs.read(location) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    digests_equal(std.hash.blake3(content.view_of()), expected)
+}
+
+priv fn ensure_cache_dir_and_gitignore(cache_dir: str) -> bool needs { std.sys.Fs } {
+    let created = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !created {
+        return false
+    }
+    let gi_path = pristine.files.join_path(cache_dir, ".gitignore")
+    let existing_gi: Option<str> = try {
+        .Some(std.sys.Fs.read_text(gi_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let already_ok = match existing_gi {
+        .Some(text) => text == GITIGNORE_BODY,
+        .None => false,
+    }
+    if already_ok {
+        return true
+    }
+    let gi_bytes = std.bytes.of_str(GITIGNORE_BODY)
+    try {
+        std.sys.Fs.write_atomic(gi_path, gi_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn next_generation(seed_path: str, entry_count: u64, now_ns: i64) -> [u8; 16] {
+    let payload = "gen\0${seed_path}\0${entry_count}\0${now_ns}"
+    let payload_bytes = std.bytes.of_str(payload)
+    let d = std.hash.blake3(payload_bytes.view_of())
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = d[i]
+    }
+    out
+}
+
+pub struct OutcomeCache {
+    pub base_directory: str
+    pub cache_directory: str
+    pub store_path: str
+    pub toolchain_fingerprint: str
+    pub base_generation: Option<[u8; 16]>
+    pub base_entry_count: u64
+    pub base_size_bytes: u64
+    pub entries: Map<str, CacheEntry>
+    pub dirty_keys: Set<str>
+    pub delta_upserts: Set<str>
+    pub delta_deletes: Set<str>
+    pub dirty: bool
+}
+
+priv fn load_store_from_disk(
+    store_path: str,
+    fingerprint: str,
+) -> (Map<str, CacheEntry>, Option<[u8; 16]>, u64, u64, Set<str>, Set<str>) needs { std.sys.Fs } {
+    let empty_map: Map<str, CacheEntry> = Map.new()
+    let empty_set_a: Set<str> = Set.new()
+    let empty_set_b: Set<str> = Set.new()
+    let base_bytes = std.sys.Fs.read(store_path) catch {
+        std.sys.IoError { .. } => return (empty_map, .None, 0, 0, empty_set_a, empty_set_b),
+    }
+    let .Some(base) = decode_base_store(base_bytes.view_of(), fingerprint) else {
+        return (empty_map, .None, 0, 0, empty_set_a, empty_set_b)
+    }
+    let base_size = base_bytes.len()
+    let entries = base.entries
+    let delta_up: Set<str> = Set.new()
+    let delta_del: Set<str> = Set.new()
+
+    let dpath = delta_store_path(store_path)
+    let maybe_dbytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(dpath)?) } catch { std.sys.IoError { .. } => .None }
+    if maybe_dbytes is .Some(dbytes) {
+        if decode_delta_store(dbytes.view_of(), fingerprint, base.generation) is .Some(delta) {
+            for i in 0..delta.upserts.len() {
+                let e = delta.upserts[i].clone()
+                delta_up.insert(e.path.clone())
+                entries.insert(e.path.clone(), e)
+            }
+            for i in 0..delta.deletes.len() {
+                let p = delta.deletes[i].clone()
+                delta_del.insert(p.clone())
+                entries.remove(p)
+            }
+        }
+    }
+    (entries, .Some(base.generation), base.entry_count, base_size, delta_up, delta_del)
+}
+
+pub fn OutcomeCache.with_cwd_and_fingerprint(
+    target_root: str,
+    cwd: str,
+    cache_dir: str,
+    fingerprint: str,
+) -> OutcomeCache needs { std.sys.Fs } {
+    let canonical_root = pristine.files.realpath(target_root)
+    let canonical_cwd = pristine.files.realpath(cwd)
+    let store_name = partitioned_store_name(canonical_cwd, canonical_root)
+    let store_path = pristine.files.join_path(cache_dir, store_name)
+    let (entries, gen, count, base_sz, delta_up, delta_del) = load_store_from_disk(store_path, fingerprint)
+    OutcomeCache {
+        base_directory: canonical_cwd,
+        cache_directory: cache_dir.clone(),
+        store_path: store_path,
+        toolchain_fingerprint: fingerprint.clone(),
+        base_generation: gen,
+        base_entry_count: count,
+        base_size_bytes: base_sz,
+        entries: entries,
+        dirty_keys: Set.new(),
+        delta_upserts: delta_up,
+        delta_deletes: delta_del,
+        dirty: false,
+    }
+}
+
+pub fn OutcomeCache.open(target_root: str) -> OutcomeCache needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = cache_directory(target_root)
+    let cwd = pristine.files.current_dir()
+    let fp = binary_toolchain_fingerprint()
+    OutcomeCache.with_cwd_and_fingerprint(target_root, cwd, dir, fp)
+}
+
+pub fn OutcomeCache.lookup(
+    cache: OutcomeCache,
+    path: str,
+    cached_stats: Map<str, pristine.files.FileStat>,
+    lookup_now_ns: i64,
+) -> Option<pristine.model.Outcome> needs { std.sys.Fs } {
+    if !is_valid_cache_key(path) {
+        return .None
+    }
+    let .Some(entry) = cache.entries.lookup(path) else {
+        return .None
+    }
+    let location = resolve_against_base(cache.base_directory, path)
+    let .Some(sig) = lookup_stat_signature(path, location, cached_stats) else {
+        return .None
+    }
+    if entry.signature != sig {
+        return .None
+    }
+    let cur_contract = contract_hash_for_location(location)
+    if !digests_equal(entry.contract_hash, cur_contract) {
+        return .None
+    }
+    if is_stat_clean(sig, entry.recorded_ns, lookup_now_ns) {
+        return .Some(entry.outcome)
+    }
+    let allow_head = match entry.outcome {
+        .Skipped { .. } => true,
+        .Unsupported { .. } => true,
+        _ => false,
+    }
+    if matches_file_content_hash(location, entry.content_hash, allow_head) {
+        .Some(entry.outcome)
+    } else {
+        .None
+    }
+}
+
+pub fn OutcomeCache.lookup_batch(
+    cache: OutcomeCache,
+    paths: Vec<str>,
+    cached_stats: Map<str, pristine.files.FileStat>,
+) -> (Map<str, pristine.model.Outcome>, Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let hits: Map<str, pristine.model.Outcome> = Map.new()
+    let misses: Vec<str> = []
+    if cache.entries.is_empty() {
+        return (hits, paths.clone())
+    }
+    let now_ns = std.time.wall_ns()
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        match OutcomeCache.lookup(cache, p, cached_stats, now_ns) {
+            .Some(outcome) => {
+                hits.insert(p, outcome)
+            },
+            .None => {
+                misses.push(p)
+            },
+        }
+    }
+    (hits, misses)
+}
+
+pub fn OutcomeCache.insert_digest(
+    mut cache: OutcomeCache,
+    path: str,
+    digest: [u8; 32],
+    outcome: pristine.model.Outcome,
+    cached_stats: Map<str, pristine.files.FileStat>,
+    recorded_ns: i64,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_cache_key(path) {
+        return false
+    }
+    if outcome is .Unchecked { .. } {
+        return false
+    }
+    let location = resolve_against_base(cache.base_directory, path)
+    let .Some(sig) = lookup_stat_signature(path, location, cached_stats) else {
+        return false
+    }
+    let contract_hash = contract_hash_for_location(location)
+    if cache.entries.len() >= ENTRY_LIMIT && !cache.entries.contains(path) {
+        let keys = cache.entries.keys_view()
+        if keys.len() > 0 {
+            let evicted = keys[0].clone()
+            cache.entries.remove(evicted)
+            cache.dirty_keys.insert(evicted)
+        }
+    }
+    cache.entries.insert(path.clone(), CacheEntry {
+        path: path.clone(),
+        contract_hash: contract_hash,
+        signature: sig,
+        content_hash: digest,
+        recorded_ns: recorded_ns,
+        outcome: outcome.clone(),
+    })
+    cache.dirty_keys.insert(path.clone())
+    cache.dirty = true
+    true
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn prune_deleted_entries(mut cache: OutcomeCache) needs { std.sys.Fs } {
+    let keys = cache.entries.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0..keys.len() {
+        let p = keys[i].clone()
+        let loc = resolve_against_base(cache.base_directory, p)
+        if !pristine.files.is_file(loc) {
+            to_remove.push(p)
+        }
+    }
+    for i in 0..to_remove.len() {
+        let p = to_remove[i].clone()
+        cache.entries.remove(p)
+        cache.dirty_keys.insert(p)
+    }
+}
+
+priv fn next_delta_sets(cache: OutcomeCache) -> (Set<str>, Set<str>) {
+    let up = cache.delta_upserts.clone()
+    let del = cache.delta_deletes.clone()
+    let dirty = cache.dirty_keys.items_view()
+    for i in 0..dirty.len() {
+        let p = dirty[i].clone()
+        match cache.entries.lookup(p) {
+            .Some(e) => {
+                if e.outcome is .Unchecked { .. } {
+                    up.remove(p)
+                    del.insert(p)
+                } else {
+                    del.remove(p)
+                    up.insert(p)
+                }
+            },
+            .None => {
+                up.remove(p)
+                del.insert(p)
+            },
+        }
+    }
+    (up, del)
+}
+
+priv fn save_unlocked(mut cache: OutcomeCache, now_ns: i64) -> bool needs { std.sys.Fs } {
+    prune_deleted_entries(mut cache)
+    let dpath = delta_store_path(cache.store_path)
+
+    // Attempt incremental delta write when a base store already exists.
+    if cache.base_generation is .Some(gen) {
+        if cache.base_entry_count > 0 && cache.entries.len() <= ENTRY_LIMIT {
+            let (up, del) = next_delta_sets(cache)
+            let ops = up.len() + del.len()
+            if ops > 0 && ops <= DELTA_ENTRY_LIMIT && (ops * 4) <= cache.base_entry_count {
+                let half_base = cache.base_size_bytes / 2
+                let byte_cap = if DELTA_BYTE_LIMIT < half_base { DELTA_BYTE_LIMIT } else { half_base }
+                if encode_delta_store(
+                    cache.entries,
+                    up,
+                    del,
+                    cache.toolchain_fingerprint,
+                    gen,
+                    byte_cap,
+                ) is .Some(dbytes) {
+                    let wrote = try {
+                        std.sys.Fs.write_atomic(dpath, dbytes.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if wrote {
+                        cache.delta_upserts = up
+                        cache.delta_deletes = del
+                        cache.dirty = false
+                        cache.dirty_keys = Set.new()
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    // Compact full base store.
+    let new_gen = next_generation(cache.store_path, cache.entries.len(), now_ns)
+    let .Some((base_bytes, count)) = encode_base_store(cache.entries, cache.toolchain_fingerprint, new_gen) else {
+        return false
+    }
+    let wrote = try {
+        std.sys.Fs.write_atomic(cache.store_path, base_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        return false
+    }
+    remove_file_quiet(dpath)
+    cache.base_generation = .Some(new_gen)
+    cache.base_entry_count = count
+    cache.base_size_bytes = base_bytes.len()
+    cache.delta_upserts = Set.new()
+    cache.delta_deletes = Set.new()
+    cache.dirty = false
+    cache.dirty_keys = Set.new()
+    true
+}
+
+pub fn OutcomeCache.save(mut cache: OutcomeCache) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !cache.dirty {
+        return true
+    }
+    if !ensure_cache_dir_and_gitignore(cache.cache_directory) {
+        return false
+    }
+    let now_ns = std.time.wall_ns()
+    let lpath = lock_store_path(cache.store_path)
+    try {
+        std.sys.Fs.with_lock(lpath, .Exclusive) {
+            save_unlocked(mut cache, now_ns)
+        }?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

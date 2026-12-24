@@ -1,0 +1,991 @@
+namespace pristine.project
+
+// The 4 project-level checks (PROJ-1..PROJ-4) and inspect_project entrypoint.
+// Mirrors src/project/{layout,gates,strict_mode,runtimes,installs,lockfiles,inspection}.rs
+// plus first-class Blood project support.
+
+pub const PROJ_1_CHECK_ID: str = "PROJ-1"
+pub const PROJ_2_CHECK_ID: str = "PROJ-2"
+pub const PROJ_4_CHECK_ID: str = "PROJ-4"
+
+priv const MISSING_PRISTINE_MESSAGE: str = "make check does not run pristine; invoke 'pristine check' or 'pristine project' in make check"
+priv const SWALLOWED_GATE_MESSAGE: str = "make check swallows a non-zero exit code (leading '-' or '|| true' / '|| :' / '|| exit 0'); let every gate check fail the build"
+priv const BROAD_CONTRACT_EXCLUDES: str = "* ** **/*.py **/*.rs **/*.ts **/*.tsx **/*.js src src/* src/** app app/* app/**"
+
+priv fn append_findings(mut dst: Vec<pristine.model.Finding>, src: Vec<pristine.model.Finding>) {
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PROJ-1: Layout (Makefile contract, build target, nested Makefiles)
+// ---------------------------------------------------------------------------
+
+priv fn artifact_evidence(project: Project) -> Option<str> {
+    let containers = project.container_build_files()
+    if !containers.is_empty() {
+        return .Some("container build file ${containers[0]}")
+    }
+    match project.root_manifest(.JavaScript) {
+        .Some(m) => {
+            if m.scripts.contains("build") {
+                return .Some("'build' script in ${m.path}")
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+pub fn check_proj_1_layout(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let findings: Vec<pristine.model.Finding> = []
+    match project.makefile_path {
+        .None => {
+            findings.push(pristine.model.Finding.code(
+                project.shown("."),
+                1,
+                PROJ_1_CHECK_ID,
+                .Error,
+                "no Makefile at the repository root; add one with the dev, check, and check-all targets",
+            ))
+        },
+        .Some(_) => {},
+    }
+    match project.makefile {
+        .Some(mk) => {
+            let path = project.shown(mk.path)
+            let targets: Vec<str> = ["dev", FAST_GATE, COMPLETE_GATE]
+            for i in 0..targets.len() {
+                let t = targets[i]
+                if !mk.has_rule(t) {
+                    findings.push(pristine.model.Finding.code(
+                        path,
+                        1,
+                        PROJ_1_CHECK_ID,
+                        .Error,
+                        "the Makefile has no '${t}' target",
+                    ))
+                }
+            }
+            if !mk.has_rule("build") {
+                match artifact_evidence(project) {
+                    .Some(ev) => {
+                        findings.push(pristine.model.Finding.code(
+                            path,
+                            1,
+                            PROJ_1_CHECK_ID,
+                            .Warning,
+                            "the project produces artifacts (${ev}) but the Makefile has no 'build' target",
+                        ))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let nested_raw = project.files_named(makefile_names())
+    let nested: Vec<str> = []
+    for i in 0..nested_raw.len() {
+        if nested_raw[i].contains("/") {
+            nested.push(nested_raw[i].clone())
+        }
+    }
+    if !nested.is_empty() {
+        let report_path = project.makefile_path ?? "."
+        findings.push(pristine.model.Finding.code(
+            project.shown(report_path),
+            1,
+            PROJ_1_CHECK_ID,
+            .Warning,
+            "component Makefiles found (${std.text.join(nested, ", ")}); keep one Makefile at the repository root",
+        ))
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// PROJ-2: Gates (check-all reaches check, no omitted checks, no watch runners,
+//                no swallowed failures, pristine in check)
+// ---------------------------------------------------------------------------
+
+priv struct DeclaredChecks {
+    path: str,
+    line: u64,
+    source: str,
+    invs: Set<Invocation>,
+}
+
+priv fn declared_checks(project: Project) -> Vec<DeclaredChecks> needs { std.sys.Fs } {
+    let out: Vec<DeclaredChecks> = []
+    match project.makefile {
+        .Some(mk) => {
+            for i in 0..mk.names.len() {
+                let name = mk.names[i]
+                let rule = mk.rules[i]
+                let expanded: Vec<str> = []
+                for j in 0..rule.recipe.len() {
+                    expanded.push(mk.expand(rule.recipe[j]))
+                }
+                let invs = invocations(expanded)
+                if !invs.is_empty() {
+                    out.push(DeclaredChecks {
+                        path: project.shown(rule.path),
+                        line: rule.line,
+                        source: "Makefile target '${name}'",
+                        invs,
+                    })
+                }
+            }
+        },
+        .None => {},
+    }
+    match project.root_manifest(.JavaScript) {
+        .Some(m) => {
+            let path = project.shown(m.path)
+            let skeys = m.scripts.keys_view()
+            for i in 0..skeys.len() {
+                let name = skeys[i]
+                match m.scripts.lookup(name) {
+                    .Some(body) => {
+                        let invs = invocations([body])
+                        if !invs.is_empty() {
+                            out.push(DeclaredChecks {
+                                path: path.clone(),
+                                line: 1,
+                                source: "package script '${name}'",
+                                invs,
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn cmp_invocation(a: Invocation, b: Invocation) -> Ordering {
+    let c = pristine.model.cmp_str(a.tool, b.tool)
+    if c != .Equal { return c }
+    pristine.model.cmp_str(a.role.as_str(), b.role.as_str())
+}
+
+priv fn checks_pristine_project(arguments: Vec<str>) -> bool {
+    match first_positional(arguments) {
+        .Some(arg) => arg == "check" || arg == "project",
+        .None => false,
+    }
+}
+
+pub fn check_proj_2_gates(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let findings: Vec<pristine.model.Finding> = []
+
+    // complete gate runs fast gate
+    match project.makefile {
+        .Some(mk) => {
+            if mk.has_rule(COMPLETE_GATE) && mk.has_rule(FAST_GATE) {
+                if !reach(mk, COMPLETE_GATE).targets.contains(FAST_GATE) {
+                    match mk.rule(COMPLETE_GATE) {
+                        .Some(rule) => {
+                            findings.push(pristine.model.Finding.code(
+                                project.shown(rule.path),
+                                rule.line,
+                                PROJ_2_CHECK_ID,
+                                .Error,
+                                "'${COMPLETE_GATE}' does not run '${FAST_GATE}'; list it as a prerequisite ('${COMPLETE_GATE}: ${FAST_GATE} ...') or call '$(MAKE) ${FAST_GATE}' in its recipe",
+                            ))
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let .Some(gate) = fast_gate(project) else {
+        return findings
+    }
+
+    // omitted checks
+    let declared = declared_checks(project)
+    for i in 0..declared.len() {
+        let d = declared[i]
+        let missing: Vec<Invocation> = []
+        let items = d.invs.items_view()
+        for j in 0..items.len() {
+            if !gate.invocations.contains(items[j]) {
+                missing.push(items[j].clone())
+            }
+        }
+        missing.sort_by { a, b => cmp_invocation(a, b) }
+        for j in 0..missing.len() {
+            let inv = missing[j]
+            findings.push(pristine.model.Finding.code(
+                d.path,
+                d.line,
+                PROJ_2_CHECK_ID,
+                .Error,
+                "make check does not run the configured ${inv.tool} ${inv.role.as_str()} declared in ${d.source}",
+            ))
+        }
+    }
+
+    // interactive test runners
+    let scripts = package_scripts(project)
+    let runner_calls = test_runner_calls(gate.direct_commands, scripts)
+    let seen_reasons: Vec<str> = []
+    for i in 0..runner_calls.len() {
+        match hanging_reason(runner_calls[i]) {
+            .Some(reason) => {
+                if !vec_contains_str(seen_reasons, reason) {
+                    seen_reasons.push(reason)
+                }
+            },
+            .None => {},
+        }
+    }
+    let gate_path = project.shown(gate.rule.path)
+    for i in 0..seen_reasons.len() {
+        findings.push(pristine.model.Finding.code(
+            gate_path,
+            gate.rule.line,
+            PROJ_2_CHECK_ID,
+            .Error,
+            seen_reasons[i].clone(),
+        ))
+    }
+
+    // swallowed gate failures
+    let swallowed = !gate.rule.ignored_error_commands.is_empty()
+    if !swallowed {
+        for i in 0..gate.commands.len() {
+            if command_swallows_failure(gate.commands[i]) {
+                swallowed = true
+                break
+            }
+        }
+    }
+    if swallowed {
+        findings.push(pristine.model.Finding.code(
+            gate_path,
+            gate.rule.line,
+            PROJ_2_CHECK_ID,
+            .Error,
+            SWALLOWED_GATE_MESSAGE,
+        ))
+    }
+
+    // pristine in fast gate
+    let has_pristine = false
+    for i in 0..gate.commands.len() {
+        let cmd = gate.commands[i]
+        let direct = program_calls(cmd, ["pristine"])
+        for j in 0..direct.len() {
+            if checks_pristine_project(direct[j].arguments) {
+                has_pristine = true
+                break
+            }
+        }
+        if has_pristine { break }
+        let guarded = guarded_program_calls(cmd, ["pristine"])
+        for j in 0..guarded.len() {
+            if checks_pristine_project(guarded[j].arguments) {
+                has_pristine = true
+                break
+            }
+        }
+        if has_pristine { break }
+    }
+    if !has_pristine {
+        findings.push(pristine.model.Finding.code(
+            gate_path,
+            gate.rule.line,
+            PROJ_2_CHECK_ID,
+            .Error,
+            MISSING_PRISTINE_MESSAGE,
+        ))
+    }
+
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// PROJ-3: Static analysis & strict mode
+// ---------------------------------------------------------------------------
+
+priv fn probe_subject(name: str) -> str {
+    if name == "mypy" { "mypy" }
+    else if name == "pyright" { "pyright" }
+    else if name == "basedpyright" { "basedpyright" }
+    else if name == "ty" { "ty" }
+    else { "TypeScript" }
+}
+
+priv fn run_strictness_probe(
+    mut project: Project,
+    name: str,
+    calls: Vec<Vec<str>>,
+) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if name == "mypy" {
+        mypy_shortfall(mut project, calls)
+    } else if name == "pyright" {
+        pyright_shortfall(mut project, calls)
+    } else if name == "basedpyright" {
+        basedpyright_shortfall(mut project, calls)
+    } else if name == "ty" {
+        ty_shortfall(project, calls)
+    } else {
+        typescript_shortfall(mut project, calls)
+    }
+}
+
+priv fn probe_names_for(eco: Ecosystem) -> Vec<str> {
+    if eco == .Python {
+        ["mypy", "pyright", "basedpyright", "ty"]
+    } else if eco == .JavaScript {
+        ["tsc", "vue-tsc", "tsgo"]
+    } else {
+        []
+    }
+}
+
+priv fn collect_strict_type_checking(mut project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let gate = fast_gate(project)
+    let all_names: Vec<str> = ["mypy", "pyright", "basedpyright", "ty", "tsc", "vue-tsc", "tsgo"]
+    let calls_by_name: Map<str, Vec<Vec<str>>> = Map.new()
+    match gate {
+        .Some(g) => {
+            for i in 0..g.commands.len() {
+                let pcalls = program_calls(g.commands[i], all_names)
+                for j in 0..pcalls.len() {
+                    let c = pcalls[j]
+                    match tool_by_name(c.name) {
+                        .Some(t) => {
+                            if t.matches(.TypeChecker, c.arguments) {
+                                let list = calls_by_name.lookup(c.name) ?? []
+                                list.push(c.arguments.clone())
+                                calls_by_name.insert(c.name.clone(), list)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let checker_names: Vec<str> = []
+    let ecos: Vec<Ecosystem> = [.Python, .JavaScript]
+    for i in 0..ecos.len() {
+        let eco = ecos[i]
+        let .Some(manifest) = project.root_manifest(eco) else {
+            continue
+        }
+        let applies = eco == .Python || (eco == .JavaScript && is_typescript(project, project.manifests(eco)))
+        if !applies {
+            continue
+        }
+        let names = probe_names_for(eco)
+        let eco_in_gate = false
+        match gate {
+            .Some(g) => {
+                let tools = all_tools()
+                for j in 0..tools.len() {
+                    if tools[j].ecosystem == eco && invocations_contains(g.invocations, tools[j].name, .TypeChecker) {
+                        eco_in_gate = true
+                        break
+                    }
+                }
+            },
+            .None => {},
+        }
+        if eco_in_gate {
+            for j in 0..names.len() {
+                if calls_by_name.contains(names[j]) {
+                    checker_names.push(names[j].clone())
+                }
+            }
+        } else {
+            let declared: Vec<str> = []
+            for j in 0..names.len() {
+                match tool_by_name(names[j]) {
+                    .Some(t) => {
+                        if declares(manifest, t) {
+                            declared.push(names[j].clone())
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if !declared.is_empty() {
+                for j in 0..declared.len() {
+                    checker_names.push(declared[j].clone())
+                }
+            } else {
+                for j in 0..names.len() {
+                    match tool_by_name(names[j]) {
+                        .Some(t) => {
+                            if is_configured(t, [manifest.clone()], project.entries) {
+                                checker_names.push(names[j].clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+
+    let findings: Vec<pristine.model.Finding> = []
+    let seen: Set<pristine.model.Finding> = Set.new()
+    for i in 0..checker_names.len() {
+        let name = checker_names[i]
+        let calls = calls_by_name.lookup(name) ?? []
+        let subject = probe_subject(name)
+        let finding_opt: Option<pristine.model.Finding> = match run_strictness_probe(mut project, name, calls) {
+            .Err(err) => .Some(unverified_finding(
+                project,
+                err.path,
+                "cannot verify that ${subject} type-checks in strict mode: ${err.reason}",
+            )),
+            .Ok(.None) => .None,
+            .Ok(.Some(sf)) => .Some(pristine.model.Finding.code(
+                project.shown(sf.path),
+                1,
+                PROJ_3_CHECK_ID,
+                .Error,
+                "${subject} does not type-check in strict mode; ${sf.fix}",
+            )),
+        }
+        match finding_opt {
+            .Some(f) => {
+                if seen.insert(f.clone()) {
+                    findings.push(f)
+                }
+            },
+            .None => {},
+        }
+    }
+    findings
+}
+
+priv fn collect_ts_advisories(mut project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let .Some(_m) = project.root_manifest(.JavaScript) else {
+        return []
+    }
+    if !is_typescript(project, project.manifests(.JavaScript)) {
+        return []
+    }
+    let advs = typescript_advisories(mut project)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..advs.len() {
+        let (path, msg) = advs[i]
+        out.push(pristine.model.Finding.code(project.shown(path), 1, PROJ_3_CHECK_ID, .Warning, msg))
+    }
+    out
+}
+
+priv fn contract_exclude_shortfall(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let .Ok(contract) = load_contract(project.root) else {
+        return []
+    }
+    let .Some(source_path) = contract.source_path else {
+        return []
+    }
+    let broad: Vec<str> = []
+    for i in 0..contract.exclude.len() {
+        let pat = trim_end_char(contract.exclude[i].trim(), '/')
+        if contains_word(BROAD_CONTRACT_EXCLUDES, pat) {
+            broad.push(contract.exclude[i].clone())
+        }
+    }
+    if broad.is_empty() {
+        return []
+    }
+    [pristine.model.Finding.code(
+        source_path,
+        1,
+        PROJ_3_CHECK_ID,
+        .Error,
+        "pristine contract excludes broad source patterns (${std.text.join(broad, ", ")}); restrict exclude to generated or vendored paths",
+    )]
+}
+
+pub fn check_proj_3_static_analysis(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let p = project.clone()
+    let findings = automated_quality_checks(p)
+    append_findings(mut findings, collect_strict_type_checking(mut p))
+    append_findings(mut findings, collect_ts_advisories(mut p))
+    append_findings(mut findings, contract_exclude_shortfall(p))
+    append_findings(mut findings, ruff_shortfall(mut p))
+    append_findings(mut findings, eslint_shortfall(mut p))
+    append_findings(mut findings, biome_shortfall(mut p))
+    append_findings(mut findings, cargo_shortfall(p))
+    append_findings(mut findings, python_annotations(mut p))
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// PROJ-4: Reproducible deps (runtime pins, unfrozen installs, lockfiles)
+// ---------------------------------------------------------------------------
+
+priv struct RuntimePin {
+    eco: Ecosystem,
+    runtime: str,
+    version_files: Vec<str>,
+    manifest_field: str,
+}
+
+priv fn runtime_pins() -> Vec<RuntimePin> {
+    [
+        RuntimePin { eco: .Python, runtime: "Python", version_files: [".python-version"], manifest_field: "requires-python" },
+        RuntimePin { eco: .JavaScript, runtime: "Node.js", version_files: [".nvmrc", ".node-version"], manifest_field: "engines.node" },
+        RuntimePin { eco: .Rust, runtime: "Rust", version_files: ["rust-toolchain.toml", "rust-toolchain"], manifest_field: "package.rust-version" },
+    ]
+}
+
+priv fn check_unpinned_runtimes(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let pins = runtime_pins()
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..pins.len() {
+        let pin = pins[i]
+        let .Some(manifest) = project.root_manifest(pin.eco) else {
+            continue
+        }
+        let has_file = for j in 0..pin.version_files.len() {
+            if project.entries.contains(pin.version_files[j]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if manifest.pins_runtime || has_file {
+            continue
+        }
+        let loc = "set ${pin.manifest_field} in ${manifest.path}"
+        if !pin.version_files.is_empty() {
+            loc = "${loc} or add one of ${std.text.join(pin.version_files, ", ")}"
+        }
+        findings.push(pristine.model.Finding.code(
+            project.shown(manifest.path),
+            1,
+            PROJ_4_CHECK_ID,
+            .Warning,
+            "the ${pin.runtime} version is not pinned; ${loc}",
+        ))
+    }
+    findings
+}
+
+// Unfrozen installs.
+priv struct InstallerSpec {
+    program: str,
+    unfrozen_form: str,
+    commands: Vec<str>,
+    frozen_options: Vec<str>,
+}
+
+priv fn installer_specs() -> Vec<InstallerSpec> {
+    [
+        InstallerSpec { program: "uv", unfrozen_form: "uv sync", commands: ["sync"], frozen_options: ["--locked", "--frozen"] },
+        InstallerSpec { program: "npm", unfrozen_form: "npm install", commands: ["install", "i"], frozen_options: [] },
+        InstallerSpec { program: "pnpm", unfrozen_form: "pnpm install", commands: ["install", "i"], frozen_options: ["--frozen-lockfile"] },
+        InstallerSpec { program: "yarn", unfrozen_form: "yarn install", commands: ["install", ""], frozen_options: ["--immutable", "--frozen-lockfile"] },
+        InstallerSpec { program: "cargo", unfrozen_form: "cargo build", commands: ["build"], frozen_options: ["--locked", "--frozen"] },
+        InstallerSpec { program: "cargo", unfrozen_form: "cargo test", commands: ["test"], frozen_options: ["--locked", "--frozen"] },
+        InstallerSpec { program: "cargo", unfrozen_form: "cargo check", commands: ["check"], frozen_options: ["--locked", "--frozen"] },
+        InstallerSpec { program: "cargo", unfrozen_form: "cargo clippy", commands: ["clippy"], frozen_options: ["--locked", "--frozen"] },
+    ]
+}
+
+priv fn installer_frozen_form(spec: InstallerSpec) -> str {
+    if spec.program == "npm" {
+        return "npm ci"
+    }
+    let opt = spec.frozen_options.get_cloned(0) ?? ""
+    "${spec.unfrozen_form} ${opt}"
+}
+
+priv fn installer_applies(spec: InstallerSpec, project: Project, arguments: Vec<str>) -> bool {
+    if spec.program == "uv" {
+        match project.makefile {
+            .None => true,
+            .Some(mk) => !mk.variables.contains("UV_FROZEN") && !mk.variables.contains("UV_LOCKED"),
+        }
+    } else if spec.program == "npm" {
+        if project.files_named(["package-lock.json", "npm-shrinkwrap.json"]).is_empty() {
+            return false
+        }
+        if positionals(arguments).len() != 1 {
+            return false
+        }
+        let bypass: Vec<str> = ["-g", "--global", "--no-save", "--no-package-lock"]
+        for i in 0..arguments.len() {
+            if vec_contains_str(bypass, arguments[i]) {
+                return false
+            }
+        }
+        true
+    } else if spec.program == "pnpm" || spec.program == "yarn" {
+        if positionals(arguments).len() > 1 {
+            return false
+        }
+        !vec_contains_str(arguments, "-g") && !vec_contains_str(arguments, "--global")
+    } else {
+        project.entries.contains("Cargo.toml") || !project.files_named(["Cargo.toml"]).is_empty()
+    }
+}
+
+priv fn unfrozen_install_in(project: Project, command: str) -> Option<InstallerSpec> {
+    let calls = program_calls(command, ["uv", "npm", "pnpm", "yarn", "cargo"])
+    let specs = installer_specs()
+    for i in 0..calls.len() {
+        let c = calls[i]
+        let sub: Option<str> = if c.arguments.is_empty() {
+            .Some("")
+        } else {
+            first_positional(c.arguments)
+        }
+        let .Some(sub_name) = sub else { continue }
+        for j in 0..specs.len() {
+            let spec = specs[j]
+            if spec.program == c.name && vec_contains_str(spec.commands, sub_name) {
+                let frozen = for k in 0..c.arguments.len() {
+                    let arg_name = match split_once_byte(c.arguments[k], '=') {
+                        .Some((n, _)) => n,
+                        .None => c.arguments[k].clone(),
+                    }
+                    if vec_contains_str(spec.frozen_options, arg_name) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !frozen && installer_applies(spec, project, c.arguments) {
+                    return .Some(spec.clone())
+                }
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_unfrozen_installs(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let .Some(mk) = project.makefile else {
+        return []
+    }
+    let scripts = package_scripts(project)
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..mk.rules.len() {
+        let rule = mk.rules[i]
+        let expanded: Vec<str> = []
+        for j in 0..rule.recipe.len() {
+            expanded.push(mk.expand(rule.recipe[j]))
+        }
+        let commands = with_package_scripts(expanded, scripts)
+        let seen_forms: Vec<str> = []
+        let found: Vec<InstallerSpec> = []
+        for j in 0..commands.len() {
+            match unfrozen_install_in(project, commands[j]) {
+                .Some(spec) => {
+                    if !vec_contains_str(seen_forms, spec.unfrozen_form) {
+                        seen_forms.push(spec.unfrozen_form.clone())
+                        found.push(spec)
+                    }
+                },
+                .None => {},
+            }
+        }
+        let path = project.shown(rule.path)
+        for j in 0..found.len() {
+            let spec = found[j]
+            findings.push(pristine.model.Finding.code(
+                path,
+                rule.line,
+                PROJ_4_CHECK_ID,
+                .Error,
+                "'${spec.unfrozen_form}' can rewrite the lockfile; install in frozen mode with '${installer_frozen_form(spec)}'",
+            ))
+        }
+    }
+    findings
+}
+
+// Lockfiles.
+priv fn js_lockfiles() -> Vec<str> {
+    ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
+}
+
+priv fn is_test_lockfile_path(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    let name = parts[parts.len() - 1]
+    if name == "conftest.py" {
+        return true
+    }
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            if pristine.files.holds_test_material(parts[i]) || parts[i] == "__tests__" {
+                return true
+            }
+        }
+    }
+    if name.starts_with("test_") && name.ends_with(".py") && name.len() > 8 {
+        return true
+    }
+    if name.ends_with("_test.py") || name.ends_with("_test.js") || name.ends_with("_test.ts") || name.ends_with("_test.jsx") || name.ends_with("_test.tsx") || name.ends_with("_test.mjs") || name.ends_with("_test.cjs") || name.ends_with("_test.mts") || name.ends_with("_test.cts") {
+        return true
+    }
+    if name.contains(".test.") || name.contains(".spec.") || name.contains(".cy.") {
+        return true
+    }
+    false
+}
+
+priv fn check_conflicting_js_lockfiles(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let js_locks = js_lockfiles()
+    let discovered: Vec<str> = []
+    for i in 0..project.files.len() {
+        let p = project.files[i]
+        if vec_contains_str(js_locks, basename(p)) && !is_test_lockfile_path(p) {
+            discovered.push(p.clone())
+        }
+    }
+    let entry_items = project.entries.items_view()
+    for i in 0..entry_items.len() {
+        let e = entry_items[i]
+        if vec_contains_str(js_locks, e) && project.reader.is_local_file(e) {
+            discovered.push(e.clone())
+        }
+    }
+    let unique = vec_dedup_sorted(mut discovered)
+    let by_dir: Map<str, Vec<str>> = Map.new()
+    for i in 0..unique.len() {
+        let p = unique[i]
+        let d = dirname(p)
+        let key = if d.is_empty() { "." } else { d }
+        let list = by_dir.lookup(key) ?? []
+        list.push(p.clone())
+        by_dir.insert(key, list)
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    let keys = by_dir.keys_view()
+    for i in 0..keys.len() {
+        match by_dir.lookup(keys[i]) {
+            .Some(paths) => {
+                if paths.len() >= 2 {
+                    findings.push(pristine.model.Finding.code(
+                        project.shown(paths[0]),
+                        1,
+                        PROJ_4_CHECK_ID,
+                        .Error,
+                        "conflicting JavaScript lockfiles (${std.text.join(paths, ", ")}); keep a single package manager lockfile",
+                    ))
+                }
+            },
+            .None => {},
+        }
+    }
+    findings
+}
+
+priv fn cargo_auto_bin(path: str, directory: str) -> bool {
+    let prefix = join(directory, "src/bin/")
+    let .Some(rel) = strip_prefix_str(path, prefix) else {
+        return false
+    }
+    (rel.ends_with(".rs") && !rel.contains("/")) || rel.ends_with("/main.rs")
+}
+
+priv fn cargo_manifest_has_binary(project: Project, manifest: Manifest) -> bool {
+    if !doc_array(manifest.settings, "bin").is_empty() {
+        return true
+    }
+    let pkg = doc_table(manifest.settings, "package")
+    if pkg.is_empty() || obj_get(pkg, "autobins") is .Some(.Bool { v: false }) {
+        return false
+    }
+    let dir = dirname(manifest.path)
+    let main_path = join(dir, "src/main.rs")
+    if vec_contains_str(project.files, main_path) {
+        return true
+    }
+    for i in 0..project.files.len() {
+        if cargo_auto_bin(project.files[i], dir) {
+            return true
+        }
+    }
+    !obj_contains(manifest.settings, "lib") && !vec_contains_str(project.files, join(dir, "src/lib.rs"))
+}
+
+pub fn cargo_lockfile_expected(project: Project) -> bool needs { std.sys.Fs } {
+    if project.reader.is_local_file("Cargo.lock") {
+        return true
+    }
+    let manifests = project.manifests(.Rust)
+    match project.root_manifest(.Rust) {
+        .None => {
+            if project.entries.contains("Cargo.toml") {
+                return true
+            }
+            for i in 0..manifests.len() {
+                if cargo_manifest_has_binary(project, manifests[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        .Some(root) => {
+            if cargo_manifest_has_binary(project, root) {
+                return true
+            }
+            if doc_table(root.settings, "workspace").is_empty() {
+                return false
+            }
+            for i in 0..manifests.len() {
+                if cargo_manifest_has_binary(project, manifests[i]) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn expected_lockfiles_for(manifest: str) -> Vec<str> {
+    if manifest == "pyproject.toml" {
+        ["uv.lock", "poetry.lock", "pdm.lock", "pylock.toml"]
+    } else if manifest == "package.json" {
+        js_lockfiles()
+    } else if manifest == "Cargo.toml" {
+        ["Cargo.lock"]
+    } else if manifest == "package.blood" || manifest == "workspace.blood" {
+        ["package.lock"]
+    } else {
+        []
+    }
+}
+
+priv fn check_uncommitted_lockfiles(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process } {
+    let containers = project.container_build_files()
+    if containers.is_empty() {
+        return []
+    }
+    let container = containers[0]
+    let candidates: Vec<str> = ["pyproject.toml", "package.json", "Cargo.toml", "package.blood", "workspace.blood"]
+    let manifests: Vec<str> = []
+    for i in 0..candidates.len() {
+        let m = candidates[i]
+        if project.entries.contains(m) {
+            if m != "Cargo.toml" || cargo_lockfile_expected(project) {
+                manifests.push(m.clone())
+            }
+        }
+    }
+    if manifests.is_empty() {
+        return []
+    }
+    let .Some(tracked) = pristine.files.git_tracked_files(project.root) else {
+        return [pristine.model.Finding.verification(
+            project.shown(manifests[0]),
+            1,
+            PROJ_4_CHECK_ID,
+            .Warning,
+            "cannot verify that the lockfile is committed: 'git ls-files' failed, so this is not a readable git repository",
+        )]
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..manifests.len() {
+        let m = manifests[i]
+        let names = expected_lockfiles_for(m)
+        let ok = for j in 0..names.len() {
+            if tracked.contains(names[j]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            findings.push(pristine.model.Finding.code(
+                project.shown(m),
+                1,
+                PROJ_4_CHECK_ID,
+                .Warning,
+                "deployable application (container build file ${container}) has no committed lockfile for ${m}; commit one of ${std.text.join(names, ", ")}",
+            ))
+        }
+    }
+    findings
+}
+
+pub fn check_proj_4_reproducible_deps(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process } {
+    let findings = check_unpinned_runtimes(project)
+    append_findings(mut findings, check_unfrozen_installs(project))
+    append_findings(mut findings, check_uncommitted_lockfiles(project))
+    append_findings(mut findings, check_conflicting_js_lockfiles(project))
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// Project inspection entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn run_project_check(id: str, project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process } {
+    if id == PROJ_1_CHECK_ID {
+        check_proj_1_layout(project)
+    } else if id == PROJ_2_CHECK_ID {
+        check_proj_2_gates(project)
+    } else if id == PROJ_3_CHECK_ID {
+        check_proj_3_static_analysis(project)
+    } else if id == PROJ_4_CHECK_ID {
+        check_proj_4_reproducible_deps(project)
+    } else {
+        []
+    }
+}
+
+pub fn default_project_check_ids() -> Vec<str> {
+    [PROJ_1_CHECK_ID, PROJ_2_CHECK_ID, PROJ_3_CHECK_ID, PROJ_4_CHECK_ID]
+}
+
+pub fn inspect_project_with(
+    directory: str,
+    check_ids: Vec<str>,
+) -> pristine.model.Report needs { std.sys.Fs, std.sys.Process } {
+    let project = load_project(directory)
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..check_ids.len() {
+        append_findings(mut findings, run_project_check(check_ids[i], project))
+    }
+    let entries: Vec<pristine.model.OutcomeEntry> = []
+    let checked_items = project.reader.checked.items_view()
+    for i in 0..checked_items.len() {
+        entries.push(pristine.model.OutcomeEntry {
+            path: project.shown(checked_items[i]),
+            outcome: .Checked { checked: pristine.model.CheckedOutcome.new([]) },
+        })
+    }
+    let ukeys = project.reader.unchecked.keys_view()
+    for i in 0..ukeys.len() {
+        let k = ukeys[i]
+        let reason = project.reader.unchecked.lookup(k) ?? "unchecked"
+        entries.push(pristine.model.OutcomeEntry {
+            path: project.shown(k),
+            outcome: .Unchecked { reason },
+        })
+    }
+    pristine.model.build_report(entries, findings, [])
+}
+
+pub fn inspect_project(directory: str) -> pristine.model.Report needs { std.sys.Fs, std.sys.Process } {
+    inspect_project_with(directory, default_project_check_ids())
+}

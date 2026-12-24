@@ -1,0 +1,16 @@
+namespace pristine.checks.rules.str_19_module_cohesion
+
+test "str_19 path_spec metadata and empty context" {
+    let spec = path_spec()
+    assert(spec.entry.check_id == "STR-19")
+    assert(spec.facts == (pristine.model.FACT_IMPORTS | pristine.model.FACT_COHESION))
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: [],
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        }
+        assert(run_path(ctx).len() == 0)
+    }
+}

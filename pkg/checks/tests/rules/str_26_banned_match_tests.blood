@@ -1,0 +1,14 @@
+namespace pristine.checks.rules.str_26_banned_match
+
+test "str_26 flags python match statements" {
+    provide { pristine.ts_ffi.TsC } {
+        let bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def f(x):\n    match x:\n        case 1:\n            return 2\n", false)
+        let hits = run(bad)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-26")
+        assert(hits[0].line == 2)
+
+        let ok = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def f(x):\n    if x == 1:\n        return 2\n", false)
+        assert(run(ok).len() == 0)
+    }
+}

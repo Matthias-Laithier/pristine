@@ -1,0 +1,12 @@
+namespace pristine.checks.rules.test_5_model_clients
+
+test "test_5 flags rust async_openai client in tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn live_client() {\n    let _ = async_openai::Client::new();\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Warning)
+        assert(found[0].message.contains("async_openai"))
+    }
+}

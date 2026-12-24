@@ -1,0 +1,23 @@
+namespace pristine.checks.rules.safe_9_interpolated_logs
+
+test "safe_9 detects interpolated log messages across languages including blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/l.py", .Python, "logger.info(f\"user {uid}\")\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/l.py", .Python, "logger.info(\"user %s\", uid)\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/l.ts", .TypeScript, "console.log(`user $${uid}`)\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/l.rs", .Rust, "fn emit(id: u64) {\n    tracing::info!(\"{}\", format!(\"order {id}\"));\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+    }
+
+    let b_bad = pristine.syntax.ParsedFile.parse_blood_pure("src/l.blood", "namespace demo\npub fn emit(id: u64) {\n    std.Log.info(\"order $$id\")\n}\n", false)
+    assert(run(b_bad).len() == 1)
+
+    let b_ok = pristine.syntax.ParsedFile.parse_blood_pure("src/l.blood", "namespace demo\npub fn emit() {\n    std.Log.info(\"order placed\")\n}\n", false)
+    assert(run(b_ok).len() == 0)
+}

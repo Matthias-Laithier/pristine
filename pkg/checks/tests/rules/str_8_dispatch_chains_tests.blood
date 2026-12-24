@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.str_8_dispatch_chains
+
+test "str_8_short_blood_chain_passes" {
+    let src = "fn label(code: u8) -> u8 {\n    if code == 1 { 10 } else if code == 2 { 20 } else { 0 }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_8_flags_blood_if_else_chain_on_3_constants" {
+    let src = "fn label(code: u8) -> u8 {\n    if code == 1 { 10 } else if code == 2 { 20 } else if code == 3 { 30 } else { 0 }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/dispatch.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 1
+    assert found[0].check_id == "STR-8"
+    assert found[0].severity == .Error
+    assert found[0].message.contains("compares 'code' to 3 constants")
+    assert found[0].message.contains("replace it with a match expression")
+}

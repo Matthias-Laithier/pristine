@@ -1,0 +1,13 @@
+namespace pristine.checks.rules.safe_26_vite_tailwind
+
+test "safe_26 flags vite client secrets and dynamic tailwind classes" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "export function Badge({ color, active, depth }: { color: string; active: boolean; depth: number }) {\n  const secret = import.meta.env.VITE_OPENAI_API_KEY;\n  const pub = import.meta.env.VITE_PUBLIC_API_URL;\n  const pubKey = import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY;\n  const staticClass = active ? 'bg-green-500' : 'bg-red-500';\n  return <span className={`hero-slip-$${depth} hover:bg-$${color}-500 $${staticClass}`}>{secret}{pub}{pubKey}</span>;\n}\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("Badge.tsx", .Tsx, src, false))
+        assert(hits.len() == 2)
+        assert(hits[0].line == 2)
+        assert(hits[1].line == 6)
+
+        assert(run(pristine.syntax.ParsedFile.parse("Box.test.tsx", .Tsx, src, false)).len() == 0)
+    }
+}

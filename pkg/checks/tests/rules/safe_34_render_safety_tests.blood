@@ -1,0 +1,19 @@
+namespace pristine.checks.rules.safe_34_render_safety
+
+test "safe_34 flags unstable provider, render allocation, and length leak" {
+    provide { pristine.ts_ffi.TsC } {
+        let prov = "export function App() { return <Ctx.Provider value={{ a: 1 }}><div /></Ctx.Provider> }\n"
+        let p = pristine.syntax.ParsedFile.parse("src/App.tsx", .Tsx, prov, false)
+        assert(run(p).len() == 1)
+        assert(run(p)[0].check_id == "SAFE-34")
+
+        let leak = "export function List({ items }: any) { return <div>{items.length && <span />}</div> }\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/List.tsx", .Tsx, leak, false)
+        assert(run(p2).len() == 1)
+        assert(run(p2)[0].severity == .Warning)
+
+        let alloc = "export function ClientProvider() { const qc = new QueryClient(); return <div /> }\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/C.tsx", .Tsx, alloc, false)
+        assert(run(p3).len() == 1)
+    }
+}

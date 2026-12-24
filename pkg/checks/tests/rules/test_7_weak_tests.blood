@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.test_7_weak
+
+test "test_7 flags assertion-free blood test blocks" {
+    let src = "test \"empty\" {\n    let x = 1\n}\ntest \"asserted\" {\n    assert 1 == 1\n}\ntest \"fails\" {\n    fail .NotFound\n}\ntest \"propagates\" {\n    let v = f()?\n}\ntest \"checks\" {\n    check_value(1)\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("foo_tests.blood", src, true)
+    let found = run(parsed)
+    assert(found.len() == 1)
+    assert(found[0].severity == .Error)
+    assert(found[0].message.contains("empty"))
+}
+
+test "test_7 flags assertion-free rust test" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn no_assertion() {\n    let _ = compute(1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Error)
+    }
+}

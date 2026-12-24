@@ -1,0 +1,575 @@
+/// TEST-9: Untested Production Modules (Python, JS/TS, Rust, and Blood).
+namespace pristine.checks.rules.test_9_reachability
+
+priv const CHECK_ID: str = "TEST-9"
+priv const MESSAGE: str = "production module is not imported directly or transitively by any test; add behavioral tests covering it"
+priv const MIN_NON_BLANK_LINES: u64 = 20
+priv const PYTHON_ECOSYSTEM: str = "python"
+priv const SCRIPT_ECOSYSTEM: str = "script"
+priv const RUST_ECOSYSTEM: str = "rust"
+priv const BLOOD_ECOSYSTEM: str = "blood"
+priv const PYTHON_SUFFIX: str = ".py"
+priv const RUST_SUFFIX: str = ".rs"
+priv const BLOOD_SUFFIX: str = ".blood"
+priv const SCRIPT_SUFFIXES: [str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+priv const TYPE_DECLARATION_SUFFIXES: [str; 3] = [".d.ts", ".d.mts", ".d.cts"]
+priv const EXEMPT_FILE_NAMES: [str; 5] = ["types.py", "schemas.py", "__main__.py", "conftest.py", "paths.py"]
+priv const CARGO_EXEMPT_FILE_NAMES: [str; 5] = ["build.rs", "testutil.rs", "test_util.rs", "test_utils.rs", "testing.rs"]
+priv const CARGO_EXEMPT_DIRECTORIES: [str; 3] = ["benches", "examples", "test_helpers"]
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn base_name(path: str) -> str {
+    match rfind_byte(path, '/') {
+        .Some(idx) => path[(idx + 1)..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn ecosystem(path: str) -> Option<str> {
+    let name = base_name(path)
+    let .Some(dot) = rfind_byte(name, '.') else {
+        return .None
+    }
+    if dot == 0 {
+        return .None
+    }
+    let low = ascii_lower_str(name[dot..name.len()].clone())
+    if low == PYTHON_SUFFIX {
+        return .Some(PYTHON_ECOSYSTEM)
+    }
+    if low == RUST_SUFFIX {
+        return .Some(RUST_ECOSYSTEM)
+    }
+    if low == BLOOD_SUFFIX {
+        return .Some(BLOOD_ECOSYSTEM)
+    }
+    if str_in(SCRIPT_SUFFIXES, low) {
+        return .Some(SCRIPT_ECOSYSTEM)
+    }
+    .None
+}
+
+priv fn is_test_root_path(path: str) -> bool {
+    if pristine.files.is_rust_test_support_target(path) {
+        return true
+    }
+    let name = base_name(path)
+    if name == pristine.files.PYTEST_CONFTEST || pristine.files.is_test_file_name(name) {
+        return true
+    }
+    let parts = pristine.files.pure_posix_parts(path)
+    if parts.len() <= 1 {
+        return false
+    }
+    for i in 0..(parts.len() - 1) {
+        if pristine.files.holds_test_material(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_package_init(path: str) -> bool {
+    path == pristine.imports.PACKAGE_INIT || path.ends_with("/${pristine.imports.PACKAGE_INIT}")
+}
+
+priv fn has_enough_lines(text: str) -> bool {
+    let lines = text.lines()
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            count += 1
+            if count >= MIN_NON_BLANK_LINES {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_migration_path(path: str) -> bool {
+    let parts = pristine.files.pure_posix_parts(path)
+    if parts.len() <= 1 {
+        return false
+    }
+    for i in 0..(parts.len() - 1) {
+        let low = ascii_lower_str(parts[i])
+        if low == "alembic" || low == "migrate" || low.contains("migration") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_path_exempt(path: str) -> bool needs { pristine.ts_ffi.TsC } {
+    let name = base_name(path)
+    if str_in(EXEMPT_FILE_NAMES, name) {
+        return true
+    }
+    let has_extra_dot = match rfind_byte(name, '.') {
+        .Some(dot) => dot > 0 && name[0..dot].contains("."),
+        .None => false,
+    }
+    if has_extra_dot {
+        let low_name = ascii_lower_str(name)
+        for i in 0..TYPE_DECLARATION_SUFFIXES.len() {
+            if low_name.ends_with(TYPE_DECLARATION_SUFFIXES[i]) {
+                return true
+            }
+        }
+        if low_name.contains(".stories.") || low_name.contains(".config.") {
+            return true
+        }
+    }
+    if path.ends_with(RUST_SUFFIX) {
+        if str_in(CARGO_EXEMPT_FILE_NAMES, name) {
+            return true
+        }
+        let parts = pristine.files.pure_posix_parts(path)
+        for i in 0..parts.len() {
+            if str_in(CARGO_EXEMPT_DIRECTORIES, parts[i]) {
+                return true
+            }
+        }
+    }
+    if is_migration_path(path) {
+        return true
+    }
+    if str_in(pristine.imports.SCRIPT_INDEX_NAMES, name) {
+        return pristine.imports.is_pure_barrel(path, "")
+    }
+    false
+}
+
+priv fn has_blood_inline_tests(path: str, text: str) -> bool {
+    if !text.contains("test ") && !text.contains("prop ") {
+        return false
+    }
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure(path, text, false)
+    pristine.checks.testing.blood_test_blocks(parsed).len() > 0
+}
+
+priv fn test_roots(
+    graph: pristine.imports.ImportGraph,
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> Set<str> {
+    let roots: Set<str> = Set.new()
+    let keys = graph.sources.keys_view()
+    for i in 0..keys.len() {
+        let path = keys[i]
+        if is_test_root_path(path) {
+            roots.insert(path.clone())
+            continue
+        }
+        if path.ends_with(RUST_SUFFIX) {
+            let cached: Option<bool> = match outcomes.get_view(path) {
+                .Some(out) => match out {
+                    .Checked { checked } => checked.rust_inline_tests,
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            let has_inline = match cached {
+                .Some(v) => v,
+                .None => match graph.sources.get_view(path) {
+                    .Some(src) => pristine.syntax.has_rust_inline_tests(src.content),
+                    .None => false,
+                },
+            }
+            if has_inline {
+                roots.insert(path.clone())
+            }
+        } else if path.ends_with(BLOOD_SUFFIX) {
+            if graph.sources.get_view(path) is .Some(src) {
+                if has_blood_inline_tests(path, src.content) {
+                    roots.insert(path.clone())
+                }
+            }
+        }
+    }
+    roots
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_module_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '.'
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Matches Python `['"]-m['"]\s*,\s*['"]([A-Za-z_][\w.]*)['"]`.
+priv fn dash_m_modules(path: str, text: str) -> Vec<str> {
+    if !path.ends_with(PYTHON_SUFFIX) || !text.contains("-m") {
+        return []
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i + 5 < n {
+        let q1 = text.byte(i)
+        if (q1 == '\'' || q1 == '"')
+            && text.byte(i + 1) == '-'
+            && text.byte(i + 2) == 'm'
+            && (text.byte(i + 3) == '\'' || text.byte(i + 3) == '"')
+        {
+            let j = i + 4
+            while j < n && is_ws(text.byte(j)) {
+                j += 1
+            }
+            if j < n && text.byte(j) == ',' {
+                j += 1
+                while j < n && is_ws(text.byte(j)) {
+                    j += 1
+                }
+                if j < n && (text.byte(j) == '\'' || text.byte(j) == '"') {
+                    j += 1
+                    let start = j
+                    if j < n && is_ident_start(text.byte(j)) {
+                        j += 1
+                        while j < n && is_module_char(text.byte(j)) {
+                            j += 1
+                        }
+                        if j < n && (text.byte(j) == '\'' || text.byte(j) == '"') {
+                            let mod_name = text[start..j].clone()
+                            if !mod_name.is_empty() && seen.insert(mod_name.clone()) {
+                                out.push(move mod_name)
+                            }
+                            i = j + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parent_inits(
+    directory: str,
+    inits: Set<str>,
+    mut cache: Map<str, Vec<str>>,
+) -> Vec<str> {
+    if cache.lookup(directory) is .Some(cached) {
+        return cached
+    }
+    let found: Vec<str> = []
+    let cur = directory.clone()
+    while !cur.is_empty() {
+        let init_path = "${cur}/${pristine.imports.PACKAGE_INIT}"
+        if inits.contains(init_path) {
+            found.push(move init_path)
+        }
+        match rfind_byte(cur, '/') {
+            .Some(idx) => {
+                if idx > 0 {
+                    cur = cur[0..idx].clone()
+                } else {
+                    break
+                }
+            }
+            .None => break,
+        }
+    }
+    if inits.contains(pristine.imports.PACKAGE_INIT) {
+        found.push(pristine.imports.PACKAGE_INIT.clone())
+    }
+    cache.insert(directory.clone(), found.clone())
+    found
+}
+
+priv fn build_by_name_index(graph: pristine.imports.ImportGraph) -> Map<str, Vec<str>> {
+    let by_name: Map<str, Vec<str>> = Map.new()
+    let keys = graph.sources.keys_view()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        let name = base_name(p)
+        let bucket = by_name.lookup(name) ?? []
+        bucket.push(p.clone())
+        by_name.insert(move name, move bucket)
+    }
+    by_name
+}
+
+priv fn resolve_dash_m_target(
+    module: str,
+    by_name: Map<str, Vec<str>>,
+    mut resolved: Map<str, Vec<str>>,
+) -> Vec<str> {
+    if resolved.lookup(module) is .Some(cached) {
+        return cached
+    }
+    let relative = module.replace(".", "/")
+    let last = match rfind_byte(module, '.') {
+        .Some(idx) => module[(idx + 1)..module.len()].clone(),
+        .None => module.clone(),
+    }
+    let found: Vec<str> = []
+    let file_name = "${last}.py"
+    let file_target = "${relative}.py"
+    let file_nested = "/${file_target}"
+    if by_name.lookup(file_name) is .Some(candidates) {
+        for i in 0..candidates.len() {
+            let p = candidates[i]
+            if p == file_target || p.ends_with(file_nested) {
+                found.push(p.clone())
+            }
+        }
+    }
+    let main_target = "${relative}/__main__.py"
+    let main_nested = "/${main_target}"
+    if by_name.lookup("__main__.py") is .Some(candidates) {
+        for i in 0..candidates.len() {
+            let p = candidates[i]
+            if p == main_target || p.ends_with(main_nested) {
+                found.push(p.clone())
+            }
+        }
+    }
+    resolved.insert(module.clone(), found.clone())
+    found
+}
+
+priv fn reachable_from(starts: [str], graph: pristine.imports.ImportGraph) -> Set<str> {
+    let visited: Set<str> = Set.new()
+    let stack: Vec<str> = []
+    for i in 0..starts.len() {
+        if visited.insert(starts[i].clone()) {
+            stack.push(starts[i].clone())
+        }
+    }
+    let adj: Map<str, Vec<str>> = Map.new()
+    for i in 0..graph.edges.len() {
+        let e = graph.edges[i]
+        if e.source == e.target { continue }
+        let list: Vec<str> = match adj.get_view(e.source) {
+            .Some(existing) => {
+                let v: Vec<str> = []
+                for j in 0..existing.len() { v.push(existing[j].clone()) }
+                v
+            }
+            .None => [],
+        }
+        list.push(e.target.clone())
+        adj.insert(e.source.clone(), move list)
+    }
+    for i in 0..graph.rust_mod_edges.len() {
+        let e = graph.rust_mod_edges[i]
+        if e.source == e.target { continue }
+        let list: Vec<str> = match adj.get_view(e.source) {
+            .Some(existing) => {
+                let v: Vec<str> = []
+                for j in 0..existing.len() { v.push(existing[j].clone()) }
+                v
+            }
+            .None => [],
+        }
+        list.push(e.target.clone())
+        adj.insert(e.source.clone(), move list)
+    }
+    let inits: Set<str> = Set.new()
+    let skeys = graph.sources.keys_view()
+    for i in 0..skeys.len() {
+        if is_package_init(skeys[i]) {
+            inits.insert(skeys[i].clone())
+        }
+    }
+    let dir_cache: Map<str, Vec<str>> = Map.new()
+    let by_name: Map<str, Vec<str>> = Map.new()
+    let by_name_ready = false
+    let resolved_cache: Map<str, Vec<str>> = Map.new()
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        if adj.get_view(cur) is .Some(neighbors) {
+            for j in 0..neighbors.len() {
+                if visited.insert(neighbors[j].clone()) {
+                    stack.push(neighbors[j].clone())
+                }
+            }
+        }
+        if !cur.ends_with(PYTHON_SUFFIX) {
+            continue
+        }
+        let directory = match rfind_byte(cur, '/') {
+            .Some(slash) => if slash > 0 { cur[0..slash].clone() } else { "" },
+            .None => "",
+        }
+        let parents = parent_inits(directory, inits, mut dir_cache)
+        for j in 0..parents.len() {
+            if visited.insert(parents[j].clone()) {
+                stack.push(parents[j].clone())
+            }
+        }
+        if graph.sources.get_view(cur) is .Some(src) {
+            let mods = dash_m_modules(cur, src.content)
+            if mods.len() > 0 {
+                if !by_name_ready {
+                    by_name = build_by_name_index(graph)
+                    by_name_ready = true
+                }
+                for j in 0..mods.len() {
+                    let targets = resolve_dash_m_target(mods[j], by_name, mut resolved_cache)
+                    for k in 0..targets.len() {
+                        let t = targets[k]
+                        if t != cur && visited.insert(t.clone()) {
+                            stack.push(t.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+priv fn in_tested_ecosystem(path: str, tested: Set<str>) -> bool {
+    let .Some(eco) = ecosystem(path) else {
+        return false
+    }
+    if eco == RUST_ECOSYSTEM {
+        return tested.contains(RUST_ECOSYSTEM)
+    }
+    if eco == BLOOD_ECOSYSTEM {
+        return tested.contains(BLOOD_ECOSYSTEM)
+    }
+    let has_py = tested.contains(PYTHON_ECOSYSTEM)
+    let has_sc = tested.contains(SCRIPT_ECOSYSTEM)
+    if !has_py && !has_sc {
+        return false
+    }
+    if has_py && has_sc {
+        return true
+    }
+    let foreign = path.ends_with(PYTHON_SUFFIX) != has_py
+    !foreign || tested.contains(eco)
+}
+
+pub fn evaluate_with_graph(
+    paths: [str],
+    graph: pristine.imports.ImportGraph,
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> Vec<pristine.model.Finding> needs { pristine.ts_ffi.TsC } {
+    let roots = test_roots(graph, outcomes)
+    let start_files: Vec<str> = []
+    let root_items = roots.items_view()
+    for i in 0..root_items.len() {
+        if !is_package_init(root_items[i]) {
+            start_files.push(root_items[i].clone())
+        }
+    }
+    let tested: Set<str> = Set.new()
+    for i in 0..start_files.len() {
+        if ecosystem(start_files[i]) is .Some(eco) {
+            tested.insert(eco)
+        }
+    }
+    if tested.len() == 0 {
+        return []
+    }
+    let reachable = reachable_from(start_files.view_of(), graph)
+    let seen: Set<str> = Set.new()
+    let untested: Vec<str> = []
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if !graph.sources.contains(p) || reachable.contains(p) || roots.contains(p) {
+            continue
+        }
+        if !in_tested_ecosystem(p, tested) || !seen.insert(p.clone()) {
+            continue
+        }
+        if is_path_exempt(p) {
+            continue
+        }
+        if graph.sources.get_view(p) is .Some(src) {
+            let name = base_name(p)
+            let is_gen = pristine.files.is_generated(src.content)
+            let too_small = !has_enough_lines(src.content)
+            let py_barrel = name == pristine.imports.PACKAGE_INIT && pristine.imports.is_pure_barrel(p, src.content)
+            if !is_gen && !too_small && !py_barrel {
+                untested.push(p.clone())
+            }
+        }
+    }
+    untested.sort()
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..untested.len() {
+        out.push(pristine.model.Finding.code(untested[i], 1, CHECK_ID, .Warning, MESSAGE))
+    }
+    out
+}
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        "Untested Production Modules",
+        "check",
+        "Production modules (20+ non-blank lines) unreachable through imports from a test in the same ecosystem. Rust test roots include inline tests and test-gated `mod tests;` declarations. Ecosystems without test roots are skipped. Pure barrels, types.py, schemas.py, .d.ts, paths.py, __main__.py, conftest.py, migrations, stories, generated files, and Rust build.rs, benches/, examples/, and test_helpers/test_util* support files are exempt.",
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if ctx.graph is .Some(graph) {
+        return evaluate_with_graph(ctx.files.view_of(), graph, ctx.outcomes)
+    }
+    let graph_paths = match ctx.graph_files {
+        .Some(gf) => gf,
+        .None => ctx.files.clone(),
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..graph_paths.len() {
+        let p = graph_paths[i]
+        if pristine.imports.read_source_text(p) is .Some(text) {
+            sources.push(pristine.imports.SourceFile.new(p, text))
+        }
+    }
+    let checked_map: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    let okeys = ctx.outcomes.keys_view()
+    for i in 0..okeys.len() {
+        if ctx.outcomes.get_view(okeys[i]) is .Some(out) {
+            if out is .Checked { checked } {
+                checked_map.insert(okeys[i].clone(), checked.clone())
+            }
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), checked_map)
+    evaluate_with_graph(ctx.files.view_of(), graph, ctx.outcomes)
+}

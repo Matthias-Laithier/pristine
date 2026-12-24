@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.test_1_private_access
+
+test "test_1 flags rust private field access in tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn reads_private(obj: &Object) {\n    assert_eq!(obj._internal, 1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Warning)
+        assert(found[0].message.contains("obj._internal"))
+    }
+}
+
+test "test_1 exempts fake receiver in rust tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn ok(fake_obj: &Object) {\n    assert_eq!(fake_obj._internal, 1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 0)
+    }
+}

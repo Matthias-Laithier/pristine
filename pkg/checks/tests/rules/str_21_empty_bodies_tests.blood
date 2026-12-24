@@ -1,0 +1,27 @@
+namespace pristine.checks.rules.str_21_empty_bodies
+
+test "str_21 detects empty bodies across python, rust, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def f():\n    \"\"\"doc\"\"\"\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-21")
+
+        let py_pass = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def f():\n    pass\n", false)
+        assert(run(py_pass).len() == 0)
+
+        let rs = pristine.syntax.ParsedFile.parse("src/empty.rs", .Rust, "fn empty_step() {}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-21")
+
+        let rs_noop = pristine.syntax.ParsedFile.parse("src/empty.rs", .Rust, "fn noop_hook() {}\n", false)
+        assert(run(rs_noop).len() == 0)
+    }
+
+    let blood_src = "namespace demo\npub fn empty_step() {}\npub fn noop() {}\ntest \"ok\" { assert(true) }\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/empty.blood", blood_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-21")
+}

@@ -1,0 +1,367 @@
+/// Type Checker Escapes (`SAFE-14`).
+namespace pristine.checks.rules.safe_14_type_escapes
+
+pub const CHECK_ID: str = "SAFE-14"
+pub const TITLE: str = "Type Checker Escapes"
+pub const SUMMARY: str = "Type checker escape hatches: Python Any in annotations and bare type: ignore or pyright: ignore (error), typing.cast (warning); TypeScript any, @ts-ignore, and @ts-nocheck (error), and non-null assertions and double assertions through unknown (warning). Declaration files are skipped."
+priv const TYPING_MODULES: [str; 2] = ["typing", "typing_extensions"]
+priv const ANY_NAMES: [str; 2] = ["typing.Any", "typing_extensions.Any"]
+priv const CAST_NAMES: [str; 2] = ["typing.cast", "typing_extensions.cast"]
+priv const REFERENCE_KINDS: [str; 2] = ["identifier", "attribute"]
+priv const ASSERTION_KINDS: [str; 2] = ["as_expression", "type_assertion"]
+priv const ASSERTION_PART_COUNT: u64 = 2
+priv const UNKNOWN_COMPOSITES: [str; 3] = ["parenthesized_type", "union_type", "intersection_type"]
+priv const DECLARATION_SUFFIXES: [str; 3] = [".d.ts", ".d.mts", ".d.cts"]
+priv const ANY_FIX: str = "annotate the real type, or 'object'/'unknown' narrowed by parsing — do NOT trade Any/any for cast, 'as unknown as T', or ignore pragmas"
+priv const CAST_FIX: str = "narrow with a runtime check, or parse the value"
+priv const SUPPRESSION_FIX: str = "fix the type error, or name its error code inside the service wrapping the untyped dependency"
+priv const ASSERTION_FIX: str = "narrow with an explicit check that handles the missing value"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PY_AND_TS,
+        run,
+    )
+}
+
+priv fn is_ascii_text(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_declaration_file(path: str) -> bool {
+    for i in 0..DECLARATION_SUFFIXES.len() {
+        if path.ends_with(DECLARATION_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_script_ts(lang: pristine.syntax.Language) -> bool {
+    lang == .TypeScript || lang == .Tsx
+}
+
+priv fn escape_finding(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    severity: pristine.model.Severity,
+    message: str,
+) -> pristine.model.Finding {
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, severity, message)
+}
+
+priv fn find_script_suppression(comment: str) -> Option<str> {
+    let n = comment.len()
+    let i: u64 = 0
+    while i <= n {
+        let ok_prefix = i == 0
+            || (i >= 2 && comment.byte(i - 2) == '/' && comment.byte(i - 1) == '/')
+            || (i >= 2 && comment.byte(i - 2) == '/' && comment.byte(i - 1) == '*')
+        if ok_prefix {
+            let j = i
+            while j < n && is_ws_byte(comment.byte(j)) {
+                j += 1
+            }
+            let rest = comment[j..n]
+            let found: Option<str> = if rest.starts_with("@ts-ignore") {
+                .Some("@ts-ignore")
+            } else if rest.starts_with("@ts-nocheck") {
+                .Some("@ts-nocheck")
+            } else {
+                .None
+            }
+            if found is .Some(dir) {
+                let end = j + dir.len()
+                if end >= n || !pristine.checks.core.is_word_byte(comment.byte(end)) {
+                    return .Some(dir.clone())
+                }
+            }
+        }
+        if i == n {
+            break
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_python_suppression(comment: str) -> Option<str> {
+    let n = comment.len()
+    let i: u64 = 0
+    while i <= n {
+        let ok_prefix = i == 0 || comment.byte(i - 1) == '#'
+        if ok_prefix {
+            let j = i
+            while j < n && is_ws_byte(comment.byte(j)) {
+                j += 1
+            }
+            let rest = comment[j..n]
+            let prefix_len: u64 = if rest.starts_with("type:") {
+                5
+            } else if rest.starts_with("pyright:") {
+                8
+            } else {
+                0
+            }
+            if prefix_len > 0 {
+                let k = j + prefix_len
+                while k < n && is_ws_byte(comment.byte(k)) {
+                    k += 1
+                }
+                if comment[k..n].starts_with("ignore") {
+                    let end = k + 6
+                    if end >= n || (!pristine.checks.core.is_word_byte(comment.byte(end)) && comment.byte(end) != '[') {
+                        return .Some(comment[j..end].clone())
+                    }
+                }
+            }
+        }
+        if i == n {
+            break
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn suppression_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let is_py = parsed.language == .Python
+    let hint = if is_py { "ignore" } else { "@ts-" }
+    if !parsed.text.contains(hint) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let comments = pristine.syntax.ParsedFile.comments(parsed)
+    for i in 0..comments.len() {
+        let cnode = comments[i]
+        let ctext = pristine.syntax.ParsedFile.text_of(parsed, cnode)
+        let dir = if is_py {
+            find_python_suppression(ctext)
+        } else {
+            find_script_suppression(ctext)
+        }
+        if dir is .Some(d) {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, cnode)
+            let msg = "'${d}' without an error code; ${SUPPRESSION_FIX}"
+            out.push(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Error, msg))
+        }
+    }
+    out
+}
+
+priv fn bound_targets(bindings: Map<str, str>, names: [str], attr: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let keys = bindings.keys_view()
+    for i in 0..keys.len() {
+        let local = keys[i]
+        let .Some(target) = bindings.lookup(local) else {
+            continue
+        }
+        if pristine.syntax.contains_str(TYPING_MODULES, target) {
+            out.insert("${local}.${attr}")
+        } else if pristine.syntax.contains_str(names, target) {
+            out.insert(local.clone())
+        }
+    }
+    out
+}
+
+priv fn is_target_ref(parsed: pristine.syntax.ParsedFile, node: Option<u32>, targets: Set<str>) -> bool {
+    let .Some(id) = node else {
+        return false
+    }
+    if !pristine.syntax.contains_str(REFERENCE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, id)) {
+        return false
+    }
+    if pristine.syntax.ParsedFile.parent_of(parsed, id) is .Some(parent) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, parent) == "attribute" {
+            return false
+        }
+    }
+    targets.contains(pristine.syntax.ParsedFile.text_of(parsed, id))
+}
+
+priv fn python_escapes(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if is_ascii_text(text) && (!text.contains("typing") || (!text.contains("Any") && !text.contains("cast"))) {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let any_targets = bound_targets(bindings, ANY_NAMES, "Any")
+    let cast_targets = bound_targets(bindings, CAST_NAMES, "cast")
+    let out: Vec<pristine.model.Finding> = []
+    let seen: Set<u32> = Set.new()
+    let types = pristine.syntax.ParsedFile.nodes_of(parsed, "type")
+    let any_keys = any_targets.items_view()
+    for i in 0..types.len() {
+        let ann = types[i]
+        let ann_text = pristine.syntax.ParsedFile.text_of(parsed, ann)
+        let hits_any = for j in 0..any_keys.len() {
+            if ann_text.contains(any_keys[j]) {
+                break true
+            }
+        } else { false }
+        if !hits_any {
+            continue
+        }
+        let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, ann)
+        for j in 0..sub.len() {
+            let inner = sub[j]
+            let start = pristine.syntax.ParsedFile.node(parsed, inner).start_byte
+            if is_target_ref(parsed, .Some(inner), any_targets) && seen.insert(start) {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, inner)
+                let msg = "'${name}' in an annotation; ${ANY_FIX}"
+                out.push(escape_finding(parsed, inner, .Error, msg))
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let func = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function")
+        if is_target_ref(parsed, func, cast_targets) {
+            let msg = "'cast' asserts a type the checker cannot verify; ${CAST_FIX}"
+            out.push(escape_finding(parsed, call, .Warning, msg))
+        }
+    }
+    out
+}
+
+priv fn assertion_parts(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<(u32, u32)> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    if kids.len() < ASSERTION_PART_COUNT {
+        return .None
+    }
+    let first = kids[0]
+    let last = kids[kids.len() - 1]
+    let expr_opt: Option<u32> = .None
+    let target_opt: Option<u32> = .None
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "type_assertion" {
+        expr_opt = .Some(last)
+        target_opt = pristine.syntax.ParsedFile.first_named_child(parsed, first)
+    } else {
+        expr_opt = .Some(first)
+        target_opt = .Some(last)
+    }
+    while expr_opt is .Some(cur) && pristine.syntax.ParsedFile.kind_of(parsed, cur) == "parenthesized_expression" {
+        expr_opt = pristine.syntax.ParsedFile.first_named_child(parsed, cur)
+    }
+    match (expr_opt, target_opt) {
+        (.Some(e), .Some(t)) => .Some((e, t)),
+        _ => .None,
+    }
+}
+
+priv fn remains_unknown(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "predefined_type" {
+        return pristine.syntax.ParsedFile.text_of(parsed, node) == "unknown"
+    }
+    if !pristine.syntax.contains_str(UNKNOWN_COMPOSITES, kind) {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    if kind == "union_type" {
+        for i in 0..kids.len() {
+            if remains_unknown(parsed, kids[i]) {
+                return true
+            }
+        }
+        return false
+    }
+    if kids.len() == 0 {
+        return false
+    }
+    for i in 0..kids.len() {
+        if !remains_unknown(parsed, kids[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn double_assertion_through_unknown(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if !pristine.syntax.contains_str(ASSERTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, node)) {
+        return false
+    }
+    let .Some((expr, target)) = assertion_parts(parsed, node) else {
+        return false
+    }
+    if !pristine.syntax.contains_str(ASSERTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, expr)) {
+        return false
+    }
+    let .Some((_, intermediate)) = assertion_parts(parsed, expr) else {
+        return false
+    }
+    remains_unknown(parsed, intermediate) && !remains_unknown(parsed, target)
+}
+
+priv fn script_escapes(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    let ptypes = pristine.syntax.ParsedFile.nodes_of(parsed, "predefined_type")
+    for i in 0..ptypes.len() {
+        let node = ptypes[i]
+        if pristine.syntax.ParsedFile.text_of(parsed, node) == "any" {
+            out.push(escape_finding(parsed, node, .Error, "'any' type; ${ANY_FIX}"))
+        }
+    }
+    let non_nulls = pristine.syntax.ParsedFile.nodes_of(parsed, "non_null_expression")
+    for i in 0..non_nulls.len() {
+        let node = non_nulls[i]
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, node)
+        out.push(escape_finding(parsed, node, .Warning, "non-null assertion '${txt}'; ${ASSERTION_FIX}"))
+    }
+    let assertions = pristine.syntax.ParsedFile.nodes_of_any(parsed, ASSERTION_KINDS)
+    for i in 0..assertions.len() {
+        let node = assertions[i]
+        if double_assertion_through_unknown(parsed, node) {
+            out.push(escape_finding(
+                parsed,
+                node,
+                .Warning,
+                "double assertion through 'unknown' asserts a type the checker cannot verify; ${CAST_FIX}",
+            ))
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    let may_escape = if parsed.language == .Python {
+        !is_ascii_text(text)
+            || text.contains("ignore")
+            || (text.contains("typing") && (text.contains("Any") || text.contains("cast")))
+    } else {
+        is_script_ts(parsed.language)
+            && !is_declaration_file(parsed.path)
+            && (text.contains("any") || text.contains("!") || text.contains("unknown") || text.contains("@ts-"))
+    }
+    if !may_escape || is_declaration_file(parsed.path) {
+        return []
+    }
+    let out = if parsed.language == .Python {
+        python_escapes(parsed)
+    } else {
+        script_escapes(parsed)
+    }
+    let sups = suppression_findings(parsed)
+    for i in 0..sups.len() {
+        out.push(sups[i].clone())
+    }
+    out
+}
+

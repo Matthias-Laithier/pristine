@@ -1,0 +1,183 @@
+namespace pristine.audit
+
+priv struct ResultParser {
+    findings: Vec<DependencyFinding>,
+    sources: Vec<SourceEvidence>,
+    problems: Vec<str>,
+}
+
+priv fn ResultParser.new(problems: [str]) -> ResultParser {
+    let copy: Vec<str> = []
+    for i in 0..problems.len() {
+        copy.push(problems[i].clone())
+    }
+    ResultParser {
+        findings: [],
+        sources: [],
+        problems: move copy,
+    }
+}
+
+priv fn parser_inspect(mut parser: ResultParser, document: view Vec<JsonField>, key: str, context: str) {
+    inspect_fields(mut parser.problems, document, key, context)
+}
+
+priv fn parser_record(
+    mut parser: ResultParser,
+    value: Option<view StrictValue>,
+    key: str,
+    context: str,
+) -> view Vec<JsonField> fails { MalformedNativeRecord } {
+    checked_record(mut parser.problems, value, key, context)?
+}
+
+priv fn ResultParser.analysis_config_record(mut parser: ResultParser, value: view StrictValue) fails { MalformedNativeRecord } {
+    let config = parser_record(mut parser, .Some(value), "config", "native analysis configuration")?
+    let licenses = parser_record(mut parser, obj_get(config, "licenses"), "licenses", "native license configuration")?
+    let summary_ok = match obj_get(licenses, "summary") {
+        .Some(v) => v.as_bool() is .Some(false),
+        .None => false,
+    }
+    let allowlist_ok = match obj_get(licenses, "allowlist") {
+        .Some(v) => v.is_null(),
+        .None => false,
+    }
+    if (!summary_ok || !allowlist_ok) {
+        fail malformed("native output has unsupported analysis configuration")
+    }
+}
+
+priv fn ResultParser.check_group_references(mut parser: ResultParser, groups: view Vec<GroupEntry>, first: u64) {
+    if (groups.is_empty()) {
+        return
+    }
+    let reported: Set<str> = Set.new()
+    for i in first..parser.findings.len() {
+        let _ = reported.insert(parser.findings[i].advisory_id.clone())
+    }
+    for i in 0..groups.len() {
+        if (!reported.contains(groups[i].id)) {
+            parser.problems.push("native groups refer to unreported advisories")
+            return
+        }
+    }
+}
+
+priv fn ResultParser.parse_package(
+    mut parser: ResultParser,
+    source: SourceEvidence,
+    value: view StrictValue,
+) fails { MalformedNativeRecord } {
+    let entry = parser_record(mut parser, .Some(value), "package_result", "package result")?
+    let meta = parser_record(mut parser, obj_get(entry, "package"), "package", "package")?
+    let identity = PackageIdentity {
+        package: text(obj_get(meta, "name"), "package name")?,
+        version: text(obj_get(meta, "version"), "package version")?,
+        ecosystem: text(obj_get(meta, "ecosystem"), "package ecosystem")?,
+    }
+    if (identity.ecosystem != "PyPI") {
+        parser.problems.push("unsupported native package ecosystem")
+    }
+    let groups = match obj_get(entry, "groups") {
+        .Some(g) => parse_groups(mut parser.problems, g),
+        .None => [],
+    }
+    let first_finding = parser.findings.len()
+    if (obj_get(entry, "vulnerabilities") is .Some(vulns)) {
+        parse_vulnerabilities(mut parser.findings, mut parser.problems, source, identity, vulns, groups)?
+    }
+    parser.check_group_references(groups, first_finding)
+    if (obj_get(meta, "purl") is .Some(purl)) {
+        let _ = text(.Some(purl), "package purl")?
+    }
+    if (obj_get(entry, "dependency_groups") is .Some(dep_groups)) {
+        let _ = texts(.Some(dep_groups), "dependency groups")?
+    }
+}
+
+priv fn ResultParser.parse_source(mut parser: ResultParser, value: view StrictValue) fails { MalformedNativeRecord } {
+    let entry = parser_record(mut parser, .Some(value), "source_result", "source result")?
+    let origin = parser_record(mut parser, obj_get(entry, "source"), "source", "source")?
+    let path = text(obj_get(origin, "path"), "source path")?
+    let source_type = text(obj_get(origin, "type"), "source type")?
+    let packages = array(obj_get(entry, "packages"), "source packages")?
+    let source = SourceEvidence {
+        path: move path,
+        source_type: move source_type,
+        package_count: packages.len(),
+    }
+    if (source.source_type != "lockfile") {
+        parser.problems.push("unsupported native source type")
+    }
+    parser.sources.push(source.clone())
+    for i in 0..packages.len() {
+        try {
+            parser.parse_package(source, packages[i])?
+        } catch {
+            MalformedNativeRecord { message } => {
+                parser.problems.push("${source.path}: package $i: $message")
+            },
+        }
+    }
+}
+
+priv fn ResultParser.parse_root(mut parser: ResultParser, document: view Vec<JsonField>) {
+    parser_inspect(mut parser, document, "root", "native output")
+    if (obj_get(document, "experimental_config") is .Some(cfg)) {
+        try {
+            parser.analysis_config_record(cfg)?
+        } catch {
+            MalformedNativeRecord { message } => {
+                parser.problems.push(move message)
+            },
+        }
+    }
+    let results = array(obj_get(document, "results"), "native results") catch {
+        MalformedNativeRecord { message } => {
+            parser.problems.push(move message)
+            return
+        },
+    }
+    for i in 0..results.len() {
+        try {
+            parser.parse_source(results[i])?
+        } catch {
+            MalformedNativeRecord { message } => {
+                parser.problems.push("source $i: $message")
+            },
+        }
+    }
+}
+
+pub fn parse_osv_json(output: str, problems: [str]) -> AuditReport {
+    if (output.is_empty() && problems.len() > 0) {
+        let copy: Vec<str> = []
+        for i in 0..problems.len() {
+            copy.push(problems[i].clone())
+        }
+        return AuditReport.new([], [], move copy)
+    }
+    let parser = ResultParser.new(problems)
+    try {
+        let document = decode_output(output)?
+        parser.parse_root(document)
+    } catch {
+        e => {
+            parser.problems.push(e.message())
+        },
+    }
+    let has_pkg = false
+    for i in 0..parser.sources.len() {
+        if (parser.sources[i].package_count > 0) {
+            has_pkg = true
+        }
+    }
+    if (!has_pkg) {
+        parser.problems.push("native output has no package evidence")
+    }
+    AuditReport.new(move parser.findings, move parser.sources, move parser.problems)
+}
+
+pub fn parse(output: str) -> AuditReport {
+    parse_osv_json(output, [])
+}

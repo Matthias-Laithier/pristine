@@ -1,0 +1,37 @@
+/// Empty __init__.py check (`STR-20`).
+namespace pristine.checks.rules.str_20_empty_init
+
+priv const CHECK_ID: str = "STR-20"
+priv const TITLE: str = "Empty __init__.py"
+priv const SUMMARY: str = "Python __init__.py files containing any statement. Tests and migration directories are exempt."
+priv const INIT_MESSAGE: str = "__init__.py must be empty; move definitions and re-exports to named modules"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PYTHON_ONLY,
+        run,
+    )
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.core.is_python_init(parsed)
+        || parsed.is_test
+        || pristine.checks.core.migration_exempt(parsed)
+    {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..kids.len() {
+        let node = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "comment" {
+            out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Error, INIT_MESSAGE))
+        }
+    }
+    out
+}
+

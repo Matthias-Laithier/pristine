@@ -1,0 +1,258 @@
+/// React Rules of Hooks (`SAFE-25`).
+namespace pristine.checks.rules.safe_25_hooks_rules
+
+priv const CHECK_ID: str = "SAFE-25"
+priv const TITLE: str = "React Rules of Hooks"
+priv const SUMMARY: str = "React hook calls inside conditionals, loops, catch clauses, logical/nullish short-circuits, nested callbacks, or after an early return/throw in a component (including memo/forwardRef/default export) or custom use* hook in JS/TS/JSX/TSX."
+priv const SHORT_CIRCUIT_OPERATORS: [str; 3] = ["&&", "||", "??"]
+priv const HOOK_FIX: str = "call React hooks unconditionally at the top level of a component or custom hook before any early return"
+priv const BUILTIN_HOOKS: [str; 19] = [
+    "useState",
+    "useReducer",
+    "useRef",
+    "useMemo",
+    "useCallback",
+    "useContext",
+    "useSyncExternalStore",
+    "useTransition",
+    "useDeferredValue",
+    "useId",
+    "useImperativeHandle",
+    "useOptimistic",
+    "useActionState",
+    "useFormStatus",
+    "useDebugValue",
+    "useInsertionEffect",
+    "useEffect",
+    "useLayoutEffect",
+    "use",
+]
+priv const BRANCH_OR_LOOP_KINDS: [str; 8] = [
+    "if_statement",
+    "ternary_expression",
+    "switch_statement",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+    "do_statement",
+    "catch_clause",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv fn statement_exits(parsed: pristine.syntax.ParsedFile, stmt: u32) -> bool {
+    let pending: Vec<(u32, bool)> = [(stmt, false)]
+    while pending.len() > 0 {
+        let (cur, in_caught_try) = pending.pop() catch { NotFound { .. } => break }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, kind) {
+            continue
+        }
+        if kind == "return_statement" || (kind == "throw_statement" && !in_caught_try) {
+            return true
+        }
+        if pristine.syntax.ParsedFile.node(parsed, cur).named_child_count > 0 {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+            let is_try = kind == "try_statement"
+            let has_catch = is_try && pristine.syntax.ParsedFile.child_by_field(parsed, cur, "handler").is_some()
+            let try_body: Option<u32> = if is_try { pristine.syntax.ParsedFile.child_by_field(parsed, cur, "body") } else { .None }
+            let i = kids.len()
+            while i > 0 {
+                i -= 1
+                let child = kids[i]
+                let is_try_body = match try_body {
+                    .Some(tb) => tb == child,
+                    .None => false,
+                }
+                let caught = in_caught_try || (has_catch && is_try_body)
+                pending.push((child, caught))
+            }
+        }
+    }
+    false
+}
+
+priv fn is_after_exit(
+    parsed: pristine.syntax.ParsedFile,
+    func: u32,
+    body: u32,
+    call: u32,
+    mut exit_cache: Map<u32, (u64, Option<u32>)>,
+) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, body) != "statement_block" {
+        return false
+    }
+    let call_start = pristine.syntax.ParsedFile.node(parsed, call).start_byte
+    let (checked, exit_byte): (u64, Option<u32>) = match exit_cache.lookup(func) {
+        .Some(v) => v,
+        .None => (0, .None),
+    }
+    if exit_byte is .Some(eb) {
+        return call_start > eb
+    }
+    let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let i = checked
+    while i < stmts.len() {
+        let s = stmts[i]
+        let s_end = pristine.syntax.ParsedFile.node(parsed, s).end_byte
+        if s_end >= call_start {
+            exit_cache.insert(func, (i, .None))
+            return false
+        }
+        if statement_exits(parsed, s) {
+            exit_cache.insert(func, (i + 1, .Some(s_end)))
+            return true
+        }
+        i += 1
+    }
+    exit_cache.insert(func, (stmts.len(), .None))
+    false
+}
+
+priv fn hook_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") is .Some(func) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) == "identifier" {
+            let name = pristine.syntax.ParsedFile.text_of(parsed, func)
+            if name.starts_with("use") && pristine.checks.boundaries.is_hook_name(name) {
+                return .Some(name)
+            }
+            return .None
+        }
+    }
+    let callee = pristine.checks.boundaries.callee_text(parsed, call)
+    if !callee.contains(".") {
+        return if pristine.checks.boundaries.is_hook_name(callee) { .Some(callee) } else { .None }
+    }
+    let tail = pristine.checks.boundaries.tail(callee)
+    if pristine.syntax.contains_str(BUILTIN_HOOKS, tail) && callee.starts_with("React.") && tail != "use" {
+        .Some(callee)
+    } else {
+        .None
+    }
+}
+
+priv fn is_branch_holder(parsed: pristine.syntax.ParsedFile, holder: u32, call: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, holder)
+    let cn = pristine.syntax.ParsedFile.node(parsed, call)
+    let head: Option<u32> = if kind == "ternary_expression" || kind == "if_statement" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, holder, "condition")
+    } else if kind == "switch_statement" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, holder, "value")
+    } else {
+        .None
+    }
+    let in_head = match head {
+        .Some(h) => {
+            let hn = pristine.syntax.ParsedFile.node(parsed, h)
+            hn.start_byte <= cn.start_byte && cn.end_byte <= hn.end_byte
+        },
+        .None => false,
+    }
+    if pristine.syntax.contains_str(BRANCH_OR_LOOP_KINDS, kind) && !in_head {
+        return true
+    }
+    if kind != "binary_expression" {
+        return false
+    }
+    let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, holder, "operator"))
+    if !pristine.syntax.contains_str(SHORT_CIRCUIT_OPERATORS, op) {
+        return false
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, holder, "right") {
+        .Some(r) => cn.start_byte >= pristine.syntax.ParsedFile.node(parsed, r).start_byte,
+        .None => false,
+    }
+}
+
+priv fn hook_reason(
+    parsed: pristine.syntax.ParsedFile,
+    current: u32,
+    previous: u32,
+    call: u32,
+    in_nested: bool,
+    in_branch: bool,
+    mut exit_cache: Map<u32, (u64, Option<u32>)>,
+) -> Option<str> {
+    let is_body = match pristine.syntax.ParsedFile.child_by_field(parsed, current, "body") {
+        .Some(b) => b == previous,
+        .None => false,
+    }
+    if !is_body {
+        return .None
+    }
+    if in_nested {
+        .Some("inside a nested callback or helper")
+    } else if in_branch {
+        .Some("conditionally or in a loop")
+    } else if is_after_exit(parsed, current, previous, call, mut exit_cache) {
+        .Some("after an early return or throw")
+    } else {
+        .None
+    }
+}
+
+priv fn classify_hook_call(
+    ctx: pristine.checks.boundaries.ScriptContext,
+    parsed: pristine.syntax.ParsedFile,
+    call: u32,
+    hook: str,
+    mut exit_cache: Map<u32, (u64, Option<u32>)>,
+) -> Option<pristine.model.Finding> {
+    let in_nested = false
+    let in_branch = false
+    let previous = call
+    let holder = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while holder is .Some(current) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, current)
+        if pristine.syntax.contains_str(pristine.checks.boundaries.SCRIPT_FN_KINDS, kind) {
+            let role = pristine.checks.boundaries.ScriptContext.scope_role(ctx, parsed, current, false)
+            if role.label.is_some() {
+                if hook_reason(parsed, current, previous, call, in_nested, in_branch, mut exit_cache) is .Some(reason) {
+                    let msg = "hook '${hook}' called ${reason}; ${HOOK_FIX}"
+                    return .Some(pristine.checks.boundaries.frontend_finding(parsed, call, CHECK_ID, .Error, msg))
+                }
+                return .None
+            }
+        }
+        if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, kind) {
+            in_nested = true
+        } else if !in_nested && is_branch_holder(parsed, current, call) {
+            in_branch = true
+        }
+        previous = current
+        holder = pristine.syntax.ParsedFile.parent_of(parsed, current)
+    }
+    .None
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.is_eligible(parsed, false)
+        || !pristine.checks.boundaries.has_hook_token(parsed)
+    {
+        return []
+    }
+    let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+    let exit_cache: Map<u32, (u64, Option<u32>)> = Map.new()
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(hook) = hook_callee(parsed, call) else {
+            continue
+        }
+        if classify_hook_call(ctx, parsed, call, hook, mut exit_cache) is .Some(f) {
+            out.push(move f)
+        }
+    }
+    out
+}
+

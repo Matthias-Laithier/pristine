@@ -1,0 +1,14 @@
+namespace pristine.checks.rules.safe_8_unbounded_fan_out
+
+test "safe_8 detects unbounded concurrent fan-out" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/f.py", .Python, "import asyncio\nfrom db import load_items\nasync def go():\n    items = await load_items()\n    await asyncio.gather(*[process(x) for x in items])\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/fanout.rs", .Rust, "async fn fan_out(urls: Vec<String>) {\n    let futures = urls.into_iter().map(fetch);\n    let _ = futures::future::join_all(futures).await;\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/f.ts", .TypeScript, "import { loadItems, fetchOne } from './api'\nasync function go() {\n    const items = await loadItems()\n    await Promise.all(items.map(async (x) => await fetchOne(x)))\n}\n", false)
+        assert(run(ts_bad).len() == 1)
+    }
+}

@@ -1,0 +1,23 @@
+Package {
+    name: "pristine_project"
+    version: "0.26.0"
+    src: "."
+    batches: [
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["pkg/project/tests/**"]
+        }
+        Batch {
+            name: "lib"
+            include: ["pkg/project/src/**"]
+        }
+    ]
+    caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "pristine_model" }
+        Dep { name: "pristine_files", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

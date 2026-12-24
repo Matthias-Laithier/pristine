@@ -1,0 +1,32 @@
+namespace pristine.checks.rules.dep_8_facade_boundaries
+
+test "dep_8_flags_private_internal_import" {
+    provide { pristine.ts_ffi.TsC } {
+        let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+        sources.insert("src/orders/caller.ts", pristine.imports.SourceFile.new("src/orders/caller.ts", ""))
+        sources.insert("src/payments/_secret.ts", pristine.imports.SourceFile.new("src/payments/_secret.ts", "export const x = 1"))
+        let edges: Vec<pristine.imports.ImportEdge> = [
+            pristine.imports.ImportEdge { source: "src/orders/caller.ts", target: "src/payments/_secret.ts", line: 1 },
+        ]
+        let checked: [str; 1] = ["src/orders/caller.ts"]
+        let found = detect_from_edges(checked, edges.view_of(), sources)
+        assert found.len() == 1
+        assert found[0].message == "imports private internal module 'src/payments/_secret.ts' across directory boundaries; expose a public contract instead"
+    }
+}
+
+test "dep_8_flags_rust_facade_bypass" {
+    provide { pristine.ts_ffi.TsC } {
+        let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+        sources.insert("src/orders/caller.rs", pristine.imports.SourceFile.new("src/orders/caller.rs", ""))
+        sources.insert("src/payments/mod.rs", pristine.imports.SourceFile.new("src/payments/mod.rs", "mod secret;\npub use self::secret::charge;\n"))
+        sources.insert("src/payments/secret.rs", pristine.imports.SourceFile.new("src/payments/secret.rs", "pub fn charge() {}"))
+        let edges: Vec<pristine.imports.ImportEdge> = [
+            pristine.imports.ImportEdge { source: "src/orders/caller.rs", target: "src/payments/secret.rs", line: 2 },
+        ]
+        let checked: [str; 1] = ["src/orders/caller.rs"]
+        let found = detect_from_edges(checked, edges.view_of(), sources)
+        assert found.len() == 1
+        assert found[0].message.contains("bypasses facade 'src/payments/mod.rs'")
+    }
+}

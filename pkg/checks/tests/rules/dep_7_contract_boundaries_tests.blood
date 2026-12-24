@@ -1,0 +1,29 @@
+namespace pristine.checks.rules.dep_7_contract_boundaries
+
+test "dep_7_flags_direct_and_transitive_layer_violations" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/domain/model.rs", target: "src/api/handler.rs", line: 1 },
+        pristine.imports.ImportEdge { source: "src/domain/svc.rs", target: "src/util/bridge.rs", line: 2 },
+        pristine.imports.ImportEdge { source: "src/util/bridge.rs", target: "src/api/http.rs", line: 3 },
+    ]
+    let checked: Set<str> = Set.new()
+    checked.insert("src/domain/model.rs")
+    checked.insert("src/domain/svc.rs")
+    let layers: [str; 2] = ["api", "domain"]
+    let found = layer_findings(edges.view_of(), checked, layers, Map.new())
+    assert found.len() == 2
+    assert found[0].message.contains("layer 'domain' imports broader layer 'api'")
+    assert found[1].message.contains("layer 'domain' transitively imports broader layer 'api'")
+}
+
+test "dep_7_flags_isolated_sibling_feature_import" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/features/billing/invoice.ts", target: "src/features/auth/session.ts", line: 4 },
+    ]
+    let checked: Set<str> = Set.new()
+    checked.insert("src/features/billing/invoice.ts")
+    let patterns: [str; 1] = ["src/features/*"]
+    let found = isolated_findings(edges.view_of(), checked, patterns, Map.new())
+    assert found.len() == 1
+    assert found[0].message.contains("isolated feature 'src/features/billing' imports sibling feature 'src/features/auth'")
+}

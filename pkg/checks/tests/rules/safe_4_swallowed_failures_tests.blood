@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_4_swallowed_failures
+
+test "safe_4 detects swallowed failures across python, script, rust, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/e.py", .Python, "try:\n    f()\nexcept Exception:\n    pass\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/e.ts", .TypeScript, "try { f() } catch (e) {}\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/e.rs", .Rust, "fn run(r: Result<(), ()>) {\n    match r { Ok(()) => (), Err(_) => {} }\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+    }
+
+    let b_bad = pristine.syntax.ParsedFile.parse_blood_pure("src/e.blood", "namespace demo\npub fn go() {\n    f() catch { _ => () }\n}\n", false)
+    assert(run(b_bad).len() == 1)
+
+    let b_ok = pristine.syntax.ParsedFile.parse_blood_pure("src/e.blood", "namespace demo\npub fn go() {\n    f() catch { std.sys.IoError { .. } => handle() }\n}\n", false)
+    assert(run(b_ok).len() == 0)
+}

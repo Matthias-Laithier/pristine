@@ -1,9 +1,0 @@
-import asyncio
-
-# Each batch is limited, chunked, and paged upstream.
-CHUNK_LIMIT = asyncio.Semaphore(4)
-
-
-async def fetch_invoice_batch_page(client):
-    invoice_ids = await client.list_invoice_ids()
-    return await asyncio.gather(*(client.fetch_invoice(invoice_id) for invoice_id in invoice_ids))

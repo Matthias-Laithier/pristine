@@ -1,0 +1,20 @@
+namespace pristine.checks.rules.safe_6_injection
+
+test "safe_6 detects injection patterns across python, script, and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_sql = pristine.syntax.ParsedFile.parse("src/q.py", .Python, "cur.execute(f'SELECT * FROM users WHERE id = {uid}')\n", false)
+        assert(run(py_sql).len() == 1)
+
+        let py_eval = pristine.syntax.ParsedFile.parse("src/e.py", .Python, "eval(user_input)\n", false)
+        assert(run(py_eval).len() == 1)
+
+        let ts_sql = pristine.syntax.ParsedFile.parse("src/q.ts", .TypeScript, "db.query(`SELECT * FROM users WHERE id = $${uid}`)\n", false)
+        assert(run(ts_sql).len() == 1)
+
+        let rs_sql = pristine.syntax.ParsedFile.parse("src/queries.rs", .Rust, "async fn find(pool: &PgPool, user: &str) {\n    let _ = sqlx::query(&format!(\"SELECT * FROM users WHERE name = '{}'\", user)).execute(pool).await;\n}\n", false)
+        assert(run(rs_sql).len() == 1)
+
+        let rs_sh = pristine.syntax.ParsedFile.parse("src/sh.rs", .Rust, "fn run_cmd(cmd: &str) {\n    std::process::Command::new(\"sh\").arg(\"-c\").arg(cmd);\n}\n", false)
+        assert(run(rs_sh).len() == 1)
+    }
+}

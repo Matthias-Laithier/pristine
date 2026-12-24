@@ -1,0 +1,23 @@
+namespace pristine.checks.rules.dep_12_dead_modules
+
+test "dep_12_flags_unreachable_rust_orphan" {
+    let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+    sources.insert("src/lib.rs", pristine.imports.SourceFile.new("src/lib.rs", "pub fn entry() {}\n"))
+    sources.insert("src/orphan.rs", pristine.imports.SourceFile.new("src/orphan.rs", "pub fn unused() {}\n"))
+    let files: [str; 2] = ["src/lib.rs", "src/orphan.rs"]
+    let found = detect_dead_modules(files, files, [], sources, Set.new(), Set.new())
+    assert found.len() == 1
+    assert found[0].path == "src/orphan.rs"
+    assert found[0].severity == .Warning
+    assert found[0].message == "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
+}
+
+test "dep_12_recognizes_blood_main_and_manifest_entry" {
+    let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+    sources.insert("src/main.blood", pristine.imports.SourceFile.new("src/main.blood", "pub fn main() -> u8 { 0 }\n"))
+    sources.insert("src/cli.blood", pristine.imports.SourceFile.new("src/cli.blood", "pub fn run() {}\n"))
+    let extra: Set<str> = Set.new()
+    extra.insert("src/cli.blood")
+    let files: [str; 2] = ["src/main.blood", "src/cli.blood"]
+    assert detect_dead_modules(files, files, [], sources, extra, Set.new()).len() == 0
+}

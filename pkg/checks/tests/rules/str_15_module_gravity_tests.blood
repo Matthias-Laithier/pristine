@@ -1,0 +1,19 @@
+namespace pristine.checks.rules.str_15_module_gravity
+
+test "str_15_spec_matches_contract" {
+    let spec = path_spec()
+    assert spec.entry.check_id == "STR-15"
+    assert spec.facts == pristine.model.FACT_IMPORTS
+}
+
+test "str_15_empty_context_returns_no_findings" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: [],
+            outcomes: Map.new(),
+            graph_files: .None,
+            graph: .None,
+        }
+        assert run_path(ctx).len() == 0
+    }
+}

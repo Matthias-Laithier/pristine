@@ -1,0 +1,499 @@
+/// React, Next.js, and Frontend Agent Patterns (`SAFE-41`).
+namespace pristine.checks.rules.safe_41_agent_patterns
+
+priv const CHECK_ID: str = "SAFE-41"
+priv const TITLE: str = "React, Next.js, and Frontend Agent Patterns"
+priv const SUMMARY: str = "Frontend agent anti-patterns in JS/TS/JSX/TSX: manual loading/pending useState(false) duplicating useMutation.isPending or useQuery.isPending/isFetching, JSX element maps built and dynamically indexed inside component render bodies, imperative DOM queries or innerHTML writes inside React components, 'use client' on Next.js App Router page/layout files, server-only module imports in 'use client' files, and unvalidated 'use server' Server Actions mutating state without schema parsing. Tests and .d.ts are exempt."
+
+priv const USE_STATE_CALLEES: [str; 2] = ["useState", "React.useState"]
+priv const QUERY_HOOKS: [str; 3] = ["useQuery", "useSuspenseQuery", "useInfiniteQuery"]
+priv const QUERY_LOADING_NAMES: [str; 4] = ["isLoading", "loading", "isFetching", "fetching"]
+priv const LOADING_STATE_NAMES: [str; 8] = [
+    "isLoading", "loading", "isSubmitting", "submitting", "isSaving", "saving", "isPending", "pending",
+]
+priv const DOM_TOKENS: [str; 4] = ["getElementById", "querySelector", "appendChild", "innerHTML"]
+priv const MIN_JSX_MAP_PROPS: u64 = 2
+priv const SERVER_ONLY_MODULES: [str; 12] = [
+    "fs",
+    "fs/promises",
+    "path",
+    "child_process",
+    "crypto",
+    "server-only",
+    "@prisma/client",
+    "drizzle-orm",
+    "pg",
+    "ioredis",
+    "better-sqlite3",
+    "next/headers",
+]
+priv const APP_ROUTE_FILES: [str; 8] = [
+    "page.tsx", "page.jsx", "page.ts", "page.js", "layout.tsx", "layout.jsx", "layout.ts", "layout.js",
+]
+priv const NEXT_REDIRECT_CALLEES: [str; 3] = ["redirect", "permanentRedirect", "notFound"]
+priv const NON_SCHEMA_PARSE_TAILS: [str; 12] = [
+    "JSON", "Date", "URL", "path", "querystring", "qs", "cookie", "toml", "yaml", "YAML", "ini", "Number",
+]
+priv const SAFE_CLIENT_ENV_WORDS: [str; 7] = [
+    "PUBLISHABLE", "PUBLIC_KEY", "ANON_KEY", "TURNSTILE", "RECAPTCHA", "POSTHOG", "SENTRY",
+]
+priv const SECRET_CLIENT_ENV_WORDS: [str; 7] = [
+    "SECRET", "PRIVATE", "PASSWORD", "TOKEN", "DATABASE_URL", "API_KEY", "SIGNING_KEY",
+]
+priv const ALL_FUNCTION_KINDS: [str; 7] = [
+    "function_definition",
+    "function_declaration",
+    "arrow_function",
+    "function_expression",
+    "method_definition",
+    "generator_function_declaration",
+    "generator_function",
+]
+
+priv const MUTATION_STATE_MSG: str = "use mutation.isPending instead of duplicating loading state with useState"
+priv const QUERY_STATE_MSG: str = "use query.isPending or query.isFetching instead of duplicating loading state with useState"
+priv const JSX_MAP_MSG: str = "building a JSX element map in render eagerly creates every branch; use a switch/helper component or hoist static elements to module scope"
+priv const IMPERATIVE_DOM_MSG: str = "avoid imperative DOM manipulation in React components; use refs and declarative JSX"
+priv const CLIENT_ROUTE_MSG: str = "avoid marking Next.js App Router page/layout files as 'use client'; keep routes as Server Components and push 'use client' down to interactive leaf components"
+priv const SERVER_ACTION_MSG: str = "Server Actions are public HTTP endpoints; validate inputs at runtime with a schema (e.g. Zod safeParse) before mutating state"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv fn af(parsed: pristine.syntax.ParsedFile, node: u32, sev: pristine.model.Severity, msg: str) -> pristine.model.Finding {
+    pristine.checks.boundaries.frontend_finding(parsed, node, CHECK_ID, sev, msg)
+}
+
+priv fn directive_node(parsed: pristine.syntax.ParsedFile, container: u32, target: str) -> Option<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, container)
+    for i in 0..kids.len() {
+        let c = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, c)
+        if ck == "comment" { continue }
+        if ck != "expression_statement" { return .None }
+        if pristine.syntax.ParsedFile.node(parsed, c).named_child_count == 1 {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, c) is .Some(inner) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "string" {
+                    if pristine.checks.boundaries.trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, inner)) == target {
+                        return .Some(c)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_component(ctx: pristine.checks.boundaries.ScriptContext, parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    pristine.syntax.contains_str(pristine.checks.boundaries.SCRIPT_FN_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, func))
+        && pristine.checks.boundaries.ScriptContext.scope_role(ctx, parsed, func, true).component
+}
+
+priv fn is_component_role(role: pristine.checks.boundaries.ScopeRole) -> bool {
+    role.component
+}
+
+priv fn inside_component(ctx: pristine.checks.boundaries.ScriptContext, parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    pristine.checks.boundaries.ScriptContext.enclosing_role(ctx, parsed, node, true, is_component_role).is_some()
+}
+
+priv fn is_server_only_module(module: str) -> bool {
+    if module.starts_with("node:") || pristine.syntax.contains_str(SERVER_ONLY_MODULES, module) {
+        return true
+    }
+    for i in 0..SERVER_ONLY_MODULES.len() {
+        if module.starts_with("${SERVER_ONLY_MODULES[i]}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_schema_parse_call(callee: str) -> bool {
+    let (recv, method) = match pristine.files.rsplit_once(callee, '.') {
+        .Some((r, m)) => (r, m),
+        .None => ("", callee.clone()),
+    }
+    if method != "parse" && method != "safeParse" && method != "parseAsync" && method != "safeParseAsync" {
+        return false
+    }
+    if method == "parse" {
+        return callee.contains(".") && !pristine.syntax.contains_str(NON_SCHEMA_PARSE_TAILS, pristine.checks.boundaries.tail(recv))
+    }
+    true
+}
+
+priv fn is_mutation_callee(callee: str) -> bool {
+    pristine.syntax.contains_str(pristine.checks.boundaries.FETCH_CALLEES, callee)
+        || callee == "revalidatePath"
+        || callee == "revalidateTag"
+        || callee == "db.insert"
+        || callee == "db.update"
+        || callee == "db.delete"
+        || callee.starts_with("prisma.")
+        || callee.contains(".prisma.")
+}
+
+priv fn has_action_params(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameter").is_some() {
+        return true
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") {
+        .Some(params) => pristine.checks.boundaries.non_comment_children(parsed, params).len() > 0,
+        .None => false,
+    }
+}
+
+priv fn action_needs_validation(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    if !has_action_params(parsed, func) { return false }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { return false }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, body)
+    let has_mut = false
+    for i in 0..sub.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, sub[i]) == "call_expression" {
+            let c = pristine.checks.boundaries.callee_text(parsed, sub[i])
+            if is_schema_parse_call(c) { return false }
+            if is_mutation_callee(c) { has_mut = true }
+        }
+    }
+    has_mut
+}
+
+priv fn is_exposed_secret_prop(prop: str) -> bool {
+    if !prop.starts_with("NEXT_PUBLIC_") && !prop.starts_with("VITE_") {
+        return false
+    }
+    for i in 0..SAFE_CLIENT_ENV_WORDS.len() {
+        if prop.contains(SAFE_CLIENT_ENV_WORDS[i]) {
+            return false
+        }
+    }
+    for i in 0..SECRET_CLIENT_ENV_WORDS.len() {
+        if prop.contains(SECRET_CLIENT_ENV_WORDS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inside_try_with_catch(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let child = node
+    let holder = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while holder is .Some(p) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+        if pristine.syntax.contains_str(ALL_FUNCTION_KINDS, pk) {
+            return false
+        }
+        if pk == "try_statement" {
+            return pristine.syntax.ParsedFile.child_by_field(parsed, p, "handler").is_some()
+                && pristine.syntax.ParsedFile.child_by_field(parsed, p, "body") == .Some(child)
+        }
+        child = p
+        holder = pristine.syntax.ParsedFile.parent_of(parsed, p)
+    }
+    false
+}
+
+priv fn is_dynamic_index(parsed: pristine.syntax.ParsedFile, sub: u32) -> bool {
+    match pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, sub, "index")) {
+        .Some(idx) => {
+            let k = pristine.syntax.ParsedFile.kind_of(parsed, idx)
+            k != "string" && k != "number"
+        },
+        .None => false,
+    }
+}
+
+priv fn jsx_prop_count(parsed: pristine.syntax.ParsedFile, obj: u32) -> u64 {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, obj)
+    let count: u64 = 0
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, c) == "pair" {
+            if pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, c, "value")) is .Some(v) {
+                if pristine.syntax.contains_str(pristine.checks.boundaries.JSX_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, v)) {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.eligible_script(parsed) {
+        return []
+    }
+    let text = parsed.text
+    let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+    let findings: Vec<pristine.model.Finding> = []
+    // 1. Duplicated loading/pending useState(false)
+    if text.contains("useState") && (text.contains("useMutation") || text.contains("Query")) {
+        let mut_fns: Set<u32> = Set.new()
+        let q_fns: Set<u32> = Set.new()
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let ct = pristine.checks.boundaries.tail(pristine.checks.boundaries.callee_text(parsed, calls[i]))
+            if ct != "useMutation" && !pristine.syntax.contains_str(QUERY_HOOKS, ct) { continue }
+            let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, calls[i]) else { continue }
+            if !pristine.checks.boundaries.ScopeRole.identified(pristine.checks.boundaries.ScriptContext.scope_role(ctx, parsed, func, false)) { continue }
+            if ct == "useMutation" { mut_fns.insert(func) } else { q_fns.insert(func) }
+        }
+        if mut_fns.len() > 0 || q_fns.len() > 0 {
+            let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+            for i in 0..decls.len() {
+                let d = decls[i]
+                let .Some(pat) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else { continue }
+                if pristine.syntax.ParsedFile.kind_of(parsed, pat) != "array_pattern" { continue }
+                let .Some(val) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")) else { continue }
+                if pristine.syntax.ParsedFile.kind_of(parsed, val) != "call_expression" { continue }
+                if !pristine.syntax.contains_str(USE_STATE_CALLEES, pristine.checks.boundaries.callee_text(parsed, val)) { continue }
+                let args = pristine.checks.boundaries.call_arguments(parsed, val)
+                if args.len() == 0 || pristine.syntax.ParsedFile.kind_of(parsed, args[0]) != "false" { continue }
+                let slots = pristine.checks.boundaries.non_comment_children(parsed, pat)
+                if slots.len() == 0 || pristine.syntax.ParsedFile.kind_of(parsed, slots[0]) != "identifier" { continue }
+                let name = pristine.syntax.ParsedFile.text_of(parsed, slots[0])
+                let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, d) else { continue }
+                if mut_fns.contains(func) && pristine.syntax.contains_str(LOADING_STATE_NAMES, name) {
+                    findings.push(af(parsed, d, .Warning, "'${name}': ${MUTATION_STATE_MSG}"))
+                } else if q_fns.contains(func) && pristine.syntax.contains_str(QUERY_LOADING_NAMES, name) {
+                    findings.push(af(parsed, d, .Warning, "'${name}': ${QUERY_STATE_MSG}"))
+                }
+            }
+        }
+    }
+    // 2. JSX element maps & imperative DOM in components
+    if pristine.checks.boundaries.is_jsx_language(parsed.language) && text.contains("<") && ctx.has_jsx {
+        if text.contains("[") {
+            let local_maps: Map<str, u32> = Map.new()
+            let objs = pristine.syntax.ParsedFile.nodes_of(parsed, "object")
+            for i in 0..objs.len() {
+                let obj = objs[i]
+                if jsx_prop_count(parsed, obj) < MIN_JSX_MAP_PROPS { continue }
+                let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, obj) else { continue }
+                if !is_component(ctx, parsed, func) { continue }
+                let cur = pristine.checks.boundaries.outer_nodes(parsed, obj, ["parenthesized_expression"])
+                if pristine.syntax.ParsedFile.parent_of(parsed, cur) is .Some(p) {
+                    let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+                    if pk == "subscript_expression"
+                        && pristine.syntax.ParsedFile.child_by_field(parsed, p, "object") == .Some(cur)
+                        && is_dynamic_index(parsed, p)
+                    {
+                        findings.push(af(parsed, obj, .Warning, JSX_MAP_MSG))
+                        continue
+                    }
+                    if pk == "variable_declarator" && pristine.syntax.ParsedFile.child_by_field(parsed, p, "value") == .Some(cur) {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, p, "name") is .Some(n) {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, n) == "identifier" {
+                                local_maps.insert("${func}:${pristine.syntax.ParsedFile.text_of(parsed, n)}", obj)
+                            }
+                        }
+                    }
+                }
+            }
+            if local_maps.len() > 0 {
+                let flagged: Set<u32> = Set.new()
+                let subs = pristine.syntax.ParsedFile.nodes_of(parsed, "subscript_expression")
+                for i in 0..subs.len() {
+                    let sub = subs[i]
+                    if !is_dynamic_index(parsed, sub) { continue }
+                    let .Some(target) = pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, sub, "object")) else { continue }
+                    if pristine.syntax.ParsedFile.kind_of(parsed, target) != "identifier" { continue }
+                    let .Some(func) = pristine.checks.boundaries.enclosing_body_function(parsed, sub) else { continue }
+                    let key = "${func}:${pristine.syntax.ParsedFile.text_of(parsed, target)}"
+                    if local_maps.lookup(key) is .Some(obj) {
+                        if !flagged.contains(obj) {
+                            flagged.insert(obj)
+                            findings.push(af(parsed, obj, .Warning, JSX_MAP_MSG))
+                        }
+                    }
+                }
+            }
+        }
+        if pristine.checks.boundaries.mentions_any(text, DOM_TOKENS) {
+            let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+            for i in 0..calls.len() {
+                let c = calls[i]
+                let callee = pristine.checks.boundaries.callee_text(parsed, c)
+                if callee == "document.body.appendChild" {
+                    if inside_component(ctx, parsed, c) {
+                        findings.push(af(parsed, c, .Error, IMPERATIVE_DOM_MSG))
+                    }
+                } else if callee == "document.getElementById" || callee == "document.querySelector" || callee == "document.querySelectorAll" {
+                    let is_focus = callee == "document.getElementById" && match pristine.checks.boundaries.parent_member_call(parsed, c, ["parenthesized_expression", "non_null_expression"]) {
+                        .Some((member, _)) => pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, member, "property")) == "focus",
+                        .None => false,
+                    }
+                    if !is_focus && inside_component(ctx, parsed, c) {
+                        findings.push(af(parsed, c, .Warning, IMPERATIVE_DOM_MSG))
+                    }
+                }
+            }
+            if text.contains("innerHTML") {
+                let akinds: [str; 2] = ["assignment_expression", "augmented_assignment_expression"]
+                let assigns = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+                for i in 0..assigns.len() {
+                    let a = assigns[i]
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") is .Some(left) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, left) == "member_expression"
+                            && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, left, "property")) == "innerHTML"
+                            && inside_component(ctx, parsed, a)
+                        {
+                            findings.push(af(parsed, a, .Error, IMPERATIVE_DOM_MSG))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Next.js 'use client' and 'use server'
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    if text.contains("use client") {
+        if directive_node(parsed, root, "use client") is .Some(dir) {
+            let base = pristine.files.basename(parsed.path)
+            if pristine.checks.boundaries.parent_has_dir(parsed.path, "app")
+                && pristine.syntax.contains_str(APP_ROUTE_FILES, base)
+            {
+                findings.push(af(parsed, dir, .Warning, CLIENT_ROUTE_MSG))
+            }
+            let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+            for i in 0..imports.len() {
+                let imp = imports[i]
+                let is_type = false
+                let ikids = pristine.syntax.ParsedFile.children(parsed, imp)
+                for j in 0..ikids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, ikids[j]) == "type" {
+                        is_type = true
+                        break
+                    }
+                }
+                if is_type { continue }
+                let mod_name = pristine.checks.boundaries.trim_quotes(
+                    pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, imp, "source")),
+                )
+                if !mod_name.is_empty() && is_server_only_module(mod_name) {
+                    findings.push(af(
+                        parsed,
+                        imp,
+                        .Error,
+                        "client component imports server-only module '${mod_name}'; move server code to a Server Component or Server Action",
+                    ))
+                }
+            }
+        }
+    }
+    if text.contains("use server") {
+        let file_level = directive_node(parsed, root, "use server").is_some()
+        let seen: Set<u32> = Set.new()
+        if file_level {
+            let rkids = pristine.syntax.ParsedFile.named_children(parsed, root)
+            for i in 0..rkids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, rkids[i]) != "export_statement" { continue }
+                let .Some(decl) = pristine.syntax.ParsedFile.child_by_field(parsed, rkids[i], "declaration") else { continue }
+                let dk = pristine.syntax.ParsedFile.kind_of(parsed, decl)
+                if dk == "function_declaration" && pristine.syntax.ParsedFile.is_async(parsed, decl) {
+                    if !seen.contains(decl) {
+                        seen.insert(decl)
+                        if action_needs_validation(parsed, decl) {
+                            findings.push(af(parsed, decl, .Warning, SERVER_ACTION_MSG))
+                        }
+                    }
+                } else if dk == "lexical_declaration" {
+                    let vkids = pristine.syntax.ParsedFile.named_children(parsed, decl)
+                    for j in 0..vkids.len() {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, vkids[j]) == "variable_declarator" {
+                            if pristine.checks.boundaries.unwrap_parens_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, vkids[j], "value")) is .Some(val) {
+                                let vk = pristine.syntax.ParsedFile.kind_of(parsed, val)
+                                if (vk == "arrow_function" || vk == "function_expression") && pristine.syntax.ParsedFile.is_async(parsed, val) {
+                                    if !seen.contains(val) {
+                                        seen.insert(val)
+                                        if action_needs_validation(parsed, val) {
+                                            findings.push(af(parsed, val, .Warning, SERVER_ACTION_MSG))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let funcs = pristine.syntax.ParsedFile.nodes_of_any(parsed, pristine.checks.boundaries.SCRIPT_FN_KINDS)
+        for i in 0..funcs.len() {
+            let f = funcs[i]
+            if !pristine.syntax.ParsedFile.is_async(parsed, f) || seen.contains(f) { continue }
+            if pristine.syntax.ParsedFile.child_by_field(parsed, f, "body") is .Some(body) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, body) == "statement_block"
+                    && directive_node(parsed, body, "use server").is_some()
+                {
+                    seen.insert(f)
+                    if action_needs_validation(parsed, f) {
+                        findings.push(af(parsed, f, .Warning, SERVER_ACTION_MSG))
+                    }
+                }
+            }
+        }
+    }
+    // 4. Next.js redirect() inside try/catch
+    if text.contains("next/navigation") && text.contains("try") {
+        let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+        let imports_nav = for i in 0..imports.len() {
+            let src = pristine.checks.boundaries.trim_quotes(
+                pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, imports[i], "source")),
+            )
+            if src == "next/navigation" {
+                break true
+            }
+        } else { false }
+        if imports_nav {
+            let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+            for i in 0..calls.len() {
+                let c = calls[i]
+                let callee = pristine.checks.boundaries.callee_text(parsed, c)
+                if pristine.syntax.contains_str(NEXT_REDIRECT_CALLEES, callee) && inside_try_with_catch(parsed, c) {
+                    findings.push(af(
+                        parsed,
+                        c,
+                        .Error,
+                        "Next.js '${callee}()' throws an internal control-flow error; calling it inside try/catch breaks navigation — move it outside try or re-throw it",
+                    ))
+                }
+            }
+        }
+    }
+    // 5. Client-exposed secret env vars
+    if text.contains("NEXT_PUBLIC_") || text.contains("VITE_") {
+        let reported: Set<str> = Set.new()
+        let members = pristine.syntax.ParsedFile.nodes_of(parsed, "member_expression")
+        for i in 0..members.len() {
+            let m = members[i]
+            let prop = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, m, "property"))
+            if is_exposed_secret_prop(prop) {
+                let line = pristine.syntax.ParsedFile.line_of(parsed, m)
+                let key = "${line}:${prop}"
+                if !reported.contains(key) {
+                    reported.insert(move key)
+                    findings.push(af(
+                        parsed,
+                        m,
+                        .Error,
+                        "client-exposed env var '${prop}' leaks a secret into the browser bundle; move it to server-only code without the NEXT_PUBLIC_/VITE_ prefix",
+                    ))
+                }
+            }
+        }
+    }
+    if findings.len() > 1 {
+        findings.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    findings
+}
+

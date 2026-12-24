@@ -1,0 +1,21 @@
+namespace pristine.checks.rules.dep_6_directory_direction
+
+test "dep_6_detects_cross_directory_cycle_without_file_cycle" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/alpha/a.rs", target: "src/beta/b.rs", line: 1 },
+        pristine.imports.ImportEdge { source: "src/beta/c.rs", target: "src/alpha/d.rs", line: 1 },
+    ]
+    let files: [str; 4] = ["src/alpha/a.rs", "src/alpha/d.rs", "src/beta/b.rs", "src/beta/c.rs"]
+    let found = detect_from_edges(files, files, edges.view_of(), Set.new())
+    assert found.len() == 1
+    assert found[0].severity == .Error
+    assert found[0].message.contains("bidirectional directory dependency")
+}
+
+test "dep_6_accepts_one_way_directory_flow" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/api/handler.rs", target: "src/domain/order.rs", line: 1 },
+    ]
+    let files: [str; 2] = ["src/api/handler.rs", "src/domain/order.rs"]
+    assert detect_from_edges(files, files, edges.view_of(), Set.new()).len() == 0
+}

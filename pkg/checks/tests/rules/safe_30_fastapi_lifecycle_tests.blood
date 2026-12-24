@@ -1,0 +1,11 @@
+namespace pristine.checks.rules.safe_30_fastapi_lifecycle
+
+test "safe_30 flags on_event and wildcard cors" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "from fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\napp = FastAPI()\napp.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n@app.on_event('startup')\nasync def start():\n    pass\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("app.py", .Python, src, false))
+        assert(hits.len() == 2)
+        assert(hits[0].line == 4)
+        assert(hits[1].line == 5)
+    }
+}

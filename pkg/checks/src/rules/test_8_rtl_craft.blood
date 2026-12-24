@@ -1,0 +1,336 @@
+/// TEST-8: React Testing Library Craft (JS/TS/JSX/TSX).
+namespace pristine.checks.rules.test_8_rtl_craft
+
+priv const CHECK_ID: str = "TEST-8"
+priv const DOM_QUERY_MESSAGE: str = "query by accessible role/label (getByRole, getByLabelText) instead of fragile DOM selectors"
+priv const SNAPSHOT_MESSAGE: str = "avoid whole-DOM snapshots that couple tests to markup and Tailwind classes; assert visible behavior"
+priv const WAITFOR_EVENT_MESSAGE: str = "do not fire user/DOM events inside waitFor(); waitFor retries and re-triggers side effects"
+priv const TESTING_LIBRARY: str = "@testing-library/"
+priv const RTL_MARKERS: [str; 4] = ["fireEvent", "userEvent", "waitFor(", "screen."]
+priv const FRAGILE_PROPERTIES: [str; 3] = ["querySelector", "querySelectorAll", "getElementsByClassName"]
+priv const CONTAINER_CHILDREN: [str; 2] = ["firstChild", "children"]
+priv const SNAPSHOT_MATCHERS: [str; 2] = ["toMatchSnapshot", "toMatchInlineSnapshot"]
+priv const WHOLE_DOM_TARGETS: [str; 2] = ["container", "baseElement"]
+priv const EXPECT_CALLEES: [str; 2] = ["expect", "expect.soft"]
+priv const USER_EVENT_METHODS: [str; 16] = [
+    "click",
+    "dblClick",
+    "tripleClick",
+    "type",
+    "clear",
+    "selectOptions",
+    "deselectOptions",
+    "upload",
+    "hover",
+    "unhover",
+    "keyboard",
+    "pointer",
+    "tab",
+    "paste",
+    "copy",
+    "cut",
+]
+
+priv fn is_script_lang(lang: pristine.syntax.Language) -> bool {
+    lang == .JavaScript || lang == .TypeScript || lang == .Tsx
+}
+
+priv fn unwrap_expression(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<u32> {
+    let cur = node
+    while cur is .Some(nid) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+        if k != "parenthesized_expression" && k != "await_expression" {
+            return .Some(nid)
+        }
+        cur = pristine.syntax.ParsedFile.first_named_child(parsed, nid)
+    }
+    cur
+}
+
+priv fn rtl_finding(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    severity: pristine.model.Severity,
+    message: str,
+) -> pristine.model.Finding {
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, severity, message)
+}
+
+priv fn needs_check(parsed: pristine.syntax.ParsedFile) -> bool {
+    if !parsed.is_test || !is_script_lang(parsed.language) {
+        return false
+    }
+    if parsed.text.contains(TESTING_LIBRARY) {
+        return true
+    }
+    if parsed.language == .Tsx {
+        for i in 0..RTL_MARKERS.len() {
+            if parsed.text.contains(RTL_MARKERS[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_container_ref(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> bool {
+    let .Some(expr) = unwrap_expression(parsed, node) else {
+        return false
+    }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+    if k == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, expr) == "container"
+    }
+    if k == "member_expression" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, expr, "property") is .Some(prop) {
+            return pristine.syntax.ParsedFile.text_of(parsed, prop) == "container"
+        }
+    }
+    false
+}
+
+priv fn is_fragile_query(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "member_expression" {
+        return false
+    }
+    let .Some(prop) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "property") else {
+        return false
+    }
+    pristine.checks.core.str_in(FRAGILE_PROPERTIES, pristine.syntax.ParsedFile.text_of(parsed, prop))
+}
+
+priv fn dom_call_findings(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains("querySelector") && !parsed.text.contains("getElementsByClassName") {
+        return
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        if is_fragile_query(parsed, calls[i]) {
+            findings.push(rtl_finding(parsed, calls[i], .Warning, DOM_QUERY_MESSAGE))
+        }
+    }
+}
+
+priv fn container_property_findings(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains("container") || (!parsed.text.contains("firstChild") && !parsed.text.contains("children")) {
+        return
+    }
+    let members = pristine.syntax.ParsedFile.nodes_of(parsed, "member_expression")
+    for i in 0..members.len() {
+        let member = members[i]
+        let .Some(prop) = pristine.syntax.ParsedFile.child_by_field(parsed, member, "property") else {
+            continue
+        }
+        if pristine.checks.core.str_in(CONTAINER_CHILDREN, pristine.syntax.ParsedFile.text_of(parsed, prop)) {
+            if is_container_ref(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, member, "object")) {
+                findings.push(rtl_finding(parsed, member, .Warning, DOM_QUERY_MESSAGE))
+            }
+        }
+    }
+}
+
+priv fn user_event_bindings(parsed: pristine.syntax.ParsedFile) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if !parsed.text.contains("userEvent") || !parsed.text.contains("setup") {
+        return names
+    }
+    let kinds: [str; 2] = ["variable_declarator", "assignment_expression"]
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let is_decl = pristine.syntax.ParsedFile.kind_of(parsed, node) == "variable_declarator"
+        let target_field = if is_decl { "name" } else { "left" }
+        let value_field = if is_decl { "value" } else { "right" }
+        let .Some(target) = pristine.syntax.ParsedFile.child_by_field(parsed, node, target_field) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, target) != "identifier" {
+            continue
+        }
+        let .Some(val) = unwrap_expression(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, value_field)) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, val) == "call_expression"
+            && pristine.syntax.callee_of(parsed, val) == "userEvent.setup"
+        {
+            names.insert(pristine.syntax.ParsedFile.text_of(parsed, target))
+        }
+    }
+    names
+}
+
+priv fn is_event_side_effect(parsed: pristine.syntax.ParsedFile, call: u32, user_vars: Set<str>) -> bool {
+    let callee = pristine.syntax.callee_of(parsed, call)
+    if callee == "fireEvent" || callee.starts_with("fireEvent.") || callee.starts_with("userEvent.") {
+        return true
+    }
+    if user_vars.len() == 0 {
+        return false
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "member_expression" {
+        return false
+    }
+    let .Some(obj) = unwrap_expression(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, obj) != "identifier" {
+        return false
+    }
+    if !user_vars.contains(pristine.syntax.ParsedFile.text_of(parsed, obj)) {
+        return false
+    }
+    let .Some(prop) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "property") else {
+        return false
+    }
+    pristine.checks.core.str_in(USER_EVENT_METHODS, pristine.syntax.ParsedFile.text_of(parsed, prop))
+}
+
+priv fn waitfor_body(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let callee = pristine.syntax.callee_of(parsed, call)
+    if callee != "waitFor" && !callee.ends_with(".waitFor") {
+        return .None
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let .Some(first) = unwrap_expression(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, args)) else {
+        return .None
+    }
+    let fk = pristine.syntax.ParsedFile.kind_of(parsed, first)
+    if fk != "arrow_function" && fk != "function_expression" {
+        return .None
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, first, "body") else {
+        return .None
+    }
+    if pristine.checks.core.str_in(pristine.syntax.FUNCTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, body)) {
+        return .None
+    }
+    .Some(body)
+}
+
+priv fn waitfor_side_effect_findings(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains("waitFor") || (!parsed.text.contains("fireEvent") && !parsed.text.contains("userEvent")) {
+        return
+    }
+    let user_vars = user_event_bindings(parsed)
+    let seen: Set<u32> = Set.new()
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let .Some(body) = waitfor_body(parsed, calls[i]) else {
+            continue
+        }
+        let owned = pristine.checks.testing.owned_calls(parsed, body)
+        for j in 0..owned.len() {
+            let inner = owned[j]
+            let start = pristine.syntax.ParsedFile.node(parsed, inner).start_byte
+            if seen.contains(start) {
+                continue
+            }
+            if is_event_side_effect(parsed, inner, user_vars) {
+                seen.insert(start)
+                findings.push(rtl_finding(parsed, inner, .Error, WAITFOR_EVENT_MESSAGE))
+            }
+        }
+    }
+}
+
+priv fn is_whole_dom_target(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> bool {
+    let .Some(expr) = unwrap_expression(parsed, node) else {
+        return false
+    }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+    if k == "identifier" {
+        return pristine.checks.core.str_in(WHOLE_DOM_TARGETS, pristine.syntax.ParsedFile.text_of(parsed, expr))
+    }
+    if k == "member_expression" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, expr, "property") is .Some(prop) {
+            return pristine.checks.core.str_in(WHOLE_DOM_TARGETS, pristine.syntax.ParsedFile.text_of(parsed, prop))
+        }
+        return false
+    }
+    if k == "call_expression" {
+        let callee = pristine.syntax.callee_of(parsed, expr)
+        return callee == "asFragment" || callee.ends_with(".asFragment")
+    }
+    false
+}
+
+priv fn snapshot_expect(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "member_expression" {
+        return .None
+    }
+    let .Some(prop) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "property") else {
+        return .None
+    }
+    if !pristine.checks.core.str_in(SNAPSHOT_MATCHERS, pristine.syntax.ParsedFile.text_of(parsed, prop)) {
+        return .None
+    }
+    let .Some(expect_call) = unwrap_expression(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")) else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, expect_call) != "call_expression" {
+        return .None
+    }
+    if pristine.checks.core.str_in(EXPECT_CALLEES, pristine.syntax.callee_of(parsed, expect_call)) {
+        .Some(expect_call)
+    } else {
+        .None
+    }
+}
+
+priv fn snapshot_findings(parsed: pristine.syntax.ParsedFile, mut findings: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains("toMatchSnapshot") && !parsed.text.contains("toMatchInlineSnapshot") {
+        return
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(expect_call) = snapshot_expect(parsed, call) else {
+            continue
+        }
+        let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, expect_call, "arguments") else {
+            continue
+        }
+        let first = pristine.syntax.ParsedFile.first_named_child(parsed, args)
+        if is_whole_dom_target(parsed, first) {
+            findings.push(rtl_finding(parsed, call, .Warning, SNAPSHOT_MESSAGE))
+        }
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !needs_check(parsed) {
+        return []
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    dom_call_findings(parsed, mut findings)
+    container_property_findings(parsed, mut findings)
+    waitfor_side_effect_findings(parsed, mut findings)
+    snapshot_findings(parsed, mut findings)
+    findings.sort_by { a, b =>
+        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+    }
+    findings
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        "React Testing Library Craft",
+        "check",
+        "React Testing Library anti-patterns in JS/TS/JSX/TSX test files importing @testing-library/: fragile DOM selector/child queries, user/DOM events fired inside waitFor() callbacks, and whole-DOM snapshots on container, baseElement, or asFragment().",
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+

@@ -1,9 +1,0 @@
-import socket
-from urllib.request import urlopen
-import redis
-import redis.asyncio
-redis.Redis(connection_pool=pool)
-redis.asyncio.Redis(connection_pool=pool)
-redis.from_url('redis://localhost:6379/0?socket_timeout=5')
-urlopen(url, None, None)
-socket.create_connection(addr, None)

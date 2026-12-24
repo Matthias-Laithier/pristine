@@ -1,6 +1,0 @@
-def upgrade(op, sa):
-    op.add_column("users", sa.Column("role", sa.String(), nullable=False))
-    op.add_column("users", sa.Column("role", sa.String(), nullable=False, server_default="user"))
-    op.add_column("users", sa.Column("role", sa.String(), nullable=True))
-    op.add_column(table="users", column=sa.Column("role", sa.String(), nullable=False))
-    op.add_column("users", "not-a-column")

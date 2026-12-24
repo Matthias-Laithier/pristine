@@ -1,0 +1,520 @@
+/// Fallible Operations Silently Defaulted (`SAFE-44`).
+namespace pristine.checks.rules.safe_44_silent_defaults
+
+priv const CHECK_ID: str = "SAFE-44"
+priv const TITLE: str = "Fallible Operations Silently Defaulted"
+priv const SUMMARY: str = "Known fallible Rust operations (filesystem/IO, deserialization, `.parse()`, UTF-8, `try_from`/`try_into`, locks, `Command::output`/`status`) whose `Result` error is silently replaced with a default or fallback via `.unwrap_or_default()`, `.unwrap_or(...)`, `.unwrap_or_else(|_| <default>)`, `.ok().unwrap_or*()`, or an unguarded/unlogged `Err(_)` match arm returning a default/literal (warning). `Option` lookups, serialization (`to_*`), `env::var`/`canonicalize`/`duration_since`, lossless best-effort fallbacks preserving the original input, explicit boolean fallbacks, guarded `Err(_) if ...`, recovery calls/control flow, logged errors, and test scopes are exempt."
+
+priv const FALLIBLE_SCOPED_CALLS: [str; 21] = [
+    "fs::read",
+    "fs::read_to_string",
+    "fs::write",
+    "fs::metadata",
+    "fs::read_dir",
+    "File::open",
+    "File::create",
+    "serde_json::from_str",
+    "serde_json::from_slice",
+    "serde_json::from_value",
+    "serde_json::from_reader",
+    "toml::from_str",
+    "serde_yaml::from_str",
+    "bincode::deserialize",
+    "String::from_utf8",
+    "str::from_utf8",
+    "Url::parse",
+    "Uri::from_str",
+    "IpAddr::from_str",
+    "SocketAddr::from_str",
+    "TryFrom::try_from",
+]
+
+priv const FALLIBLE_ZERO_ARG_METHODS: [str; 5] = ["parse", "try_into", "lock", "read", "write"]
+priv const FALLIBLE_ONE_ARG_METHODS: [str; 3] = ["read_to_string", "read_to_end", "write_all"]
+priv const COMMAND_METHODS: [str; 2] = ["output", "status"]
+
+priv const LOG_MARKERS: [str; 9] = [
+    "warn!",
+    "error!",
+    "debug!",
+    "info!",
+    "trace!",
+    "eprintln!",
+    "println!",
+    "log::",
+    "tracing::",
+]
+priv const EMPTY_FALLBACK_SUFFIXES: [str; 2] = ["::default()", "::new()"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_RUST_AND_BLOOD,
+        run,
+    )
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t' || s.byte(start) == '\n' || s.byte(start) == '\r') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t' || s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+priv fn trim_pipes_ws(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == '|' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == '|' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+priv fn strip_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn method_call_parts(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(u32, str, u32)> {
+    let .Some((recv, method)) = pristine.checks.boundaries.rust_method_call(parsed, call) else {
+        return .None
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    .Some((recv, method, args))
+}
+
+priv fn named_arg_count(parsed: pristine.syntax.ParsedFile, args: u32) -> u64 {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    kids.len()
+}
+
+priv fn peel_step(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "await_expression" {
+        return pristine.syntax.ParsedFile.first_named_child(parsed, node)
+    }
+    if kind == "call_expression" {
+        let .Some((recv, method, args)) = method_call_parts(parsed, node) else {
+            return .None
+        }
+        if method == "ok" && named_arg_count(parsed, args) == 0 {
+            return .Some(recv)
+        }
+    }
+    .None
+}
+
+priv fn peel_ok_and_await(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    while peel_step(parsed, pristine.checks.core.unwrap_parens(parsed, cur)) is .Some(next) {
+        cur = next
+    }
+    pristine.checks.core.unwrap_parens(parsed, cur)
+}
+
+priv fn matching_scoped_fallible(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some((path, _)) = pristine.checks.boundaries.call_path(parsed, call) else {
+        return .None
+    }
+    for i in 0..FALLIBLE_SCOPED_CALLS.len() {
+        let candidate = FALLIBLE_SCOPED_CALLS[i]
+        if path == candidate || path.ends_with("::${candidate}") {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+priv fn fallible_operation_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call_expression" {
+        return .None
+    }
+    if matching_scoped_fallible(parsed, node) is .Some(path) {
+        return .Some(path)
+    }
+    let .Some((recv, method, args)) = method_call_parts(parsed, node) else {
+        return .None
+    }
+    let arity = named_arg_count(parsed, args)
+    if arity == 0 && pristine.syntax.contains_str(FALLIBLE_ZERO_ARG_METHODS, method) {
+        return .Some(method)
+    }
+    if arity == 1 && pristine.syntax.contains_str(FALLIBLE_ONE_ARG_METHODS, method) {
+        return .Some(method)
+    }
+    if arity == 0
+        && pristine.syntax.contains_str(COMMAND_METHODS, method)
+        && pristine.syntax.ParsedFile.text_of(parsed, recv).contains("Command::new")
+    {
+        return .Some(method)
+    }
+    .None
+}
+
+priv fn peel_reference(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "reference_expression" {
+        return .None
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") {
+        .Some(v) => .Some(v),
+        .None => pristine.syntax.ParsedFile.first_named_child(parsed, node),
+    }
+}
+
+priv fn base_identifier(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let cur = node
+    while peel_reference(parsed, pristine.checks.core.unwrap_parens(parsed, cur)) is .Some(next) {
+        cur = next
+    }
+    let base = pristine.checks.core.unwrap_parens(parsed, cur)
+    if pristine.syntax.ParsedFile.kind_of(parsed, base) == "identifier" {
+        .Some(pristine.syntax.ParsedFile.text_of(parsed, base))
+    } else {
+        .None
+    }
+}
+
+priv fn input_identifier(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    if method_call_parts(parsed, call) is .Some((recv, _, _)) {
+        return base_identifier(parsed, recv)
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    if kids.len() != 1 {
+        return .None
+    }
+    base_identifier(parsed, kids[0])
+}
+
+priv fn expr_references_ident(parsed: pristine.syntax.ParsedFile, node: u32, ident: str) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, node) == ident
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if expr_references_ident(parsed, kids[i], ident) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn preserves_original_input(parsed: pristine.syntax.ParsedFile, fallback: u32, target: u32) -> bool {
+    if input_identifier(parsed, target) is .Some(ident) {
+        return expr_references_ident(parsed, fallback, ident)
+    }
+    false
+}
+
+priv fn has_log_marker(text: str) -> bool {
+    for i in 0..LOG_MARKERS.len() {
+        if text.contains(LOG_MARKERS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_default_fallback_expr(parsed: pristine.syntax.ParsedFile, expr: u32) -> bool {
+    let text = trim_ws(pristine.syntax.ParsedFile.text_of(parsed, expr))
+    if has_log_marker(text) {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+    if kind == "integer_literal" || kind == "float_literal" || kind == "string_literal" || kind == "unit_expression" {
+        return true
+    }
+    if kind == "identifier" {
+        return text == "None"
+    }
+    if kind == "block" {
+        return pristine.syntax.ParsedFile.node(parsed, expr).named_child_count == 0
+    }
+    if kind == "call_expression" {
+        for i in 0..EMPTY_FALLBACK_SUFFIXES.len() {
+            if text.ends_with(EMPTY_FALLBACK_SUFFIXES[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn closure_silently_defaults(parsed: pristine.syntax.ParsedFile, closure: u32, target: u32) -> bool {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, closure, "parameters") else {
+        return false
+    }
+    let param_text = trim_pipes_ws(pristine.syntax.ParsedFile.text_of(parsed, params))
+    if !param_text.is_empty() && !param_text.starts_with("_") {
+        return false
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, closure, "body") else {
+        return false
+    }
+    !preserves_original_input(parsed, body, target)
+        && is_default_fallback_expr(parsed, pristine.checks.core.unwrap_parens(parsed, body))
+}
+
+priv fn silent_sink_label(
+    parsed: pristine.syntax.ParsedFile,
+    method: str,
+    args: u32,
+    target: u32,
+) -> Option<str> {
+    let arity = named_arg_count(parsed, args)
+    if method == "unwrap_or_default" && arity == 0 {
+        return .Some(".unwrap_or_default()")
+    }
+    if method == "unwrap_or" && arity == 1 {
+        let .Some(fallback) = pristine.syntax.ParsedFile.first_named_child(parsed, args) else {
+            return .None
+        }
+        let fb = pristine.checks.core.unwrap_parens(parsed, fallback)
+        if !preserves_original_input(parsed, fallback, target) && pristine.syntax.ParsedFile.kind_of(parsed, fb) != "boolean_literal" {
+            return .Some(".unwrap_or(...)")
+        }
+        return .None
+    }
+    if method == "unwrap_or_else" && arity == 1 {
+        let .Some(closure) = pristine.syntax.ParsedFile.first_named_child(parsed, args) else {
+            return .None
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, closure) == "closure_expression"
+            && closure_silently_defaults(parsed, closure, target)
+        {
+            return .Some(".unwrap_or_else(|_| ...)")
+        }
+    }
+    .None
+}
+
+priv fn has_match_guard(parsed: pristine.syntax.ParsedFile, pattern: u32) -> bool {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, pattern, "condition").is_some() {
+        return true
+    }
+    let kids = pristine.syntax.ParsedFile.children(parsed, pattern)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "if" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_silent_err_arm(parsed: pristine.syntax.ParsedFile, arm: u32) -> bool {
+    let .Some(pattern) = pristine.syntax.ParsedFile.child_by_field(parsed, arm, "pattern") else {
+        return false
+    }
+    if has_match_guard(parsed, pattern) {
+        return false
+    }
+    let pat_text = strip_ws(pristine.syntax.ParsedFile.text_of(parsed, pattern))
+    if !pat_text.starts_with("Err(_") {
+        return false
+    }
+    let .Some(value) = pristine.syntax.ParsedFile.child_by_field(parsed, arm, "value") else {
+        return false
+    }
+    is_default_fallback_expr(parsed, pristine.checks.core.unwrap_parens(parsed, value))
+}
+
+priv fn call_finding(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<pristine.model.Finding> {
+    let .Some((recv, sink, args)) = method_call_parts(parsed, call) else {
+        return .None
+    }
+    if sink != "unwrap_or_default" && sink != "unwrap_or" && sink != "unwrap_or_else" {
+        return .None
+    }
+    let target = peel_ok_and_await(parsed, recv)
+    let .Some(op) = fallible_operation_name(parsed, target) else {
+        return .None
+    }
+    let .Some(sink_label) = silent_sink_label(parsed, sink, args, target) else {
+        return .None
+    }
+    if pristine.checks.core.is_in_test(parsed, call) {
+        return .None
+    }
+    let message = "fallible `${op}` error is silently replaced with a fallback via `${sink_label}`; propagate with `?` or log/handle the error explicitly"
+    .Some(pristine.checks.core.finding_at(parsed, call, CHECK_ID, .Warning, message))
+}
+
+priv fn match_finding(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<pristine.model.Finding> {
+    let .Some(raw_value) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") else {
+        return .None
+    }
+    let value = peel_ok_and_await(parsed, raw_value)
+    let .Some(op) = fallible_operation_name(parsed, value) else {
+        return .None
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let has_silent_err = for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "match_arm" && is_silent_err_arm(parsed, kids[i]) {
+            break true
+        }
+    } else { false }
+    if !has_silent_err || pristine.checks.core.is_in_test(parsed, node) {
+        return .None
+    }
+    let message = "fallible `${op}` error is silently replaced with a fallback via `Err(_)` match arm; propagate with `?` or log/handle the error explicitly"
+    .Some(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, message))
+}
+
+priv const BLOOD_FALLIBLE_CALLS: [str; 12] = [
+    "std.sys.Fs.read_text",
+    "Fs.read_text",
+    "std.sys.Fs.read",
+    "Fs.read",
+    "std.sys.Fs.write",
+    "Fs.write",
+    "std.sys.Fs.list",
+    "Fs.list",
+    "std.json.parse",
+    "Json.parse",
+    "std.sys.Process.run",
+    "Process.run",
+]
+priv const BLOOD_LOG_MARKERS: [str; 5] = ["std.Log.", "Log.", "eprintln", "println", "dbg("]
+priv const BLOOD_DEFAULT_BODIES: [str; 8] = ["\"\"", "0", "0.0", "[]", "{}", "()", ".None", "None"]
+
+priv fn blood_fallible_prefix(text: str) -> Option<str> {
+    for i in 0..BLOOD_FALLIBLE_CALLS.len() {
+        let name = BLOOD_FALLIBLE_CALLS[i]
+        if text.contains("${name}(") {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn blood_has_log_marker(text: str) -> bool {
+    for i in 0..BLOOD_LOG_MARKERS.len() {
+        if text.contains(BLOOD_LOG_MARKERS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn blood_is_silent_default_body(body: str) -> bool {
+    if blood_has_log_marker(body) {
+        return false
+    }
+    let compact = strip_ws(body)
+    for i in 0..BLOOD_DEFAULT_BODIES.len() {
+        if compact == BLOOD_DEFAULT_BODIES[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn blood_is_wildcard_catch_pat(pat: str) -> bool {
+    let trimmed = trim_ws(pat)
+    trimmed == "_" || trimmed.ends_with("{..}") || trimmed.ends_with("{ .. }")
+}
+
+priv fn run_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || !parsed.text.contains("catch") {
+        return []
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    let clauses = pristine.syntax.ParsedFile.nodes_of(parsed, "catch_clause")
+    for i in 0..clauses.len() {
+        let clause = clauses[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, clause) {
+            continue
+        }
+        let clause_line = pristine.syntax.ParsedFile.line_of(parsed, clause)
+        let context_text = match pristine.syntax.ParsedFile.parent_of(parsed, clause) {
+            .Some(p) => pristine.syntax.ParsedFile.text_of(parsed, p),
+            .None => pristine.syntax.ParsedFile.line_str(parsed, clause_line),
+        }
+        let .Some(op) = blood_fallible_prefix(context_text) else {
+            continue
+        }
+        let arms = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, clause, ["catch_arm"])
+        let reported = false
+        for j in 0..arms.len() {
+            if reported {
+                break
+            }
+            let raw = trim_ws(pristine.syntax.ParsedFile.text_of(parsed, arms[j]))
+            let arrow = raw.find("=>") catch { NotFound { .. } => continue }
+            let pat = raw[0..arrow]
+            let body = raw[(arrow + 2)..raw.len()]
+            if blood_is_wildcard_catch_pat(pat) && blood_is_silent_default_body(body) {
+                let message = "fallible `${op}` error is silently replaced with a default in `catch`; handle or propagate the error explicitly"
+                findings.push(pristine.checks.core.finding_at(parsed, clause, CHECK_ID, .Warning, message))
+                reported = true
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut findings)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language == .Blood {
+        return run_blood(parsed)
+    }
+    if pristine.checks.core.is_exempt_rust_file(parsed) {
+        return []
+    }
+    let has_unwrap_or = parsed.text.contains("unwrap_or")
+    let has_err = parsed.text.contains("Err")
+    if !has_unwrap_or && !has_err {
+        return []
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    if has_unwrap_or {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            if call_finding(parsed, calls[i]) is .Some(f) {
+                findings.push(move f)
+            }
+        }
+    }
+    if has_err {
+        let matches = pristine.syntax.ParsedFile.nodes_of(parsed, "match_expression")
+        for i in 0..matches.len() {
+            if match_finding(parsed, matches[i]) is .Some(f) {
+                findings.push(move f)
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut findings)
+}

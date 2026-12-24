@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.str_33_boolean_flags
+
+test "str_33 detects 3+ bool params in rust and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/flags.rs", .Rust, "fn sync(path: &str, dry_run: bool, force: bool, verbose: bool) {\n    let _ = (path, dry_run, force, verbose);\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-33")
+        assert(rs_hits[0].severity == .Warning)
+    }
+
+    let b_src = "namespace demo\npub fn sync(dry_run: bool, force: bool, verbose: bool) {\n    let _ = dry_run\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/flags.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-33")
+    assert(b_hits[0].severity == .Warning)
+}

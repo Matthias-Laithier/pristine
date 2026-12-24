@@ -1,0 +1,25 @@
+namespace pristine.checks.rules.safe_42_rust_safety
+
+test "safe_42 flags unsafe, unwrap, panic, lock across await" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "fn demo(x: Option<i32>) -> i32 {\n    unsafe { x.unwrap() }\n}\n"
+        let p = pristine.syntax.ParsedFile.parse("src/safety.rs", .Rust, src, false)
+        let hits = run(p)
+        assert(hits.len() == 2)
+        assert(hits[0].check_id == "SAFE-42")
+        assert(hits[0].severity == .Error)
+
+        let lock_bad = "async fn f(m: std::sync::Mutex<i32>) {\n    let g = m.lock().unwrap();\n    work().await;\n}\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/lock.rs", .Rust, lock_bad, false)
+        let hits2 = run(p2)
+        assert(hits2.len() >= 1)
+
+        let bin_exit = "fn main() { std::process::exit(1); }\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/main.rs", .Rust, bin_exit, false)
+        assert(run(p3).len() == 0)
+
+        let lib_exit = "fn abort_now() { std::process::exit(1); }\n"
+        let p4 = pristine.syntax.ParsedFile.parse("src/lib.rs", .Rust, lib_exit, false)
+        assert(run(p4).len() == 1)
+    }
+}

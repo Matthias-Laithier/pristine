@@ -1,0 +1,18 @@
+namespace pristine.checks.rules.str_29_reexport_barrels
+
+test "str_29 flags pure re-export barrels in python and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/barrel.py", .Python, "from .a import Foo\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-29")
+
+        let rs = pristine.syntax.ParsedFile.parse("src/orders/reexports.rs", .Rust, "pub use crate::orders::model::Order;\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-29")
+
+        let facade = pristine.syntax.ParsedFile.parse("src/orders/mod.rs", .Rust, "pub use crate::orders::model::Order;\n", false)
+        assert(run(facade).len() == 0)
+    }
+}

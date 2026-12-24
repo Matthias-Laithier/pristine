@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Code structure, architecture, and defect checks for Python, JavaScript, TypeScript, and Rust.</p>
+<p align="center">Code structure, architecture, and defect checks for Python, JavaScript, TypeScript, Rust, and Blood.</p>
 
 <p align="center">
   <a href="https://pypi.org/project/pristine-cli/"><img src="https://img.shields.io/badge/PyPI-pristine--cli-blue" alt="PyPI"></a>
@@ -25,9 +25,9 @@ uv tool install pristine-cli
 
 To update later, run `uv tool upgrade pristine-cli`. The installed command is `pristine`.
 
-`pristine-cli` is a **CLI-only** distribution: wheels ship only the native Rust `pristine` executable with bundled grammars and no importable `pristine` Python package (breaking change from earlier pure-Python releases). Prebuilt wheels are published for Linux (`x86_64`, `aarch64`) and macOS (`universal2`); Windows is not supported.
+`pristine-cli` is a **CLI-only** distribution: wheels ship only the native Blood `pristine` executable with bundled grammars and no importable `pristine` Python package.
 
-To build from a source checkout, use Rust 1.90+ and `cargo install --locked --path .`. Repository development checks (`make check`) also use Python 3.15+ and `uv` for CLI integration tests and benchmarks.
+To build from a source checkout, use Blood `0.0.19` and `blood build pristine.app.main -o target/release/pristine`. Repository development checks (`make check`) also use Python 3.15+ and `uv` for CLI integration tests and benchmarks.
 
 ## Quick start
 
@@ -49,9 +49,9 @@ Before coding, run `pristine guide`. Run `pristine check` on touched directories
 
 ## What it checks
 
-`pristine checks --json` includes `scope` (`file`, `path`, or `project`) and a `languages` array for each check. Use `--language` with `rust`, `python`, `javascript` (including JSX), `typescript` (including TSX), or `sql` (migration paths only). An empty array marks language-independent checks such as asset placement and project tooling. The filter applies to the catalog; `pristine check` selects checks from the files it discovers.
+`pristine checks --json` includes `scope` (`file`, `path`, or `project`) and a `languages` array for each check. Use `--language` with `blood`, `rust`, `python`, `javascript` (including JSX), `typescript` (including TSX), or `sql` (migration paths only). An empty array marks language-independent checks such as asset placement and project tooling. The filter applies to the catalog; `pristine check` selects checks from the files it discovers.
 
-Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, and `.rs`. Run Pristine alongside your formatter, linter, type checker, and test suite.
+Checks cover `.blood`, `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, and `.rs`. Run Pristine alongside your formatter, linter, type checker, and test suite.
 
 - **Structure (`STR`)** - file and function size, nesting depth, comments, exact and structural (renamed-variable) function clones, directory layout, and module cohesion.
 - **Dependencies (`DEP`)** - import cycles, unidirectional directory flow, public facades, fan-out and unstable hubs, dead modules, scattered contract strings, full-stack API parity, and declared package dependencies.
@@ -61,7 +61,7 @@ Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`
 
 Run `pristine checks [ID|GROUP]` to print exact coverage and exemptions.
 
-To add a native file, path or project check, put its descriptor, implementation and tests in `src/checks/rules/<group>_<number>_<name>/mod.rs`. Cargo discovers the rule on the next build. See `docs/extending-checks.md` in the source checkout for examples and `benchmarks/README.md` for comparing two CLI builds.
+To add a native file, path or project check, put its descriptor, implementation and tests in `pkg/checks/src/rules/<group>_<number>_<name>.blood` and run `make sync-rules`. See `docs/extending-checks.md` in the source checkout for examples and `benchmarks/README.md` for comparing two CLI builds.
 
 For Rust, `pristine checks SAFE --language rust` lists patterns such as discarded I/O errors, detached Tokio tasks, synchronous lock guards held across `.await`, and unbounded queues. `pristine checks TEST --language rust` covers inline tests and separate test files. Pristine uses syntax and local bindings to recognize these patterns. It does not expand arbitrary macros, resolve all receiver types, or follow values through other functions. Run `cargo clippy` and `cargo test` alongside it.
 

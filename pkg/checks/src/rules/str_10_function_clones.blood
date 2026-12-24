@@ -1,0 +1,243 @@
+namespace pristine.checks.rules.str_10_function_clones
+
+priv const CHECK_ID: str = "STR-10"
+priv const TITLE: str = "Identical Function Bodies"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Python and Rust functions and methods whose bodies of at least 6 statements are identical after parsing, identifiers included, across the repository. Test, generated, vendored, migration, and template files, overloads, abstract methods, and protocol stubs are exempt. Each group is reported once, on its first checked member. JS/TS functions, methods, and block-bodied arrows use exact syntax trees, including identifiers and literal spelling, with comments and optional semicolons ignored, at the same threshold."
+priv const EXTRACTION_ADVICE: str = "extract the shared behavior into one function or method that every caller uses"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_CLONES,
+    )
+}
+
+priv fn compare_body(
+    a: pristine.checks.core.FunctionBody,
+    b: pristine.checks.core.FunctionBody,
+) -> Ordering {
+    if a.path < b.path {
+        .Less
+    } else if a.path > b.path {
+        .Greater
+    } else if a.line != b.line {
+        if a.line < b.line { .Less } else { .Greater }
+    } else if a.name < b.name {
+        .Less
+    } else if a.name > b.name {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn decode_clone_record(path: str, rec: pristine.model.CloneBlockRecord) -> Option<pristine.checks.core.FunctionBody> {
+    let parts = rec.fingerprint.split(pristine.checks.core.SEPARATOR)
+    if parts.len() != 2 {
+        return .None
+    }
+    let shape = parts[0]
+    let name = parts[1]
+    if shape.is_empty() || name.is_empty() {
+        return .None
+    }
+    .Some(pristine.checks.core.FunctionBody {
+        path: path.clone(),
+        line: rec.line,
+        name: name.clone(),
+        shape: shape.clone(),
+    })
+}
+
+priv fn first_checked_member(
+    group: [pristine.checks.core.FunctionBody],
+    checked: Set<str>,
+) -> Option<pristine.checks.core.FunctionBody> {
+    for i in 0..group.len() {
+        if checked.contains(group[i].path) {
+            return .Some(group[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_exempt_folder(part: str) -> bool {
+    let low = pristine.checks.core.ascii_lower_str(part)
+    low == "alembic" || low == "template" || low == "templates"
+        || low.contains("migration") || low.ends_with("generated")
+}
+
+priv fn compares_directory(dir: str) -> bool {
+    if dir.is_empty() || dir == "." {
+        return true
+    }
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if pristine.files.is_vendored_dir_name(p)
+            || pristine.files.holds_test_material(p)
+            || is_exempt_folder(p)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compared_path(path: str) -> bool {
+    let dir = pristine.checks.core.dir_of(path)
+    let name = pristine.checks.core.base_name(path)
+    compares_directory(dir)
+        && name != pristine.files.PYTEST_CONFTEST
+        && !pristine.files.is_test_file_name(name)
+}
+
+priv fn push_clone_record(
+    mut by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>>,
+    path: str,
+    rec: pristine.model.CloneBlockRecord,
+) {
+    if decode_clone_record(path, rec) is .Some(body) {
+        let key = body.shape.clone()
+        let bucket = by_shape.lookup(key) ?? []
+        bucket.push(body)
+        by_shape.insert(move key, move bucket)
+    }
+}
+
+priv fn collect_script_outcome(
+    path: str,
+    outcome: pristine.model.Outcome,
+    mut checked: Set<str>,
+    mut by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>>,
+    mut failures: Vec<pristine.model.Finding>,
+) needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if !pristine.checks.core.is_script_path(path) {
+        return
+    }
+    match outcome {
+        .Unchecked { reason } => {
+            if pristine.checks.core.is_script_parse_failure(reason) {
+                failures.push(pristine.model.Finding.verification(
+                    path,
+                    1,
+                    CHECK_ID,
+                    .Error,
+                    pristine.checks.core.SYNTAX_RECOVERY_REASON,
+                ))
+            }
+        }
+        .Skipped { reason } => {
+            if reason != pristine.files.SKIP_GENERATED {
+                return
+            }
+            let .Some(text) = pristine.imports.read_source_text(path) else {
+                return
+            }
+            if text.is_empty() || pristine.files.is_generated(text) {
+                return
+            }
+            let .Some(lang) = pristine.checks.core.script_language_of(path) else {
+                return
+            }
+            let parsed = pristine.syntax.ParsedFile.parse(path, lang, text, false)
+            if pristine.syntax.ParsedFile.has_error(parsed) {
+                failures.push(pristine.model.Finding.verification(
+                    path,
+                    1,
+                    CHECK_ID,
+                    .Error,
+                    pristine.checks.core.SYNTAX_RECOVERY_REASON,
+                ))
+                return
+            }
+            checked.insert(path.clone())
+            let records = pristine.checks.core.extract_clone_blocks(parsed)
+            for j in 0..records.len() {
+                push_clone_record(mut by_shape, path, records[j])
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let checked: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>> = Map.new()
+    let failures: Vec<pristine.model.Finding> = []
+    for i in 0..ctx.files.len() {
+        let path = ctx.files[i]
+        if !compared_path(path) {
+            continue
+        }
+        seen.insert(path.clone())
+        let .Some(outcome) = ctx.outcomes.lookup(path) else {
+            continue
+        }
+        match outcome {
+            .Checked { checked: co } => {
+                checked.insert(path.clone())
+                for j in 0..co.clone_blocks.len() {
+                    push_clone_record(mut by_shape, path, co.clone_blocks[j])
+                }
+                for j in 0..co.py_blocks.len() {
+                    push_clone_record(mut by_shape, path, co.py_blocks[j])
+                }
+            }
+            other => {
+                collect_script_outcome(path, other, mut checked, mut by_shape, mut failures)
+            }
+        }
+    }
+    let okeys = ctx.outcomes.keys_view()
+    for i in 0..okeys.len() {
+        let path = okeys[i]
+        if seen.contains(path) || !compared_path(path) || !pristine.checks.core.is_script_path(path) {
+            continue
+        }
+        if ctx.outcomes.lookup(path) is .Some(outcome) {
+            collect_script_outcome(path, outcome, mut checked, mut by_shape, mut failures)
+        }
+    }
+    let keys = by_shape.keys_view()
+    let groups: Vec<Vec<pristine.checks.core.FunctionBody>> = []
+    for i in 0..keys.len() {
+        if by_shape.lookup(keys[i]) is .Some(members) {
+            if members.len() >= 2 {
+                members.sort_by { a, b => compare_body(a, b) }
+                groups.push(move members)
+            }
+        }
+    }
+    groups.sort_by { a, b => compare_body(a[0], b[0]) }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..groups.len() {
+        let group = groups[i]
+        if first_checked_member(group.view_of(), checked) is .Some(reported) {
+            let others = pristine.checks.core.other_members(group.view_of(), reported)
+            let message = "function ${reported.name} has the same body as ${others}; ${EXTRACTION_ADVICE}"
+            out.push(pristine.model.Finding.code(
+                reported.path,
+                reported.line,
+                CHECK_ID,
+                .Warning,
+                message,
+            ))
+        }
+    }
+    for i in 0..failures.len() {
+        out.push(failures[i].clone())
+    }
+    out
+}

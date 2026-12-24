@@ -1,0 +1,676 @@
+/// Blocking Async Calls (`SAFE-7`).
+namespace pristine.checks.rules.safe_7_async_blocking
+
+priv const CHECK_ID: str = "SAFE-7"
+priv const TITLE: str = "Blocking Async Calls"
+priv const SUMMARY: str = "Python blocking calls made directly in an async def: time.sleep, requests, synchronous httpx, urlopen, subprocess, smtplib, socket.create_connection, psycopg2.connect, synchronous AI/DB/Redis/cloud SDK constructors or calls, blocking thread primitives (threading.Lock/RLock.acquire, queue.Queue.get/put, concurrent.futures.Future.result), CPU-blocking password hashing (bcrypt.hashpw/checkpw, hashlib.pbkdf2_hmac/scrypt), and synchronous file I/O (open, pathlib Path read/write methods in non-test files). Calls offloaded to a thread are exempt. JS/TS imported Node synchronous APIs (fs, child_process, crypto, zlib) in async functions; nested synchronous callbacks are exempt. Rust std::thread::sleep, std::fs, reqwest::blocking, std::process::Command::new, Tokio runtime creation, and block_on calls (including imported aliases and grouped uses, respecting shadowing) in async functions/blocks; spawn_blocking, nested synchronous closures, in-memory fs builders, and test/support scopes are exempt."
+
+priv const PY_BLOCKING_CALLS: [str; 38] = [
+    "requests.get", "requests.post", "requests.put", "requests.patch",
+    "requests.delete", "requests.head", "requests.options", "requests.request",
+    "subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output",
+    "urllib.request.urlopen", "socket.create_connection", "smtplib.SMTP", "smtplib.SMTP_SSL",
+    "httpx.get", "httpx.post", "httpx.put", "httpx.patch",
+    "httpx.delete", "httpx.head", "httpx.options", "httpx.request", "httpx.Client",
+    "openai.OpenAI", "anthropic.Anthropic", "boto3.client", "boto3.resource",
+    "redis.Redis", "redis.from_url", "pymongo.MongoClient", "sqlite3.connect",
+    "sqlalchemy.create_engine", "qdrant_client.QdrantClient",
+    "time.sleep", "psycopg2.connect", "threading.Lock.acquire",
+]
+priv const PY_EXTRA_BLOCKING: [str; 5] = [
+    "threading.RLock.acquire", "bcrypt.hashpw", "bcrypt.checkpw", "hashlib.pbkdf2_hmac", "hashlib.scrypt",
+]
+priv const PY_OFFLOAD_CALLS: [str; 4] = [
+    "asyncio.to_thread", "anyio.to_thread.run_sync",
+    "starlette.concurrency.run_in_threadpool", "fastapi.concurrency.run_in_threadpool",
+]
+priv const PY_OFFLOAD_SUFFIXES: [str; 2] = [".run_in_executor", ".run_in_threadpool"]
+priv const PY_PATH_IO_METHODS: [str; 4] = ["read_text", "read_bytes", "write_text", "write_bytes"]
+priv const PY_NESTED_SCOPES: [str; 3] = [
+    "function_definition", "class_definition", "lambda",
+]
+priv const PY_PRIM_BREAK: [str; 3] = ["function_definition", "lambda", "class_definition"]
+priv const PY_LOCK_TARGETS: [str; 4] = [
+    "threading.Lock", "threading.RLock", "threading.Semaphore", "threading.BoundedSemaphore",
+]
+priv const PY_QUEUE_TARGETS: [str; 4] = [
+    "queue.Queue", "queue.LifoQueue", "queue.PriorityQueue", "queue.SimpleQueue",
+]
+priv const PY_FUTURE_TARGETS: [str; 2] = ["concurrent.futures.Future", "concurrent.futures._base.Future"]
+
+priv const SCRIPT_SYNC_FS: [str; 20] = [
+    "readFileSync", "writeFileSync", "appendFileSync", "readdirSync", "statSync",
+    "lstatSync", "accessSync", "existsSync", "unlinkSync", "mkdirSync",
+    "rmSync", "renameSync", "copyFileSync", "openSync", "closeSync",
+    "readSync", "writeSync", "realpathSync", "readlinkSync", "fsyncSync",
+]
+priv const SCRIPT_SYNC_CP: [str; 3] = ["execSync", "spawnSync", "execFileSync"]
+priv const SCRIPT_SYNC_CRYPTO: [str; 2] = ["pbkdf2Sync", "scryptSync"]
+priv const SCRIPT_SYNC_ZLIB: [str; 4] = ["gzipSync", "gunzipSync", "deflateSync", "inflateSync"]
+priv const SCRIPT_FUNCTION_KINDS: [str; 9] = [
+    "function_definition", "function_declaration", "generator_function_declaration",
+    "method_definition", "lambda", "arrow_function", "function_expression",
+    "generator_function", "method_signature",
+]
+
+priv const TOKIO_RUNTIME_CREATORS: [str; 3] = [
+    "tokio::runtime::Runtime::new",
+    "tokio::runtime::Builder::new_current_thread",
+    "tokio::runtime::Builder::new_multi_thread",
+]
+priv const RUST_IN_MEMORY_FS: [str; 4] = [
+    "std::fs::DirBuilder::new", "std::fs::OpenOptions::new",
+    "std::fs::File::options", "std::fs::Permissions::from_mode",
+]
+priv const FREE_BLOCK_ON_CALLS: [str; 6] = [
+    "futures::executor::block_on", "futures_executor::block_on",
+    "futures_lite::future::block_on", "pollster::block_on",
+    "async_std::task::block_on", "smol::block_on",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn is_py_blocking_call(qualified: str) -> bool {
+    pristine.syntax.contains_str(PY_BLOCKING_CALLS, qualified)
+        || pristine.syntax.contains_str(PY_EXTRA_BLOCKING, qualified)
+}
+
+priv fn first_dot_seg(s: str) -> str {
+    let idx = s.find(".") catch { NotFound { .. } => s.len() }
+    if idx >= s.len() { s.clone() } else { s[0..idx].clone() }
+}
+
+priv fn is_py_offload(parsed: pristine.syntax.ParsedFile, call: u32, bindings: Map<str, str>) -> bool {
+    let callee_name = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+    if callee_name == "run_in_threadpool" {
+        return true
+    }
+    for i in 0..PY_OFFLOAD_SUFFIXES.len() {
+        if callee_name.ends_with(PY_OFFLOAD_SUFFIXES[i]) {
+            return true
+        }
+    }
+    match pristine.checks.boundaries.qualified(callee_name, bindings) {
+        .Some(q) => pristine.syntax.contains_str(PY_OFFLOAD_CALLS, q),
+        .None => false,
+    }
+}
+
+priv fn py_blocking_scope(parsed: pristine.syntax.ParsedFile, call: u32, bindings: Map<str, str>) -> Option<u32> {
+    let child = call
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(parent) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if pristine.syntax.contains_str(PY_NESTED_SCOPES, pk) {
+            let is_body = match pristine.syntax.ParsedFile.child_by_field(parsed, parent, "body") {
+                .Some(b) => b == child,
+                .None => false,
+            }
+            return if pristine.syntax.ParsedFile.is_async(parsed, parent) && is_body { .Some(parent) } else { .None }
+        }
+        if pk == "call" && is_py_offload(parsed, parent, bindings) {
+            return .None
+        }
+        child = parent
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, parent)
+    }
+    .None
+}
+
+priv fn is_py_sync_file_io(parsed: pristine.syntax.ParsedFile, callee_name: str, bindings: Map<str, str>, has_pathlib: bool) -> bool {
+    if parsed.is_test || pristine.files.basename(parsed.path) == "__main__.py" {
+        return false
+    }
+    if callee_name == "open" {
+        return match bindings.lookup("open") {
+            .Some(t) => t == "builtins.open",
+            .None => true,
+        }
+    }
+    let .Some((_, method)) = pristine.files.rsplit_once(callee_name, '.') else {
+        return false
+    }
+    has_pathlib && pristine.syntax.contains_str(PY_PATH_IO_METHODS, method)
+}
+
+priv fn record_prim_target(target: str, mut prims: Map<str, u8>, name: str) {
+    let bit: u8 = if pristine.syntax.contains_str(PY_LOCK_TARGETS, target) {
+        1
+    } else if pristine.syntax.contains_str(PY_QUEUE_TARGETS, target) {
+        2
+    } else if pristine.syntax.contains_str(PY_FUTURE_TARGETS, target) {
+        4
+    } else {
+        return
+    }
+    let prev = prims.lookup(name) ?? 0
+    prims.insert(name.clone(), prev | bit)
+}
+
+priv fn record_prim_binding(
+    parsed: pristine.syntax.ParsedFile,
+    name: str,
+    type_node: Option<u32>,
+    rhs: Option<u32>,
+    bindings: Map<str, str>,
+    mut prims: Map<str, u8>,
+) {
+    if type_node is .Some(tn) {
+        let raw_type = pristine.checks.boundaries.compact_node(parsed, tn)
+        let br = raw_type.find("[") catch { NotFound { .. } => raw_type.len() }
+        let base_type = if br < raw_type.len() { raw_type[0..br].clone() } else { raw_type }
+        if pristine.checks.boundaries.qualified(base_type, bindings) is .Some(q) {
+            record_prim_target(q, mut prims, name)
+        }
+    }
+    if rhs is .Some(rn) && pristine.syntax.ParsedFile.kind_of(parsed, rn) == "call" {
+        let raw_call = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, rn, "function"))
+        if pristine.checks.boundaries.qualified(raw_call, bindings) is .Some(q) {
+            record_prim_target(q, mut prims, name)
+        }
+    }
+}
+
+priv fn collect_py_primitives(parsed: pristine.syntax.ParsedFile, scope: u32, bindings: Map<str, str>, mut prims: Map<str, u8>) {
+    if pristine.syntax.ParsedFile.kind_of(parsed, scope) == "function_definition" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameters") is .Some(params) {
+            let groups = pristine.syntax.ParsedFile.named_children(parsed, params)
+            for i in 0..groups.len() {
+                let g = groups[i]
+                let gk = pristine.syntax.ParsedFile.kind_of(parsed, g)
+                let nn: Option<u32> = if gk == "identifier" {
+                    .Some(g)
+                } else {
+                    pristine.syntax.ParsedFile.child_by_field(parsed, g, "name")
+                }
+                if nn is .Some(n) && pristine.syntax.ParsedFile.kind_of(parsed, n) == "identifier" {
+                    let pname = pristine.syntax.ParsedFile.text_of(parsed, n)
+                    record_prim_binding(parsed, pname, pristine.syntax.ParsedFile.child_by_field(parsed, g, "type"), .None, bindings, mut prims)
+                }
+            }
+        }
+    }
+    let body: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, scope) == "function_definition" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body")
+    } else {
+        .Some(scope)
+    }
+    let .Some(b) = body else {
+        return
+    }
+    let assign_kinds: [str; 1] = ["assignment"]
+    let assigns = pristine.syntax.own_nodes_in_scope(parsed, b, PY_PRIM_BREAK, .Some(assign_kinds))
+    for i in 0..assigns.len() {
+        let a = assigns[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") is .Some(left) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, left) == "identifier" {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, left)
+                record_prim_binding(
+                    parsed,
+                    name,
+                    pristine.syntax.ParsedFile.child_by_field(parsed, a, "type"),
+                    pristine.syntax.ParsedFile.child_by_field(parsed, a, "right"),
+                    bindings,
+                    mut prims,
+                )
+            }
+        }
+    }
+}
+
+priv fn is_nonblocking_queue_call(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let args = pristine.checks.boundaries.call_arguments(parsed, call)
+    let kw = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+    match kw.lookup("block") {
+        .Some(v) => pristine.syntax.ParsedFile.text_of(parsed, v) == "False",
+        .None => false,
+    }
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("async") || !parsed.text.contains("def") {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let has_pathlib = false
+    let keys = bindings.keys_view()
+    for i in 0..keys.len() {
+        if bindings.lookup(keys[i]) is .Some(t) {
+            if first_dot_seg(t) == "pathlib" {
+                has_pathlib = true
+                break
+            }
+        }
+    }
+    let base_prims: Map<str, u8> = Map.new()
+    let base_ready = false
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        let callee_name = pristine.checks.boundaries.compact_node(parsed, func)
+        let direct = false
+        let maybe_prim = false
+        if pristine.checks.boundaries.qualified(callee_name, bindings) is .Some(q) {
+            if is_py_blocking_call(q) {
+                direct = true
+            }
+        }
+        if !direct && is_py_sync_file_io(parsed, callee_name, bindings, has_pathlib) {
+            direct = true
+        }
+        if !direct {
+            if pristine.files.rsplit_once(callee_name, '.') is .Some((_, method)) {
+                if method == "acquire" || method == "get" || method == "put" || method == "result" {
+                    maybe_prim = true
+                }
+            }
+        }
+        if !direct && !maybe_prim {
+            continue
+        }
+        let .Some(scope) = py_blocking_scope(parsed, call, bindings) else {
+            continue
+        }
+        let hit = direct
+        if !hit && maybe_prim {
+            if !base_ready {
+                collect_py_primitives(parsed, pristine.syntax.ParsedFile.root(parsed), bindings, mut base_prims)
+                base_ready = true
+            }
+            let prims: Map<str, u8> = Map.new()
+            let bkeys = base_prims.keys_view()
+            for j in 0..bkeys.len() {
+                if base_prims.lookup(bkeys[j]) is .Some(v) {
+                    prims.insert(bkeys[j].clone(), v)
+                }
+            }
+            collect_py_primitives(parsed, scope, bindings, mut prims)
+            if pristine.files.rsplit_once(callee_name, '.') is .Some((recv, method)) {
+                let kind = prims.lookup(recv) ?? 0
+                if ((kind & 1) != 0 && method == "acquire")
+                    || ((kind & 2) != 0 && (method == "get" || method == "put") && !is_nonblocking_queue_call(parsed, call))
+                    || ((kind & 4) != 0 && method == "result")
+                {
+                    hit = true
+                }
+            }
+        }
+        if hit {
+            let fn_name = pristine.syntax.ParsedFile.function_name(parsed, scope) ?? ""
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            let msg = "'${callee_name}' blocks the event loop inside async function '${fn_name}'; await an async API, or offload the call with asyncio.to_thread"
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn sync_methods_for_module(module: str, method: str) -> bool {
+    if module == "fs" || module == "node:fs" { return pristine.syntax.contains_str(SCRIPT_SYNC_FS, method) }
+    if module == "child_process" || module == "node:child_process" { return pristine.syntax.contains_str(SCRIPT_SYNC_CP, method) }
+    if module == "crypto" || module == "node:crypto" { return pristine.syntax.contains_str(SCRIPT_SYNC_CRYPTO, method) }
+    if module == "zlib" || module == "node:zlib" { return pristine.syntax.contains_str(SCRIPT_SYNC_ZLIB, method) }
+    false
+}
+
+priv fn is_sync_module(module: str) -> bool {
+    module == "fs" || module == "node:fs"
+        || module == "child_process" || module == "node:child_process"
+        || module == "crypto" || module == "node:crypto"
+        || module == "zlib" || module == "node:zlib"
+}
+
+priv fn script_method_matches(target: str, tail_part: str) -> bool {
+    let slash = target.find("/") catch { NotFound { .. } => target.len() }
+    let module = if slash < target.len() { target[0..slash].clone() } else { target.clone() }
+    let target_method = if slash < target.len() { target[(slash + 1)..target.len()].clone() } else { "" }
+    if !target_method.contains("/") {
+        let method = if tail_part.is_empty() {
+            target_method
+        } else if target_method.is_empty() || target_method == "default" {
+            tail_part.clone()
+        } else {
+            ""
+        }
+        return !tail_part.contains(".") && sync_methods_for_module(module, method)
+    }
+    let qualified = pristine.checks.boundaries.binding_target(target, tail_part)
+    let norm = qualified.replace("/default/", "/")
+    let nslash = norm.find("/") catch { NotFound { .. } => norm.len() }
+    let rest = if nslash < norm.len() { norm[(nslash + 1)..norm.len()].clone() } else { "" }
+    sync_methods_for_module(module, rest)
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if !text.contains("async") || !text.contains("Sync") || !text.contains("import") {
+        return []
+    }
+    let has_mod = text.contains("node:fs") || text.contains("'fs") || text.contains("\"fs")
+        || text.contains("child_process") || text.contains("crypto") || text.contains("zlib")
+    if !has_mod {
+        return []
+    }
+    let bindings: Map<str, str> = Map.new()
+    let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+    for i in 0..imports.len() {
+        let stmt = imports[i]
+        let stmt_txt = pristine.syntax.ParsedFile.text_of(parsed, stmt)
+        if stmt_txt.starts_with("import type ") || stmt_txt.starts_with("import type{") {
+            continue
+        }
+        let .Some(source) = pristine.clients.string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "source")) else {
+            continue
+        }
+        let slash = source.find("/") catch { NotFound { .. } => source.len() }
+        let mod_root = if slash < source.len() { source[0..slash].clone() } else { source.clone() }
+        let is_sync = is_sync_module(mod_root)
+        let items = pristine.clients.script_import_bindings(parsed, stmt)
+        for j in 0..items.len() {
+            let targets = pristine.clients.script_binding_targets(parsed, items[j], source, true)
+            for k in 0..targets.len() {
+                let (local, full) = targets[k]
+                if is_sync {
+                    bindings.insert(local.clone(), full.clone())
+                } else if bindings.contains(local) {
+                    bindings.remove(local)
+                }
+            }
+        }
+    }
+    if bindings.len() == 0 {
+        return []
+    }
+    let scopes = pristine.clients.ScriptScopes.new()
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let raw = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+        let dot = raw.find(".") catch { NotFound { .. } => raw.len() }
+        let head = if dot < raw.len() { raw[0..dot].clone() } else { raw.clone() }
+        let tail_part = if dot < raw.len() { raw[(dot + 1)..raw.len()].clone() } else { "" }
+        let .Some(target) = bindings.lookup(head) else {
+            continue
+        }
+        if !script_method_matches(target, tail_part) {
+            continue
+        }
+        let fn_opt = pristine.checks.core.scope_of(parsed, call, SCRIPT_FUNCTION_KINDS)
+        let is_fn_async = match fn_opt {
+            .Some(f) => pristine.checks.boundaries.async_token(parsed, f),
+            .None => false,
+        }
+        if !is_fn_async || pristine.clients.ScriptScopes.is_shadowed(mut scopes, parsed, call, head, false) {
+            continue
+        }
+        let slash = target.find("/") catch { NotFound { .. } => target.len() }
+        let mod_name = if slash < target.len() { target[0..slash].clone() } else { target.clone() }
+        let fix = if mod_name == "fs" || mod_name == "node:fs" {
+            "await a Node fs/promises API"
+        } else {
+            "await an async Node API"
+        }
+        let callee_txt = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+        let msg = "'${callee_txt}' blocks the event loop inside an async function; ${fix}"
+        out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+    }
+    out
+}
+
+priv fn is_spawn_blocking_call(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return false
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, func)
+    if !text.contains("spawn_blocking") {
+        return false
+    }
+    let compact = pristine.syntax.compact_str(text)
+    let tail = pristine.checks.boundaries.rust_path_tail(compact)
+    pristine.checks.boundaries.tail(tail) == "spawn_blocking"
+}
+
+priv fn rust_in_async_not_spawn_blocking(parsed: pristine.syntax.ParsedFile, call: u32, has_spawn_blocking: bool) -> bool {
+    let in_async = false
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if has_spawn_blocking && ak == "call_expression" && is_spawn_blocking_call(parsed, anc) {
+            return false
+        }
+        if !in_async {
+            if ak == "async_block" {
+                in_async = true
+                if !has_spawn_blocking {
+                    return true
+                }
+            } else if ak == "function_item" || ak == "closure_expression" {
+                let state = pristine.syntax.ParsedFile.is_async(parsed, anc)
+                in_async = state
+                if !state || !has_spawn_blocking {
+                    return state
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    in_async
+}
+
+priv fn unwrap_runtime_type(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    loop {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if k == "reference_type" {
+            let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type") else {
+                return cur
+            }
+            cur = inner
+            continue
+        }
+        if k == "generic_type" {
+            let wrapper = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type"))
+            let norm = if wrapper.starts_with("::") { wrapper[2..wrapper.len()].clone() } else { wrapper }
+            if norm == "Arc" || norm == "std::sync::Arc" || norm == "alloc::sync::Arc" || norm == "Box" || norm == "std::boxed::Box" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type_arguments") is .Some(args) {
+                    if pristine.syntax.ParsedFile.first_named_child(parsed, args) is .Some(inner) {
+                        cur = inner
+                        continue
+                    }
+                }
+            }
+        }
+        return cur
+    }
+}
+
+priv fn is_tokio_runtime_type(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, type_node: u32) -> bool {
+    let inner = unwrap_runtime_type(parsed, type_node)
+    let base = pristine.checks.boundaries.compact_node(parsed, inner)
+    let is_abs = base.starts_with("::")
+    match pristine.checks.boundaries.RustResolver.resolve_path(res, parsed, inner, base, is_abs, true) {
+        .Some("tokio::runtime::Runtime") => true
+        .Some("tokio::runtime::Handle") => true
+        _ => false
+    }
+}
+
+priv fn is_tokio_runtime_expr(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, expr: u32) -> bool {
+    let .Some(root) = pristine.checks.boundaries.rust_root_call(parsed, expr) else {
+        return false
+    }
+    match pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, root) {
+        .Some(r) => r == "tokio::runtime::Handle::current" || pristine.syntax.contains_str(TOKIO_RUNTIME_CREATORS, r),
+        .None => false,
+    }
+}
+
+priv fn ident_is_tokio_runtime(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, node: u32, name: str) -> bool {
+    let node_start = pristine.syntax.ParsedFile.node(parsed, node).start_byte
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if ak == "block" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, anc)
+            let i = kids.len()
+            while i > 0 {
+                i -= 1
+                let c = kids[i]
+                if pristine.syntax.ParsedFile.node(parsed, c).end_byte <= node_start
+                    && pristine.syntax.ParsedFile.kind_of(parsed, c) == "let_declaration"
+                {
+                    let pat = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, c, "pattern"))
+                    let pname = if pat.starts_with("mut ") { pat[4..pat.len()].clone() } else { pat }
+                    if pname == name {
+                        let by_ty = match pristine.syntax.ParsedFile.child_by_field(parsed, c, "type") {
+                            .Some(ty) => is_tokio_runtime_type(res, parsed, ty),
+                            .None => false,
+                        }
+                        let by_val = match pristine.syntax.ParsedFile.child_by_field(parsed, c, "value") {
+                            .Some(val) => is_tokio_runtime_expr(res, parsed, val),
+                            .None => false,
+                        }
+                        return by_ty || by_val
+                    }
+                }
+            }
+        }
+        if ak == "function_item" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameters") is .Some(params) {
+                let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+                for i in 0..pkids.len() {
+                    let p = pkids[i]
+                    if pristine.syntax.ParsedFile.kind_of(parsed, p) == "parameter" {
+                        if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "pattern")) == name {
+                            return match pristine.syntax.ParsedFile.child_by_field(parsed, p, "type") {
+                                .Some(ty) => is_tokio_runtime_type(res, parsed, ty),
+                                .None => false,
+                            }
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if !text.contains("async") || pristine.checks.boundaries.is_non_production_rust(parsed) {
+        return []
+    }
+    let has_hint = text.contains("thread") || text.contains("std") || text.contains("reqwest")
+        || text.contains("Command") || text.contains("tokio") || text.contains("block_on")
+    if !has_hint {
+        return []
+    }
+    let has_block_on = text.contains("block_on")
+    let has_spawn_blocking = text.contains("spawn_blocking")
+    let res = pristine.checks.boundaries.RustResolver.build(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.checks.boundaries.call_function_node(parsed, call) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+            if !has_block_on {
+                continue
+            }
+            let fname = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field"))
+            if fname != "block_on" || !rust_in_async_not_spawn_blocking(parsed, call, has_spawn_blocking) {
+                continue
+            }
+            if pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, call) {
+                continue
+            }
+            let .Some(raw_recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+                continue
+            }
+            let recv = pristine.checks.boundaries.unwrap_parens(parsed, raw_recv)
+            let is_bad = false
+            if pristine.checks.boundaries.rust_root_call(parsed, recv) is .Some(root) {
+                if pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, root) is .Some(r) {
+                    if pristine.syntax.contains_str(TOKIO_RUNTIME_CREATORS, r) {
+                        continue
+                    }
+                    if r == "tokio::runtime::Handle::current" {
+                        is_bad = true
+                    }
+                }
+            }
+            if !is_bad && pristine.syntax.ParsedFile.kind_of(parsed, recv) == "identifier" {
+                is_bad = ident_is_tokio_runtime(res, parsed, call, pristine.syntax.ParsedFile.text_of(parsed, recv))
+            }
+            if is_bad {
+                let callee_txt = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+                let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                let msg = "'${callee_txt}' blocks the async executor with block_on; await the future directly or move the work into spawn_blocking"
+                out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+            }
+            continue
+        }
+        let .Some(resolved) = pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, call) else {
+            continue
+        }
+        let kind: u8 = if pristine.syntax.contains_str(TOKIO_RUNTIME_CREATORS, resolved) {
+            1
+        } else if pristine.syntax.contains_str(FREE_BLOCK_ON_CALLS, resolved) {
+            2
+        } else if !pristine.syntax.contains_str(RUST_IN_MEMORY_FS, resolved)
+            && (resolved == "std::thread::sleep" || resolved == "thread::sleep"
+                || resolved == "std::process::Command::new"
+                || resolved.starts_with("std::fs::")
+                || resolved.starts_with("reqwest::blocking::"))
+        {
+            3
+        } else {
+            0
+        }
+        if kind == 0 || !rust_in_async_not_spawn_blocking(parsed, call, has_spawn_blocking) || pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, call) {
+            continue
+        }
+        let callee_txt = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+        let msg = if kind == 1 {
+            "'${callee_txt}' creates a Tokio runtime inside async code; reuse the current runtime or move blocking work into spawn_blocking"
+        } else if kind == 2 {
+            "'${callee_txt}' blocks the async executor with block_on; await the future directly or move the work into spawn_blocking"
+        } else {
+            "'${callee_txt}' blocks the async executor; await an async API or move the call into spawn_blocking"
+        }
+        out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+        .Blood => []
+    }
+}
+

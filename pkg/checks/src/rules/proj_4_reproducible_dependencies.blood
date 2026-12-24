@@ -1,0 +1,16 @@
+namespace pristine.checks.rules.proj_4_reproducible_dependencies
+
+priv const CHECK_ID: str = "PROJ-4"
+priv const TITLE: str = "Reproducible Dependencies"
+priv const CHECKED_BY: str = "project"
+priv const SUMMARY: str = "Supported lockfiles, frozen installs and runtime declarations."
+
+pub fn project_spec() -> pristine.checks.ProjectCheckSpec {
+    pristine.checks.make_project_spec(CHECK_ID, TITLE, CHECKED_BY, SUMMARY)
+}
+
+pub fn run_project(
+    proj: pristine.project.Project,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    pristine.project.check_proj_4_reproducible_deps(proj)
+}

@@ -1,0 +1,17 @@
+namespace pristine.checks.rules.str_32_domain_states
+
+test "str_32 detects stringly typed domain state matches in rust and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/states.rs", .Rust, "fn rate(order_status: &str) -> u8 {\n    match order_status { \"pending\" => 1, \"active\" => 2, \"closed\" => 3, _ => 0 }\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-32")
+        assert(rs_hits[0].severity == .Warning)
+    }
+
+    let b_src = "namespace demo\npub fn rate(order_status: str) -> u8 {\n    match order_status {\n        \"pending\" => 1\n        \"active\" => 2\n        \"closed\" => 3\n        _ => 0\n    }\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/states.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-32")
+}

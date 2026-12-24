@@ -1,0 +1,15 @@
+namespace pristine.checks.rules.safe_28_backend_resources
+
+test "safe_28 flags heavyweight clients in loops" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = "fn sync(urls: &[&str]) {\n    for url in urls {\n        let client = reqwest::Client::new();\n        let _ = (client, url);\n    }\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/resources.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 3)
+
+        let py = "import httpx\ndef sync(urls):\n    for url in urls:\n        client = httpx.Client()\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("src/resources.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 4)
+    }
+}
