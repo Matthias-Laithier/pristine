@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 
 use super::MODULE_WRAPPER_FIELDS;
-use crate::syntax::fields::child_by_field_cached;
+use crate::syntax::fields::{FieldIds, child_by_field_cached, child_by_field_with_ids, field_ids, field_ids_for_node};
 use crate::syntax::splat::{KindSet, collect_named, next_bounded};
 use crate::syntax::{ASYNC_KINDS, FUNCTION_KINDS, ParsedFile, named_children, named_subtree, node_text};
 
@@ -47,23 +47,33 @@ pub fn typed_subtree_nodes<'a>(source: Node<'a>, kinds: &[&str]) -> Vec<Node<'a>
     out
 }
 
-pub fn unwrapped(mut node: Node<'_>) -> Node<'_> {
+fn unwrapped_with_fields<'a>(mut node: Node<'a>, ids: Option<&FieldIds>) -> Node<'a> {
     loop {
         let field = MODULE_WRAPPER_FIELDS
             .iter()
             .find(|(kind, _)| *kind == node.kind())
             .map(|(_, field)| *field);
-        let Some(inner) = field.and_then(|field| child_by_field_cached(node, field)) else {
+        let Some(field) = field else {
+            return node;
+        };
+        let Some(inner) = ids.map_or_else(
+            || node.child_by_field_name(field),
+            |fields| child_by_field_with_ids(node, fields, field),
+        ) else {
             return node;
         };
         node = inner;
     }
 }
 
-pub fn module_statements<'a>(root: Node<'a>) -> Vec<Node<'a>> {
+pub fn unwrapped(node: Node<'_>) -> Node<'_> {
+    unwrapped_with_fields(node, field_ids_for_node(node))
+}
+
+fn module_statements_with_fields<'a>(root: Node<'a>, ids: Option<&FieldIds>) -> Vec<Node<'a>> {
     let mut statements = Vec::new();
     for raw in named_children(root) {
-        let statement = unwrapped(raw);
+        let statement = unwrapped_with_fields(raw, ids);
         if statement.kind() == MODULE_EXPRESSION_KIND {
             statements.extend(named_children(statement));
         } else {
@@ -73,8 +83,12 @@ pub fn module_statements<'a>(root: Node<'a>) -> Vec<Node<'a>> {
     statements
 }
 
+pub fn module_statements<'a>(root: Node<'a>) -> Vec<Node<'a>> {
+    module_statements_with_fields(root, field_ids_for_node(root))
+}
+
 pub fn top_level_statements(source: &ParsedFile) -> Vec<Node<'_>> {
-    module_statements(source.root())
+    module_statements_with_fields(source.root(), Some(field_ids(source.language)))
 }
 
 pub fn compact_str(text: &str) -> Cow<'_, str> {

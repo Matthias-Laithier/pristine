@@ -2,6 +2,7 @@ use super::super::context::is_browser_client_file;
 use super::super::context::{comparison_secret, script_random_context};
 use super::super::secret_names::has_comparison_hint;
 use super::super::{error_finding, warning_finding};
+use super::call_hints::CallHints;
 use super::tls;
 use crate::checks::boundaries::data_flow::common::{extend_findings, regex_matches};
 use crate::clients::literals::string_content;
@@ -152,46 +153,44 @@ fn create_hash_finding(parsed: &ParsedFile, call: Node<'_>, callee: &str, args: 
     ))
 }
 
-fn script_call_findings(
-    parsed: &ParsedFile,
-    call: Node<'_>,
-    flags: (bool, bool, bool, bool),
-    findings: &mut Vec<Finding>,
-) {
-    let (storage, listener, hash, algorithms) = flags;
+fn script_call_findings(parsed: &ParsedFile, call: Node<'_>, hints: CallHints, findings: &mut Vec<Finding>) {
     let callee = callee_of(&parsed.text, call);
     let args = call.child_by_field_name("arguments");
-    if algorithms
+    if hints.algorithms
         && parsed
             .text_of(args)
             .is_some_and(|text| text.contains("algorithms") && regex_matches(&JWT_NONE_RE, text))
     {
         findings.push(error_finding(parsed, call, JWT_MSG));
     }
-    if storage && let Some(found) = storage_finding(parsed, call, &callee, args) {
+    if hints.storage
+        && let Some(found) = storage_finding(parsed, call, &callee, args)
+    {
         findings.push(found);
     }
-    if listener && let Some(found) = message_listener_finding(parsed, call, &callee, args) {
+    if hints.listener
+        && let Some(found) = message_listener_finding(parsed, call, &callee, args)
+    {
         findings.push(found);
     }
-    if hash && let Some(found) = create_hash_finding(parsed, call, &callee, args) {
+    if hints.hash
+        && let Some(found) = create_hash_finding(parsed, call, &callee, args)
+    {
         findings.push(found);
     }
 }
 
-pub(super) fn scan_script_web_security(parsed: &ParsedFile, calls: &[Node<'_>], findings: &mut Vec<Finding>) {
-    let text = &parsed.text;
+pub(super) fn scan_script_web_security(
+    parsed: &ParsedFile,
+    calls: &[Node<'_>],
+    hints: CallHints,
+    findings: &mut Vec<Finding>,
+) {
     tls::tls_findings(parsed, findings);
-    let flags = (
-        text.contains("Storage.setItem"),
-        text.contains("addEventListener"),
-        text.contains("createHash"),
-        text.contains("algorithms"),
-    );
-    if !(flags.0 || flags.1 || flags.2 || flags.3) {
+    if !hints.any() {
         return;
     }
     for &call in calls {
-        script_call_findings(parsed, call, flags, findings);
+        script_call_findings(parsed, call, hints, findings);
     }
 }

@@ -6,6 +6,7 @@ use crate::syntax::calls::callee_of;
 use crate::syntax::parsing::{compact_text, subtree_nodes};
 use crate::syntax::python_scopes::ancestors;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
+use call_hints::CallHints;
 use crypto::scan_script_crypto;
 use crypto::scan_script_web_security;
 use paths::scan_script_paths;
@@ -16,6 +17,7 @@ use tree_sitter::Node;
 const FALLBACK_OPS: &[&str] = &["||", "??"];
 const FALLBACK_FIX: &str = "require the secret from the environment or secret manager without a hardcoded fallback";
 const ERROR_EXPOSURE_FIX: &str = "return a generic error message and log full exception details server-side";
+mod call_hints;
 mod crypto;
 mod paths;
 mod tls;
@@ -71,10 +73,8 @@ pub(super) fn scan_script(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     } else {
         Vec::new()
     };
-    let needs_calls = text.contains("Math.random")
-        || ["Storage.setItem", "addEventListener", "createHash", "algorithms"]
-            .iter()
-            .any(|token| text.contains(token));
+    let hints = CallHints::from_text(text);
+    let needs_calls = text.contains("Math.random") || hints.any();
     let calls = if needs_calls {
         parsed.nodes_of(&["call_expression"])
     } else {
@@ -83,7 +83,7 @@ pub(super) fn scan_script(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     scan_script_defaults_and_errors(parsed, &binaries, findings);
     scan_script_crypto(parsed, &binaries, &calls, findings);
     scan_script_paths(parsed, findings);
-    scan_script_web_security(parsed, &calls, findings);
+    scan_script_web_security(parsed, &calls, hints, findings);
 }
 
 fn catch_param_name(parsed: &ParsedFile, clause: Node<'_>) -> Option<String> {

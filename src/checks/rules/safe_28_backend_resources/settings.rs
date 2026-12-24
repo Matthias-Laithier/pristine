@@ -1,5 +1,4 @@
 use crate::syntax::children_by_field;
-use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::python_scopes::own_nodes;
 
 use crate::checks::boundaries::backend::common::{
@@ -19,7 +18,8 @@ fn class_bases<'a>(parsed: &'a ParsedFile, definition: Node<'_>) -> (&'a str, Ve
 }
 
 pub fn local_settings_classes<'a>(parsed: &'a ParsedFile, bindings: &Bindings) -> Names<'a> {
-    let classes: Vec<_> = typed_subtree_nodes(parsed.root(), &["class_definition"])
+    let classes: Vec<_> = parsed
+        .nodes_of(&["class_definition"])
         .into_iter()
         .map(|node| class_bases(parsed, node))
         .collect();
@@ -59,7 +59,8 @@ fn is_base_settings(base: &str, bindings: &Bindings) -> bool {
 }
 
 pub fn imported_settings_classes<'a>(parsed: &'a ParsedFile) -> Names<'a> {
-    typed_subtree_nodes(parsed.root(), &["import_from_statement"])
+    parsed
+        .nodes_of(&["import_from_statement"])
         .into_iter()
         .filter(|node| is_settings_module(text(parsed, node.child_by_field_name("module_name"))))
         .flat_map(|node| settings_import_names(parsed, node))
@@ -103,12 +104,14 @@ where
 {
     let mut used = Heads::default();
     if parsed.text.contains("Depends") {
-        let depends = typed_subtree_nodes(parsed.root(), &[CALL])
+        let depends = parsed
+            .nodes_of(&[CALL])
             .into_iter()
             .filter_map(|call| depends_target(parsed, call));
         used.extend(depends.map(str::to_string));
     }
-    let functions = typed_subtree_nodes(parsed.root(), &[DECORATED])
+    let functions = parsed
+        .nodes_of(&[DECORATED])
         .into_iter()
         .filter_map(|node| node.child_by_field_name("definition"));
     for function in functions.filter(|function| function.kind() == FUNCTION && is_route(*function)) {

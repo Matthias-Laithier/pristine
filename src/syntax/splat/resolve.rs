@@ -154,6 +154,34 @@ pub(crate) fn resolve_preorder_refs<'a>(tree: &'a Tree, refs: &[NodeRef]) -> Opt
     Some(out)
 }
 
+fn merge_two_sorted(out: &mut Vec<NodeRef>, left: &[NodeRef], right: &[NodeRef]) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        let take_left = left[i].preorder <= right[j].preorder;
+        out.push(if take_left { left[i] } else { right[j] });
+        i += usize::from(take_left);
+        j += usize::from(!take_left);
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
+}
+
+fn fill_merged_refs<'b>(out: &mut Vec<NodeRef>, slices: impl IntoIterator<Item = &'b [NodeRef]>) {
+    let mut iter = slices.into_iter().filter(|slice| !slice.is_empty());
+    match (iter.next(), iter.next(), iter.next()) {
+        (None, _, _) => {}
+        (Some(first), None, _) => out.extend_from_slice(first),
+        (Some(first), Some(second), None) => merge_two_sorted(out, first, second),
+        (Some(first), Some(second), Some(third)) => {
+            out.extend_from_slice(first);
+            out.extend_from_slice(second);
+            out.extend_from_slice(third);
+            iter.for_each(|slice| out.extend_from_slice(slice));
+            out.sort_unstable_by_key(|reference| reference.preorder);
+        }
+    }
+}
+
 pub(crate) fn resolve_merged_refs<'a, 'b>(
     tree: &'a Tree,
     slices: impl IntoIterator<Item = &'b [NodeRef]>,
@@ -163,10 +191,7 @@ pub(crate) fn resolve_merged_refs<'a, 'b>(
         let mut refs = cell.borrow_mut();
         refs.clear();
         refs.reserve(capacity);
-        for slice in slices {
-            refs.extend_from_slice(slice);
-        }
-        refs.sort_unstable_by_key(|reference| reference.preorder);
+        fill_merged_refs(&mut refs, slices);
         resolve_preorder_refs(tree, &refs)
     })
 }

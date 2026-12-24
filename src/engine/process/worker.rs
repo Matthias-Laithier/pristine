@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use crate::reports::outcomes::Outcome;
 
 pub(super) use super::codec::Reply;
-pub use super::codec::worker_main;
 use super::codec::{Protocol, encode_binary_batch_request, encode_binary_request, read_replies};
 #[cfg(test)]
 use super::codec::{WORKER_BIN_ENV, encode_json_request};
@@ -133,12 +132,18 @@ impl Worker {
         true
     }
 
-    fn take_config_update(&mut self, only: &[String], edges: bool) -> bool {
+    fn encode_with_config(
+        &mut self,
+        only: &[String],
+        edges: bool,
+        encode: impl FnOnce(Option<(&[String], bool)>) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
         let same = self.configured.as_ref().is_some_and(|(o, e)| o == only && *e == edges);
+        let frame = encode((!same).then_some((only, edges)))?;
         if !same {
             self.configured = Some((only.to_vec(), edges));
         }
-        !same
+        Ok(frame)
     }
 
     fn send_frame(&mut self, frame: Vec<u8>, is_batch: bool, timeout: Duration) -> io::Result<Vec<Reply>> {
@@ -150,19 +155,18 @@ impl Worker {
         Ok(replies)
     }
 
-    pub(super) fn request(&mut self, path: &str, only: &[String], edges: bool, timeout: Duration) -> io::Result<Reply> {
+    fn encode_single(&mut self, path: &str, only: &[String], edges: bool) -> io::Result<Vec<u8>> {
         #[cfg(test)]
-        let frame = if matches!(self.protocol, Protocol::JsonLines) {
-            encode_json_request(path, only, edges)?
-        } else {
-            encode_binary_request(path, self.take_config_update(only, edges).then_some((only, edges)))?
-        };
-        #[cfg(not(test))]
-        let frame = encode_binary_request(path, self.take_config_update(only, edges).then_some((only, edges)))?;
-        self.send_frame(frame, false, timeout)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("no reply"))
+        if !self.is_binary() {
+            return encode_json_request(path, only, edges);
+        }
+        self.encode_with_config(only, edges, |cfg| encode_binary_request(path, cfg))
+    }
+
+    pub(super) fn request(&mut self, path: &str, only: &[String], edges: bool, timeout: Duration) -> io::Result<Reply> {
+        let frame = self.encode_single(path, only, edges)?;
+        let mut replies = self.send_frame(frame, false, timeout)?;
+        replies.pop().ok_or_else(|| io::Error::other("no reply"))
     }
 }
 
@@ -183,8 +187,9 @@ pub(super) fn inspect_batch(
     edges: bool,
 ) -> Option<Vec<Reply>> {
     let active = worker.as_mut()?;
-    let cfg = active.take_config_update(only, edges).then_some((only, edges));
-    let frame = encode_binary_batch_request(paths, cfg).ok()?;
+    let frame = active
+        .encode_with_config(only, edges, |cfg| encode_binary_batch_request(paths, cfg))
+        .ok()?;
     match active.send_frame(frame, true, DEADLINE) {
         Ok(replies) if replies.len() == paths.len() => Some(replies),
         _ => {

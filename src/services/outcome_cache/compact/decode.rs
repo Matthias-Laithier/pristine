@@ -7,17 +7,25 @@ use super::format::{CompactEntry, CompactLight};
 use super::strings::StringArena;
 
 pub(super) type ExpandedEntry = (CacheEntry, Option<CheckedFacts>);
-type ExpandedLight = (LightOutcome, Option<CheckedFacts>);
 pub(super) type OwnedEntry = CompactEntry<String, CompactLight<Box<CheckedFacts>>>;
+pub(super) type OwnedLightEntry = CompactEntry<String, CompactLight<()>>;
+
+pub(super) fn expand_valid_light_entry(entry: OwnedLightEntry, strings: &StringArena) -> Option<CacheEntry> {
+    expand_valid_compact(entry, strings).map(|(expanded, _)| expanded)
+}
 
 pub(super) fn expand_valid_entry(entry: OwnedEntry, strings: &StringArena) -> Option<ExpandedEntry> {
+    let (expanded, facts) = expand_valid_compact(entry, strings)?;
+    Some((expanded, facts.map(|boxed| *boxed)))
+}
+
+fn expand_valid_compact<F>(
+    entry: CompactEntry<String, CompactLight<F>>,
+    strings: &StringArena,
+) -> Option<(CacheEntry, Option<F>)> {
     if !is_valid_key(&entry.path) {
         return None;
     }
-    expand_entry(entry, strings)
-}
-
-fn expand_entry(entry: OwnedEntry, strings: &StringArena) -> Option<ExpandedEntry> {
     let (light, facts) = expand_light(entry.light, &entry.path, strings)?;
     let key = CacheKey {
         path: entry.path,
@@ -35,13 +43,12 @@ fn expand_entry(entry: OwnedEntry, strings: &StringArena) -> Option<ExpandedEntr
     ))
 }
 
-fn expand_light(light: CompactLight<Box<CheckedFacts>>, path: &str, strings: &StringArena) -> Option<ExpandedLight> {
+fn expand_light<F>(light: CompactLight<F>, path: &str, strings: &StringArena) -> Option<(LightOutcome, Option<F>)> {
     Some(match light {
         CompactLight::Checked(findings, facts) => {
             let expanded = expand_findings(findings, path, strings)?;
-            (LightOutcome::Checked(expanded), Some(*facts))
+            (LightOutcome::Checked(expanded), Some(facts))
         }
-        CompactLight::Unchecked(_) => return None,
         CompactLight::Unsupported(position) => (LightOutcome::Unsupported(strings.value(position)?.to_string()), None),
         CompactLight::Skipped(position) => (LightOutcome::Skipped(strings.value(position)?.to_string()), None),
     })

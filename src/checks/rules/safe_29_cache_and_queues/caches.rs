@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::syntax::parsing::{is_async, typed_subtree_nodes};
+use crate::syntax::parsing::is_async;
 use crate::syntax::python_calls::import_bindings_in;
 use crate::syntax::python_scopes::{is_method, parameter_names};
 
@@ -35,14 +35,14 @@ pub fn check_cache_and_queues(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     let decorated = if parsed.text.contains("cache") && parsed.text.contains('@') {
-        typed_subtree_nodes(parsed.root(), &[DECORATED])
+        parsed.nodes_of(&[DECORATED])
     } else {
         Vec::new()
     };
     let calls = if parsed.is_test || !parsed.text.contains("Queue") {
         Vec::new()
     } else {
-        typed_subtree_nodes(parsed.root(), &[CALL])
+        parsed.nodes_of(&[CALL])
     };
     let has_keys = !parsed.is_test && parsed.text.contains(".keys(");
     if decorated.is_empty() && calls.is_empty() && !has_keys {
@@ -163,7 +163,7 @@ fn is_unbounded_queue(parsed: &ParsedFile, call: Node<'_>, raw: &str, bindings: 
 fn redis_keys_findings(parsed: &ParsedFile, bindings: &Bindings) -> Vec<Finding> {
     let imported = imports_under(bindings, "redis");
     let mut findings = Vec::new();
-    for call in typed_subtree_nodes(parsed.root(), &[CALL]) {
+    for call in parsed.nodes_of(&[CALL]) {
         let redis = keys_receiver(parsed, call).is_some_and(|receiver| imported || receiver.contains("redis"));
         if redis {
             findings.push(error(parsed, line_of(call), CACHES_CHECK_ID, REDIS_KEYS_MESSAGE));

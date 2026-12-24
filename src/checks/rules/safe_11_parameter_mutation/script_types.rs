@@ -1,6 +1,7 @@
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
+use crate::checks::core::values::has_keyword;
 use crate::clients::script_calls::{BINDING_FIELDS, BOUND_IDENTIFIERS, PATTERN_CONTAINERS};
 use crate::syntax::{ParsedFile, named_children};
 
@@ -42,21 +43,6 @@ const DECLARATION_KINDS: &[&str] = &[
     "import_clause",
     "namespace_import",
 ];
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
-}
-
-fn has_keyword(text: &str, keyword: &str) -> bool {
-    let bytes = text.as_bytes();
-    let len = keyword.len();
-    text.match_indices(keyword).any(|(start, _)| {
-        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let end = start + len;
-        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        before_ok && after_ok
-    })
-}
 
 fn is_collection_name(name: &str) -> bool {
     COLLECTION_TYPES.iter().any(|(builtin, _)| *builtin == name)

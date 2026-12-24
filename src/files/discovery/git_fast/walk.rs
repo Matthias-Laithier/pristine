@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use crate::files::git::GIT_ENTRY;
 use crate::files::paths::FileStat;
+use crate::files::paths::markers::marker_bit;
 
 use super::context::{FastEntry, WalkContext, is_ignored_dir, join_rel};
 use super::ignore::{IgnoreRules, IgnoreStack};
@@ -20,19 +21,10 @@ pub(super) struct DirTask {
 }
 
 fn read_dir_entries(path: &Path, walk: &WalkContext) -> Option<Vec<fs::DirEntry>> {
-    let Ok(read_dir) = fs::read_dir(path) else {
-        walk.set_abort();
-        return None;
-    };
-    let mut entries = Vec::new();
-    for item in read_dir {
-        let Ok(entry) = item else {
-            walk.set_abort();
-            return None;
-        };
-        entries.push(entry);
-    }
-    Some(entries)
+    fs::read_dir(path)
+        .and_then(|iter| iter.collect::<Result<Vec<_>, _>>())
+        .map_err(|_| walk.set_abort())
+        .ok()
 }
 
 fn prepare_local_stack(task: &DirTask, entries: &[fs::DirEntry], walk: &WalkContext) -> Option<IgnoreStack> {
@@ -156,7 +148,19 @@ fn process_entry(
     }
 }
 
-fn walk_children(pending: Vec<DirTask>, walk: &WalkContext) -> Vec<Vec<FastEntry>> {
+pub(super) type WalkOutput = (Vec<FastEntry>, Vec<(PathBuf, u32)>);
+
+fn seed_markers(task: &DirTask, entries: &[fs::DirEntry], walk: &WalkContext) -> Vec<(PathBuf, u32)> {
+    if !walk.want_stats {
+        return Vec::new();
+    }
+    let mask = entries
+        .iter()
+        .fold(0u32, |acc, e| acc | e.file_name().to_str().map_or(0, marker_bit));
+    vec![(task.fs_path.clone(), mask)]
+}
+
+fn walk_children(pending: Vec<DirTask>, walk: &WalkContext) -> Vec<WalkOutput> {
     if pending.len() >= PARALLEL_DIR_THRESHOLD {
         pending.into_par_iter().map(|sub| walk_directory(sub, walk)).collect()
     } else {
@@ -164,24 +168,27 @@ fn walk_children(pending: Vec<DirTask>, walk: &WalkContext) -> Vec<Vec<FastEntry
     }
 }
 
-pub(super) fn walk_directory(task: DirTask, walk: &WalkContext) -> Vec<FastEntry> {
+pub(super) fn walk_directory(task: DirTask, walk: &WalkContext) -> WalkOutput {
     if walk.aborted() {
-        return Vec::new();
+        return WalkOutput::default();
     }
     let Some(entries) = read_dir_entries(&task.fs_path, walk) else {
-        return Vec::new();
+        return WalkOutput::default();
     };
     let Some(stack) = prepare_local_stack(&task, &entries, walk) else {
-        return Vec::new();
+        return WalkOutput::default();
     };
     let mut output = DirOutput::default();
     for entry in &entries {
         if walk.aborted() {
-            return Vec::new();
+            return WalkOutput::default();
         }
         process_entry(entry, &task, &stack, walk, &mut output);
     }
-    let children = walk_children(output.pending, walk);
-    output.files.extend(children.into_iter().flatten());
-    output.files
+    let mut dir_markers = seed_markers(&task, &entries, walk);
+    for (child_files, child_markers) in walk_children(output.pending, walk) {
+        output.files.extend(child_files);
+        dir_markers.extend(child_markers);
+    }
+    (output.files, dir_markers)
 }

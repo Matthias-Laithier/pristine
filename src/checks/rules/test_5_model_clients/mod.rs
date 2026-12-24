@@ -34,8 +34,18 @@ const MODEL_SURFACE_HINTS: &[&str] = &[
 ];
 static MODEL_SURFACE_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(MODEL_SURFACE_HINTS).ok());
 static MODEL_SURFACE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\.(chat|fim|embeddings|ocr|agents|conversations|classifiers|messages|responses|completions)\.\w+|\.generate_content\b")
-        .ok()
+    let pattern = MODEL_SURFACE_HINTS
+        .iter()
+        .map(|hint| {
+            format!(
+                "{}{}",
+                regex::escape(hint),
+                if hint.ends_with('.') { r"\w+" } else { r"\b" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    Regex::new(&pattern).ok()
 });
 static PYTHON_CLIENT_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
     AhoCorasick::new(

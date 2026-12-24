@@ -102,17 +102,16 @@ pub fn field_ids_for_node(node: Node<'_>) -> Option<&'static FieldIds> {
 }
 
 #[inline]
-pub fn field_id_for(language: Language, name: &str) -> Option<NonZeroU16> {
-    let table = &field_tables()[language as usize];
-    match table.ids.get(name) {
-        Some(id) => id,
-        None => table.ts.field_id_for_name(name),
-    }
+pub(crate) fn child_by_field_id<'a>(node: Node<'a>, id: Option<NonZeroU16>) -> Option<Node<'a>> {
+    node.child_by_field_id(id?.get())
 }
 
 #[inline]
-pub(crate) fn child_by_field_id<'a>(node: Node<'a>, id: Option<NonZeroU16>) -> Option<Node<'a>> {
-    node.child_by_field_id(id?.get())
+pub(crate) fn child_by_field_with_ids<'a>(node: Node<'a>, ids: &FieldIds, name: &str) -> Option<Node<'a>> {
+    match ids.get(name) {
+        Some(id) => child_by_field_id(node, id),
+        None => node.child_by_field_name(name),
+    }
 }
 
 #[inline]
@@ -120,8 +119,5 @@ pub(crate) fn child_by_field_cached<'a>(node: Node<'a>, name: &str) -> Option<No
     let Some(ids) = field_ids_for_node(node) else {
         return node.child_by_field_name(name);
     };
-    match ids.get(name) {
-        Some(id) => child_by_field_id(node, id),
-        None => node.child_by_field_name(name),
-    }
+    child_by_field_with_ids(node, ids, name)
 }

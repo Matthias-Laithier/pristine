@@ -37,7 +37,7 @@ fn seed(root: &Path) -> (Outcome, PathBuf) {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(!stored.iter().any(|name| name.contains("facts")));
+    assert!(stored.iter().any(|name| name.ends_with(".facts.bin")));
     (outcome, store_path)
 }
 
@@ -97,12 +97,10 @@ fn missing_facts_for_checked_entry_is_a_cache_miss() {
     let root = directory.path();
     seed(root);
     let mut reopened = opened(root, "toolchain-a");
+    reopened.ensure_facts_loaded();
     reopened.facts.remove("app.py");
     assert_eq!(reopened.lookup("app.py"), None);
     assert_eq!(reopened.lookup_fast("app.py"), None);
-    let (hits, misses) = reopened.lookup_fast_light_batch(&["app.py".to_string()]);
-    assert!(hits.is_empty());
-    assert_eq!(misses, vec!["app.py".to_string()]);
     let (hits, misses) = reopened.lookup_fast_batch(&["app.py".to_string()]);
     assert!(hits.is_empty());
     assert_eq!(misses, vec!["app.py".to_string()]);

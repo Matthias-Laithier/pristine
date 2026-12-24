@@ -134,9 +134,9 @@ fn extract_rust_blocks_into(ctx: FactContext<'_>, checked: &mut CheckedOutcome) 
     let (clones, structural) = extract_rust_blocks(ctx.parsed, clones, structural);
     checked.clone_blocks = clones
         .into_iter()
-        .map(|(n, l, d)| (l, format!("{d}\u{1f}{n}")))
+        .map(|(name, line, digest)| (line, format!("{digest}\u{1f}{name}")))
         .collect();
-    let fmt = |(n, l, s, e, _)| (l, format!("{s}\u{1f}{e}\u{1f}{n}\u{1f}"));
+    let fmt = |(name, line, struct_h, exact_h, _)| (line, format!("{struct_h}\u{1f}{exact_h}\u{1f}{name}\u{1f}"));
     checked.structural_blocks = structural.into_iter().map(fmt).collect();
 }
 

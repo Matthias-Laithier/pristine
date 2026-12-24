@@ -15,6 +15,7 @@ use crate::syntax::{Language, ParsedFile};
 mod rust;
 #[cfg(test)]
 mod tests;
+mod word_matcher;
 
 const CHECK_ID: &str = "STR-6";
 const SERVICES_DIRECTORY: &str = "services";
@@ -32,7 +33,7 @@ const COMPOSITION_ROOTS: &[&str] = &[
     "lib.rs",
 ];
 
-use rust::WordMatcher;
+use word_matcher::WordMatcher;
 static PYTHON_CLIENT_MATCHER: LazyLock<Option<WordMatcher>> =
     LazyLock::new(|| client_table("python").and_then(|table| package_matcher(table.packages, '.')));
 

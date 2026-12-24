@@ -1,8 +1,8 @@
 use std::sync::LazyLock;
 
-use aho_corasick::AhoCorasick;
 use tree_sitter::{Node, TreeCursor};
 
+use super::word_matcher::WordMatcher;
 use crate::clients::tables::ClientImport;
 use crate::syntax::{ParsedFile, is_in_rust_test_scope, line_of};
 
@@ -31,32 +31,6 @@ static RUST_CLIENT_MATCHER: LazyLock<Option<WordMatcher>> = LazyLock::new(|| {
     patterns.extend(RUST_CLIENT_PREFIXES.iter().map(|name| (*name, true, false)));
     WordMatcher::new(&patterns)
 });
-
-pub(super) struct WordMatcher {
-    ac: AhoCorasick,
-    bounds: Vec<(bool, bool)>,
-}
-
-impl WordMatcher {
-    pub(super) fn new(patterns: &[(&str, bool, bool)]) -> Option<Self> {
-        let ac = AhoCorasick::new(patterns.iter().map(|(pattern, _, _)| *pattern)).ok()?;
-        let bounds = patterns.iter().map(|(_, lead, trail)| (*lead, *trail)).collect();
-        Some(Self { ac, bounds })
-    }
-
-    pub(super) fn is_match(&self, text: &str) -> bool {
-        self.ac.find_overlapping_iter(text).any(|mat| {
-            let (lead, trail) = self.bounds[mat.pattern().as_usize()];
-            let left_ok = !lead || !is_word_char(text[..mat.start()].chars().next_back());
-            let right_ok = !trail || !is_word_char(text[mat.end()..].chars().next());
-            left_ok && right_ok
-        })
-    }
-}
-
-fn is_word_char(ch: Option<char>) -> bool {
-    ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-}
 
 fn mentions_rust_client(text: &str) -> bool {
     RUST_CLIENT_MATCHER

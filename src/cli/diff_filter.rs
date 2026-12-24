@@ -70,9 +70,11 @@ fn span_covers(span: &FunctionSpan, finding: &Finding, scope: FindingScope) -> b
 }
 
 fn touches_allowed_line(span: &FunctionSpan, allowed: &BTreeSet<u32>) -> bool {
-    allowed
-        .iter()
-        .any(|&line| span.start_line <= line as usize && line as usize <= span.end_line)
+    let Ok(start) = u32::try_from(span.start_line) else {
+        return false;
+    };
+    let end = u32::try_from(span.end_line).unwrap_or(u32::MAX);
+    start <= end && allowed.range(start..=end).next().is_some()
 }
 
 #[cfg(test)]

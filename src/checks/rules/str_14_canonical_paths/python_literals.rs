@@ -3,76 +3,80 @@ use tree_sitter::Node;
 use crate::syntax::python_strings::is_constant_string;
 use crate::syntax::{ParsedFile, named_children};
 
-fn hex_escape(chars: &[char], index: &mut usize, escaped: char) -> Option<String> {
+fn hex_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, escaped: char, output: &mut String) -> Option<()> {
     let count = match escaped {
         'x' => 2,
         'u' => 4,
         _ => 8,
     };
-    if *index + count > chars.len() {
-        return None;
+    let mut value = 0u32;
+    for _ in 0..count {
+        value = value * 16 + chars.next()?.to_digit(16)?;
     }
-    let digits: String = chars[*index..*index + count].iter().collect();
-    let value = u32::from_str_radix(&digits, 16).ok()?;
-    *index += count;
-    Some(char::from_u32(value)?.to_string())
+    output.push(char::from_u32(value)?);
+    Some(())
 }
 
-fn octal_escape(chars: &[char], index: &mut usize, escaped: char) -> Option<String> {
+fn octal_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    escaped: char,
+    output: &mut String,
+) -> Option<()> {
     let mut value = escaped.to_digit(8)?;
     let mut count = 1;
     while count < 3
-        && let Some(next) = chars.get(*index)
+        && let Some(&next) = chars.peek()
         && let Some(digit) = next.to_digit(8)
     {
+        chars.next();
         value = value * 8 + digit;
-        *index += 1;
         count += 1;
     }
-    Some(char::from_u32(value)?.to_string())
+    output.push(char::from_u32(value)?);
+    Some(())
 }
 
-fn decode_escape(chars: &[char], index: &mut usize) -> Option<String> {
-    let escaped = *chars.get(*index)?;
-    *index += 1;
+fn decode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, output: &mut String) -> Option<()> {
+    let escaped = chars.next()?;
     let simple = match escaped {
-        '\n' => "",
-        'n' => "\n",
-        't' => "\t",
-        'r' => "\r",
-        'a' => "\x07",
-        'b' => "\x08",
-        'f' => "\x0c",
-        'v' => "\x0b",
-        '\\' => "\\",
-        '\'' => "'",
-        '"' => "\"",
-        'x' | 'u' | 'U' => return hex_escape(chars, index, escaped),
-        '0'..='7' => return octal_escape(chars, index, escaped),
-        other => return Some(format!("\\{other}")),
+        '\n' => return Some(()),
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'a' => '\x07',
+        'b' => '\x08',
+        'f' => '\x0c',
+        'v' => '\x0b',
+        '\\' => '\\',
+        '\'' => '\'',
+        '"' => '"',
+        'x' | 'u' | 'U' => return hex_escape(chars, escaped, output),
+        '0'..='7' => return octal_escape(chars, escaped, output),
+        other => {
+            output.push('\\');
+            other
+        }
     };
-    Some(simple.to_string())
+    output.push(simple);
+    Some(())
 }
 
 fn decode_escapes(content: &str) -> Option<String> {
     if !content.contains('\\') {
         return Some(content.to_string());
     }
-    let chars: Vec<char> = content.chars().collect();
+    let mut chars = content.chars().peekable();
     let mut output = String::with_capacity(content.len());
-    let mut index = 0;
-    while index < chars.len() {
-        if chars[index] != '\\' {
-            output.push(chars[index]);
-            index += 1;
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            output.push(ch);
             continue;
         }
-        index += 1;
-        if index == chars.len() {
+        if chars.peek().is_none() {
             output.push('\\');
             break;
         }
-        output.push_str(&decode_escape(&chars, &mut index)?);
+        decode_escape(&mut chars, &mut output)?;
     }
     Some(output)
 }

@@ -19,7 +19,7 @@ use rustc_hash::FxHashSet;
 use crate::files::git;
 #[cfg(test)]
 use crate::files::paths::realpath;
-use crate::files::paths::{FileStat, has_fresh_stats};
+use crate::files::paths::{FileStat, has_fresh_stats, record_discovered_dir_markers};
 
 use self::config::{RepoContext, global_ignore_path, resolve_standard_repo};
 pub(crate) use self::context::FastEntry;
@@ -121,8 +121,8 @@ pub(crate) fn fast_git_files_resolved(dir_real: &Path) -> Option<Vec<FastEntry>>
     let (stack, ancestor_ignored) = build_initial_stack(&ctx, &dir_rel)?;
     let tracked = read_tracked_paths(&ctx.git_dir)?;
     let walk = WalkContext::new(tracked, ctx.ignore_case, has_fresh_stats());
-    let mut entries = if ancestor_ignored {
-        Vec::new()
+    let (mut entries, dir_markers) = if ancestor_ignored {
+        (Vec::new(), Vec::new())
     } else {
         let root_task = DirTask {
             fs_path: dir_real.to_path_buf(),
@@ -135,6 +135,9 @@ pub(crate) fn fast_git_files_resolved(dir_real: &Path) -> Option<Vec<FastEntry>>
     };
     if walk.aborted() {
         return None;
+    }
+    if !dir_markers.is_empty() {
+        record_discovered_dir_markers(dir_markers);
     }
     append_unvisited_tracked(&mut entries, &walk, dir_real, &dir_rel);
     Some(entries)

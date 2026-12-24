@@ -9,7 +9,7 @@ pub use contract::{
 
 use tree_sitter::Node;
 
-use crate::checks::core::values::last_named_child;
+use crate::checks::core::values::{has_keyword, last_named_child};
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
@@ -77,21 +77,6 @@ fn double_assertion_through_unknown(parsed: &ParsedFile, node: Node<'_>) -> bool
         return false;
     };
     remains_unknown(parsed, intermediate) && !remains_unknown(parsed, target)
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
-}
-
-fn has_keyword(text: &str, keyword: &str) -> bool {
-    let bytes = text.as_bytes();
-    let len = keyword.len();
-    text.match_indices(keyword).any(|(start, _)| {
-        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let end = start + len;
-        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        before_ok && after_ok
-    })
 }
 
 fn push_any_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {

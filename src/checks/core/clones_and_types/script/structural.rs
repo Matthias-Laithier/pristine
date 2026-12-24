@@ -20,6 +20,12 @@ struct BlockNeeds {
     structural: bool,
 }
 
+#[derive(Default)]
+struct ScriptBlocks {
+    clones: Vec<CloneBlockRecord>,
+    structural: Vec<CloneBlockRecord>,
+}
+
 fn sort_longs(longs: &mut [(Node<'_>, Node<'_>)]) {
     if longs.len() > 1 {
         longs.sort_by_key(|(function, _)| (function.start_byte(), std::cmp::Reverse(function.end_byte())));
@@ -65,16 +71,16 @@ fn collect_one_block(
     content: &[u8],
     text: &str,
     table: &'static ShapeTable,
-    pair: (Node<'_>, Node<'_>),
+    function: Node<'_>,
+    body: Node<'_>,
     needs: BlockNeeds,
-    out: (&mut Vec<CloneBlockRecord>, &mut Vec<CloneBlockRecord>),
+    blocks: &mut ScriptBlocks,
 ) {
-    let (function, body) = pair;
     let line = function.start_position().row + 1;
     let name = function_name(text, function);
     let exact_hash = needs.clones.then(|| {
         let hash = serialize_body_key(body, content, table);
-        out.0.push((line, format!("{hash}:{name}")));
+        blocks.clones.push((line, format!("{hash}:{name}")));
         hash
     });
     if !needs.structural {
@@ -82,7 +88,7 @@ fn collect_one_block(
     }
     let exact = || exact_hash.unwrap_or_else(|| serialize_body_key(body, content, table));
     if let Some(record) = build_structural_record(function, body, content, table, name, line, exact) {
-        out.1.push(record);
+        blocks.structural.push(record);
     }
 }
 
@@ -93,19 +99,14 @@ fn collect_script_blocks(
     longs: &[(Node<'_>, Node<'_>)],
     needs: BlockNeeds,
 ) -> (Vec<CloneBlockRecord>, Vec<CloneBlockRecord>) {
-    let mut clone_blocks = Vec::with_capacity(if needs.clones { longs.len() } else { 0 });
-    let mut structural_blocks = Vec::new();
-    for &pair in longs {
-        collect_one_block(
-            content,
-            text,
-            table,
-            pair,
-            needs,
-            (&mut clone_blocks, &mut structural_blocks),
-        );
+    let mut blocks = ScriptBlocks {
+        clones: Vec::with_capacity(if needs.clones { longs.len() } else { 0 }),
+        structural: Vec::new(),
+    };
+    for &(function, body) in longs {
+        collect_one_block(content, text, table, function, body, needs, &mut blocks);
     }
-    (clone_blocks, structural_blocks)
+    (blocks.clones, blocks.structural)
 }
 
 fn emit_structural_hash<'a>(

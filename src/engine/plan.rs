@@ -5,6 +5,7 @@ use crate::catalog::check_listing::matches_selector;
 use crate::checks::definitions::{Fact, FileCheck, PathCheck};
 use crate::checks::registry::{direct_file_checks_for, file_visitors_for, path_checks};
 use crate::imports::repository::graph::build_import_graph_arc;
+use crate::reports::outcomes::Outcome;
 use crate::reports::triage::DependencyEdge;
 use crate::syntax::Language;
 use rustc_hash::FxHashMap;
@@ -156,6 +157,16 @@ pub(super) fn import_edges(
             })
             .collect(),
     )
+}
+
+pub(super) fn is_deterministic_parse_error(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Unchecked(reason) if reason.starts_with("could not parse as "))
+}
+
+pub(super) fn has_transient_failure(outcomes: &FxHashMap<String, Outcome>) -> bool {
+    outcomes
+        .values()
+        .any(|outcome| matches!(outcome, Outcome::Unchecked(_)) && !is_deterministic_parse_error(outcome))
 }
 
 #[cfg(test)]

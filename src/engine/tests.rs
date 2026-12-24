@@ -6,8 +6,17 @@ use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::{CheckedOutcome, Outcome};
 use crate::services::outcome_cache::OutcomeCache;
 
-use super::{Execution, lookup};
+use super::{Execution, Lookup, Workers};
+use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
+
+fn lookup(cache: &Option<OutcomeCache>, files: &[String], need_facts: bool) -> Lookup {
+    match cache.as_ref() {
+        Some(store) if need_facts => store.lookup_fast_batch(files),
+        Some(store) => store.lookup_fast_light_batch(files),
+        None => (FxHashMap::default(), files.to_vec()),
+    }
+}
 
 fn seed_cached_app(root: &Path) -> Outcome {
     fs::write(root.join("app.py"), "import os\n").unwrap();
@@ -99,8 +108,10 @@ fn run_execution<'a>(
         only,
         need_edges: false,
         graph_files: None,
-        jobs: 1,
-        in_process: true,
+        workers: Workers {
+            jobs: 1,
+            in_process: true,
+        },
         cache_root: Some(root),
         cache,
         outcomes,

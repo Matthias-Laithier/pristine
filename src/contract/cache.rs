@@ -31,9 +31,13 @@ struct ContractCacheKey {
     stamp: FileStamp,
 }
 
+struct CacheEntry {
+    contract: Option<Contract>,
+    last_used: u64,
+}
 #[derive(Default)]
 struct ContractCache {
-    entries: FxHashMap<ContractCacheKey, (Option<Contract>, u64)>,
+    entries: FxHashMap<ContractCacheKey, CacheEntry>,
     tick: u64,
 }
 
@@ -79,14 +83,6 @@ pub(super) fn dir_stamp(dir: &Path) -> Option<FileStamp> {
     metadata_stamp(&fs::metadata(dir).ok().filter(fs::Metadata::is_dir)?)
 }
 
-fn contract_error_text(error: &std::io::Error) -> String {
-    let rendered = error.to_string();
-    rendered
-        .rfind(" (os error ")
-        .map_or(rendered.as_str(), |i| &rendered[..i])
-        .to_string()
-}
-
 fn utf8_error(shown: &str, bytes: &[u8], error: std::str::Utf8Error) -> ContractError {
     let pos = error.valid_up_to();
     let byte = bytes.get(pos).copied().unwrap_or(0);
@@ -95,22 +91,22 @@ fn utf8_error(shown: &str, bytes: &[u8], error: std::str::Utf8Error) -> Contract
         (Some(_), 0x80..=0xc1 | 0xf5..=0xff) => "invalid start byte",
         _ => "invalid continuation byte",
     };
-    let msg =
-        format!("invalid UTF-8 in {shown}: 'utf-8' codec can't decode byte 0x{byte:02x} in position {pos}: {reason}");
-    ContractError::new(shown, msg)
+    ContractError::new(
+        shown,
+        format!("invalid UTF-8 in {shown}: 'utf-8' codec can't decode byte 0x{byte:02x} in position {pos}: {reason}"),
+    )
 }
 
 fn read_toml(file: &Path, shown: &str) -> Result<toml::Table, ContractError> {
-    let bytes = fs::read(file).map_err(|error| {
-        ContractError::new(
-            shown,
-            format!("could not read {shown}: {}", contract_error_text(&error)),
-        )
+    let bytes = fs::read(file).map_err(|e| {
+        let s = e.to_string();
+        let clean = s.rfind(" (os error ").map_or(s.as_str(), |i| &s[..i]);
+        ContractError::new(shown, format!("could not read {shown}: {clean}"))
     })?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| utf8_error(shown, &bytes, error))?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| utf8_error(shown, &bytes, e))?;
     match text
         .parse::<Value>()
-        .map_err(|error| ContractError::new(shown, format!("invalid TOML in {shown}: {error}")))?
+        .map_err(|e| ContractError::new(shown, format!("invalid TOML in {shown}: {e}")))?
     {
         Value::Table(document) => Ok(document),
         _ => Err(ContractError::new(shown, "TOML document root is not a table")),
@@ -122,25 +118,29 @@ fn lookup(key: &ContractCacheKey) -> Option<Option<Contract>> {
     guard.tick += 1;
     let tick = guard.tick;
     let entry = guard.entries.get_mut(key)?;
-    entry.1 = tick;
-    Some(entry.0.clone())
+    entry.last_used = tick;
+    Some(entry.contract.clone())
 }
 
 fn store(key: ContractCacheKey, contract: &Option<Contract>) {
     let mut guard = lock_cache(&CACHE);
     guard.tick += 1;
-    let tick = guard.tick;
+    let last_used = guard.tick;
     if guard.entries.len() >= MAX_CACHE_ENTRIES
         && !guard.entries.contains_key(&key)
         && let Some(oldest) = guard
             .entries
             .iter()
-            .min_by_key(|(_, (_, seen))| *seen)
+            .min_by_key(|(_, entry)| entry.last_used)
             .map(|(entry_key, _)| entry_key.clone())
     {
         guard.entries.remove(&oldest);
     }
-    guard.entries.insert(key, (contract.clone(), tick));
+    let entry = CacheEntry {
+        contract: contract.clone(),
+        last_used,
+    };
+    guard.entries.insert(key, entry);
 }
 
 fn parse_document(file: &Path, shown: &str, root: &str, is_py: bool) -> Result<Option<Contract>, ContractError> {

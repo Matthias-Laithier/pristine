@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use super::entries::StatSignature;
 
-pub const STORE_VERSION: u32 = 11;
+pub const STORE_VERSION: u32 = 12;
 pub const STORE_LIMIT_IN_BYTES: u64 = 256 * 1024 * 1024;
 pub const ENTRY_LIMIT: usize = 200_000;
 pub(super) const DELTA_ENTRY_LIMIT: usize = 256;
@@ -53,6 +53,11 @@ pub(super) fn codec_with_limit(limit: u64) -> impl Options {
 pub(super) fn delta_store_path(store_path: &Path) -> PathBuf {
     let stem = store_path.file_stem().unwrap_or_default().to_string_lossy();
     store_path.with_file_name(format!("{stem}.delta.bin"))
+}
+
+pub(super) fn facts_store_path(store_path: &Path) -> PathBuf {
+    let stem = store_path.file_stem().unwrap_or_default().to_string_lossy();
+    store_path.with_file_name(format!("{stem}.facts.bin"))
 }
 
 pub(super) fn store_signature(path: &Path) -> Option<StatSignature> {

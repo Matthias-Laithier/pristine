@@ -1,4 +1,3 @@
-use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::python_scopes::is_method;
 
 use super::settings::{imported_settings_classes, route_usage_names, settings_instantiation};
@@ -32,7 +31,8 @@ where
     }
     let used = route_usage_names(parsed, &is_route);
     let targets = (local_settings, &imported, &used);
-    typed_subtree_nodes(parsed.root(), &[FUNCTION])
+    parsed
+        .nodes_of(&[FUNCTION])
         .into_iter()
         .filter(|function| !is_method(*function) && !is_route(*function))
         .filter(|function| !has_cache_decorator(parsed, *function, bindings))

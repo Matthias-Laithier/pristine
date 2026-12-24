@@ -84,15 +84,15 @@ fn may_have_log_call(parsed: &ParsedFile) -> bool {
     }
     let text = &parsed.text;
     if parsed.language == Language::Python {
-        return parsed.has_kind("call")
-            && (text.contains("logger") || text.contains("logging") || text.contains("print") || text.contains("log"));
+        return (text.contains("logger") || text.contains("logging") || text.contains("print") || text.contains("log"))
+            && parsed.has_kind("call");
     }
     if parsed.language == Language::Rust {
-        return parsed.has_kind("macro_invocation") && (text.contains("log") || text.contains("tracing"));
+        return (text.contains("log") || text.contains("tracing")) && parsed.has_kind("macro_invocation");
     }
     parsed.language.is_script()
-        && parsed.has_kind("call_expression")
         && (text.contains("console") || text.contains("logger") || text.contains("log"))
+        && parsed.has_kind("call_expression")
 }
 
 fn call_finding(

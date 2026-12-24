@@ -22,7 +22,7 @@ use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::is_async;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 use body::collect_body_findings;
-use hints::{CALL_ALLOC_AC, RenderHints, SIDE_EFFECT_AC, may_have_render_safety_issue};
+use hints::{RenderHints, SIDE_EFFECT_AC, may_have_call_alloc, may_have_render_safety_issue};
 use providers::{length_leak_findings, provider_findings};
 use refs::collect_ref_accesses;
 use setters::collect_setters;
@@ -44,8 +44,6 @@ type BodyFindings = FxHashMap<usize, Vec<(usize, Finding)>>;
 
 static UNSTABLE_KINDS: LazySet = lazy_set!("object array arrow_function function_expression new_expression");
 static NEW_TOKENS: LazySet = lazy_set!("QueryClient WebSocket EventSource Worker BroadcastChannel Intl");
-static CALL_ALLOC_TOKENS: LazySet =
-    lazy_set!("Router createContext axios object union discriminatedUnion useInsertionEffect");
 static SIDE_EFFECT_TOKENS: LazySet = lazy_set!("fetch mutate Storage setTimeout queueMicrotask scrollTo");
 static NEW_ALLOCATION_CTORS: LazySet = lazy_set!(
     "QueryClient WebSocket EventSource Worker BroadcastChannel Intl.NumberFormat Intl.DateTimeFormat Intl.Collator Intl.RelativeTimeFormat"

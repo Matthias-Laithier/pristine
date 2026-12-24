@@ -1,5 +1,5 @@
 mod python;
-mod python_types;
+mod python_bindings;
 mod scan;
 mod script;
 mod script_types;

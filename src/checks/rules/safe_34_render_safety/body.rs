@@ -1,7 +1,7 @@
 use super::{
-    ALLOC_FIX, BodyFindings, CALL_ALLOC_TOKENS, CALL_ALLOCATION_CALLEES, EFFECT_FIX, FETCH_CALLEES, FnMap, FxHashMap,
-    INSERTION_CALLEES, INSERTION_FIX, NEW_ALLOCATION_CTORS, NEW_TOKENS, Node, ParsedFile, SIDE_EFFECT_CALLEES,
-    SIDE_EFFECT_TOKENS, ScriptContext, callee_text, compact_text, enclosing_body_function, err, fn_role, is_async,
+    ALLOC_FIX, BodyFindings, CALL_ALLOCATION_CALLEES, EFFECT_FIX, FETCH_CALLEES, FnMap, FxHashMap, INSERTION_CALLEES,
+    INSERTION_FIX, NEW_ALLOCATION_CTORS, NEW_TOKENS, Node, ParsedFile, SIDE_EFFECT_CALLEES, SIDE_EFFECT_TOKENS,
+    ScriptContext, callee_text, compact_text, enclosing_body_function, err, fn_role, is_async, may_have_call_alloc,
 };
 fn is_side_effect(callee: &str) -> bool {
     FETCH_CALLEES.contains(&callee)
@@ -41,7 +41,7 @@ fn new_allocation_hits<'a>(parsed: &'a ParsedFile) -> Vec<BodyHit<'a>> {
 fn call_hit<'a>(parsed: &'a ParsedFile, node: Node<'a>, alloc: bool, fx: bool) -> Option<BodyHit<'a>> {
     let func = node.child_by_field_name("function")?;
     let func_bytes = &parsed.bytes()[func.start_byte()..func.end_byte()];
-    let may_alloc = alloc && super::CALL_ALLOC_AC.as_ref().is_none_or(|ac| ac.is_match(func_bytes));
+    let may_alloc = alloc && may_have_call_alloc(func_bytes);
     let may_fx = fx && super::SIDE_EFFECT_AC.as_ref().is_none_or(|ac| ac.is_match(func_bytes));
     if !may_alloc && !may_fx {
         return None;
@@ -68,7 +68,7 @@ fn call_hit<'a>(parsed: &'a ParsedFile, node: Node<'a>, alloc: bool, fx: bool) -
 }
 
 fn call_hits<'a>(parsed: &'a ParsedFile, has_jsx: bool) -> Vec<BodyHit<'a>> {
-    let alloc = CALL_ALLOC_TOKENS.iter().any(|token| parsed.text.contains(token));
+    let alloc = may_have_call_alloc(parsed.bytes());
     let fx = has_jsx && SIDE_EFFECT_TOKENS.iter().any(|token| parsed.text.contains(token));
     if !alloc && !fx {
         return Vec::new();

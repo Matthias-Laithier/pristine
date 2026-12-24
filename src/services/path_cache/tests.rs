@@ -1,11 +1,13 @@
 use std::fs;
 use std::path::Path;
 
+use crate::files::paths::{fresh_file_stats, record_discovered_dir_markers};
 use crate::reports::findings::{Finding, Severity};
 use crate::services::test_support::TestDirectory;
 
 use super::PathCheckCache;
-use super::fingerprint::RACY_WINDOW_NS;
+use super::fingerprint::{RACY_WINDOW_NS, compute_fingerprint};
+use super::store::collect_ancestor_dirs;
 
 fn sample_finding() -> Finding {
     Finding::code("src/a.rs", 12, "DEP-6", Severity::Warning, "unused dep")
@@ -96,9 +98,20 @@ fn ancestor_manifest_edit_invalidates_cache() {
     assert!(cache.load_at(safe_now).is_some());
 
     write_file(tmp.path(), "pristine.toml", "[limits]\nfile_lines = 150\n");
-    let reopened = PathCheckCache::with_context(tmp.path(), tmp.path(), cache_dir, "tc1", &files, &["DEP-6"])
+    let reopened = PathCheckCache::with_context(tmp.path(), tmp.path(), cache_dir.clone(), "tc1", &files, &["DEP-6"])
         .expect("reopened cache");
     assert!(reopened.load_at(safe_now).is_none());
+
+    for extra in [".env", "tsconfig.base.json"] {
+        let current =
+            PathCheckCache::with_context(tmp.path(), tmp.path(), cache_dir.clone(), "tc1", &files, &["DEP-6"])
+                .expect("cache before edit");
+        assert!(current.save_at(&[sample_finding()], safe_now));
+        write_file(tmp.path(), extra, "CHANGED=1\n");
+        let after = PathCheckCache::with_context(tmp.path(), tmp.path(), cache_dir.clone(), "tc1", &files, &["DEP-6"])
+            .expect("cache after edit");
+        assert!(after.load_at(safe_now).is_none(), "{extra} must invalidate cache");
+    }
 }
 
 #[test]
@@ -155,4 +168,31 @@ fn corrupt_cache_file_falls_back_to_miss() {
     fs::create_dir_all(cache.store_path().parent().unwrap()).unwrap();
     fs::write(cache.store_path(), b"not-valid-bincode").unwrap();
     assert!(cache.load_at(safe_now).is_none());
+}
+
+#[test]
+fn ancestor_dirs_normalize_cur_and_parent_components() {
+    let tmp = TestDirectory::new("pristine-path-cache-norm");
+    let (repo, other) = (tmp.path().join("repo"), tmp.path().join("other"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let files = vec!["./foo.rs".to_string(), "../other/bar.rs".to_string()];
+    let dirs = collect_ancestor_dirs(&repo, &repo, &files, None);
+    assert_eq!(dirs.len(), 2);
+    assert!(dirs.contains(&repo) && dirs.contains(&other));
+    assert!(dirs.iter().all(|d| !d.to_string_lossy().contains("/.")));
+}
+
+#[test]
+fn dir_markers_produce_identical_fingerprint() {
+    let tmp = TestDirectory::new("pristine-path-cache-markers");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let file = write_file(&root, "src/a.rs", "fn a() {}\n");
+    let files = vec![file];
+    let baseline = compute_fingerprint("tc1", &root, &root, &files, &["DEP-6"]).unwrap();
+    let _guard = fresh_file_stats();
+    record_discovered_dir_markers([(root.clone(), 1 << 16), (root.join("src"), 0)]);
+    let marked = compute_fingerprint("tc1", &root, &root, &files, &["DEP-6"]).unwrap();
+    assert_eq!(baseline, marked);
 }

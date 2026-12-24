@@ -6,7 +6,6 @@ use crate::checks::boundaries::backend::common::{
     Finding, Language, ParsedFile, RESOURCES_CHECK_ID, error, line_of, sorted,
 };
 use crate::checks::boundaries::backend::rust_support::{RouteContext, RustScopes, callee, in_loop_body, in_test_scope};
-use crate::syntax::parsing::typed_subtree_nodes;
 use factories::{heavy_label, prefilter_matches};
 
 const LOOPS: &[&str] = &["for_expression", "while_expression", "loop_expression"];
@@ -27,7 +26,8 @@ pub fn check_rust_resources(parsed: &ParsedFile) -> Vec<Finding> {
     }
     let scopes = RustScopes::from(parsed);
     let routes = RouteContext::new(parsed);
-    let findings = typed_subtree_nodes(parsed.root(), &["call_expression"])
+    let findings = parsed
+        .nodes_of(&["call_expression"])
         .into_iter()
         .filter_map(|call| resource_finding(parsed, call, &scopes, &routes))
         .collect();

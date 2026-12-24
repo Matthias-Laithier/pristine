@@ -31,12 +31,12 @@ pub(super) const PATTERN_KINDS: &[&str] = &[
     "parenthesized_expression",
 ];
 
-fn binding_field(kind: &str) -> &'static str {
+fn binding_field(kind: &str) -> Option<&'static str> {
     match kind {
-        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => "left",
-        "named_expression" => "name",
-        "as_pattern" => "alias",
-        _ => "",
+        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => Some("left"),
+        "named_expression" => Some("name"),
+        "as_pattern" => Some("alias"),
+        _ => None,
     }
 }
 
@@ -58,8 +58,8 @@ pub(super) fn bound_names<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> FxHashS
     if matches!(node.kind(), "global_statement" | "nonlocal_statement") {
         names.extend(named_children(node).into_iter().map(|name| parsed.node_text(name)));
     }
-    let mut pending: Vec<Node<'a>> = node
-        .child_by_field_name(binding_field(node.kind()))
+    let mut pending: Vec<Node<'a>> = binding_field(node.kind())
+        .and_then(|field| node.child_by_field_name(field))
         .into_iter()
         .collect();
     while let Some(current) = pending.pop() {

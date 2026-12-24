@@ -58,7 +58,7 @@ impl PathCheckCache {
     ) -> Option<Self> {
         let canonical_root = fs::canonicalize(target_root).unwrap_or_else(|_| target_root.to_path_buf());
         let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let fingerprint = compute_fingerprint(toolchain, &canonical_cwd, files, check_ids)?;
+        let fingerprint = compute_fingerprint(toolchain, &canonical_cwd, &canonical_root, files, check_ids)?;
         let store_path = cache_directory.join(partitioned_store_name(&canonical_cwd, &canonical_root));
         Some(Self {
             cache_directory,

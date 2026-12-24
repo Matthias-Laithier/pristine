@@ -1,7 +1,7 @@
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use super::python_types::{MUTABLE_TYPES, bound_names, type_name};
+use super::python_bindings::{MUTABLE_TYPES, bound_names, type_name};
 use super::{Facts, Params};
 use crate::syntax::python_scopes::{named_parameters, own_nodes};
 use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children};

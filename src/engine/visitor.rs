@@ -65,7 +65,7 @@ impl VisitorPlan {
     }
 
     pub(in crate::engine) fn run(&self, parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-        if self.visitors.is_empty() {
+        if self.visitors.is_empty() || parsed.tree.root_node().has_error() {
             return;
         }
         let (mut active, active_count) = self.activate(parsed);

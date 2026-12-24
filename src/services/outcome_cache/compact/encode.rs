@@ -7,11 +7,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::super::entries::{CacheEntry, CheckedFacts, FactsMap, LightOutcome};
 use super::super::store::{STORE_VERSION, encode_store, write_store};
 use super::findings::compact_finding;
-use super::format::{CompactDelta, CompactEntry, CompactLight, CompactStore};
+use super::format::{BorrowedLightEntry, CompactDelta, CompactEntry, CompactLight, CompactStore};
+use super::sidecar::{compact_light_entry, write_facts};
 use super::strings::StringInterner;
 
 type BorrowedEntry<'a> = CompactEntry<&'a str, CompactLight<&'a CheckedFacts>>;
-type BorrowedStore<'a> = CompactStore<&'a str, BorrowedEntry<'a>>;
+type BorrowedStore<'a> = CompactStore<&'a str, BorrowedLightEntry<'a>>;
 type BorrowedDelta<'a> = CompactDelta<&'a str, BorrowedEntry<'a>>;
 
 static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -40,9 +41,10 @@ pub(in super::super) fn write_entries(
     generation: [u8; 16],
     capacity_hint: usize,
 ) -> std::io::Result<usize> {
-    let store = compact(entries, facts, fingerprint, generation)
+    let (store, sidecar) = compact(entries, facts, fingerprint, generation)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "string arena overflow"))?;
     let count = store.entries.len();
+    write_facts(path, sidecar, fingerprint, generation)?;
     write_store(path, &store, capacity_hint)?;
     Ok(count)
 }
@@ -65,25 +67,30 @@ fn compact<'a>(
     facts: &'a FactsMap,
     fingerprint: &'a str,
     generation: [u8; 16],
-) -> Option<BorrowedStore<'a>> {
+) -> Option<(BorrowedStore<'a>, Vec<(&'a str, &'a CheckedFacts)>)> {
     let mut strings = StringInterner::default();
     for check_id in check_ids(entries.values()) {
         strings.intern(check_id);
     }
-    let mut stored: Vec<BorrowedEntry<'a>> = Vec::with_capacity(entries.len());
+    let mut stored = Vec::with_capacity(entries.len());
+    let mut sidecar = Vec::with_capacity(entries.len());
     for entry in entries.values() {
-        let Some(compacted) = compact_entry(entry, facts, &mut strings)? else {
+        let Some((compacted, fact)) = compact_light_entry(entry, facts, &mut strings)? else {
             continue;
         };
+        if let Some(checked_facts) = fact {
+            sidecar.push((entry.key.path.as_str(), checked_facts));
+        }
         stored.push(compacted);
     }
-    Some(CompactStore {
+    let store = CompactStore {
         version: STORE_VERSION,
         generation,
         toolchain_fingerprint: fingerprint,
         strings: strings.into_arena()?,
         entries: stored,
-    })
+    };
+    Some((store, sidecar))
 }
 
 fn compact_delta<'a>(

@@ -12,6 +12,9 @@ static NOISE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static DECLARATION: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?:^|\n)(?:export[ \t]+)?(declare[ \t]+)?(interface|type)[ \t]+([A-Za-z_$][\w$]*)").ok()
 });
+static RAW_DECLARATION_CANDIDATE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\n|\*/|`)(?:export[^\n]*|declare[^\n]*)?(?:interface|type)[ \t]+[A-Za-z_$]").ok()
+});
 static EXTENDS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\Aextends\b").ok());
 
 fn strip_noise(text: &str) -> String {
@@ -169,6 +172,12 @@ fn declaration_record(cleaned: &str, captures: &Captures<'_>) -> Option<Extracte
 
 pub fn extract_script_types(text: &str) -> Vec<ExtractedType> {
     if !text.contains("interface ") && !text.contains("type ") {
+        return Vec::new();
+    }
+    if !RAW_DECLARATION_CANDIDATE
+        .as_ref()
+        .is_some_and(|regex| regex.is_match(text))
+    {
         return Vec::new();
     }
     let cleaned = strip_noise(text);

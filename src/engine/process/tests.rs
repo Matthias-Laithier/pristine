@@ -132,7 +132,9 @@ fn worker_stderr_is_suppressed_while_stdout_replies_succeed() {
 
 #[test]
 fn healthy_worker_exits_cleanly_on_eof_during_shutdown() {
-    let marker = std::env::temp_dir().join(format!("pristine-worker-eof-{}", std::process::id()));
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let marker = std::env::temp_dir().join(format!("pristine-worker-eof-{}-{id}", std::process::id()));
     let _ = fs::remove_file(&marker);
     let script = r#"while read -r _; do printf '[{"Skipped":"data"},null]\n'; done; printf 'clean' > "$1""#;
     let mut worker = Some(sh_worker(script, &["--", marker.to_str().unwrap()]).unwrap());
@@ -181,15 +183,14 @@ fn binary_batch_round_trip_matches_individual_inspection() {
 fn binary_batch_crash_retries_each_file_individually() {
     let paths = sample_paths(4);
     let (sender, receiver) = std::sync::mpsc::channel();
-    let (single_prefix, next, only, edges, start_worker) = (0, AtomicUsize::new(0), &[][..], false, echo_worker);
     let queue = super::WorkQueue {
         paths: &paths,
-        single_prefix,
-        next,
-        only,
-        edges,
+        single_prefix: 0,
+        next: AtomicUsize::new(0),
+        only: &[],
+        edges: false,
         sender,
-        start_worker,
+        start_worker: echo_worker,
     };
     queue.consume(Some(Worker::start_binary(&mut Command::new("/usr/bin/false")).unwrap()));
     drop(queue);

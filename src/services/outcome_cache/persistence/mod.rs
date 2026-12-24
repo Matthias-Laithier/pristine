@@ -98,6 +98,7 @@ impl OutcomeCache {
     }
 
     fn write_compacted(&mut self, delta_path: &Path) -> bool {
+        self.ensure_facts_loaded();
         let generation = super::compact::next_generation(&self.store_path, self.entries.len());
         let capacity_hint = self.store_state.base_signature.map_or(0, |sig| sig.size as usize);
         let Ok(written_count) = super::compact::write_entries(
@@ -121,6 +122,7 @@ impl OutcomeCache {
             delta_upserts: FxHashSet::default(),
             delta_deletes: FxHashSet::default(),
         };
+        self.reset_base_facts(true);
         self.dirty = false;
         self.dirty_keys.clear();
         true

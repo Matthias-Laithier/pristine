@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::reports::outcomes::Outcome;
 
-use super::super::inspect::inspect_file_impl;
-use super::super::plan::{FactNeeds, FilePlan};
+#[cfg(test)]
+pub(super) use super::worker_loop::{run_binary_loop, run_json_loop};
 
 pub(super) type Reply = (Outcome, Option<[u8; 32]>);
 pub(super) const MAX_REPLY: u64 = 64 * 1024 * 1024;
@@ -22,9 +22,15 @@ pub(super) enum Protocol {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum BinaryRequest<'a> {
-    Single(Cow<'a, str>, Option<(Cow<'a, [String]>, bool)>),
-    Batch(Cow<'a, [String]>, Option<(Cow<'a, [String]>, bool)>),
+pub(super) struct BinaryRequest<'a> {
+    pub(super) config: Option<(Cow<'a, [String]>, bool)>,
+    pub(super) payload: BinaryPayload<'a>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum BinaryPayload<'a> {
+    Single(Cow<'a, str>),
+    Batch(Cow<'a, [String]>),
 }
 
 fn binary_options() -> impl Options {
@@ -58,26 +64,29 @@ fn encode_binary_frame<T: Serialize>(frame: &mut Vec<u8>, value: &T) -> io::Resu
     Ok(())
 }
 
-fn encode_payload(payload: &BinaryRequest<'_>, cap: usize) -> io::Result<Vec<u8>> {
+fn encode_request(payload: BinaryPayload<'_>, config: Option<(&[String], bool)>, cap: usize) -> io::Result<Vec<u8>> {
+    let config = config.map(|(only, edges)| (Cow::Borrowed(only), edges));
     let mut frame = Vec::with_capacity(cap);
-    encode_binary_frame(&mut frame, payload)?;
+    encode_binary_frame(&mut frame, &BinaryRequest { config, payload })?;
     Ok(frame)
 }
 
 pub(super) fn encode_binary_request(path: &str, config: Option<(&[String], bool)>) -> io::Result<Vec<u8>> {
-    let config = config.map(|(only, edges)| (Cow::Borrowed(only), edges));
-    encode_payload(&BinaryRequest::Single(Cow::Borrowed(path), config), 64 + path.len())
+    encode_request(BinaryPayload::Single(Cow::Borrowed(path)), config, 64 + path.len())
 }
 
 pub(super) fn encode_binary_batch_request(paths: &[String], config: Option<(&[String], bool)>) -> io::Result<Vec<u8>> {
-    let config = config.map(|(only, edges)| (Cow::Borrowed(only), edges));
     let cap = 64 + paths.iter().map(|p| 8 + p.len()).sum::<usize>();
-    encode_payload(&BinaryRequest::Batch(Cow::Borrowed(paths), config), cap)
+    encode_request(BinaryPayload::Batch(Cow::Borrowed(paths)), config, cap)
 }
 
-pub(super) fn write_binary_frame<T: Serialize>(w: &mut impl Write, v: &T, buf: &mut Vec<u8>) -> io::Result<()> {
-    encode_binary_frame(buf, v)?;
-    w.write_all(buf)
+pub(super) fn write_binary_frame<T: Serialize>(
+    writer: &mut impl Write,
+    value: &T,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    encode_binary_frame(buf, value)?;
+    writer.write_all(buf)
 }
 
 fn read_header(reader: &mut impl Read) -> io::Result<Option<usize>> {
@@ -133,65 +142,6 @@ pub(super) fn read_replies(
         (Protocol::Binary, false) => read_binary_frame(reader, buf).ok().flatten().map(|r| vec![r]),
         (Protocol::Binary, true) => read_binary_frame(reader, buf).ok().flatten(),
     }
-}
-
-pub(super) fn run_json_loop(stdin: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
-    let mut plan = FilePlan::default();
-    let mut line = String::new();
-    while {
-        line.clear();
-        stdin.read_line(&mut line)? > 0
-    } {
-        let (path, only, edges): (Cow<'_, str>, Vec<String>, bool) = serde_json::from_str(&line)?;
-        let needs = plan.select(only, edges);
-        let reply = inspect_file_impl(&path, &mut plan, needs);
-        serde_json::to_writer(&mut *output, &reply)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
-fn handle_binary_request(
-    request: BinaryRequest<'_>,
-    state: (&mut FilePlan, &mut FactNeeds),
-    output: &mut impl Write,
-    rep_buf: &mut Vec<u8>,
-) -> io::Result<()> {
-    let (plan, needs) = state;
-    let config = match &request {
-        BinaryRequest::Single(_, config) | BinaryRequest::Batch(_, config) => config.as_ref(),
-    };
-    if let Some((only, edges)) = config {
-        *needs = plan.select(only.to_vec(), *edges);
-    }
-    match request {
-        BinaryRequest::Single(path, _) => write_binary_frame(output, &inspect_file_impl(&path, plan, *needs), rep_buf),
-        BinaryRequest::Batch(paths, _) => {
-            let replies: Vec<Reply> = paths.iter().map(|p| inspect_file_impl(p, plan, *needs)).collect();
-            write_binary_frame(output, &replies, rep_buf)
-        }
-    }
-}
-
-pub(super) fn run_binary_loop(stdin: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
-    let mut plan = FilePlan::default();
-    let mut needs = plan.select(Vec::new(), false);
-    let (mut req_buf, mut rep_buf) = (Vec::with_capacity(256), Vec::with_capacity(256));
-    while let Some(request) = read_binary_frame::<BinaryRequest<'_>>(stdin, &mut req_buf)? {
-        handle_binary_request(request, (&mut plan, &mut needs), output, &mut rep_buf)?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
-pub fn worker_main() -> io::Result<()> {
-    let mut stdin = io::stdin().lock();
-    let mut output = io::BufWriter::new(io::stdout().lock());
-    if std::env::var_os(WORKER_BIN_ENV).is_some_and(|value| value == "1") {
-        return run_binary_loop(&mut stdin, &mut output);
-    }
-    run_json_loop(&mut stdin, &mut output)
 }
 
 #[cfg(test)]

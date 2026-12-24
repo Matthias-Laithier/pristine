@@ -13,9 +13,6 @@ const RENDER_SAFETY_TOKENS: &[&str] = &[
     "Router",
     "createContext",
     "axios",
-    "object",
-    "union",
-    "discriminatedUnion",
     "useInsertionEffect",
     "fetch",
     "mutate",
@@ -42,20 +39,35 @@ static NEW_TOKENS_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
     ])
     .ok()
 });
-pub(super) static CALL_ALLOC_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
-    AhoCorasick::new([
-        "Router",
-        "createContext",
-        "axios",
-        "object",
-        "union",
-        "discriminatedUnion",
-        "useInsertionEffect",
-    ])
-    .ok()
-});
+static CALL_ALLOC_AC: LazyLock<Option<AhoCorasick>> =
+    LazyLock::new(|| AhoCorasick::new(["Router", "createContext", "axios", "useInsertionEffect"]).ok());
+static ZOD_CALL_AC: LazyLock<Option<AhoCorasick>> =
+    LazyLock::new(|| AhoCorasick::new(["object", "union", "discriminatedUnion"]).ok());
 pub(super) static SIDE_EFFECT_AC: LazyLock<Option<AhoCorasick>> =
     LazyLock::new(|| AhoCorasick::new(["fetch", "mutate", "Storage", "setTimeout", "queueMicrotask", "scrollTo"]).ok());
+
+fn has_ident_z(bytes: &[u8]) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut start = 0;
+    while let Some(pos) = memchr::memchr(b'z', &bytes[start..]) {
+        let idx = start + pos;
+        let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+        let after_ok = idx + 1 == bytes.len() || !is_ident(bytes[idx + 1]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn may_have_zod_call(bytes: &[u8]) -> bool {
+    has_ident_z(bytes) && ZOD_CALL_AC.as_ref().is_none_or(|ac| ac.is_match(bytes))
+}
+
+pub(super) fn may_have_call_alloc(bytes: &[u8]) -> bool {
+    CALL_ALLOC_AC.as_ref().is_none_or(|ac| ac.is_match(bytes)) || may_have_zod_call(bytes)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct RenderHints {
@@ -75,7 +87,7 @@ impl RenderHints {
         Self {
             may_new: memmem::find(bytes, b"new").is_some()
                 && NEW_TOKENS_AC.as_ref().is_none_or(|ac| ac.is_match(bytes)),
-            may_call_alloc: CALL_ALLOC_AC.as_ref().is_none_or(|ac| ac.is_match(bytes)),
+            may_call_alloc: may_have_call_alloc(bytes),
             may_side_effect: has_lt && SIDE_EFFECT_AC.as_ref().is_none_or(|ac| ac.is_match(bytes)),
             may_title: has_lt && memmem::find(bytes, b"document").is_some() && memmem::find(bytes, b"title").is_some(),
             may_setter: has_lt && memmem::find(bytes, b"useState").is_some(),
@@ -100,8 +112,9 @@ impl RenderHints {
 }
 
 pub(super) fn may_have_render_safety_issue(text: &str) -> bool {
+    let bytes = text.as_bytes();
     RENDER_SAFETY_AC.as_ref().map_or_else(
         || RENDER_SAFETY_TOKENS.iter().any(|token| text.contains(token)),
-        |ac| ac.is_match(text),
-    )
+        |ac| ac.is_match(bytes),
+    ) || may_have_zod_call(bytes)
 }

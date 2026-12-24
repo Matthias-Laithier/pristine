@@ -122,3 +122,36 @@ fn keyword_arguments_and_bounded_calls_handle_none_positions_and_splats() {
     assert_eq!(external_call("requests.get"), Some(KEYWORD_TIMEOUT));
     assert_eq!(external_call("unknown"), None);
 }
+
+#[test]
+fn resolve_merged_refs_preserves_preorder_for_two_and_many_slices() {
+    let source = concat!(
+        "def alpha(x):\n",
+        "    return helper(x)\n",
+        "class Beta:\n",
+        "    value = 1\n",
+        "def gamma():\n",
+        "    return alpha(2)\n",
+    );
+    let parsed = parse(Language::Python, source);
+    let walk_for = |kinds: &[&str]| -> Vec<usize> {
+        parsed
+            .all_named_nodes()
+            .into_iter()
+            .filter(|node| kinds.contains(&node.kind()))
+            .map(|node| node.id())
+            .collect()
+    };
+    let actual_for =
+        |kinds: &[&str]| -> Vec<usize> { parsed.nodes_of(kinds).into_iter().map(|node| node.id()).collect() };
+
+    for kinds in [
+        &["missing_kind", "missing_other"][..],
+        &["missing_kind", "return_statement"][..],
+        &["call", "class_definition"][..],
+        &["function_definition", "return_statement"][..],
+        &["call", "function_definition", "class_definition", "return_statement"][..],
+    ] {
+        assert_eq!(actual_for(kinds), walk_for(kinds));
+    }
+}

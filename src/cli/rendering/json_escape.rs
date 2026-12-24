@@ -1,35 +1,20 @@
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-#[inline]
-fn needs_escape(byte: u8) -> bool {
-    byte < 0x20 || byte == b'"' || byte == b'\\'
-}
-
-#[inline]
-fn chunk_has_escape(chunk: &[u8; 8]) -> bool {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let word = u64::from_ne_bytes(*chunk);
-    let q = word ^ (LO * u64::from(b'"'));
-    let s = word ^ (LO * u64::from(b'\\'));
-    let hit =
-        (word.wrapping_sub(LO * 0x20) & !word & HI) | (q.wrapping_sub(LO) & !q & HI) | (s.wrapping_sub(LO) & !s & HI);
-    hit != 0
-}
+const NEEDS_ESCAPE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < 0x20 {
+        table[byte] = true;
+        byte += 1;
+    }
+    table[b'"' as usize] = true;
+    table[b'\\' as usize] = true;
+    table
+};
 
 #[inline]
 fn find_escape(bytes: &[u8]) -> Option<usize> {
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        if !chunk_has_escape(chunk) {
-            continue;
-        }
-        return chunk.iter().position(|&b| needs_escape(b)).map(|i| idx * 8 + i);
-    }
-    remainder
-        .iter()
-        .position(|&b| needs_escape(b))
-        .map(|i| chunks.len() * 8 + i)
+    bytes.iter().position(|&byte| NEEDS_ESCAPE[byte as usize])
 }
 
 fn push_escaped_byte(out: &mut Vec<u8>, byte: u8) {

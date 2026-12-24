@@ -16,7 +16,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::parsing::{function_name, typed_subtree_nodes};
+use crate::syntax::parsing::function_name;
 use crate::syntax::{Language, ParsedFile, named_children, node_text};
 
 pub const CHECK_ID: &str = "SAFE-10";
@@ -171,7 +171,7 @@ pub fn check_global_mutation(parsed: &ParsedFile) -> Vec<Finding> {
     }
     let globals = mutated_globals(parsed);
     let statements = if parsed.language == Language::Python && parsed.text.contains("global") {
-        typed_subtree_nodes(parsed.root(), &["global_statement"])
+        parsed.nodes_of(&["global_statement"])
     } else {
         Vec::new()
     };
