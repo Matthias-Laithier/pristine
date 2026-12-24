@@ -239,7 +239,7 @@ priv fn edited_paths(root: str, paths: [str]) -> Set<str> needs { std.sys.Fs, st
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     let migrations = migration_paths(ctx.files.view_of())
     if migrations.len() == 0 {
         return []

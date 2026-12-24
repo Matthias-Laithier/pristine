@@ -82,19 +82,19 @@ priv fn is_cacheable_outcome(outcome: pristine.model.Outcome) -> bool {
     }
 }
 
+priv fn estimated_store_capacity(entry_count: u64, min_cap: u64, max_cap: u64) -> u64 {
+    let per_entry: u64 = 256
+    let est = if entry_count > max_cap / per_entry { max_cap } else { entry_count * per_entry }
+    if est < min_cap { min_cap } else { est }
+}
+
 pub fn encode_base_store(
     entries: Map<str, CacheEntry>,
     toolchain_fingerprint: str,
     generation: [u8; 16],
 ) -> Option<(Vec<u8>, u64)> {
-    let buf = std.bytes.Bytes.with_capacity(256)
-    write_magic(mut buf, BASE_MAGIC)
-    write_u32_le(mut buf, STORE_VERSION)
-    write_str(mut buf, toolchain_fingerprint)
-    write_gen16(mut buf, generation)
-
     let keys = entries.keys_view()
-    let valid_entries: Vec<CacheEntry> = []
+    let valid_entries: Vec<CacheEntry> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() {
         if entries.lookup(keys[i]) is .Some(e) {
             if is_cacheable_outcome(e.outcome) {
@@ -103,6 +103,12 @@ pub fn encode_base_store(
         }
     }
     let count = valid_entries.len()
+    let init_cap = estimated_store_capacity(count, 256, 16777216)
+    let buf = std.bytes.Bytes.with_capacity(init_cap)
+    write_magic(mut buf, BASE_MAGIC)
+    write_u32_le(mut buf, STORE_VERSION)
+    write_str(mut buf, toolchain_fingerprint)
+    write_gen16(mut buf, generation)
     write_u64_le(mut buf, count)
     for i in 0..count {
         write_cache_entry(mut buf, valid_entries[i])
@@ -139,11 +145,12 @@ pub fn decode_base_store(payload: [u8], expected_fingerprint: str) -> Option<Dec
     if count > ENTRY_LIMIT {
         return .None
     }
-    let map: Map<str, CacheEntry> = Map.new()
+    let map: Map<str, CacheEntry> = Map.with_capacity(count)
     for _ in 0..count {
         let e = read_cache_entry(mut cur)?
         if is_cacheable_outcome(e.outcome) {
-            map.insert(e.path.clone(), e)
+            let key = e.path.clone()
+            map.insert(key, e)
         }
     }
     if cur.pos != payload.len {
@@ -164,14 +171,8 @@ pub fn encode_delta_store(
     base_generation: [u8; 16],
     byte_cap: u64,
 ) -> Option<Vec<u8>> {
-    let buf = std.bytes.Bytes.with_capacity(128)
-    write_magic(mut buf, DELTA_MAGIC)
-    write_u32_le(mut buf, STORE_VERSION)
-    write_str(mut buf, toolchain_fingerprint)
-    write_gen16(mut buf, base_generation)
-
     let up_keys = upserts.items_view()
-    let up_entries: Vec<CacheEntry> = []
+    let up_entries: Vec<CacheEntry> = Vec.with_capacity(up_keys.len())
     for i in 0..up_keys.len() {
         if entries.lookup(up_keys[i]) is .Some(e) {
             if is_cacheable_outcome(e.outcome) {
@@ -180,6 +181,13 @@ pub fn encode_delta_store(
         }
     }
     let del_keys = deletes.items_view()
+    let max_init = if byte_cap < 1048576 { byte_cap } else { 1048576 }
+    let init_cap = estimated_store_capacity(up_entries.len(), 128, max_init)
+    let buf = std.bytes.Bytes.with_capacity(init_cap)
+    write_magic(mut buf, DELTA_MAGIC)
+    write_u32_le(mut buf, STORE_VERSION)
+    write_str(mut buf, toolchain_fingerprint)
+    write_gen16(mut buf, base_generation)
     write_u64_le(mut buf, up_entries.len())
     for i in 0..up_entries.len() {
         write_cache_entry(mut buf, up_entries[i])

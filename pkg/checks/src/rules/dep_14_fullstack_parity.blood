@@ -582,11 +582,11 @@ priv fn record_py_include(parsed: pristine.syntax.ParsedFile, call: u32, mut fac
     }
 }
 
-priv fn analyze_python(path: str, text: str) -> Option<PyFacts> needs { pristine.ts_ffi.TsC } {
+priv fn analyze_python(path: str, text: str, mut cache: pristine.syntax.GrammarCache) -> Option<PyFacts> needs { pristine.ts_ffi.TsC } {
     if !has_py_signal(text) {
         return .None
     }
-    let parsed = pristine.syntax.ParsedFile.parse(path, .Python, text, false)
+    let parsed = pristine.syntax.ParsedFile.parse_with_cache(path, .Python, text, false, mut cache)
     let facts = PyFacts.empty()
     if text.contains("APIRouter") {
         let root = pristine.syntax.ParsedFile.root(parsed)
@@ -656,6 +656,20 @@ priv fn nearest_manifest_root(path: str, manifest_name: str) -> str needs { std.
         }
         cur = parent
     }
+}
+
+priv fn nearest_manifest_root_cached(
+    path: str,
+    manifest_name: str,
+    mut cache: Map<str, str>,
+) -> str needs { std.sys.Fs } {
+    let dir = pristine.imports.dirname(path)
+    if cache.lookup(dir) is .Some(cached) {
+        return cached
+    }
+    let root = nearest_manifest_root(path, manifest_name)
+    cache.insert(dir.clone(), root.clone())
+    root
 }
 
 priv fn file_router_prefix(path: str) -> Option<str> {
@@ -1378,6 +1392,46 @@ pub fn detect_rust_parity(
     out
 }
 
+priv fn process_file_text(
+    p: str,
+    text: str,
+    is_py: bool,
+    is_rs: bool,
+    need_graph: bool,
+    outcomes: Map<str, pristine.model.Outcome>,
+    mut source_list: Vec<pristine.imports.SourceFile>,
+    mut rust_facts: Map<str, pristine.model.RustBackendFacts>,
+    mut py_facts: Map<str, PyFacts>,
+    mut py_roots: Map<str, str>,
+    mut py_root_cache: Map<str, str>,
+    mut py_cache: pristine.syntax.GrammarCache,
+) needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if pristine.files.is_generated(text) {
+        return
+    }
+    if need_graph {
+        source_list.push(pristine.imports.SourceFile.new(p, text))
+    }
+    if is_rs {
+        let cached: Option<pristine.model.RustBackendFacts> = match outcomes.get_view(p) {
+            .Some(.Checked { checked: co }) => co.rust_backend.clone(),
+            _ => .None,
+        }
+        let facts_opt: Option<pristine.model.RustBackendFacts> = match cached {
+            .Some(f) => .Some(f),
+            .None => pristine.checks.composition.analyze_rust(p, text),
+        }
+        if facts_opt is .Some(f) {
+            rust_facts.insert(p.clone(), move f)
+        }
+    } else if is_py && !is_python_test(p) {
+        if analyze_python(p, text, mut py_cache) is .Some(pf) {
+            py_roots.insert(p.clone(), nearest_manifest_root_cached(p, "pyproject.toml", mut py_root_cache))
+            py_facts.insert(p.clone(), move pf)
+        }
+    }
+}
+
 pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let graph_paths = match ctx.graph_files {
         .Some(gf) => gf,
@@ -1406,6 +1460,8 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
     let rust_facts: Map<str, pristine.model.RustBackendFacts> = Map.new()
     let py_facts: Map<str, PyFacts> = Map.new()
     let py_roots: Map<str, str> = Map.new()
+    let py_root_cache: Map<str, str> = Map.new()
+    let py_cache = pristine.syntax.GrammarCache.new()
     let source_list: Vec<pristine.imports.SourceFile> = []
     let checked_outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
     if need_graph {
@@ -1422,53 +1478,110 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
         }
         let is_py = p.ends_with(".py")
         let is_rs = p.ends_with(".rs")
-        let is_sc = is_script_path(p)
-        if !is_py && !is_rs && !is_sc {
-            continue
+        if !need_graph {
+            if !is_py && !is_rs {
+                continue
+            }
+            if is_py && is_python_test(p) {
+                continue
+            }
+            if is_rs {
+                if ctx.outcomes.get_view(p) is .Some(.Checked { checked: co }) {
+                    if co.rust_backend is .Some(f) {
+                        rust_facts.insert(p.clone(), f.clone())
+                        continue
+                    }
+                }
+            }
+            if ctx.graph is .Some(g) {
+                if g.sources.get_view(p) is .Some(src) {
+                    if src.loaded {
+                        process_file_text(
+                            p,
+                            src.content,
+                            is_py,
+                            is_rs,
+                            false,
+                            ctx.outcomes,
+                            mut source_list,
+                            mut rust_facts,
+                            mut py_facts,
+                            mut py_roots,
+                            mut py_root_cache,
+                            mut py_cache,
+                        )
+                        continue
+                    }
+                }
+            }
+        } else {
+            let is_sc = is_script_path(p)
+            if !is_py && !is_rs && !is_sc {
+                continue
+            }
         }
         let text = std.sys.Fs.read_text(p) catch {
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
         }
-        if pristine.files.is_generated(text) {
-            continue
-        }
-        if need_graph {
-            source_list.push(pristine.imports.SourceFile.new(p, text))
-        }
-        if is_rs {
-            let cached: Option<pristine.model.RustBackendFacts> = match ctx.outcomes.get_view(p) {
-                .Some(.Checked { checked: co }) => co.rust_backend.clone(),
-                _ => .None,
-            }
-            let facts_opt: Option<pristine.model.RustBackendFacts> = match cached {
-                .Some(f) => .Some(f),
-                .None => pristine.checks.composition.analyze_rust(p, text),
-            }
-            if facts_opt is .Some(f) {
-                rust_facts.insert(p.clone(), move f)
-            }
-        } else if is_py && !is_python_test(p) {
-            if analyze_python(p, text) is .Some(pf) {
-                py_roots.insert(p.clone(), nearest_manifest_root(p, "pyproject.toml"))
-                py_facts.insert(p.clone(), move pf)
-            }
-        }
+        process_file_text(
+            p,
+            text,
+            is_py,
+            is_rs,
+            need_graph,
+            ctx.outcomes,
+            mut source_list,
+            mut rust_facts,
+            mut py_facts,
+            mut py_roots,
+            mut py_root_cache,
+            mut py_cache,
+        )
     }
     let graph = match ctx.graph {
         .Some(g) => g,
         .None => pristine.imports.repository_import_graph(source_list.view_of(), checked_outcomes),
     }
-    let barrels = pristine.imports.pure_barrels(graph.sources)
-    let (py_findings, backend_paths) = python_route_and_router_findings(
-        py_facts,
-        py_roots,
-        graph.sources,
-        graph.edges.view_of(),
-        barrels,
-        ctx.outcomes,
-        checked,
-    )
+    let has_py_include = false
+    if py_facts.len() > 0 {
+        let pkeys = py_facts.keys_view()
+        for i in 0..pkeys.len() {
+            if py_facts.get_view(pkeys[i]) is .Some(info) {
+                if info.has_include {
+                    has_py_include = true
+                    break
+                }
+            }
+        }
+    }
+    let barrels: Set<str> = Set.new()
+    if has_py_include {
+        let py_init_sources: Map<str, pristine.imports.SourceFile> = Map.new()
+        let skeys = graph.sources.keys_view()
+        for i in 0..skeys.len() {
+            let k = skeys[i]
+            if pristine.files.basename(k) == "__init__.py" {
+                if graph.sources.lookup(k) is .Some(src) {
+                    py_init_sources.insert(k.clone(), move src)
+                }
+            }
+        }
+        barrels = pristine.imports.pure_barrels(py_init_sources)
+    }
+    let (py_findings, backend_paths): (Vec<pristine.model.Finding>, Set<str>) = if py_facts.len() > 0 {
+        python_route_and_router_findings(
+            py_facts,
+            py_roots,
+            graph.sources,
+            graph.edges.view_of(),
+            barrels,
+            ctx.outcomes,
+            checked,
+        )
+    } else {
+        ([], Set.new())
+    }
     let has_python_routes = backend_paths.len() > 0
     let has_unresolved_rust_mount = false
     rust_facts.for_each { _, info =>
@@ -1488,9 +1601,10 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
     }
     let rust_roots: Map<str, str> = Map.new()
     if rust_env_paths.len() >= 2 {
+        let rust_root_cache: Map<str, str> = Map.new()
         for i in 0..rust_env_paths.len() {
             let p = rust_env_paths[i]
-            rust_roots.insert(p.clone(), nearest_manifest_root(p, "Cargo.toml"))
+            rust_roots.insert(p.clone(), nearest_manifest_root_cached(p, "Cargo.toml", mut rust_root_cache))
         }
     }
     let out = duplicate_settings_findings(py_facts, py_roots, checked)
@@ -1501,8 +1615,7 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
     for i in 0..py_findings.len() { out.push(py_findings[i].clone()) }
     if !has_unresolved_rust_mount && backend_paths.len() > 0 {
         let target_label = if has_python_routes { "backend FastAPI route" } else { "backend route" }
-        let skeys = graph.sources.keys_view().to_vec()
-        skeys.sort()
+        let skeys = graph.sources.keys_view()
         for i in 0..skeys.len() {
             let p = skeys[i]
             if !checked.contains(p) || !is_script_path(p) || pristine.files.is_test_path(p) {

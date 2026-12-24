@@ -91,26 +91,66 @@ pub struct ParsedFile {
     pub csr_nodes: Vec<u32>
 }
 
-priv fn from_raw_node(n: pristine.ts_ffi.RawNode) -> SyntaxNode {
-    SyntaxNode {
-        kind_id: n.kind_id,
-        field_id: n.field_id,
-        flags: n.flags,
-        start_byte: n.start_byte,
-        end_byte: n.end_byte,
-        start_row: n.start_row,
-        start_col: n.start_col,
-        end_row: n.end_row,
-        end_col: n.end_col,
-        parent: n.parent,
-        first_child: n.first_child,
-        next_sibling: n.next_sibling,
-        prev_sibling: n.prev_sibling,
-        next_named_sibling: n.next_named_sibling,
-        prev_named_sibling: n.prev_named_sibling,
-        child_count: n.child_count,
-        named_child_count: n.named_child_count,
+/// Lazily cached symbol and field name tables for every supported language.
+pub struct GrammarCache {
+    pub python: Option<(Vec<str>, Vec<str>)>
+    pub typescript: Option<(Vec<str>, Vec<str>)>
+    pub tsx: Option<(Vec<str>, Vec<str>)>
+    pub javascript: Option<(Vec<str>, Vec<str>)>
+    pub rust: Option<(Vec<str>, Vec<str>)>
+    pub blood: Option<(Vec<str>, Vec<str>)>
+}
+
+/// Creates an empty grammar table cache.
+pub fn GrammarCache.new() -> GrammarCache {
+    GrammarCache {
+        python: .None,
+        typescript: .None,
+        tsx: .None,
+        javascript: .None,
+        rust: .None,
+        blood: .None,
     }
+}
+
+priv fn read_u32_le(buf: [u8], offset: u64) -> u32 {
+    let b0: u32 = buf[offset].to_u32()
+    let b1: u32 = buf[offset + 1].to_u32()
+    let b2: u32 = buf[offset + 2].to_u32()
+    let b3: u32 = buf[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn decode_syntax_node(buf: [u8], offset: u64) -> SyntaxNode {
+    let w0 = read_u32_le(buf, offset)
+    SyntaxNode {
+        kind_id: (w0 & 0xFFFF).to_u16(),
+        field_id: ((w0 >> 16) & 0xFFFF).to_u16(),
+        flags: read_u32_le(buf, offset + 4),
+        start_byte: read_u32_le(buf, offset + 8),
+        end_byte: read_u32_le(buf, offset + 12),
+        start_row: read_u32_le(buf, offset + 16),
+        start_col: read_u32_le(buf, offset + 20),
+        end_row: read_u32_le(buf, offset + 24),
+        end_col: read_u32_le(buf, offset + 28),
+        parent: read_u32_le(buf, offset + 32),
+        first_child: read_u32_le(buf, offset + 36),
+        next_sibling: read_u32_le(buf, offset + 40),
+        prev_sibling: read_u32_le(buf, offset + 44),
+        next_named_sibling: read_u32_le(buf, offset + 48),
+        prev_named_sibling: read_u32_le(buf, offset + 52),
+        child_count: read_u32_le(buf, offset + 56),
+        named_child_count: read_u32_le(buf, offset + 60),
+    }
+}
+
+priv fn decode_syntax_nodes(buf: [u8]) -> Vec<SyntaxNode> {
+    let count = buf.len() / pristine.ts_ffi.RAW_NODE_BYTES
+    let nodes: Vec<SyntaxNode> = Vec.with_capacity(count)
+    for i in 0..count {
+        nodes.push(decode_syntax_node(buf, i * pristine.ts_ffi.RAW_NODE_BYTES))
+    }
+    nodes
 }
 
 priv fn build_csr_from_nodes(nodes: [SyntaxNode], kind_count: u64) -> CsrIndex {
@@ -212,31 +252,125 @@ pub fn ParsedFile.parse_blood_pure(path: str, text: str, is_test: bool) -> Parse
     build_parsed_file(path, .Blood, text, is_test, move res.nodes, move blood_kind_table(), move blood_field_table())
 }
 
-priv fn raw_has_error(raw: [pristine.ts_ffi.RawNode]) -> bool {
-    raw.len() > 0 && (raw[0].flags & FLAG_HAS_ERROR) != 0
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
 }
 
-priv fn clean_ts_parse(lang_id: u32, language: Language, text: str) -> Vec<pristine.ts_ffi.RawNode> needs { pristine.ts_ffi.TsC } {
+priv fn load_ts_tables(lang_id: u32) -> (Vec<str>, Vec<str>) needs { pristine.ts_ffi.TsC } {
+    (pristine.ts_ffi.symbol_names(lang_id), pristine.ts_ffi.field_names(lang_id))
+}
+
+priv fn get_or_load_tables(
+    mut cache: GrammarCache,
+    language: Language,
+) -> (Vec<str>, Vec<str>) needs { pristine.ts_ffi.TsC } {
+    match language {
+        .Python => {
+            if cache.python is .Some(pair) {
+                return (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            }
+            let pair = load_ts_tables(pristine.ts_ffi.LANG_PYTHON)
+            let ret = (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            cache.python = .Some(move pair)
+            ret
+        },
+        .TypeScript => {
+            if cache.typescript is .Some(pair) {
+                return (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            }
+            let pair = load_ts_tables(pristine.ts_ffi.LANG_TYPESCRIPT)
+            let ret = (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            cache.typescript = .Some(move pair)
+            ret
+        },
+        .Tsx => {
+            if cache.tsx is .Some(pair) {
+                return (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            }
+            let pair = load_ts_tables(pristine.ts_ffi.LANG_TSX)
+            let ret = (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            cache.tsx = .Some(move pair)
+            ret
+        },
+        .JavaScript => {
+            if cache.javascript is .Some(pair) {
+                return (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            }
+            let pair = load_ts_tables(pristine.ts_ffi.LANG_JAVASCRIPT)
+            let ret = (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            cache.javascript = .Some(move pair)
+            ret
+        },
+        .Rust => {
+            if cache.rust is .Some(pair) {
+                return (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            }
+            let pair = load_ts_tables(pristine.ts_ffi.LANG_RUST)
+            let ret = (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            cache.rust = .Some(move pair)
+            ret
+        },
+        .Blood => {
+            if cache.blood is .Some(pair) {
+                return (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            }
+            let pair = (blood_kind_table(), blood_field_table())
+            let ret = (clone_str_vec(pair.0.view_of()), clone_str_vec(pair.1.view_of()))
+            cache.blood = .Some(move pair)
+            ret
+        },
+    }
+}
+
+priv fn raw_bytes_has_error(raw: [u8]) -> bool {
+    raw.len() >= 8 && (read_u32_le(raw, 4) & FLAG_HAS_ERROR) != 0
+}
+
+priv fn clean_ts_parse_bytes(lang_id: u32, language: Language, text: str) -> Vec<u8> needs { pristine.ts_ffi.TsC } {
     let content = parser_bytes(text, language)
-    let raw = pristine.ts_ffi.parse_raw(lang_id, content.view_of())
-    if !raw_has_error(raw.view_of()) {
+    let raw = pristine.ts_ffi.parse_raw_bytes(lang_id, content.view_of())
+    if !raw_bytes_has_error(raw.view_of()) {
         return raw
     }
     if normalized_script_bytes(text, language) is .Some(script_retry) {
-        let retried = pristine.ts_ffi.parse_raw(lang_id, script_retry.view_of())
-        if !raw_has_error(retried.view_of()) {
+        let retried = pristine.ts_ffi.parse_raw_bytes(lang_id, script_retry.view_of())
+        if !raw_bytes_has_error(retried.view_of()) {
             return retried
         }
     }
     if language == .Python {
         if normalized_python_splat_bytes(content.view_of()) is .Some(splat_retry) {
-            let retried = pristine.ts_ffi.parse_raw(lang_id, splat_retry.view_of())
-            if !raw_has_error(retried.view_of()) {
+            let retried = pristine.ts_ffi.parse_raw_bytes(lang_id, splat_retry.view_of())
+            if !raw_bytes_has_error(retried.view_of()) {
                 return retried
             }
         }
     }
     raw
+}
+
+/// Parses source text in any supported language, reusing cached grammar tables.
+/// Uses the pure Blood parser for `Language.Blood`, and Tree-sitter FFI for all other languages.
+pub fn ParsedFile.parse_with_cache(
+    path: str,
+    language: Language,
+    text: str,
+    is_test: bool,
+    mut cache: GrammarCache,
+) -> ParsedFile needs { pristine.ts_ffi.TsC } {
+    let .Some(lang_id) = Language.ts_lang_id(language) else {
+        let res = pristine.syntax.blood_lang.parse_blood(text)
+        let (kinds, fields) = get_or_load_tables(mut cache, .Blood)
+        return build_parsed_file(path, .Blood, text, is_test, move res.nodes, move kinds, move fields)
+    }
+    let raw = clean_ts_parse_bytes(lang_id, language, text)
+    let nodes = decode_syntax_nodes(raw.view_of())
+    let (kinds, fields) = get_or_load_tables(mut cache, language)
+    build_parsed_file(path, language, text, is_test, move nodes, move kinds, move fields)
 }
 
 /// Parses source text in any supported language.
@@ -247,17 +381,8 @@ pub fn ParsedFile.parse(
     text: str,
     is_test: bool,
 ) -> ParsedFile needs { pristine.ts_ffi.TsC } {
-    let .Some(lang_id) = Language.ts_lang_id(language) else {
-        return ParsedFile.parse_blood_pure(path, text, is_test)
-    }
-    let raw = clean_ts_parse(lang_id, language, text)
-    let nodes: Vec<SyntaxNode> = Vec.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        nodes.push(from_raw_node(raw[i]))
-    }
-    let kinds = pristine.ts_ffi.symbol_names(lang_id)
-    let fields = pristine.ts_ffi.field_names(lang_id)
-    build_parsed_file(path, language, text, is_test, move nodes, move kinds, move fields)
+    let cache = GrammarCache.new()
+    ParsedFile.parse_with_cache(path, language, text, is_test, mut cache)
 }
 
 /// Root node ID (`0`, or the `source_file` root when a Blood file has leading comments).

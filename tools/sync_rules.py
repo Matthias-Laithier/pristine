@@ -105,7 +105,7 @@ def render_dispatch_fn(
 
 
 def render_dispatch_fns(path_mods: list[tuple[str, str]], proj_mods: list[tuple[str, str]]) -> list[str]:
-    path_needs = "std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC"
+    path_needs = "std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC"
     proj_needs = "std.sys.Fs, std.sys.Env, std.sys.Process"
     return [
         *render_dispatch_fn("run_path_check", "ctx", "PathCheckContext", path_needs, path_mods, "run_path"),

@@ -75,7 +75,10 @@ priv fn extract_worker_facts(
             checked.type_records = .Some(pristine.checks.core.extract_type_records(parsed))
         }
         if need_singletons {
-            checked.singleton_facts = pristine.checks.composition.extract_singleton_facts_from_parsed(parsed)
+            checked.singleton_facts = .Some(
+                pristine.checks.composition.extract_singleton_facts_from_parsed(parsed)
+                    ?? pristine.model.SingletonFacts { items: [] }
+            )
         }
         if need_contracts {
             checked.contract_hits = .Some(pristine.checks.composition.extract_contract_hits(parsed.path, parsed.text))
@@ -155,10 +158,11 @@ priv fn run_selected_file_checks(
     findings
 }
 
-pub fn inspect_file(
+pub fn inspect_file_with_cache(
     path: str,
     only: Vec<str>,
     fact_mask: u64,
+    mut cache: pristine.syntax.GrammarCache,
 ) -> (pristine.model.Outcome, Option<[u8; 32]>) needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let lang_opt = pristine.syntax.Language.from_path(path)
     if lang_opt.is_none() || pristine.files.skip_reason_for_path(path).is_some() {
@@ -179,7 +183,7 @@ pub fn inspect_file(
         return (.Skipped { reason: GENERATED_REASON }, .Some(digest))
     }
     let is_test = pristine.files.is_test_path(path)
-    let parsed = pristine.syntax.ParsedFile.parse(path, language, text, is_test)
+    let parsed = pristine.syntax.ParsedFile.parse_with_cache(path, language, text, is_test, mut cache)
     if pristine.syntax.ParsedFile.has_error(parsed) {
         let lang_name = pristine.syntax.Language.name(language)
         return (
@@ -191,6 +195,15 @@ pub fn inspect_file(
     let checked = pristine.model.CheckedOutcome.new(findings)
     extract_worker_facts(parsed, fact_mask, mut checked)
     (pristine.model.Outcome.checked(checked), .Some(digest))
+}
+
+pub fn inspect_file(
+    path: str,
+    only: Vec<str>,
+    fact_mask: u64,
+) -> (pristine.model.Outcome, Option<[u8; 32]>) needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let cache = pristine.syntax.GrammarCache.new()
+    inspect_file_with_cache(path, only, fact_mask, mut cache)
 }
 
 pub fn inspect_file_full(path: str) -> pristine.model.Outcome needs { std.sys.Fs, pristine.ts_ffi.TsC } {

@@ -28,16 +28,50 @@ priv fn filter_graph_findings(
 priv fn build_shared_graph(
     files: [str],
     graph_files: Option<Vec<str>>,
+    stats: Map<str, pristine.files.FileStat>,
+    graph_cache_dir: Option<str>,
     outcomes: Map<str, pristine.model.Outcome>,
 ) -> pristine.imports.ImportGraph needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let target_paths = match graph_files {
         .Some(gf) => gf.view_of(),
         .None => files,
     }
-    let sources: Vec<pristine.imports.SourceFile> = Vec.with_capacity(target_paths.len())
+    let cache_key: Option<(str, u64)> = match graph_cache_dir {
+        .Some(dir) => {
+            if graph_files.is_none() {
+                let cpath = pristine.files.join_path(dir, pristine.imports.GRAPH_CACHE_FILENAME)
+                let fp = pristine.imports.graph_cache_fingerprint(target_paths, stats)
+                .Some((cpath, fp))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    if cache_key is .Some((cpath, fp)) {
+        if pristine.imports.load_graph_cache(cpath, fp) is .Some(cached) {
+            let sources_map: Map<str, pristine.imports.SourceFile> = Map.new()
+            for i in 0..cached.file_paths.len() {
+                let p = cached.file_paths[i].clone()
+                if pristine.imports.read_source_text(p) is .Some(content) {
+                    sources_map.insert(p.clone(), pristine.imports.SourceFile.new(p, content))
+                }
+            }
+            return pristine.imports.ImportGraph.from_parts_owned(
+                move cached.file_paths,
+                move cached.edges,
+                move cached.rust_mod_edges,
+                move sources_map,
+            )
+        }
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
     let checked_map: Map<str, pristine.model.CheckedOutcome> = Map.new()
     for i in 0..target_paths.len() {
         let p = target_paths[i].clone()
+        if !pristine.imports.is_graph_source_path(p) {
+            continue
+        }
         let .Some(content) = pristine.imports.read_source_text(p) else {
             continue
         }
@@ -46,7 +80,11 @@ priv fn build_shared_graph(
             checked_map.insert(p, checked)
         }
     }
-    pristine.imports.repository_import_graph(sources.view_of(), checked_map)
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), checked_map)
+    if cache_key is .Some((cpath, fp)) {
+        let _saved = pristine.imports.save_graph_cache(cpath, fp, graph)
+    }
+    graph
 }
 
 priv fn edges_from_graph(graph: pristine.imports.ImportGraph) -> Vec<pristine.model.DependencyEdge> {
@@ -60,20 +98,148 @@ priv fn edges_from_graph(graph: pristine.imports.ImportGraph) -> Vec<pristine.mo
     out
 }
 
+priv struct OrderedPathCheck {
+    orig_idx: u64
+    priority: u64
+    check_id: str
+}
+
+priv fn path_check_priority(check_id: str) -> u64 {
+    match check_id {
+        "DEP-15" => 0,
+        "DEP-10" => 1,
+        "DEP-14" => 2,
+        "STR-10" => 3,
+        "STR-22" => 4,
+        "DEP-9" => 5,
+        "STR-19" => 6,
+        "DEP-3" => 7,
+        "DEP-13" => 8,
+        "TEST-9" => 9,
+        "STR-12" => 10,
+        "DEP-6" => 11,
+        "DEP-12" => 12,
+        "STR-15" => 13,
+        "DEP-8" => 14,
+        "DEP-7" => 15,
+        "STR-23" => 16,
+        "SAFE-12" => 17,
+        "STR-9" => 18,
+        "STR-7" => 19,
+        "TEST-2" => 20,
+        _ => 100,
+    }
+}
+
+priv fn order_path_checks_heaviest_first(
+    selected: Vec<pristine.checks.PathCheckSpec>,
+) -> Vec<OrderedPathCheck> {
+    let ordered: Vec<OrderedPathCheck> = Vec.with_capacity(selected.len())
+    for i in 0..selected.len() {
+        let id = selected[i].entry.check_id.clone()
+        let pri = path_check_priority(id)
+        ordered.push(OrderedPathCheck {
+            orig_idx: i,
+            priority: pri,
+            check_id: id,
+        })
+    }
+    let n = ordered.len()
+    for i in 1..n {
+        let key = ordered[i].clone()
+        let j = i
+        while j > 0 && (
+            ordered[j - 1].priority > key.priority
+                || (ordered[j - 1].priority == key.priority && ordered[j - 1].orig_idx > key.orig_idx)
+        ) {
+            ordered[j] = ordered[j - 1].clone()
+            j -= 1
+        }
+        ordered[j] = key
+    }
+    ordered
+}
+
+priv fn run_path_checks_steal(
+    ordered: [OrderedPathCheck],
+    ctx: pristine.checks.PathCheckContext,
+    next: std.sync.Atomic<u64>,
+) -> Vec<(u64, Vec<pristine.model.Finding>)> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
+    let out: Vec<(u64, Vec<pristine.model.Finding>)> = []
+    loop {
+        let idx = next.fetch_add(1, .Relaxed)
+        if idx >= ordered.len {
+            break
+        }
+        let item = ordered[idx]
+        let found = pristine.checks.run_path_check(item.check_id, ctx)
+        out.push((item.orig_idx, found))
+    }
+    out
+}
+
+priv fn run_path_checks_parallel(
+    ordered: [OrderedPathCheck],
+    ctx: pristine.checks.PathCheckContext,
+    next: std.sync.Atomic<u64>,
+    remaining_workers: u64,
+) -> Vec<(u64, Vec<pristine.model.Finding>)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, pristine.ts_ffi.TsC } {
+    if remaining_workers == 0 {
+        return []
+    }
+    if remaining_workers == 1 {
+        return run_path_checks_steal(ordered, ctx, next)
+    }
+    scope {
+        let head = fork {
+            run_path_checks_steal(ordered, ctx, next)
+        }
+        let rest = run_path_checks_parallel(ordered, ctx, next, remaining_workers - 1)
+        let out = std.tasks.Task.join_ok(move head)
+        for j in 0..rest.len() {
+            out.push(rest[j].clone())
+        }
+        out
+    }
+}
+
 priv fn run_path_checks_all(
     selected: Vec<pristine.checks.PathCheckSpec>,
     files: Vec<str>,
     graph_files: Option<Vec<str>>,
     move outcomes: Map<str, pristine.model.Outcome>,
     move shared_graph: Option<pristine.imports.ImportGraph>,
-) -> (Vec<pristine.model.Finding>, Map<str, pristine.model.Outcome>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
-    let all: Vec<pristine.model.Finding> = []
+    jobs: u64,
+) -> (Vec<pristine.model.Finding>, Map<str, pristine.model.Outcome>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, pristine.ts_ffi.TsC } {
     let ctx = pristine.checks.PathCheckContext {
         files: files.clone(),
         outcomes: move outcomes,
         graph_files: graph_files.clone(),
         graph: move shared_graph,
     }
+    if graph_files.is_none() && jobs > 1 && selected.len() > 1 {
+        let ordered = order_path_checks_heaviest_first(selected)
+        let worker_count = if jobs < ordered.len() { jobs } else { ordered.len() }
+        let next = std.sync.Atomic.new(0u64)
+        let results = run_path_checks_parallel(ordered.view_of(), ctx, next, worker_count)
+        let buckets: Vec<Vec<pristine.model.Finding>> = Vec.with_capacity(ordered.len())
+        for _i in 0..ordered.len() {
+            buckets.push([])
+        }
+        for i in 0..results.len() {
+            let (orig_idx, found) = results[i]
+            buckets[orig_idx] = found.clone()
+        }
+        let all: Vec<pristine.model.Finding> = []
+        for i in 0..buckets.len() {
+            let b = buckets[i]
+            for j in 0..b.len() {
+                all.push(b[j].clone())
+            }
+        }
+        return (all, ctx.outcomes)
+    }
+    let all: Vec<pristine.model.Finding> = []
     for i in 0..selected.len() {
         let spec = selected[i]
         let is_graph = (spec.facts & pristine.model.FACT_GRAPH) != 0
@@ -137,34 +303,69 @@ pub fn execute_checks(
         }
     }
 
-    let any_graph_check = need_edges
-    if !any_graph_check {
-        let graph_facts = pristine.model.FACT_GRAPH | pristine.model.FACT_IMPORTS
-        for i in 0..selected_path.len() {
-            if (selected_path[i].facts & graph_facts) != 0 {
-                any_graph_check = true
-                break
-            }
-        }
+    let graph_cache_dir: Option<str> = match cache_root {
+        .Some(root) => .Some(cache_directory(root)),
+        .None => .None,
     }
-    let shared_graph: Option<pristine.imports.ImportGraph> = if any_graph_check {
-        .Some(build_shared_graph(files.view_of(), graph_files, outcomes))
+    let path_cache_key: Option<(str, u64)> = if only.is_empty() && graph_files.is_none() && !need_edges && selected_path.len() > 0 {
+        match graph_cache_dir {
+            .Some(dir) => {
+                match path_cache_fingerprint(selected_path.view_of(), files.view_of(), stats) {
+                    .Some(fp) => .Some((pristine.files.join_path(dir, PATH_CACHE_FILENAME), fp)),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
     } else {
         .None
     }
-    let edges: Vec<pristine.model.DependencyEdge> = if need_edges {
-        match shared_graph {
-            .Some(g) => edges_from_graph(g),
-            .None => [],
-        }
-    } else {
-        []
+    let cached_path_findings: Option<Vec<pristine.model.Finding>> = match path_cache_key {
+        .Some((cpath, fp)) => load_path_cache(cpath, fp),
+        .None => .None,
     }
 
-    let (raw_path_findings, outcomes): (Vec<pristine.model.Finding>, Map<str, pristine.model.Outcome>) = if selected_path.len() > 0 {
-        run_path_checks_all(selected_path, files, graph_files, move outcomes, move shared_graph)
-    } else {
-        ([], move outcomes)
+    let (raw_path_findings, outcomes, edges): (
+        Vec<pristine.model.Finding>,
+        Map<str, pristine.model.Outcome>,
+        Vec<pristine.model.DependencyEdge>,
+    ) = match cached_path_findings {
+        .Some(hit) => (hit, move outcomes, []),
+        .None => {
+            let any_graph_check = need_edges
+            if !any_graph_check {
+                let graph_facts = pristine.model.FACT_GRAPH | pristine.model.FACT_IMPORTS
+                for i in 0..selected_path.len() {
+                    if (selected_path[i].facts & graph_facts) != 0 {
+                        any_graph_check = true
+                        break
+                    }
+                }
+            }
+            let shared_graph: Option<pristine.imports.ImportGraph> = if any_graph_check {
+                .Some(build_shared_graph(files.view_of(), graph_files, stats, graph_cache_dir, outcomes))
+            } else {
+                .None
+            }
+            let out_edges: Vec<pristine.model.DependencyEdge> = if need_edges {
+                match shared_graph {
+                    .Some(g) => edges_from_graph(g),
+                    .None => [],
+                }
+            } else {
+                []
+            }
+            let (found, out_outcomes) = if selected_path.len() > 0 {
+                run_path_checks_all(selected_path, files, graph_files, move outcomes, move shared_graph, workers.jobs)
+            } else {
+                let empty_findings: Vec<pristine.model.Finding> = []
+                (empty_findings, move outcomes)
+            }
+            if path_cache_key is .Some((cpath, fp)) {
+                let _saved = save_path_cache(cpath, fp, found.view_of())
+            }
+            (found, out_outcomes, out_edges)
+        },
     }
     let path_findings = filter_graph_findings(files, graph_files, raw_path_findings)
 

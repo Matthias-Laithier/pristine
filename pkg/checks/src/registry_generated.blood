@@ -126,7 +126,7 @@ pub fn discovered_project_checks() -> Vec<ProjectCheckSpec> {
 pub fn run_path_check(
     check_id: str,
     ctx: PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     match check_id {
         "STR-7" => pristine.checks.rules.str_7_asset_placement.run_path(ctx)
         "STR-9" => pristine.checks.rules.str_9_directory_layout.run_path(ctx)

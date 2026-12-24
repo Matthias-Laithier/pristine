@@ -26,7 +26,8 @@ pub const FLAG_MISSING: u32 = 8
 /// Node flag: extra node such as a comment.
 pub const FLAG_EXTRA: u32 = 16
 
-priv const NODE_BYTES: u64 = 64
+/// Size in bytes of each encoded Tree-sitter CST node in `parse_raw_bytes`.
+pub const RAW_NODE_BYTES: u64 = 64
 
 /// Decoded flat Tree-sitter CST node record (64 bytes in C ABI).
 @derive(Copy, Eq)
@@ -105,8 +106,8 @@ priv fn decode_c_string(buf: [u8], len: u64) -> str {
     std.text.from_utf8_lossy(buf[0..len])
 }
 
-/// Parses `src` with the Tree-sitter grammar identified by `lang_id` into a flat preorder CST.
-pub fn parse_raw(lang_id: u32, src: [u8]) -> Vec<RawNode> needs { TsC } {
+/// Parses `src` with the Tree-sitter grammar identified by `lang_id` into packed 64-byte node records.
+pub fn parse_raw_bytes(lang_id: u32, src: [u8]) -> Vec<u8> needs { TsC } {
     let handle = TsC.parse(lang_id, src)
     if handle == 0 {
         return []
@@ -118,13 +119,23 @@ pub fn parse_raw(lang_id: u32, src: [u8]) -> Vec<RawNode> needs { TsC } {
     if count == 0 {
         return []
     }
-    let byte_len = count * NODE_BYTES
+    let byte_len = count * RAW_NODE_BYTES
     let buf: Vec<u8> = alloc_zero_bytes(byte_len)
     let copied = TsC.result_copy_nodes(handle, mut buf.items.slice_mut(0, byte_len))
-    let decoded_count = copied / NODE_BYTES
+    let aligned = (copied / RAW_NODE_BYTES) * RAW_NODE_BYTES
+    if aligned < byte_len {
+        buf.resize_u8(aligned, 0)
+    }
+    buf
+}
+
+/// Parses `src` with the Tree-sitter grammar identified by `lang_id` into a flat preorder CST.
+pub fn parse_raw(lang_id: u32, src: [u8]) -> Vec<RawNode> needs { TsC } {
+    let buf = parse_raw_bytes(lang_id, src)
+    let decoded_count = buf.len() / RAW_NODE_BYTES
     let nodes: Vec<RawNode> = Vec.with_capacity(decoded_count)
     for i in 0..decoded_count {
-        nodes.push(decode_node(buf.view_of(), i * NODE_BYTES))
+        nodes.push(decode_node(buf.view_of(), i * RAW_NODE_BYTES))
     }
     nodes
 }

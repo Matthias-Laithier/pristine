@@ -791,7 +791,7 @@ priv fn evaluate_module_gravity(
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     if ctx.graph is .Some(graph) {
         return evaluate_module_gravity(ctx, graph)
     }

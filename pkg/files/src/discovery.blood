@@ -105,9 +105,44 @@ priv fn push_git_group(mut groups: Vec<GitGroup>, root: str, orig_dir: str, rel_
     })
 }
 
+priv fn relative_to_prefix(resolved: str, current: str, current_prefix: str) -> str {
+    if resolved == current {
+        return "."
+    }
+    if resolved.starts_with(current_prefix) {
+        resolved[current_prefix.len()..resolved.len()].clone()
+    } else {
+        resolved.clone()
+    }
+}
+
+priv fn insert_shown(
+    resolved: str,
+    st: FileStat,
+    current: str,
+    current_prefix: str,
+    matcher: ExcludeMatcher,
+    mut seen: Set<str>,
+    mut stats: Map<str, FileStat>,
+    mut kept: Vec<str>,
+) {
+    let shown = relative_to_prefix(resolved, current, current_prefix)
+    if matcher.is_match(shown) {
+        return
+    }
+    if seen.insert(shown.clone()) {
+        stats.insert(resolved.clone(), st)
+        if shown != resolved {
+            stats.insert(shown.clone(), st)
+        }
+        kept.push(shown)
+    }
+}
+
 priv fn record_and_show(
     full_path: str,
     current: str,
+    current_prefix: str,
     matcher: ExcludeMatcher,
     mut seen: Set<str>,
     mut stats: Map<str, FileStat>,
@@ -115,66 +150,92 @@ priv fn record_and_show(
 ) needs { std.sys.Fs } {
     let resolved = realpath(full_path)
     let st_opt = lstat_path(resolved)
-    match st_opt {
-        .Some(st) => {
-            if st.is_file {
-                stats.insert(resolved.clone(), st)
-            }
-        },
-        .None => {},
-    }
-    let shown = relative_to(resolved, current)
+    let shown = relative_to_prefix(resolved, current, current_prefix)
     if matcher.is_match(shown) {
         return
     }
     if seen.insert(shown.clone()) {
-        if !stats.contains(shown) {
-            match st_opt {
-                .Some(st) => {
-                    if st.is_file {
+        match st_opt {
+            .Some(st) => {
+                if st.is_file {
+                    stats.insert(resolved.clone(), st)
+                    if shown != resolved {
                         stats.insert(shown.clone(), st)
                     }
-                },
-                .None => {},
-            }
+                }
+            },
+            .None => {},
         }
         kept.push(shown)
     }
 }
 
+priv fn record_canonical(
+    full_path: str,
+    current: str,
+    current_prefix: str,
+    matcher: ExcludeMatcher,
+    mut seen: Set<str>,
+    mut stats: Map<str, FileStat>,
+    mut kept: Vec<str>,
+) needs { std.sys.Fs } {
+    let .Some(st) = lstat_path(full_path) else {
+        return
+    }
+    if st.is_file {
+        insert_shown(full_path, st, current, current_prefix, matcher, mut seen, mut stats, mut kept)
+        return
+    }
+    if st.is_symlink {
+        let resolved = realpath(full_path)
+        let .Some(target_st) = stat_path(resolved) else {
+            return
+        }
+        if target_st.is_file {
+            insert_shown(resolved, target_st, current, current_prefix, matcher, mut seen, mut stats, mut kept)
+        }
+    }
+}
+
 pub fn expand_paths(paths: Vec<str>, excludes: Vec<str>) -> DiscoveryResult needs { std.sys.Fs, std.sys.Process } {
     let current = current_dir()
+    let current_prefix = "${trim_end_slashes(current)}/"
     let matcher = exclude_matcher(excludes)
     let missing: Vec<str> = []
-    let raw_files: Vec<str> = []
+    let explicit_files: Vec<str> = []
     let groups: Vec<GitGroup> = []
     let ungrouped: Vec<str> = []
 
     for i in 0..paths.len() {
         let p = paths[i]
         if is_file(p) {
-            raw_files.push(p.clone())
+            explicit_files.push(p.clone())
         } else if is_dir(p) {
             let resolved = realpath(p)
             match git_repo_root(resolved) {
                 .Some(root) => {
-                    let rel = relative_to(resolved, root)
+                    let rel = relative_to_prefix(resolved, root, "${trim_end_slashes(root)}/")
                     let target = if rel == "." { "" } else { rel }
                     push_git_group(mut groups, root, p, target)
                 },
                 .None => {
-                    ungrouped.push(p.clone())
+                    ungrouped.push(resolved)
                 },
             }
         } else {
-            missing.push(relative_to(realpath(p), current))
+            missing.push(relative_to_prefix(realpath(p), current, current_prefix))
         }
     }
 
+    let seen: Set<str> = Set.new()
+    let stats: Map<str, FileStat> = Map.new()
+    let files: Vec<str> = []
+
     for i in 0..groups.len() {
         let g = groups[i]
+        let resolved_root = realpath(g.root)
         let has_root_target = g.targets.len() < g.entries.len()
-        match git_unignored_files(g.root) {
+        match git_unignored_files(resolved_root) {
             .Some(listed) => {
                 for j in 0..listed.len() {
                     let name = listed[j]
@@ -184,30 +245,29 @@ pub fn expand_paths(paths: Vec<str>, excludes: Vec<str>) -> DiscoveryResult need
                     if !has_root_target && !matches_any_target(name, g.targets) {
                         continue
                     }
-                    let full = join_path(g.root, name)
-                    if is_file(full) {
-                        raw_files.push(full)
-                    }
+                    let full = join_path(resolved_root, name)
+                    record_canonical(full, current, current_prefix, matcher, mut seen, mut stats, mut files)
                 }
             },
             .None => {
                 for j in 0..g.entries.len() {
-                    ungrouped.push(g.entries[j].clone())
+                    ungrouped.push(realpath(g.entries[j]))
                 }
             },
         }
     }
 
+    let walked: Vec<str> = []
     for i in 0..ungrouped.len() {
-        scan_directory(ungrouped[i], mut raw_files)
+        scan_directory(ungrouped[i], mut walked)
+    }
+    for i in 0..walked.len() {
+        record_canonical(walked[i], current, current_prefix, matcher, mut seen, mut stats, mut files)
     }
 
-    let seen: Set<str> = Set.new()
-    let stats: Map<str, FileStat> = Map.new()
-    let files: Vec<str> = []
-    for i in 0..raw_files.len() {
-        let abs = join_path(current, raw_files[i])
-        record_and_show(abs, current, matcher, mut seen, mut stats, mut files)
+    for i in 0..explicit_files.len() {
+        let abs = join_path(current, explicit_files[i])
+        record_and_show(abs, current, current_prefix, matcher, mut seen, mut stats, mut files)
     }
     files.sort()
     DiscoveryResult { files, missing, stats }

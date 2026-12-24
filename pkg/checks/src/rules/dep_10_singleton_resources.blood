@@ -226,17 +226,65 @@ priv fn resolve_settings_classes(
     }
 }
 
+priv fn nearest_manifest_root_cached(
+    path: str,
+    manifest_name: str,
+    mut cache: Map<str, str>,
+) -> str needs { std.sys.Fs } {
+    let dir = pristine.imports.dirname(path)
+    let key = "${dir}\u{0}${manifest_name}"
+    if cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let root = nearest_manifest_root(path, manifest_name)
+    cache.insert(key, root.clone())
+    root
+}
+
+priv fn is_singleton_eligible(path: str, lang: pristine.syntax.Language) -> bool {
+    match lang {
+        .Python => pristine.checks.composition.is_py_singleton_eligible(path),
+        .Rust => pristine.checks.composition.is_rust_singleton_eligible(path),
+        .JavaScript | .TypeScript | .Tsx => pristine.checks.composition.is_script_singleton_eligible(path),
+        .Blood => false,
+    }
+}
+
+priv fn fallback_source_text(
+    graph: Option<pristine.imports.ImportGraph>,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if graph is .Some(g) {
+        if g.sources.get_view(path) is .Some(sf) {
+            if sf.loaded {
+                return .Some(sf.content.clone())
+            }
+        }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
 pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let checked: Set<str> = Set.new()
     let sites: Map<str, Map<str, u64>> = Map.new()
     let py_class_rows: Vec<(str, str)> = []
     let py_packed_rows: Vec<(str, str)> = []
+    let grammar_cache = pristine.syntax.GrammarCache.new()
+    let manifest_roots: Map<str, str> = Map.new()
     for i in 0..ctx.files.len() {
         let p = ctx.files[i]
         if is_skipped(ctx.outcomes, p) {
             continue
         }
         checked.insert(p.clone())
+        let .Some(lang) = lang_of_path(p) else { continue }
+        if !is_singleton_eligible(p, lang) {
+            continue
+        }
         let family = lang_family(p)
         let manifest_name = if family == "rust" { "Cargo.toml" } else { "pyproject.toml" }
         let cached: Option<pristine.model.SingletonFacts> = match ctx.outcomes.get_view(p) {
@@ -246,18 +294,14 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
         let facts_opt: Option<pristine.model.SingletonFacts> = match cached {
             .Some(f) => .Some(f),
             .None => {
-                let .Some(lang) = lang_of_path(p) else { continue }
-                let text = std.sys.Fs.read_text(p) catch {
-                    std.sys.IoError { .. } => continue,
-                    std.Malformed { .. } => continue,
-                }
-                let parsed = pristine.syntax.ParsedFile.parse(p, lang, text, pristine.files.is_test_path(p))
+                let .Some(text) = fallback_source_text(ctx.graph, p) else { continue }
+                let parsed = pristine.syntax.ParsedFile.parse_with_cache(p, lang, text, pristine.files.is_test_path(p), mut grammar_cache)
                 pristine.checks.composition.extract_singleton_facts_from_parsed(parsed)
             },
         }
         if facts_opt is .Some(facts) {
             if !facts.items.is_empty() {
-                let root = nearest_manifest_root(p, manifest_name)
+                let root = nearest_manifest_root_cached(p, manifest_name, mut manifest_roots)
                 for j in 0..facts.items.len() {
                     let item = facts.items[j]
                     if family == "python" {
@@ -302,7 +346,7 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
                         let root = match root_opt {
                             .Some(r0) => r0.clone(),
                             .None => {
-                                let r0 = nearest_manifest_root(p, "pyproject.toml")
+                                let r0 = nearest_manifest_root_cached(p, "pyproject.toml", mut manifest_roots)
                                 root_opt = .Some(r0.clone())
                                 r0
                             },

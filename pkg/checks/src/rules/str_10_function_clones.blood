@@ -100,16 +100,28 @@ priv fn compared_path(path: str) -> bool {
         && !pristine.files.is_test_file_name(name)
 }
 
+priv struct BodyBucket {
+    items: Vec<pristine.checks.core.FunctionBody>
+}
+
 priv fn push_clone_record(
-    mut by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>>,
+    mut key_to_idx: Map<str, u64>,
+    mut buckets: Vec<BodyBucket>,
     path: str,
     rec: pristine.model.CloneBlockRecord,
 ) {
     if decode_clone_record(path, rec) is .Some(body) {
         let key = body.shape.clone()
-        let bucket = by_shape.lookup(key) ?? []
-        bucket.push(body)
-        by_shape.insert(move key, move bucket)
+        match key_to_idx.lookup(key) {
+            .Some(idx) => {
+                buckets[idx].items.push(move body)
+            }
+            .None => {
+                let idx = buckets.len()
+                key_to_idx.insert(move key, idx)
+                buckets.push(BodyBucket { items: [move body] })
+            }
+        }
     }
 }
 
@@ -117,8 +129,10 @@ priv fn collect_script_outcome(
     path: str,
     outcome: pristine.model.Outcome,
     mut checked: Set<str>,
-    mut by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>>,
+    mut key_to_idx: Map<str, u64>,
+    mut buckets: Vec<BodyBucket>,
     mut failures: Vec<pristine.model.Finding>,
+    mut cache: pristine.syntax.GrammarCache,
 ) needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     if !pristine.checks.core.is_script_path(path) {
         return
@@ -148,7 +162,7 @@ priv fn collect_script_outcome(
             let .Some(lang) = pristine.checks.core.script_language_of(path) else {
                 return
             }
-            let parsed = pristine.syntax.ParsedFile.parse(path, lang, text, false)
+            let parsed = pristine.syntax.ParsedFile.parse_with_cache(path, lang, text, false, mut cache)
             if pristine.syntax.ParsedFile.has_error(parsed) {
                 failures.push(pristine.model.Finding.verification(
                     path,
@@ -162,7 +176,7 @@ priv fn collect_script_outcome(
             checked.insert(path.clone())
             let records = pristine.checks.core.extract_clone_blocks(parsed)
             for j in 0..records.len() {
-                push_clone_record(mut by_shape, path, records[j])
+                push_clone_record(mut key_to_idx, mut buckets, path, records[j])
             }
         }
         _ => {}
@@ -171,32 +185,34 @@ priv fn collect_script_outcome(
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     let checked: Set<str> = Set.new()
     let seen: Set<str> = Set.new()
-    let by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>> = Map.new()
+    let key_to_idx: Map<str, u64> = Map.new()
+    let buckets: Vec<BodyBucket> = []
     let failures: Vec<pristine.model.Finding> = []
+    let cache = pristine.syntax.GrammarCache.new()
     for i in 0..ctx.files.len() {
         let path = ctx.files[i]
         if !compared_path(path) {
             continue
         }
         seen.insert(path.clone())
-        let .Some(outcome) = ctx.outcomes.lookup(path) else {
+        let .Some(outcome) = ctx.outcomes.get_view(path) else {
             continue
         }
         match outcome {
             .Checked { checked: co } => {
                 checked.insert(path.clone())
                 for j in 0..co.clone_blocks.len() {
-                    push_clone_record(mut by_shape, path, co.clone_blocks[j])
+                    push_clone_record(mut key_to_idx, mut buckets, path, co.clone_blocks[j])
                 }
                 for j in 0..co.py_blocks.len() {
-                    push_clone_record(mut by_shape, path, co.py_blocks[j])
+                    push_clone_record(mut key_to_idx, mut buckets, path, co.py_blocks[j])
                 }
             }
             other => {
-                collect_script_outcome(path, other, mut checked, mut by_shape, mut failures)
+                collect_script_outcome(path, other, mut checked, mut key_to_idx, mut buckets, mut failures, mut cache)
             }
         }
     }
@@ -206,18 +222,17 @@ pub fn run_path(
         if seen.contains(path) || !compared_path(path) || !pristine.checks.core.is_script_path(path) {
             continue
         }
-        if ctx.outcomes.lookup(path) is .Some(outcome) {
-            collect_script_outcome(path, outcome, mut checked, mut by_shape, mut failures)
+        if ctx.outcomes.get_view(path) is .Some(outcome) {
+            collect_script_outcome(path, outcome, mut checked, mut key_to_idx, mut buckets, mut failures, mut cache)
         }
     }
-    let keys = by_shape.keys_view()
     let groups: Vec<Vec<pristine.checks.core.FunctionBody>> = []
-    for i in 0..keys.len() {
-        if by_shape.lookup(keys[i]) is .Some(members) {
-            if members.len() >= 2 {
-                members.sort_by { a, b => compare_body(a, b) }
-                groups.push(move members)
-            }
+    while buckets.len() > 0 {
+        let bucket = buckets.pop() catch { std.NotFound { .. } => break }
+        if bucket.items.len() >= 2 {
+            let members = bucket.items
+            members.sort_by { a, b => compare_body(a, b) }
+            groups.push(move members)
         }
     }
     groups.sort_by { a, b => compare_body(a[0], b[0]) }

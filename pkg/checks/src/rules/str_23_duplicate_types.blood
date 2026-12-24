@@ -91,8 +91,22 @@ priv fn is_exempt_path(path: str, eco: str) -> bool {
     false
 }
 
+priv fn read_graph_or_disk(
+    graph_opt: Option<pristine.imports.ImportGraph>,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if graph_opt is .Some(graph) {
+        if graph.sources.get_view(path) is .Some(sf) {
+            if sf.loaded && !sf.content.is_empty() {
+                return .Some(sf.content.clone())
+            }
+        }
+    }
+    pristine.imports.read_source_text(path)
+}
+
 priv fn is_skipped(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
-    match outcomes.lookup(path) {
+    match outcomes.get_view(path) {
         .Some(.Skipped { .. }) | .Some(.Unchecked { .. }) | .Some(.Unsupported { .. }) => true
         _ => false
     }
@@ -170,16 +184,16 @@ priv fn nearest_manifest_root(
 ) -> str needs { std.sys.Fs } {
     let dir = pristine.checks.core.directory_of(path)
     let key = "${eco}\u{1f}${dir}"
-    if cache.lookup(key) is .Some(found) {
-        return found.clone()
+    if cache.get_view(key) is .Some(found) {
+        return found.to_owned()
     }
     let cur = dir.clone()
     let visited: Vec<str> = []
     let result = ""
     while !cur.is_empty() {
         let vk = "${eco}\u{1f}${cur}"
-        if cache.lookup(vk) is .Some(found) {
-            result = found.clone()
+        if cache.get_view(vk) is .Some(found) {
+            result = found.to_owned()
             break
         }
         visited.push(move vk)
@@ -236,32 +250,38 @@ priv fn load_records(
         }
     }
     let root_cache: Map<str, str> = Map.new()
+    let cache = pristine.syntax.GrammarCache.new()
     for i in 0..paths.len() {
         let p = paths[i]
-        if is_skipped(ctx.outcomes, p) { continue }
         let .Some(eco) = ecosystem_for(p) else { continue }
         if is_exempt_path(p, eco) { continue }
-        if ctx.outcomes.lookup(p) is .Some(.Checked { checked }) {
-            if checked.type_records is .Some(facts) {
-                let root = nearest_manifest_root(p, eco, mut root_cache)
-                for j in 0..facts.len() {
-                    let f = facts[j]
-                    if !pristine.checks.core.is_exempt_type_name(f.name) && f.fields.len() >= pristine.checks.core.MIN_TYPE_FIELDS {
-                        out.push(TypeRecord {
-                            ecosystem: eco.clone(),
-                            root: root.clone(),
-                            path: p.clone(),
-                            name: f.name.clone(),
-                            line: f.line,
-                            fields: f.fields.clone(),
-                            bases: f.methods.clone(),
-                        })
-                    }
-                }
+        match ctx.outcomes.get_view(p) {
+            .Some(.Skipped { .. }) | .Some(.Unchecked { .. }) | .Some(.Unsupported { .. }) => {
                 continue
             }
+            .Some(.Checked { checked }) => {
+                if checked.type_records is .Some(facts) {
+                    let root = nearest_manifest_root(p, eco, mut root_cache)
+                    for j in 0..facts.len() {
+                        let f = facts[j]
+                        if !pristine.checks.core.is_exempt_type_name(f.name) && f.fields.len() >= pristine.checks.core.MIN_TYPE_FIELDS {
+                            out.push(TypeRecord {
+                                ecosystem: eco.clone(),
+                                root: root.clone(),
+                                path: p.clone(),
+                                name: f.name.clone(),
+                                line: f.line,
+                                fields: f.fields.clone(),
+                                bases: f.methods.clone(),
+                            })
+                        }
+                    }
+                    continue
+                }
+            }
+            .None => {}
         }
-        let .Some(text) = pristine.imports.read_source_text(p) else { continue }
+        let .Some(text) = read_graph_or_disk(ctx.graph, p) else { continue }
         if pristine.files.is_generated(text) { continue }
         let lang: pristine.syntax.Language = if eco == "python" {
             .Python
@@ -277,7 +297,7 @@ priv fn load_records(
         let parsed = if lang == .Blood {
             pristine.syntax.ParsedFile.parse_blood_pure(p, text, false)
         } else {
-            pristine.syntax.ParsedFile.parse(p, lang, text, false)
+            pristine.syntax.ParsedFile.parse_with_cache(p, lang, text, false, mut cache)
         }
         let facts = pristine.checks.core.extract_type_records(parsed)
         let root = nearest_manifest_root(p, eco, mut root_cache)
@@ -308,9 +328,13 @@ priv fn compare_record(a: TypeRecord, b: TypeRecord) -> Ordering {
     else { .Equal }
 }
 
+priv struct IdxBucket {
+    items: Vec<u64>
+}
+
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     if ctx.files.len() == 0 {
         return []
     }
@@ -342,18 +366,25 @@ pub fn run_path(
             }
         }
     }
-    let groups: Map<u64, Vec<u64>> = Map.new()
+    let root_to_idx: Map<u64, u64> = Map.new()
+    let group_buckets: Vec<IdxBucket> = []
     for i in 0..n {
         let r = i
         while parent[r] != r { r = parent[r] }
-        let bucket = groups.lookup(r) ?? []
-        bucket.push(i)
-        groups.insert(r, move bucket)
+        match root_to_idx.lookup(r) {
+            .Some(bidx) => {
+                group_buckets[bidx].items.push(i)
+            }
+            .None => {
+                let bidx = group_buckets.len()
+                root_to_idx.insert(r, bidx)
+                group_buckets.push(IdxBucket { items: [i] })
+            }
+        }
     }
     let out: Vec<pristine.model.Finding> = []
-    let gkeys = groups.keys_view()
-    for k in 0..gkeys.len() {
-        let .Some(idxs) = groups.lookup(gkeys[k]) else { continue }
+    for k in 0..group_buckets.len() {
+        let idxs = group_buckets[k].items
         if idxs.len() < 2 { continue }
         let members: Vec<TypeRecord> = Vec.with_capacity(idxs.len())
         for m in 0..idxs.len() {

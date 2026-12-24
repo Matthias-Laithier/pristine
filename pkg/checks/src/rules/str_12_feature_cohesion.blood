@@ -384,7 +384,7 @@ priv fn evaluate_feature_cohesion(
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     let checked: Set<str> = Set.new()
     for i in 0..ctx.files.len() {
         checked.insert(ctx.files[i].clone())

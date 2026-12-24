@@ -9,11 +9,11 @@ pub struct ImportGraph {
     pub sources: Map<str, SourceFile>
 }
 
-pub fn ImportGraph.from_parts(
-    files: Vec<str>,
-    edges: Vec<ImportEdge>,
-    rust_mod_edges: Vec<ImportEdge>,
-    sources: Map<str, SourceFile>,
+pub fn ImportGraph.from_parts_owned(
+    move files: Vec<str>,
+    move edges: Vec<ImportEdge>,
+    move rust_mod_edges: Vec<ImportEdge>,
+    move sources: Map<str, SourceFile>,
 ) -> ImportGraph {
     let fwd_pairs: Vec<(str, str)> = Vec.with_capacity(edges.len())
     let rev_pairs: Vec<(str, str)> = Vec.with_capacity(edges.len())
@@ -25,13 +25,27 @@ pub fn ImportGraph.from_parts(
     let forward = build_adj_map(mut fwd_pairs)
     let reverse = build_adj_map(mut rev_pairs)
     ImportGraph {
-        files: files.clone(),
-        edges: edges.clone(),
-        rust_mod_edges: rust_mod_edges.clone(),
+        files: move files,
+        edges: move edges,
+        rust_mod_edges: move rust_mod_edges,
         forward: move forward,
         reverse: move reverse,
-        sources: sources.clone(),
+        sources: move sources,
     }
+}
+
+pub fn ImportGraph.from_parts(
+    files: Vec<str>,
+    edges: Vec<ImportEdge>,
+    rust_mod_edges: Vec<ImportEdge>,
+    sources: Map<str, SourceFile>,
+) -> ImportGraph {
+    ImportGraph.from_parts_owned(
+        files.clone(),
+        edges.clone(),
+        rust_mod_edges.clone(),
+        sources.clone(),
+    )
 }
 
 pub fn ImportGraph.empty() -> ImportGraph {
@@ -108,20 +122,39 @@ priv fn is_script_path(path: str) -> bool {
     false
 }
 
+pub fn is_graph_source_path(path: str) -> bool {
+    path.ends_with(".py")
+        || path.ends_with(".pyi")
+        || path.ends_with(".rs")
+        || path.ends_with(".blood")
+        || is_script_path(path)
+}
+
+priv fn drain_sources_into(mut list: Vec<SourceFile>, mut sources: Map<str, SourceFile>) {
+    while list.len() > 0 {
+        let sf = try {
+            list.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let sp = sf.path.clone()
+        sources.insert(move sp, move sf)
+    }
+}
+
 pub fn build_import_graph(files: [SourceFile], session: GraphSession) -> ImportGraph needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let py_files: Vec<SourceFile> = []
     let sc_files: Vec<SourceFile> = []
     let rs_files: Vec<SourceFile> = []
     let bl_files: Vec<SourceFile> = []
+    let other_files: Vec<SourceFile> = []
     let file_paths: Vec<str> = []
-    let sources: Map<str, SourceFile> = Map.new()
     for i in 0..files.len() {
         let f = files[i]
         if pristine.files.is_generated(f.content) {
             continue
         }
         file_paths.push(f.path.clone())
-        sources.insert(f.path.clone(), f.clone())
         if f.path.ends_with(".py") || f.path.ends_with(".pyi") {
             py_files.push(f.clone())
         } else if f.path.ends_with(".rs") {
@@ -130,6 +163,8 @@ pub fn build_import_graph(files: [SourceFile], session: GraphSession) -> ImportG
             bl_files.push(f.clone())
         } else if is_script_path(f.path) {
             sc_files.push(f.clone())
+        } else {
+            other_files.push(f.clone())
         }
     }
     let all_edges: Vec<ImportEdge> = []
@@ -183,16 +218,21 @@ pub fn build_import_graph(files: [SourceFile], session: GraphSession) -> ImportG
             all_edges.push(bl_edges[i].clone())
         }
     }
+    let sources: Map<str, SourceFile> = Map.new()
+    drain_sources_into(mut py_files, mut sources)
+    drain_sources_into(mut sc_files, mut sources)
+    drain_sources_into(mut rs_files, mut sources)
+    drain_sources_into(mut bl_files, mut sources)
+    drain_sources_into(mut other_files, mut sources)
     sort_and_dedup_edges(mut all_edges)
     sort_and_dedup_edges(mut rust_mod_edges)
-    ImportGraph.from_parts(file_paths, all_edges, rust_mod_edges, sources)
+    ImportGraph.from_parts_owned(move file_paths, move all_edges, move rust_mod_edges, move sources)
 }
 
 pub fn repository_import_graph(files: [SourceFile], outcomes: Map<str, pristine.model.CheckedOutcome>) -> ImportGraph needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let session = GraphSession.new(cwd_realpath())
     for i in 0..files.len() {
         let f = files[i]
-        GraphSession.seed_source(mut session, f)
         if outcomes.get_view(f.path) is .Some(outcome) {
             if f.path.ends_with(".py") || f.path.ends_with(".pyi") {
                 GraphSession.seed_python(mut session, f.path, outcome.py_imports)

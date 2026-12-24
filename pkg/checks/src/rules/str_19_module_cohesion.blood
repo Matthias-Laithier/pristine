@@ -26,7 +26,7 @@ priv fn checked_outcomes_map(ctx: pristine.checks.PathCheckContext) -> Map<str, 
     let keys = ctx.outcomes.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
-        if ctx.outcomes.lookup(k) is .Some(outcome) {
+        if ctx.outcomes.get_view(k) is .Some(outcome) {
             if outcome is .Checked { checked } {
                 out.insert(k.clone(), checked.clone())
             }
@@ -36,13 +36,25 @@ priv fn checked_outcomes_map(ctx: pristine.checks.PathCheckContext) -> Map<str, 
 }
 
 priv fn skip_target_path(path: str, outcomes: Map<str, pristine.model.Outcome>) -> bool {
-    match outcomes.lookup(path) {
+    match outcomes.get_view(path) {
         .Some(.Checked { checked }) => match checked.cohesion_facts {
             .Some(cf) => !cf.cluster.contains("|")
             .None => false
         }
         _ => false
     }
+}
+
+priv fn read_graph_or_disk(
+    graph: pristine.imports.ImportGraph,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if graph.sources.get_view(path) is .Some(sf) {
+        if sf.loaded && !sf.content.is_empty() {
+            return .Some(sf.content.clone())
+        }
+    }
+    pristine.imports.read_source_text(path)
 }
 
 priv fn is_script_index_name(name: str) -> bool {
@@ -103,13 +115,15 @@ priv fn lang_for_path(path: str) -> Option<pristine.syntax.Language> {
 priv fn cluster_for_path(
     path: str,
     outcomes: Map<str, pristine.model.Outcome>,
+    graph: pristine.imports.ImportGraph,
+    mut cache: pristine.syntax.GrammarCache,
 ) -> str needs { std.sys.Fs, pristine.ts_ffi.TsC } {
-    if outcomes.lookup(path) is .Some(.Checked { checked }) {
+    if outcomes.get_view(path) is .Some(.Checked { checked }) {
         if checked.cohesion_facts is .Some(cf) {
             return cf.cluster.clone()
         }
     }
-    let .Some(text) = pristine.imports.read_source_text(path) else {
+    let .Some(text) = read_graph_or_disk(graph, path) else {
         return ""
     }
     if pristine.files.is_generated(text) {
@@ -121,7 +135,7 @@ priv fn cluster_for_path(
     let parsed = if lang == .Blood {
         pristine.syntax.ParsedFile.parse_blood_pure(path, text, false)
     } else {
-        pristine.syntax.ParsedFile.parse(path, lang, text, false)
+        pristine.syntax.ParsedFile.parse_with_cache(path, lang, text, false, mut cache)
     }
     pristine.checks.core.extract_cohesion_facts(parsed).cluster
 }
@@ -421,6 +435,7 @@ priv fn eval_module_groups(
     path: str,
     encoded: str,
     incoming: [pristine.imports.ImportEdge],
+    graph: pristine.imports.ImportGraph,
 ) -> u64 needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     if !encoded.contains("|") {
         return 0
@@ -441,7 +456,7 @@ priv fn eval_module_groups(
         if cohesion_excluded(edge.source) {
             continue
         }
-        let .Some(src_text) = pristine.imports.read_source_text(edge.source) else {
+        let .Some(src_text) = read_graph_or_disk(graph, edge.source) else {
             return 0
         }
         if pristine.imports.is_pure_barrel(edge.source, src_text) {
@@ -518,30 +533,44 @@ priv fn eval_module_groups(
     pristine.checks.core.disjoint_group_count(active_groups)
 }
 
+priv struct EdgeBucket {
+    items: Vec<pristine.imports.ImportEdge>
+}
+
 priv fn evaluate_module_cohesion(
     ctx: pristine.checks.PathCheckContext,
     targets: Set<str>,
     graph: pristine.imports.ImportGraph,
 ) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
-    let incoming: Map<str, Vec<pristine.imports.ImportEdge>> = Map.new()
+    let incoming_idx: Map<str, u64> = Map.new()
+    let incoming_targets: Vec<str> = []
+    let incoming_buckets: Vec<EdgeBucket> = []
     for i in 0..graph.edges.len() {
         let edge = graph.edges[i]
         if targets.contains(edge.target) && edge.source != edge.target {
-            let bucket = incoming.lookup(edge.target) ?? []
-            bucket.push(edge.clone())
-            incoming.insert(edge.target.clone(), move bucket)
+            match incoming_idx.lookup(edge.target) {
+                .Some(bidx) => {
+                    incoming_buckets[bidx].items.push(edge.clone())
+                }
+                .None => {
+                    let bidx = incoming_buckets.len()
+                    incoming_idx.insert(edge.target.clone(), bidx)
+                    incoming_targets.push(edge.target.clone())
+                    incoming_buckets.push(EdgeBucket { items: [edge.clone()] })
+                }
+            }
         }
     }
     let out: Vec<pristine.model.Finding> = []
-    let tkeys = incoming.keys_view()
-    for i in 0..tkeys.len() {
-        let target = tkeys[i]
-        let .Some(edges) = incoming.lookup(target) else { continue }
+    let cache = pristine.syntax.GrammarCache.new()
+    for i in 0..incoming_targets.len() {
+        let target = incoming_targets[i]
+        let edges = incoming_buckets[i].items
         if edges.len() < MIN_CLUSTER_SIZE || all_one_directory(edges.view_of()) {
             continue
         }
-        let encoded = cluster_for_path(target, ctx.outcomes)
-        let groups = eval_module_groups(target, encoded, edges.view_of())
+        let encoded = cluster_for_path(target, ctx.outcomes, graph, mut cache)
+        let groups = eval_module_groups(target, encoded, edges.view_of(), graph)
         if groups >= MIN_CLUSTER_SIZE {
             let sev: pristine.model.Severity = if groups >= ERROR_CLUSTERS { .Error } else { .Warning }
             let msg = "module '${target}' holds ${groups} unrelated symbol groups used by disjoint directories; split into focused modules"
@@ -556,7 +585,7 @@ priv fn evaluate_module_cohesion(
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     let targets: Set<str> = Set.new()
     for i in 0..ctx.files.len() {
         let p = ctx.files[i]

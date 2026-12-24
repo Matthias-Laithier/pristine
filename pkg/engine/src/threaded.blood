@@ -5,32 +5,54 @@ priv fn inspect_bucket(
     only: Vec<str>,
     fact_mask: u64,
 ) -> Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let cache = pristine.syntax.GrammarCache.new()
     let out: Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> = Vec.with_capacity(paths.len())
     for i in 0..paths.len() {
         let p = paths[i].clone()
-        let (outcome, digest) = inspect_file(p, only, fact_mask)
+        let (outcome, digest) = inspect_file_with_cache(p, only, fact_mask, mut cache)
         out.push((p, outcome, digest))
     }
     out
 }
 
-priv fn run_threaded_buckets(
-    buckets: [Vec<str>],
+priv fn inspect_steal(
+    paths: [str],
+    next: std.sync.Atomic<u64>,
     only: Vec<str>,
     fact_mask: u64,
-    idx: u64,
+) -> Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let cache = pristine.syntax.GrammarCache.new()
+    let out: Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> = []
+    loop {
+        let idx = next.fetch_add(1, .Relaxed)
+        if idx >= paths.len() {
+            break
+        }
+        let p = paths[idx].clone()
+        let (outcome, digest) = inspect_file_with_cache(p, only, fact_mask, mut cache)
+        out.push((p, outcome, digest))
+    }
+    out
+}
+
+priv fn run_threaded_steal(
+    paths: [str],
+    next: std.sync.Atomic<u64>,
+    only: Vec<str>,
+    fact_mask: u64,
+    remaining_workers: u64,
 ) -> Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> needs { std.sys.Fs, std.tasks.Tasks, pristine.ts_ffi.TsC } {
-    if idx >= buckets.len() {
+    if remaining_workers == 0 {
         return []
     }
-    if idx + 1 == buckets.len() {
-        return inspect_bucket(buckets[idx], only, fact_mask)
+    if remaining_workers == 1 {
+        return inspect_steal(paths, next, only, fact_mask)
     }
     scope {
         let head = fork {
-            inspect_bucket(buckets[idx], only, fact_mask)
+            inspect_steal(paths, next, only, fact_mask)
         }
-        let rest = run_threaded_buckets(buckets, only, fact_mask, idx + 1)
+        let rest = run_threaded_steal(paths, next, only, fact_mask, remaining_workers - 1)
         let out = std.tasks.Task.join_ok(move head)
         for j in 0..rest.len() {
             out.push(rest[j].clone())
@@ -53,13 +75,6 @@ pub fn inspect_files_threaded(
     if count <= 1 {
         return inspect_bucket(paths, only, fact_mask)
     }
-    let buckets: Vec<Vec<str>> = Vec.with_capacity(count)
-    for _ in 0..count {
-        buckets.push([])
-    }
-    for i in 0..paths.len() {
-        let b = i % count
-        buckets[b].push(paths[i].clone())
-    }
-    run_threaded_buckets(buckets.view_of(), only, fact_mask, 0)
+    let next = std.sync.Atomic.new(0u64)
+    run_threaded_steal(paths.view_of(), next, only, fact_mask, count)
 }

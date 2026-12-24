@@ -21,17 +21,18 @@ pub fn path_spec() -> pristine.checks.PathCheckSpec {
     }
 }
 
-priv fn is_skipped_non_generated(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
-    match outcomes.lookup(path) {
-        .Some(.Skipped { reason }) => {
-            if reason == pristine.files.SKIP_GENERATED && pristine.checks.core.is_script_path(path) {
-                false
-            } else {
-                true
+priv fn read_graph_or_disk(
+    graph_opt: Option<pristine.imports.ImportGraph>,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if graph_opt is .Some(graph) {
+        if graph.sources.get_view(path) is .Some(sf) {
+            if sf.loaded && !sf.content.is_empty() {
+                return .Some(sf.content.clone())
             }
         }
-        _ => false
     }
+    pristine.imports.read_source_text(path)
 }
 
 priv fn is_exempt_script_folder(part: str) -> bool {
@@ -97,35 +98,41 @@ priv fn load_bodies(
             }
         }
     }
+    let cache = pristine.syntax.GrammarCache.new()
     for i in 0..paths.len() {
         let p = paths[i]
         if pristine.checks.core.is_script_path(p) && !is_compared_script_path(p) {
             continue
         }
-        if is_skipped_non_generated(ctx.outcomes, p) {
-            continue
-        }
-        if ctx.outcomes.lookup(p) is .Some(.Checked { checked: co }) {
-            let decoded = pristine.checks.core.decode_records(p, co.structural_blocks.view_of())
-            for j in 0..decoded.len() {
-                all.push(decoded[j].clone())
+        match ctx.outcomes.get_view(p) {
+            .Some(.Skipped { reason }) => {
+                if !(reason == pristine.files.SKIP_GENERATED && pristine.checks.core.is_script_path(p)) {
+                    continue
+                }
             }
-            continue
-        }
-        if ctx.outcomes.lookup(p) is .Some(.Unchecked { reason }) {
-            if pristine.checks.core.is_script_path(p) && pristine.checks.core.is_script_parse_failure(reason) {
-                failures.push(pristine.model.Finding.verification(
-                    p,
-                    1,
-                    CHECK_ID,
-                    .Error,
-                    pristine.checks.core.SYNTAX_RECOVERY_REASON,
-                ))
+            .Some(.Checked { checked: co }) => {
+                let decoded = pristine.checks.core.decode_records(p, co.structural_blocks.view_of())
+                for j in 0..decoded.len() {
+                    all.push(decoded[j].clone())
+                }
+                continue
             }
-            continue
+            .Some(.Unchecked { reason }) => {
+                if pristine.checks.core.is_script_path(p) && pristine.checks.core.is_script_parse_failure(reason) {
+                    failures.push(pristine.model.Finding.verification(
+                        p,
+                        1,
+                        CHECK_ID,
+                        .Error,
+                        pristine.checks.core.SYNTAX_RECOVERY_REASON,
+                    ))
+                }
+                continue
+            }
+            _ => {}
         }
         // Fallback: read and parse directly for comparison files or minified JS/TS files.
-        let .Some(text) = pristine.imports.read_source_text(p) else { continue }
+        let .Some(text) = read_graph_or_disk(ctx.graph, p) else { continue }
         if text.is_empty() || pristine.files.is_generated(text) { continue }
         let lang_opt: Option<pristine.syntax.Language> = if p.ends_with(".py") {
             .Some(.Python)
@@ -140,7 +147,7 @@ priv fn load_bodies(
         let parsed = if lang == .Blood {
             pristine.syntax.ParsedFile.parse_blood_pure(p, text, false)
         } else {
-            pristine.syntax.ParsedFile.parse(p, lang, text, false)
+            pristine.syntax.ParsedFile.parse_with_cache(p, lang, text, false, mut cache)
         }
         if pristine.checks.core.is_script_path(p) && pristine.syntax.ParsedFile.has_error(parsed) {
             failures.push(pristine.model.Finding.verification(
@@ -197,7 +204,7 @@ priv fn spans_isolated(
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     let checked: Set<str> = Set.new()
     for i in 0..ctx.files.len() {
         checked.insert(ctx.files[i].clone())

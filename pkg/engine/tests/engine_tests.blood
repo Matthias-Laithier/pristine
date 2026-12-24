@@ -373,3 +373,203 @@ test "execute_checks in_process inspects files and builds report with caching" {
         assert res.outcomes.contains(py_file)
     }
 }
+
+priv fn fake_stat(size: u64, mtime_ns: i64, ino: u64) -> pristine.files.FileStat {
+    pristine.files.FileStat {
+        size: size,
+        dev: 1,
+        ino: ino,
+        mtime_ns: mtime_ns,
+        ctime_ns: mtime_ns,
+        is_dir: false,
+        is_file: true,
+        is_symlink: false,
+    }
+}
+
+test "path_cache round-trip, wrong fingerprint, and corrupt/truncated fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pristine-path-cache-rt-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let cache_file = pristine.files.join_path(dir, PATH_CACHE_FILENAME)
+
+        let findings: Vec<pristine.model.Finding> = [
+            pristine.model.Finding.warning("a.py", 10, "DEP-15", "missing dep"),
+            pristine.model.Finding.error("b.rs", 42, "STR-10", "duplicate block"),
+        ]
+        let fp: u64 = 0x123456789ABCDEF0
+        assert save_path_cache(cache_file, fp, findings.view_of())
+        assert pristine.files.is_file(cache_file)
+
+        // Matching fingerprint round-trips identically
+        match load_path_cache(cache_file, fp) {
+            .Some(loaded) => {
+                assert loaded.len() == 2
+                assert loaded[0].path == "a.py"
+                assert loaded[0].line == 10
+                assert loaded[0].check_id == "DEP-15"
+                assert loaded[0].severity == .Warning
+                assert loaded[0].message == "missing dep"
+                assert loaded[1].path == "b.rs"
+                assert loaded[1].line == 42
+                assert loaded[1].check_id == "STR-10"
+                assert loaded[1].severity == .Error
+            },
+            .None => assert false,
+        }
+
+        // Wrong fingerprint -> miss
+        assert load_path_cache(cache_file, fp + 1).is_none()
+
+        // Trailing garbage byte -> rejected
+        let encoded = encode_path_cache(fp, findings.view_of())
+        encoded.push_byte(0xAA)
+        assert decode_path_cache(encoded.view_of(), fp).is_none()
+
+        // Truncated buffer -> rejected
+        let raw_bytes = encoded.view_of()
+        let truncated: Vec<u8> = []
+        for i in 0..12 {
+            truncated.push(raw_bytes[i])
+        }
+        assert decode_path_cache(truncated.view_of(), fp).is_none()
+
+        // Corrupt magic written to disk -> graceful .None
+        write_file_str(cache_file, "NOTPRIPATH000000")
+        assert load_path_cache(cache_file, fp).is_none()
+    }
+}
+
+test "path_cache_fingerprint_with_env invalidates on stat, files, cwd, and ancestor manifest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pristine-path-cache-fp-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let sub = pristine.files.join_path(root, "pkg")
+        let _mk: bool = try {
+            std.sys.Fs.create_dir(sub)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let git_marker = pristine.files.join_path(root, ".git")
+        write_file_str(git_marker, "gitdir: .git\n")
+        let manifest = pristine.files.join_path(root, "pyproject.toml")
+        write_file_str(manifest, "[project]\nname = \"demo\"\n")
+        let f1 = pristine.files.join_path(sub, "a.py")
+        let f2 = pristine.files.join_path(sub, "b.py")
+        write_file_str(f1, "x = 1\n")
+        write_file_str(f2, "y = 2\n")
+
+        let ids: Vec<str> = ["DEP-15", "STR-10"]
+        let ids_reordered: Vec<str> = ["STR-10", "DEP-15"]
+        let files_both: Vec<str> = [f1.clone(), f2.clone()]
+        let files_reordered: Vec<str> = [f2.clone(), f1.clone()]
+        let files_one: Vec<str> = [f1.clone()]
+        let stats: Map<str, pristine.files.FileStat> = Map.new()
+        stats.insert(f1.clone(), fake_stat(6, 1000, 1))
+        stats.insert(f2.clone(), fake_stat(6, 1000, 2))
+
+        let base = path_cache_fingerprint_with_env("eng-v1", root, ids.view_of(), files_both.view_of(), stats)
+        assert base.is_some()
+
+        // Order-independent for files and check IDs
+        let reordered = path_cache_fingerprint_with_env("eng-v1", root, ids_reordered.view_of(), files_reordered.view_of(), stats)
+        assert reordered == base
+
+        // Missing file stat -> .None (skip caching)
+        let missing_stats: Map<str, pristine.files.FileStat> = Map.new()
+        missing_stats.insert(f1.clone(), fake_stat(6, 1000, 1))
+        assert path_cache_fingerprint_with_env("eng-v1", root, ids.view_of(), files_both.view_of(), missing_stats).is_none()
+
+        // mtime_ns change -> different fingerprint
+        let stats_mtime: Map<str, pristine.files.FileStat> = Map.new()
+        stats_mtime.insert(f1.clone(), fake_stat(6, 2000, 1))
+        stats_mtime.insert(f2.clone(), fake_stat(6, 1000, 2))
+        assert path_cache_fingerprint_with_env("eng-v1", root, ids.view_of(), files_both.view_of(), stats_mtime) != base
+
+        // size change -> different fingerprint
+        let stats_size: Map<str, pristine.files.FileStat> = Map.new()
+        stats_size.insert(f1.clone(), fake_stat(99, 1000, 1))
+        stats_size.insert(f2.clone(), fake_stat(6, 1000, 2))
+        assert path_cache_fingerprint_with_env("eng-v1", root, ids.view_of(), files_both.view_of(), stats_size) != base
+
+        // File removed -> different fingerprint
+        assert path_cache_fingerprint_with_env("eng-v1", root, ids.view_of(), files_one.view_of(), stats) != base
+
+        // cwd change -> different fingerprint
+        assert path_cache_fingerprint_with_env("eng-v1", sub, ids.view_of(), files_both.view_of(), stats) != base
+
+        // Engine fingerprint change -> different fingerprint
+        assert path_cache_fingerprint_with_env("eng-v2", root, ids.view_of(), files_both.view_of(), stats) != base
+
+        // Ancestor manifest change -> different fingerprint
+        write_file_str(manifest, "[project]\nname = \"demo-renamed\"\nversion = \"2.0\"\n")
+        assert path_cache_fingerprint_with_env("eng-v1", root, ids.view_of(), files_both.view_of(), stats) != base
+    }
+}
+
+test "execute_checks warm path cache returns identical report" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pristine.ts_ffi.TsC } {
+        let tmp = std.r#test.TempDir.with_prefix("pristine-engine-pathcache-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let py_file = pristine.files.join_path(root, "app.py")
+        write_file_str(py_file, "import nonexistent_pkg_xyz\nx = 1\n")
+        let st = match pristine.files.stat_path(py_file) {
+            .Some(s) => s,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let stats: Map<str, pristine.files.FileStat> = Map.new()
+        stats.insert(py_file.clone(), st)
+
+        let cold = execute_checks(
+            [py_file.clone()],
+            stats,
+            WorkerConfig.new(2, true),
+            .Some(root.clone()),
+            [],
+            false,
+            .None,
+        )
+        let pc_file = pristine.files.join_path(cache_directory(root), PATH_CACHE_FILENAME)
+        assert pristine.files.is_file(pc_file)
+
+        let warm = execute_checks(
+            [py_file.clone()],
+            stats,
+            WorkerConfig.new(2, true),
+            .Some(root.clone()),
+            [],
+            false,
+            .None,
+        )
+        assert warm.report.checked_files == cold.report.checked_files
+        assert warm.report.findings.len() == cold.report.findings.len()
+        for i in 0..cold.report.findings.len() {
+            assert warm.report.findings[i].path == cold.report.findings[i].path
+            assert warm.report.findings[i].line == cold.report.findings[i].line
+            assert warm.report.findings[i].check_id == cold.report.findings[i].check_id
+            assert warm.report.findings[i].message == cold.report.findings[i].message
+        }
+    }
+}

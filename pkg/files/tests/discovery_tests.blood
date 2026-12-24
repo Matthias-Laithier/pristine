@@ -121,3 +121,41 @@ test "git discovery, changed files, and diff added lines work in a real repo" {
         assert(!lines.contains(1))
     }
 }
+
+test "expand_paths resolves symlinked files and skips broken and dir symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pristine-symlink-test-") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let real_root = realpath(root)
+        try {
+            std.sys.Fs.make_dir_all(join_path(root, "repo"))?
+            std.sys.Fs.make_dir_all(join_path(root, "outside"))?
+            write_file(join_path(root, "outside/target.blood"), "namespace target\n")?
+            write_file(join_path(root, "repo/real.blood"), "namespace real\n")?
+            std.sys.Fs.symlink(join_path(real_root, "outside/target.blood"), join_path(root, "repo/link_file.blood"))?
+            std.sys.Fs.symlink(join_path(real_root, "outside"), join_path(root, "repo/link_dir"))?
+            std.sys.Fs.symlink(join_path(real_root, "does-not-exist.blood"), join_path(root, "repo/broken.blood"))?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+
+        let res_walk = expand_paths([join_path(root, "repo")], [])
+        assert(res_walk.missing.is_empty())
+        assert(res_walk.files.len() == 2)
+        let expected_target = join_path(real_root, "outside/target.blood")
+        let expected_real = join_path(real_root, "repo/real.blood")
+        assert(res_walk.files.contains(expected_target))
+        assert(res_walk.files.contains(expected_real))
+        assert(res_walk.stats.contains(expected_target))
+        assert(res_walk.stats.contains(expected_real))
+    }
+}

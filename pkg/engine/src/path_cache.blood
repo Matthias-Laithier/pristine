@@ -1,0 +1,285 @@
+namespace pristine.engine
+
+pub const PATH_CACHE_FILENAME: str = "path-checks-v1.bin"
+priv const PATH_CACHE_MAGIC: str = "PRIPATH01"
+priv const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+priv const FNV1A_PRIME: u64 = 1099511628211
+priv const MAX_PATH_CACHE_FINDINGS: u64 = 1000000
+
+@overflow(wrap)
+priv fn pc_fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV1A_PRIME
+}
+
+priv fn pc_fnv1a_str(h: u64, s: str) -> u64 {
+    let cur = h
+    for i in 0..s.len() {
+        cur = pc_fnv1a_byte(cur, s.byte(i))
+    }
+    pc_fnv1a_byte(cur, 0)
+}
+
+priv fn pc_fnv1a_u64_le(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0..8 {
+        cur = pc_fnv1a_byte(cur, ((v >> (i * 8)) & 0xFF).to_u8())
+    }
+    cur
+}
+
+priv fn pc_fnv1a_stat(h: u64, st: pristine.files.FileStat) -> u64 {
+    let cur = pc_fnv1a_byte(h, 1)
+    cur = pc_fnv1a_u64_le(cur, st.size)
+    cur = pc_fnv1a_u64_le(cur, st.mtime_ns.to_u64())
+    cur = pc_fnv1a_u64_le(cur, st.ctime_ns.to_u64())
+    cur = pc_fnv1a_u64_le(cur, st.ino)
+    pc_fnv1a_u64_le(cur, st.dev)
+}
+
+priv fn pc_sort_and_dedup_strs(mut items: Vec<str>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    // Shell sort: simple, in-place, deterministic, fast on repo-sized lists.
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let key = items[i].clone()
+            let j = i
+            while j >= gap && items[j - gap] > key {
+                items[j] = items[j - gap].clone()
+                j -= gap
+            }
+            items[j] = key
+        }
+        gap /= 2
+    }
+    let write_idx: u64 = 1
+    for read_idx in 1..n {
+        if items[read_idx] != items[write_idx - 1] {
+            if write_idx != read_idx {
+                items[write_idx] = items[read_idx].clone()
+            }
+            write_idx += 1
+        }
+    }
+    while items.len() > write_idx {
+        let _discard = try { items.pop()? } catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn ancestor_manifest_names() -> Vec<str> {
+    [
+        "pristine.toml",
+        "pyproject.toml",
+        "package.json",
+        "Cargo.toml",
+        "requirements.txt",
+        "tsconfig.json",
+        "tsconfig.app.json",
+        "jsconfig.json",
+        "package.blood",
+        "workspace.blood",
+    ]
+}
+
+priv fn collect_unique_ancestor_dirs(files: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let visited: Set<str> = Set.new()
+    let dirs: Vec<str> = []
+    for i in 0..files.len {
+        let parent = pristine.files.dirname(files[i])
+        let dir = if parent.is_empty() { "." } else { parent }
+        loop {
+            if visited.contains(dir) {
+                break
+            }
+            visited.insert(dir.clone())
+            dirs.push(dir.clone())
+            let git_path = pristine.files.join_path(dir, ".git")
+            if pristine.files.stat_path(git_path).is_some() {
+                break
+            }
+            let next = pristine.files.dirname(dir)
+            if next.is_empty() || next == dir {
+                break
+            }
+            dir = next
+        }
+    }
+    pc_sort_and_dedup_strs(mut dirs)
+    dirs
+}
+
+priv fn stat_manifest_or_cached(
+    path: str,
+    stats: Map<str, pristine.files.FileStat>,
+) -> Option<pristine.files.FileStat> needs { std.sys.Fs } {
+    if stats.get_view(path) is .Some(st) {
+        if st.is_file {
+            return .Some(st.to_owned())
+        }
+        return .None
+    }
+    match pristine.files.stat_path(path) {
+        .Some(st) => {
+            if st.is_file {
+                .Some(st)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn path_cache_fingerprint_with_env(
+    engine_fingerprint: str,
+    cwd: str,
+    check_ids: [str],
+    files: [str],
+    stats: Map<str, pristine.files.FileStat>,
+) -> Option<u64> needs { std.sys.Fs } {
+    let sorted_ids: Vec<str> = Vec.with_capacity(check_ids.len)
+    for i in 0..check_ids.len {
+        sorted_ids.push(check_ids[i].clone())
+    }
+    pc_sort_and_dedup_strs(mut sorted_ids)
+
+    let sorted_files: Vec<str> = Vec.with_capacity(files.len)
+    for i in 0..files.len {
+        sorted_files.push(files[i].clone())
+    }
+    pc_sort_and_dedup_strs(mut sorted_files)
+
+    let h = pc_fnv1a_str(FNV1A_OFFSET_BASIS, PATH_CACHE_MAGIC)
+    h = pc_fnv1a_str(h, engine_fingerprint)
+    h = pc_fnv1a_str(h, cwd)
+
+    h = pc_fnv1a_u64_le(h, sorted_ids.len())
+    for i in 0..sorted_ids.len() {
+        h = pc_fnv1a_str(h, sorted_ids[i])
+    }
+
+    h = pc_fnv1a_u64_le(h, sorted_files.len())
+    for i in 0..sorted_files.len() {
+        let p = sorted_files[i]
+        let .Some(st) = stats.get_view(p) else {
+            return .None
+        }
+        h = pc_fnv1a_str(h, p)
+        h = pc_fnv1a_stat(h, st)
+    }
+
+    let dirs = collect_unique_ancestor_dirs(sorted_files.view_of())
+    let names = ancestor_manifest_names()
+    h = pc_fnv1a_u64_le(h, dirs.len())
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        h = pc_fnv1a_str(h, dir)
+        for j in 0..names.len() {
+            let candidate = pristine.files.join_path(dir, names[j])
+            match stat_manifest_or_cached(candidate, stats) {
+                .Some(st) => {
+                    h = pc_fnv1a_str(h, names[j])
+                    h = pc_fnv1a_stat(h, st)
+                },
+                .None => {
+                    h = pc_fnv1a_str(h, names[j])
+                    h = pc_fnv1a_byte(h, 0)
+                },
+            }
+        }
+    }
+
+    .Some(h)
+}
+
+pub fn path_cache_fingerprint(
+    selected_path: [pristine.checks.PathCheckSpec],
+    files: [str],
+    stats: Map<str, pristine.files.FileStat>,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let cwd = pristine.files.current_dir()
+    let check_ids: Vec<str> = Vec.with_capacity(selected_path.len)
+    for i in 0..selected_path.len {
+        check_ids.push(selected_path[i].entry.check_id.clone())
+    }
+    let engine_fp = binary_toolchain_fingerprint()
+    path_cache_fingerprint_with_env(engine_fp, cwd, check_ids.view_of(), files, stats)
+}
+
+pub fn encode_path_cache(
+    fingerprint: u64,
+    findings: [pristine.model.Finding],
+) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(32 + findings.len * 96)
+    buf.push_str(PATH_CACHE_MAGIC)
+    write_u64_le(mut buf, fingerprint)
+    write_u64_le(mut buf, findings.len)
+    for i in 0..findings.len {
+        write_finding(mut buf, findings[i])
+    }
+    buf
+}
+
+pub fn decode_path_cache(
+    data: [u8],
+    expected_fingerprint: u64,
+) -> Option<Vec<pristine.model.Finding>> {
+    let mlen = PATH_CACHE_MAGIC.len()
+    if data.len < mlen {
+        return .None
+    }
+    for i in 0..mlen {
+        if data[i] != PATH_CACHE_MAGIC.byte(i) {
+            return .None
+        }
+    }
+    let cur = ByteCursor.new(data)
+    cur.pos = mlen
+    let fp = read_u64_le(mut cur)?
+    if fp != expected_fingerprint {
+        return .None
+    }
+    let count = read_u64_le(mut cur)?
+    if count > MAX_PATH_CACHE_FINDINGS {
+        return .None
+    }
+    let out: Vec<pristine.model.Finding> = Vec.with_capacity(count)
+    for _i in 0..count {
+        out.push(read_finding(mut cur)?)
+    }
+    if cur.pos != data.len {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn load_path_cache(
+    path: str,
+    expected_fingerprint: u64,
+) -> Option<Vec<pristine.model.Finding>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    decode_path_cache(bytes.view_of(), expected_fingerprint)
+}
+
+pub fn save_path_cache(
+    path: str,
+    fingerprint: u64,
+    findings: [pristine.model.Finding],
+) -> bool needs { std.sys.Fs } {
+    let dir = pristine.files.dirname(path)
+    if !dir.is_empty() {
+        let _ok = ensure_cache_dir_and_gitignore(dir)
+    }
+    let buf = encode_path_cache(fingerprint, findings)
+    try {
+        std.sys.Fs.write_atomic(path, buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

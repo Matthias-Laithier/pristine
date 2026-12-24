@@ -308,3 +308,127 @@ test "unified build_import_graph and imported_symbol_names" {
         assert graph.reverse.contains("bl/util.blood")
     }
 }
+
+test "is_graph_source_path accepts code extensions and skips docs" {
+    assert is_graph_source_path("a.py")
+    assert is_graph_source_path("a.pyi")
+    assert is_graph_source_path("a.rs")
+    assert is_graph_source_path("a.blood")
+    assert is_graph_source_path("a.js")
+    assert is_graph_source_path("a.jsx")
+    assert is_graph_source_path("a.mjs")
+    assert is_graph_source_path("a.cjs")
+    assert is_graph_source_path("a.ts")
+    assert is_graph_source_path("a.tsx")
+    assert is_graph_source_path("a.mts")
+    assert is_graph_source_path("a.cts")
+    assert !is_graph_source_path("README.md")
+    assert !is_graph_source_path("data.json")
+    assert !is_graph_source_path("config.yaml")
+    assert !is_graph_source_path("index.html")
+    assert !is_graph_source_path("style.css")
+    assert !is_graph_source_path("image.png")
+    assert is_graph_config_path("dir/tsconfig.json")
+    assert is_graph_config_path("tsconfig.app.json")
+    assert is_graph_config_path("jsconfig.json")
+    assert is_graph_config_path("sub/Cargo.toml")
+    assert is_graph_config_path("pkg/package.blood")
+    assert is_graph_config_path("workspace.blood")
+    assert !is_graph_config_path("README.md")
+}
+
+priv fn fake_stat(size: u64, mtime_ns: i64, ino: u64) -> pristine.files.FileStat {
+    pristine.files.FileStat {
+        size: size,
+        mtime_ns: mtime_ns,
+        ctime_ns: mtime_ns,
+        ino: ino,
+        dev: 1,
+        is_dir: false,
+        is_file: true,
+        is_symlink: false,
+    }
+}
+
+test "graph cache round-trip, fingerprint invalidation, and corrupt fallback" {
+    let stats: Map<str, pristine.files.FileStat> = Map.new()
+    stats.insert("src/a.ts", fake_stat(100, 1000, 1))
+    stats.insert("src/b.ts", fake_stat(200, 2000, 2))
+    stats.insert("tsconfig.json", fake_stat(50, 500, 3))
+    stats.insert("README.md", fake_stat(999, 9999, 4))
+
+    let files_a: Vec<str> = ["src/a.ts", "src/b.ts", "tsconfig.json", "README.md"]
+    let fp1 = graph_cache_fingerprint(files_a.view_of(), stats)
+
+    let files_reordered: Vec<str> = ["README.md", "tsconfig.json", "src/b.ts", "src/a.ts"]
+    assert graph_cache_fingerprint(files_reordered.view_of(), stats) == fp1
+
+    let stats_doc_changed = stats.clone()
+    stats_doc_changed.insert("README.md", fake_stat(1234, 8888, 4))
+    assert graph_cache_fingerprint(files_a.view_of(), stats_doc_changed) == fp1
+
+    let stats_ts_changed = stats.clone()
+    stats_ts_changed.insert("src/a.ts", fake_stat(101, 1000, 1))
+    assert graph_cache_fingerprint(files_a.view_of(), stats_ts_changed) != fp1
+
+    let stats_cfg_changed = stats.clone()
+    stats_cfg_changed.insert("tsconfig.json", fake_stat(51, 500, 3))
+    assert graph_cache_fingerprint(files_a.view_of(), stats_cfg_changed) != fp1
+
+    let graph = ImportGraph.from_parts(
+        ["src/a.ts", "src/b.ts"],
+        [ImportEdge.new("src/a.ts", "src/b.ts", 1)],
+        [ImportEdge.new("src/lib.rs", "src/mod.rs", 2)],
+        Map.new(),
+    )
+    let encoded = encode_graph_cache(fp1, graph)
+    let .Some(decoded) = decode_graph_cache(encoded.view_of(), fp1) else {
+        assert false
+        return
+    }
+    assert decoded.file_paths.len() == 2
+    assert decoded.file_paths[0] == "src/a.ts"
+    assert decoded.file_paths[1] == "src/b.ts"
+    assert decoded.edges.len() == 1
+    assert decoded.edges[0].source == "src/a.ts"
+    assert decoded.edges[0].target == "src/b.ts"
+    assert decoded.edges[0].line == 1
+    assert decoded.rust_mod_edges.len() == 1
+    assert decoded.rust_mod_edges[0].source == "src/lib.rs"
+    assert decoded.rust_mod_edges[0].target == "src/mod.rs"
+    assert decoded.rust_mod_edges[0].line == 2
+
+    // Wrong fingerprint rejects cache.
+    assert decode_graph_cache(encoded.view_of(), fp1 ^ 1) is .None
+
+    // Truncated / corrupt buffer falls back cleanly.
+    let short_buf: Vec<u8> = [0x50, 0x52, 0x49]
+    assert decode_graph_cache(short_buf.view_of(), fp1) is .None
+    let full = encoded.view_of()
+    let trunc: Vec<u8> = []
+    for i in 0..(full.len - 1) {
+        trunc.push(full[i])
+    }
+    assert decode_graph_cache(trunc.view_of(), fp1) is .None
+    let extra: Vec<u8> = []
+    for i in 0..full.len {
+        extra.push(full[i])
+    }
+    extra.push(0xFF)
+    assert decode_graph_cache(extra.view_of(), fp1) is .None
+
+    // Disk round-trip in the approved temp directory.
+    provide { std.sys.Host } {
+        let cpath = "/private/var/folders/ny/qn7f90fn72g9n5tjqbcrt60c0000gn/T/opencode/pristine-graph-cache-unit-test.bin"
+        assert save_graph_cache(cpath, fp1, graph)
+        let .Some(loaded) = load_graph_cache(cpath, fp1) else {
+            assert false
+            return
+        }
+        assert loaded.file_paths.len() == 2
+        assert loaded.edges.len() == 1
+        assert loaded.rust_mod_edges.len() == 1
+        assert load_graph_cache(cpath, fp1 ^ 1) is .None
+        let _rm_f = try { std.sys.Fs.remove(cpath)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

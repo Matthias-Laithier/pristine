@@ -1,0 +1,221 @@
+namespace pristine.imports
+
+pub const GRAPH_CACHE_FILENAME: str = "graph-v1.bin"
+priv const GRAPH_CACHE_MAGIC: str = "PRIGRAPH01"
+priv const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+priv const FNV1A_PRIME: u64 = 1099511628211
+priv const MAX_GRAPH_STR_BYTES: u64 = 67108864
+priv const MAX_GRAPH_ENTRIES: u64 = 1000000
+
+pub struct CachedGraphData {
+    pub file_paths: Vec<str>
+    pub edges: Vec<ImportEdge>
+    pub rust_mod_edges: Vec<ImportEdge>
+}
+
+pub fn is_graph_config_path(path: str) -> bool {
+    let base = basename(path)
+    base == "tsconfig.json"
+        || base == "tsconfig.app.json"
+        || base == "jsconfig.json"
+        || base == "Cargo.toml"
+        || base == "package.blood"
+        || base == "workspace.blood"
+}
+
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV1A_PRIME
+}
+
+priv fn fnv1a_str(h: u64, s: str) -> u64 {
+    let cur = h
+    for i in 0..s.len() {
+        cur = fnv1a_byte(cur, s.byte(i))
+    }
+    fnv1a_byte(cur, 0)
+}
+
+priv fn fnv1a_u64_le(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0..8 {
+        cur = fnv1a_byte(cur, ((v >> (i * 8)) & 0xFF).to_u8())
+    }
+    cur
+}
+
+pub fn graph_cache_fingerprint(
+    files: [str],
+    stats: Map<str, pristine.files.FileStat>,
+) -> u64 {
+    let relevant: Vec<str> = []
+    for i in 0..files.len() {
+        let p = files[i]
+        if is_graph_source_path(p) || is_graph_config_path(p) {
+            relevant.push(p.clone())
+        }
+    }
+    sort_and_dedup_strs(mut relevant)
+    let h = fnv1a_u64_le(FNV1A_OFFSET_BASIS, relevant.len())
+    for i in 0..relevant.len() {
+        let p = relevant[i]
+        h = fnv1a_str(h, p)
+        match stats.get_view(p) {
+            .Some(st) => {
+                h = fnv1a_byte(h, 1)
+                h = fnv1a_u64_le(h, st.size)
+                h = fnv1a_u64_le(h, st.mtime_ns.to_u64())
+                h = fnv1a_u64_le(h, st.ctime_ns.to_u64())
+                h = fnv1a_u64_le(h, st.ino)
+                h = fnv1a_u64_le(h, st.dev)
+            },
+            .None => {
+                h = fnv1a_byte(h, 0)
+            },
+        }
+    }
+    h
+}
+
+priv fn gc_write_u64_le(mut buf: std.bytes.Bytes, v: u64) {
+    for i in 0..8 {
+        buf.push_byte(((v >> (i * 8)) & 0xFF).to_u8())
+    }
+}
+
+priv fn gc_write_str(mut buf: std.bytes.Bytes, s: str) {
+    gc_write_u64_le(mut buf, s.len())
+    for i in 0..s.len() {
+        buf.push_byte(s.byte(i))
+    }
+}
+
+priv fn gc_write_edges(mut buf: std.bytes.Bytes, edges: [ImportEdge]) {
+    gc_write_u64_le(mut buf, edges.len)
+    for i in 0..edges.len {
+        let e = edges[i]
+        gc_write_str(mut buf, e.source)
+        gc_write_str(mut buf, e.target)
+        gc_write_u64_le(mut buf, e.line)
+    }
+}
+
+pub fn encode_graph_cache(fingerprint: u64, graph: ImportGraph) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(256 + graph.files.len() * 32 + graph.edges.len() * 64)
+    buf.push_str(GRAPH_CACHE_MAGIC)
+    gc_write_u64_le(mut buf, fingerprint)
+    gc_write_u64_le(mut buf, graph.files.len())
+    for i in 0..graph.files.len() {
+        gc_write_str(mut buf, graph.files[i])
+    }
+    gc_write_edges(mut buf, graph.edges.view_of())
+    gc_write_edges(mut buf, graph.rust_mod_edges.view_of())
+    buf
+}
+
+@derive(Copy)
+priv struct GcCursor {
+    data: [u8]
+    pos: u64
+}
+
+priv fn gc_read_u64_le(mut cur: GcCursor) -> Option<u64> {
+    if cur.data.len < cur.pos || cur.data.len - cur.pos < 8 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (cur.data[cur.pos + i].to_u64() << (i * 8))
+    }
+    cur.pos += 8
+    .Some(v)
+}
+
+priv fn gc_read_str(mut cur: GcCursor) -> Option<str> {
+    let n = gc_read_u64_le(mut cur)?
+    if n > MAX_GRAPH_STR_BYTES || cur.data.len < cur.pos || n > cur.data.len - cur.pos {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        buf.push_byte(cur.data[cur.pos + i])
+    }
+    cur.pos += n
+    try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn gc_read_edges(mut cur: GcCursor) -> Option<Vec<ImportEdge>> {
+    let count = gc_read_u64_le(mut cur)?
+    if count > MAX_GRAPH_ENTRIES {
+        return .None
+    }
+    let out: Vec<ImportEdge> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let source = gc_read_str(mut cur)?
+        let target = gc_read_str(mut cur)?
+        let line = gc_read_u64_le(mut cur)?
+        out.push(ImportEdge {
+            source: move source,
+            target: move target,
+            line: line,
+        })
+    }
+    .Some(out)
+}
+
+pub fn decode_graph_cache(data: [u8], expected_fingerprint: u64) -> Option<CachedGraphData> {
+    let mlen = GRAPH_CACHE_MAGIC.len()
+    if data.len < mlen {
+        return .None
+    }
+    for i in 0..mlen {
+        if data[i] != GRAPH_CACHE_MAGIC.byte(i) {
+            return .None
+        }
+    }
+    let cur = GcCursor { data: data, pos: mlen }
+    let fp = gc_read_u64_le(mut cur)?
+    if fp != expected_fingerprint {
+        return .None
+    }
+    let file_count = gc_read_u64_le(mut cur)?
+    if file_count > MAX_GRAPH_ENTRIES {
+        return .None
+    }
+    let file_paths: Vec<str> = Vec.with_capacity(file_count)
+    for _i in 0..file_count {
+        let p = gc_read_str(mut cur)?
+        file_paths.push(move p)
+    }
+    let edges = gc_read_edges(mut cur)?
+    let rust_mod_edges = gc_read_edges(mut cur)?
+    if cur.pos != data.len {
+        return .None
+    }
+    .Some(CachedGraphData {
+        file_paths: move file_paths,
+        edges: move edges,
+        rust_mod_edges: move rust_mod_edges,
+    })
+}
+
+pub fn load_graph_cache(path: str, expected_fingerprint: u64) -> Option<CachedGraphData> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    decode_graph_cache(bytes.view_of(), expected_fingerprint)
+}
+
+pub fn save_graph_cache(path: str, fingerprint: u64, graph: ImportGraph) -> bool needs { std.sys.Fs } {
+    let buf = encode_graph_cache(fingerprint, graph)
+    try {
+        std.sys.Fs.write_atomic(path, buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

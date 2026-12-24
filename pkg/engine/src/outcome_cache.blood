@@ -158,44 +158,64 @@ priv fn lookup_stat_signature(
 }
 
 // Hashes the nearest contract file (`pristine.toml` or `pyproject.toml`) above `location`,
-// stopping at `.git` or filesystem root.
-pub fn contract_hash_for_location(location: str) -> [u8; 32] needs { std.sys.Fs } {
-    let dir = pristine.files.dirname(location)
-    if dir.is_empty() {
-        dir = "."
+// stopping at `.git` or filesystem root. Memoizes every visited directory in `memo`.
+priv fn contract_hash_for_dir_memo(
+    start_dir: str,
+    mut memo: Map<str, [u8; 32]>,
+) -> [u8; 32] needs { std.sys.Fs } {
+    let dir = if start_dir.is_empty() { "." } else { start_dir.clone() }
+    if memo.lookup(dir) is .Some(cached) {
+        return cached
     }
-    let buf = std.bytes.Bytes.with_capacity(64)
-    buf.push_str("pristine-contract-v1\0")
+    let visited: Vec<str> = []
+    let result: Option<[u8; 32]> = .None
     loop {
+        if memo.lookup(dir) is .Some(cached) {
+            result = .Some(cached)
+            break
+        }
+        visited.push(dir.clone())
         let contract_path = pristine.files.join_path(dir, pristine.model.CONTRACT_FILE)
         if pristine.files.is_file(contract_path) {
+            let maybe_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(contract_path)?) } catch { std.sys.IoError { .. } => .None }
+            let extra_cap = match maybe_bytes {
+                .Some(b) => b.len(),
+                .None => 0,
+            }
+            let buf = std.bytes.Bytes.with_capacity(32 + contract_path.len() + extra_cap)
+            buf.push_str("pristine-contract-v1\0")
             buf.push_str(contract_path)
             buf.push_byte(0)
-            let maybe_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(contract_path)?) } catch { std.sys.IoError { .. } => .None }
             if maybe_bytes is .Some(bytes) {
-                for i in 0..bytes.len() {
-                    buf.push_byte(bytes[i])
-                }
+                buf.push_bytes(bytes.view_of())
             }
-            return std.hash.blake3(buf.view_of())
+            result = .Some(std.hash.blake3(buf.view_of()))
+            break
         }
         let pyproject_path = pristine.files.join_path(dir, pristine.model.PYPROJECT_FILE)
         if pristine.files.is_file(pyproject_path) {
+            let maybe_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(pyproject_path)?) } catch { std.sys.IoError { .. } => .None }
+            let extra_cap = match maybe_bytes {
+                .Some(b) => b.len(),
+                .None => 0,
+            }
+            let buf = std.bytes.Bytes.with_capacity(32 + pyproject_path.len() + extra_cap)
+            buf.push_str("pristine-contract-v1\0")
             buf.push_str(pyproject_path)
             buf.push_byte(0)
-            let maybe_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(pyproject_path)?) } catch { std.sys.IoError { .. } => .None }
             if maybe_bytes is .Some(bytes) {
-                for i in 0..bytes.len() {
-                    buf.push_byte(bytes[i])
-                }
+                buf.push_bytes(bytes.view_of())
             }
-            return std.hash.blake3(buf.view_of())
+            result = .Some(std.hash.blake3(buf.view_of()))
+            break
         }
         let git_path = pristine.files.join_path(dir, ".git")
         if pristine.files.path_exists(git_path) {
-            buf.push_str("git-root\0")
+            let buf = std.bytes.Bytes.with_capacity(40 + dir.len())
+            buf.push_str("pristine-contract-v1\0git-root\0")
             buf.push_str(dir)
-            return std.hash.blake3(buf.view_of())
+            result = .Some(std.hash.blake3(buf.view_of()))
+            break
         }
         let parent = pristine.files.dirname(dir)
         if parent.is_empty() || parent == dir {
@@ -203,8 +223,24 @@ pub fn contract_hash_for_location(location: str) -> [u8; 32] needs { std.sys.Fs 
         }
         dir = parent
     }
-    buf.push_str("default")
-    std.hash.blake3(buf.view_of())
+    let digest = match result {
+        .Some(d) => d,
+        .None => {
+            let buf = std.bytes.Bytes.with_capacity(32)
+            buf.push_str("pristine-contract-v1\0default")
+            std.hash.blake3(buf.view_of())
+        },
+    }
+    for i in 0..visited.len() {
+        memo.insert(visited[i].clone(), digest)
+    }
+    digest
+}
+
+pub fn contract_hash_for_location(location: str) -> [u8; 32] needs { std.sys.Fs } {
+    let dir = pristine.files.dirname(location)
+    let memo: Map<str, [u8; 32]> = Map.new()
+    contract_hash_for_dir_memo(dir, mut memo)
 }
 
 priv fn is_stat_clean(sig: pristine.model.FileSignature, recorded_ns: i64, lookup_now_ns: i64) -> bool {
@@ -378,11 +414,12 @@ pub fn OutcomeCache.open(target_root: str) -> OutcomeCache needs { std.sys.Env, 
     OutcomeCache.with_cwd_and_fingerprint(target_root, cwd, dir, fp)
 }
 
-pub fn OutcomeCache.lookup(
+priv fn lookup_with_memo(
     cache: OutcomeCache,
     path: str,
     cached_stats: Map<str, pristine.files.FileStat>,
     lookup_now_ns: i64,
+    mut dir_contracts: Map<str, [u8; 32]>,
 ) -> Option<pristine.model.Outcome> needs { std.sys.Fs } {
     if !is_valid_cache_key(path) {
         return .None
@@ -397,7 +434,8 @@ pub fn OutcomeCache.lookup(
     if entry.signature != sig {
         return .None
     }
-    let cur_contract = contract_hash_for_location(location)
+    let dir = pristine.files.dirname(location)
+    let cur_contract = contract_hash_for_dir_memo(dir, mut dir_contracts)
     if !digests_equal(entry.contract_hash, cur_contract) {
         return .None
     }
@@ -416,6 +454,16 @@ pub fn OutcomeCache.lookup(
     }
 }
 
+pub fn OutcomeCache.lookup(
+    cache: OutcomeCache,
+    path: str,
+    cached_stats: Map<str, pristine.files.FileStat>,
+    lookup_now_ns: i64,
+) -> Option<pristine.model.Outcome> needs { std.sys.Fs } {
+    let dir_contracts: Map<str, [u8; 32]> = Map.new()
+    lookup_with_memo(cache, path, cached_stats, lookup_now_ns, mut dir_contracts)
+}
+
 pub fn OutcomeCache.lookup_batch(
     cache: OutcomeCache,
     paths: Vec<str>,
@@ -426,10 +474,11 @@ pub fn OutcomeCache.lookup_batch(
     if cache.entries.is_empty() {
         return (hits, paths.clone())
     }
+    let dir_contracts: Map<str, [u8; 32]> = Map.new()
     let now_ns = std.time.wall_ns()
     for i in 0..paths.len() {
         let p = paths[i].clone()
-        match OutcomeCache.lookup(cache, p, cached_stats, now_ns) {
+        match lookup_with_memo(cache, p, cached_stats, now_ns, mut dir_contracts) {
             .Some(outcome) => {
                 hits.insert(p, outcome)
             },

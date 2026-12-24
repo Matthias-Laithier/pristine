@@ -307,7 +307,7 @@ priv fn sibling_name_count(by_dir: Map<str, Vec<str>>, parent: str, name: str) -
 
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
-) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
     let by_dir: Map<str, Vec<str>> = Map.new()
     let sampled_dirs: Set<str> = Set.new()
     let eligible: Vec<str> = []

@@ -298,8 +298,8 @@ priv fn contract_in_directory(
     .None
 }
 
-pub fn load_contract(start: Option<str>) -> Contract needs { std.sys.Env, std.sys.Fs } fails { ContractError } {
-    let current = std.sys.Env.var("PWD") ?? "."
+pub fn load_contract(start: Option<str>) -> Contract needs { std.sys.Fs } fails { ContractError } {
+    let current = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
     let raw_start = match start {
         .Some(s) => s.clone(),
         .None => ".",

@@ -137,7 +137,7 @@ priv fn contract_entrypoint_roots(
     all_paths: [str],
     sources: Map<str, pristine.imports.SourceFile>,
     cwd: str,
-) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+) -> Set<str> needs { std.sys.Fs } {
     let out: Set<str> = Set.new()
     let start: str = cwd.clone()
     for i in 0..all_paths.len() {
@@ -1044,7 +1044,7 @@ priv fn evaluate_dead_modules(
     files: [str],
     source_paths: [str],
     graph: pristine.imports.ImportGraph,
-) -> Vec<pristine.model.Finding> needs { std.sys.Env, std.sys.Fs, pristine.ts_ffi.TsC } {
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let edges: Vec<pristine.imports.ImportEdge> = []
     for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
     for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
@@ -1070,7 +1070,7 @@ priv fn evaluate_dead_modules(
     detect_dead_modules(source_paths, files, edges.view_of(), graph.sources, extra_roots, barrels)
 }
 
-pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Env, std.sys.Fs, pristine.ts_ffi.TsC } {
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     if ctx.graph is .Some(graph) {
         let source_paths: Vec<str> = []
         for i in 0..graph.files.len() {
