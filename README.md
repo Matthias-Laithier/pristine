@@ -27,7 +27,7 @@ To update later, run `uv tool upgrade pristine-cli`. The installed command is `p
 
 `pristine-cli` is a **CLI-only** distribution: wheels ship only the native Blood `pristine` executable with bundled grammars and no importable `pristine` Python package.
 
-To build from a source checkout, use Blood `0.0.19` and `blood build pristine.app.main -o target/release/pristine`. Repository development checks (`make check`) also use Python 3.15+ and `uv` for CLI integration tests and benchmarks.
+To build from a source checkout, use Blood `0.0.19` and run `make install && make binaries` (which fetches and SHA-256-verifies the pinned Tree-sitter grammars before building `target/release/pristine`). Repository development checks (`make check`) also use Python 3.15+ and `uv` for CLI integration tests and benchmarks.
 
 ## Quick start
 

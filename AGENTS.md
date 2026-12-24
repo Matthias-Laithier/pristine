@@ -6,7 +6,7 @@
 
 The distributed CLI is a native Blood 0.0.19 workspace (`workspace.blood`, `package.lock`), with the binary entrypoint in `app/src/main.blood` (`pristine.app.main`).
 
-- `pkg/ts_ffi/` isolates the vendored Tree-sitter 0.27.3 runtime and pinned C grammars (`python 0.25.0`, `javascript 0.25.0`, `typescript/tsx 0.23.2`, `rust 0.24.2`) behind a flat-CST C bridge (`c/ts_bridge.c`) so all checks remain pure Blood.
+- `pkg/ts_ffi/` isolates the pinned Tree-sitter 0.27.3 runtime and C grammars (`python 0.25.0`, `javascript 0.25.0`, `typescript/tsx 0.23.2`, `rust 0.24.2`, fetched and SHA-256-verified into the gitignored `pkg/ts_ffi/vendor/` via `tools/fetch_grammars.py` / `make install`) behind a flat-CST C bridge (`c/ts_bridge.c`) so all checks remain pure Blood.
 - `pkg/syntax/` provides the unified `ParsedFile` flat CST, CSR kind index, native pure-Blood 0.0.19 lexer/parser (`blood_*.blood`), and Python/JS-TS/Rust/Blood syntax, scope, call, and test-scope helpers.
 - `pkg/model/` owns findings, per-file outcomes, reports, Tarjan SCC triage, settings, repository contracts (`pristine.toml` / `[tool.pristine]`), and catalog descriptors.
 - `pkg/files/` owns discovery, exclusion globs, vendor/generated/test classification, path ops, and git diff/hunk readers.

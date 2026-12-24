@@ -12,4 +12,5 @@ perf.data*
 flamegraph.svg
 .pristine_cache/
 .blood/
+pkg/ts_ffi/vendor/
 .DS_Store
