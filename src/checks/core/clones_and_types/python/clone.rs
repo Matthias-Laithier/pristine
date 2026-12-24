@@ -135,6 +135,9 @@ fn harvest<'a>(paths: &[&'a str], outcomes: &'a FxHashMap<String, Outcome>) -> H
 fn blocks_for<'a>(path: &str, outcomes: &'a FxHashMap<String, Outcome>) -> Cow<'a, [CloneBlockRecord]> {
     match outcomes.get(path) {
         Some(Outcome::Checked(checked)) => Cow::Borrowed(checked.py_blocks.as_slice()),
+        Some(Outcome::Skipped(reason)) if reason == "generated file" && io::has_generated_header(path) => {
+            Cow::Borrowed(&[])
+        }
         _ => match io::read_text(path) {
             Some(text) if !is_generated(&text) => Cow::Owned(extract_python_clone_blocks(&text)),
             _ => Cow::Borrowed(&[]),

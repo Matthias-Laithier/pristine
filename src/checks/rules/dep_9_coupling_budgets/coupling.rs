@@ -24,19 +24,11 @@ const COMPOSITION_ROOTS: &[&str] = &[
 pub type CouplingMap = FxHashMap<String, FxHashSet<String>>;
 pub type Coupling = (CouplingMap, CouplingMap, CouplingMap);
 #[derive(Default)]
-struct CouplingSets {
+struct CouplingSets<'a> {
     efferent: CouplingMap,
     afferent: CouplingMap,
     init_afferent: CouplingMap,
-    directories: FxHashMap<String, String>,
-}
-pub fn dir_of(path: &str, cache: &mut FxHashMap<String, String>) -> String {
-    if let Some(cached) = cache.get(path) {
-        return cached.clone();
-    }
-    let directory = path_dir(path);
-    cache.insert(path.to_string(), directory.clone());
-    directory
+    directories: FxHashMap<&'a str, String>,
 }
 pub fn is_local_package_import(source_dir: &str, target_dir: &str) -> bool {
     if source_dir == "/" || !source_dir.contains('/') {
@@ -64,10 +56,16 @@ fn is_test_edge(edge: &ImportEdge, candidates: &FxHashSet<String>, tests: &mut T
     (!candidates.contains(&edge.source) && tests.is_test(&edge.source))
         || (!candidates.contains(&edge.target) && tests.is_test(&edge.target))
 }
-fn record_efferent(sets: &mut CouplingSets, edge: &ImportEdge) {
-    let source_directory = dir_of(&edge.source, &mut sets.directories);
-    let target_directory = dir_of(&edge.target, &mut sets.directories);
-    if is_local_package_import(&source_directory, &target_directory) {
+fn record_efferent<'a>(sets: &mut CouplingSets<'a>, edge: &'a ImportEdge) {
+    sets.directories
+        .entry(edge.source.as_str())
+        .or_insert_with(|| path_dir(&edge.source));
+    sets.directories
+        .entry(edge.target.as_str())
+        .or_insert_with(|| path_dir(&edge.target));
+    let source_directory = sets.directories[edge.source.as_str()].as_str();
+    let target_directory = sets.directories[edge.target.as_str()].as_str();
+    if is_local_package_import(source_directory, target_directory) {
         return;
     }
     sets.efferent
@@ -75,7 +73,7 @@ fn record_efferent(sets: &mut CouplingSets, edge: &ImportEdge) {
         .or_default()
         .insert(edge.target.clone());
 }
-fn record_afferent(sets: &mut CouplingSets, edge: &ImportEdge) {
+fn record_afferent(sets: &mut CouplingSets<'_>, edge: &ImportEdge) {
     if path_name(&edge.source) == PYTHON_INIT {
         sets.init_afferent
             .entry(edge.target.clone())
@@ -88,7 +86,12 @@ fn record_afferent(sets: &mut CouplingSets, edge: &ImportEdge) {
             .insert(edge.source.clone());
     }
 }
-fn record_edge(sets: &mut CouplingSets, edge: &ImportEdge, candidates: &FxHashSet<String>, tests: &mut TestCache) {
+fn record_edge<'a>(
+    sets: &mut CouplingSets<'a>,
+    edge: &'a ImportEdge,
+    candidates: &FxHashSet<String>,
+    tests: &mut TestCache,
+) {
     let source_in = candidates.contains(&edge.source);
     let target_in = candidates.contains(&edge.target);
     if edge.source == edge.target || (!source_in && !target_in) {

@@ -151,8 +151,9 @@ pub(super) fn is_function_valued(value: Option<Node<'_>>) -> bool {
     if CALL_KINDS.contains(&value.kind())
         && let Some(arguments) = value.child_by_field_name("arguments")
     {
-        return named_children(arguments)
-            .into_iter()
+        let mut cursor = arguments.walk();
+        return arguments
+            .named_children(&mut cursor)
             .any(|child| ANONYMOUS_FUNCTION_KINDS.contains(&child.kind()));
     }
     false

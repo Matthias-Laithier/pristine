@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 
 use super::MODULE_WRAPPER_FIELDS;
+use crate::syntax::fields::child_by_field_cached;
 use crate::syntax::splat::{KindSet, collect_named, next_bounded};
 use crate::syntax::{ASYNC_KINDS, FUNCTION_KINDS, ParsedFile, named_children, named_subtree, node_text};
 
@@ -52,7 +53,7 @@ pub fn unwrapped(mut node: Node<'_>) -> Node<'_> {
             .iter()
             .find(|(kind, _)| *kind == node.kind())
             .map(|(_, field)| *field);
-        let Some(inner) = field.and_then(|field| node.child_by_field_name(field)) else {
+        let Some(inner) = field.and_then(|field| child_by_field_cached(node, field)) else {
             return node;
         };
         node = inner;
@@ -136,7 +137,7 @@ pub fn owned_nodes<'a>(scope: Node<'a>, stop_kinds: &[&str]) -> Vec<Node<'a>> {
 }
 
 pub fn returns_jsx(function: Node<'_>) -> bool {
-    let Some(body) = function.child_by_field_name("body") else {
+    let Some(body) = child_by_field_cached(function, "body") else {
         return false;
     };
     let language = body.language();

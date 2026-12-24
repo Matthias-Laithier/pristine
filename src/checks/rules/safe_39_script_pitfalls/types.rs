@@ -145,6 +145,9 @@ pub(super) fn type_findings(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     let mut findings = enum_namespace_findings(parsed);
+    if !parsed.text.contains("as") && !parsed.text.contains('<') {
+        return findings;
+    }
     for node in parsed.nodes_of(ASSERTION_KINDS) {
         findings.extend(assertion_node_findings(parsed, node));
     }

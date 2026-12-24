@@ -65,7 +65,11 @@ fn asyncio_run_finding(parsed: &ParsedFile, call: Node<'_>, entrypoint: bool) ->
     Some(warning(parsed, CHECK_ID, line_of(call), RUN_IN_LIBRARY))
 }
 
-pub(in super::super) fn asyncio_call_findings(parsed: &ParsedFile, bindings: &Bindings) -> Vec<Finding> {
+pub(in super::super) fn asyncio_call_findings(
+    parsed: &ParsedFile,
+    bindings: &Bindings,
+    calls: &[Node<'_>],
+) -> Vec<Finding> {
     if (!parsed.text.contains("run") && !parsed.text.contains("get_event_loop"))
         || !bindings
             .values()
@@ -75,7 +79,7 @@ pub(in super::super) fn asyncio_call_findings(parsed: &ParsedFile, bindings: &Bi
     }
     let entrypoint = is_entrypoint_module(parsed);
     let mut findings = Vec::new();
-    for call in parsed.nodes_of(&["call"]) {
+    for &call in calls {
         let Some(qualified) = qualified_call(parsed, call, bindings) else {
             continue;
         };

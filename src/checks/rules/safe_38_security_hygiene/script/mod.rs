@@ -34,8 +34,8 @@ fn process_env_key(parsed: &ParsedFile, node: Option<Node<'_>>) -> Option<String
     None
 }
 
-fn script_env_fallback_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    extend_findings(parsed.nodes_of(&["binary_expression"]), findings, |expression| {
+fn script_env_fallback_findings(parsed: &ParsedFile, binaries: &[Node<'_>], findings: &mut Vec<Finding>) {
+    extend_findings(binaries.iter().copied(), findings, |expression| {
         if !FALLBACK_OPS.contains(&parsed.text_of(expression.child_by_field_name("operator")).unwrap_or("")) {
             return None;
         }
@@ -49,20 +49,41 @@ fn script_env_fallback_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>
     });
 }
 
-fn scan_script_defaults_and_errors(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
+fn has_response_hint(text: &str) -> bool {
+    text.contains("Response") || text.contains("json") || text.contains("send") || text.contains("text")
+}
+
+fn scan_script_defaults_and_errors(parsed: &ParsedFile, binaries: &[Node<'_>], findings: &mut Vec<Finding>) {
     if parsed.text.contains("process.env") && (parsed.text.contains("||") || parsed.text.contains("??")) {
-        script_env_fallback_findings(parsed, findings);
+        script_env_fallback_findings(parsed, binaries, findings);
     }
-    if parsed.text.contains("catch") {
+    if parsed.text.contains("catch") && has_response_hint(&parsed.text) {
         script_http_error_findings(parsed, findings);
     }
 }
 
 pub(super) fn scan_script(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    scan_script_defaults_and_errors(parsed, findings);
-    scan_script_crypto(parsed, findings);
+    let text = &parsed.text;
+    let needs_env = text.contains("process.env") && (text.contains("||") || text.contains("??"));
+    let needs_cmp = (text.contains("==") || text.contains("!=")) && super::secret_names::has_comparison_hint(text);
+    let binaries = if needs_env || needs_cmp {
+        parsed.nodes_of(&["binary_expression"])
+    } else {
+        Vec::new()
+    };
+    let needs_calls = text.contains("Math.random")
+        || ["Storage.setItem", "addEventListener", "createHash", "algorithms"]
+            .iter()
+            .any(|token| text.contains(token));
+    let calls = if needs_calls {
+        parsed.nodes_of(&["call_expression"])
+    } else {
+        Vec::new()
+    };
+    scan_script_defaults_and_errors(parsed, &binaries, findings);
+    scan_script_crypto(parsed, &binaries, &calls, findings);
     scan_script_paths(parsed, findings);
-    scan_script_web_security(parsed, findings);
+    scan_script_web_security(parsed, &calls, findings);
 }
 
 fn catch_param_name(parsed: &ParsedFile, clause: Node<'_>) -> Option<String> {

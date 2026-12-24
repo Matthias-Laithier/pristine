@@ -16,18 +16,27 @@ pub(crate) fn build_csr_index(cursor: &mut TreeCursor<'_>, kind_count: usize) ->
     WALK_SCRATCH.with(|cell| {
         let mut entries = cell.borrow_mut();
         entries.clear();
-        collect_entries(cursor, &mut entries);
-        group_by_kind(&entries, kind_count)
+        let mut offsets = vec![0u32; kind_count + 1];
+        collect_entries(cursor, &mut entries, &mut offsets);
+        group_by_kind(&entries, offsets, kind_count)
     })
 }
 
-fn collect_entries(cursor: &mut TreeCursor<'_>, entries: &mut Vec<(u16, NodeRef)>) {
+fn record_named_entry(node: Node<'_>, preorder: &mut u32, entries: &mut Vec<(u16, NodeRef)>, offsets: &mut [u32]) {
+    let kind = node.kind_id();
+    if let Some(count) = offsets.get_mut(kind as usize + 1) {
+        *count += 1;
+    }
+    entries.push((kind, entry(node, *preorder)));
+    *preorder += 1;
+}
+
+fn collect_entries(cursor: &mut TreeCursor<'_>, entries: &mut Vec<(u16, NodeRef)>, offsets: &mut [u32]) {
     let mut preorder = 0u32;
     loop {
         let node = cursor.node();
         if node.is_named() {
-            entries.push((node.kind_id(), entry(node, preorder)));
-            preorder += 1;
+            record_named_entry(node, &mut preorder, entries, offsets);
         }
         if !advance(cursor) {
             return;
@@ -44,10 +53,9 @@ fn entry(node: Node<'_>, preorder: u32) -> NodeRef {
     }
 }
 
-fn group_by_kind(entries: &[(u16, NodeRef)], kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
-    let mut offsets = vec![0u32; kind_count + 1];
-    for &(kind, _) in entries {
-        offsets[kind as usize + 1] += 1;
+fn group_by_kind(entries: &[(u16, NodeRef)], mut offsets: Vec<u32>, kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
+    if entries.is_empty() {
+        return (offsets, Vec::new());
     }
     for index in 1..=kind_count {
         offsets[index] += offsets[index - 1];

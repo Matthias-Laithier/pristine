@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::types::{CachedFileEdges, LangOutcome, PythonEdgeCache, flatten_edges, paths_digest, to_cached_edges};
@@ -9,6 +10,7 @@ use crate::imports::python_modules::{ModuleIndex, PythonModule};
 use crate::imports::python_statements::PythonImport;
 
 type PythonOutcome = LangOutcome<Vec<ImportEdge>, PythonEdgeCache>;
+const PARALLEL_THRESHOLD: usize = 64;
 
 fn digest_python_imports(statements: &[PythonImport]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -56,6 +58,37 @@ fn resolve_file(
     edges
 }
 
+fn build_cached_entry(
+    path: &str,
+    input_digest: [u8; 32],
+    by_path: &FxHashMap<&str, &PythonModule>,
+    imports: &FxHashMap<String, Vec<PythonImport>>,
+    index: &ModuleIndex,
+) -> CachedFileEdges {
+    CachedFileEdges {
+        path: path.to_string(),
+        input_digest,
+        edges: to_cached_edges(resolve_file(path, by_path, imports, index)),
+    }
+}
+
+fn resolve_python_paths(
+    paths: &[String],
+    digests: &[[u8; 32]],
+    indices: &[usize],
+    imports: &FxHashMap<String, Vec<PythonImport>>,
+    modules: Vec<PythonModule>,
+) -> Vec<CachedFileEdges> {
+    let index = ModuleIndex::new(modules.clone());
+    let by_path: FxHashMap<&str, &PythonModule> = modules.iter().map(|m| (m.path.as_str(), m)).collect();
+    let build = |&idx: &usize| build_cached_entry(&paths[idx], digests[idx], &by_path, imports, &index);
+    if indices.len() >= PARALLEL_THRESHOLD {
+        indices.par_iter().map(build).collect()
+    } else {
+        indices.iter().map(build).collect()
+    }
+}
+
 fn resolve_full_with_modules(
     paths: &[String],
     digests: &[[u8; 32]],
@@ -64,17 +97,8 @@ fn resolve_full_with_modules(
     paths_hash: [u8; 32],
     modules_hash: [u8; 32],
 ) -> PythonOutcome {
-    let index = ModuleIndex::new(modules.clone());
-    let by_path: FxHashMap<&str, &PythonModule> = modules.iter().map(|m| (m.path.as_str(), m)).collect();
-    let files: Vec<CachedFileEdges> = paths
-        .iter()
-        .zip(digests)
-        .map(|(path, &input_digest)| CachedFileEdges {
-            path: path.clone(),
-            input_digest,
-            edges: to_cached_edges(resolve_file(path, &by_path, imports, &index)),
-        })
-        .collect();
+    let indices: Vec<usize> = (0..paths.len()).collect();
+    let files = resolve_python_paths(paths, digests, &indices, imports, modules);
     let edges = flatten_edges(&files);
     let cache = PythonEdgeCache {
         paths_digest: paths_hash,
@@ -92,11 +116,9 @@ fn resolve_incremental(
     imports: &FxHashMap<String, Vec<PythonImport>>,
     modules: Vec<PythonModule>,
 ) -> PythonOutcome {
-    let index = ModuleIndex::new(modules.clone());
-    let by_path: FxHashMap<&str, &PythonModule> = modules.iter().map(|m| (m.path.as_str(), m)).collect();
-    for &idx in changed {
-        prev.files[idx].input_digest = digests[idx];
-        prev.files[idx].edges = to_cached_edges(resolve_file(&paths[idx], &by_path, imports, &index));
+    let resolved = resolve_python_paths(paths, digests, changed, imports, modules);
+    for (&idx, entry) in changed.iter().zip(resolved) {
+        prev.files[idx] = entry;
     }
     LangOutcome {
         edges: flatten_edges(&prev.files),

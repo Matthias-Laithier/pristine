@@ -1,6 +1,5 @@
-use std::collections::hash_map::Entry as MapEntry;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use rayon::prelude::*;
@@ -10,7 +9,9 @@ use crate::files::classification::roles::{CACHE_DIRECTORIES, VENDORED_DIRECTORIE
 use crate::files::git;
 use crate::files::paths::{FileStat, PathResolver, has_fresh_stats, is_file, realpath, record_discovered_file_stats};
 
-use super::git_fast::{FastEntry, cached_ls_files, fast_git_files, filter_entries, store_ls_files_cache};
+use super::git_fast::{
+    FastEntry, cached_ls_files_resolved, fast_git_files_resolved, filter_entries, store_ls_files_cache_resolved,
+};
 
 const PARALLEL_STAT_THRESHOLD: usize = 256;
 
@@ -28,11 +29,7 @@ fn listed_prefix(root: &str, parent: &str, resolver: Option<&PathResolver>) -> S
     }
     let base = if parent.is_empty() {
         let trimmed = root.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_string()
-        } else {
-            trimmed.to_string()
-        }
+        if trimmed.is_empty() { "/" } else { trimmed }.to_string()
     } else {
         concat_two(root, parent)
     };
@@ -44,26 +41,11 @@ fn listed_prefixes<'a>(root: &str, names: &[&'a str], resolver: Option<&PathReso
     let mut prefixes: FxHashMap<&'a str, String> = FxHashMap::default();
     for &name in names {
         let parent = name.rfind('/').map_or("", |index| &name[..index]);
-        if let MapEntry::Vacant(entry) = prefixes.entry(parent) {
-            entry.insert(listed_prefix(root, parent, resolver));
-        }
+        prefixes
+            .entry(parent)
+            .or_insert_with(|| listed_prefix(root, parent, resolver));
     }
     prefixes
-}
-
-fn listed_entry(
-    shown: String,
-    stat: FileStat,
-    probe: Option<&str>,
-    resolve: bool,
-) -> Option<(String, Option<FileStat>)> {
-    if stat.is_file() {
-        return Some((shown, Some(stat)));
-    }
-    if stat.is_symlink() && is_file(probe.unwrap_or(&shown)) {
-        return Some((if resolve { realpath(&shown) } else { shown }, None));
-    }
-    None
 }
 
 fn concat_two(first: &str, second: &str) -> String {
@@ -93,7 +75,11 @@ fn listed_stat(
     let shown = shown_path(name, prefixes, root, resolve)?;
     let probe = relative_probe.then_some(name);
     let stat = FileStat::from_metadata(&fs::symlink_metadata(probe.unwrap_or(&shown)).ok()?);
-    listed_entry(shown, stat, probe, resolve)
+    if stat.is_file() {
+        return Some((shown, Some(stat)));
+    }
+    (stat.is_symlink() && is_file(probe.unwrap_or(&shown)))
+        .then(|| (if resolve { realpath(&shown) } else { shown }, None))
 }
 
 fn collect_listed(entries: Vec<Option<(String, Option<FileStat>)>>) -> Vec<String> {
@@ -181,19 +167,25 @@ fn listed_from_names(
     collect_listed(entries)
 }
 
-pub(crate) fn listed_file_strings(
+pub(crate) fn listed_file_strings_resolved(
     directory: &Path,
+    dir_real: &Path,
     targets: &[String],
     resolver: Option<&PathResolver>,
     current: &str,
 ) -> Option<Vec<String>> {
-    if let Some(cached) = cached_ls_files(directory) {
+    if let Some(cached) = cached_ls_files_resolved(dir_real) {
         return cached.map(|names| listed_from_names(directory, &names, targets, resolver, current));
     }
-    if let Some(fast_entries) = fast_git_files(directory) {
-        store_ls_files_cache(directory, &fast_entries);
+    if let Some(fast_entries) = fast_git_files_resolved(dir_real) {
+        store_ls_files_cache_resolved(dir_real, &fast_entries);
         return Some(listed_from_fast(directory, &fast_entries, targets, resolver));
     }
     let names = git::ls_files_cached_arc(directory, &git::UNIGNORED_FILES, &[])?;
     Some(listed_from_names(directory, &names, targets, resolver, current))
+}
+
+pub(crate) fn listed_file_strings(directory: &Path, targets: &[String]) -> Option<Vec<String>> {
+    let dir_real = PathBuf::from(realpath(&directory.to_string_lossy()));
+    listed_file_strings_resolved(directory, &dir_real, targets, None, "")
 }

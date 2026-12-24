@@ -1,17 +1,25 @@
 use tree_sitter::Node;
 
+use crate::syntax::fields::{child_by_field_id, field_ids_for_node};
 use crate::syntax::{COMMENT_KINDS, CommentText, DOCUMENTATION_PREFIXES, FunctionSpan, line_of, node_text};
 
 pub const HOC_WRAPPERS: &[&str] = &["memo", "React.memo", "forwardRef", "React.forwardRef"];
 const ANONYMOUS_NAME: &str = "<anonymous>";
 
+fn name_child(node: Node<'_>) -> Option<Node<'_>> {
+    field_ids_for_node(node).map_or_else(
+        || node.child_by_field_name("name"),
+        |ids| child_by_field_id(node, ids.name),
+    )
+}
+
 pub fn function_name<'a>(text: &'a str, node: Node<'_>) -> &'a str {
-    node.child_by_field_name("name")
+    name_child(node)
         .map(|found| node_text(text, found))
         .filter(|name| !name.is_empty())
         .or_else(|| {
             node.parent()
-                .and_then(|parent| parent.child_by_field_name("name"))
+                .and_then(name_child)
                 .map(|found| node_text(text, found))
                 .filter(|name| !name.is_empty())
         })
@@ -23,7 +31,10 @@ fn hoc_call_parent<'a>(text: &str, holder: Node<'a>) -> Option<Node<'a>> {
         return None;
     }
     let call = holder.parent().filter(|call| call.kind() == "call_expression")?;
-    let function = call.child_by_field_name("function")?;
+    let function = field_ids_for_node(call).map_or_else(
+        || call.child_by_field_name("function"),
+        |ids| child_by_field_id(call, ids.function),
+    )?;
     HOC_WRAPPERS
         .contains(&node_text(text, function))
         .then(|| call.parent())
@@ -48,13 +59,13 @@ fn outer_holder<'a>(text: &str, node: Node<'a>) -> Option<Node<'a>> {
 
 pub fn script_function_name<'a>(text: &'a str, node: Node<'_>) -> Option<&'a str> {
     if matches!(node.kind(), "function_declaration" | "function_expression")
-        && let Some(declared) = node.child_by_field_name("name")
+        && let Some(declared) = name_child(node)
     {
         return Some(node_text(text, declared));
     }
     let target = outer_holder(text, node)
         .filter(|current| current.kind() == "variable_declarator")
-        .and_then(|current| current.child_by_field_name("name"))?;
+        .and_then(name_child)?;
     (target.kind() == "identifier").then(|| node_text(text, target))
 }
 

@@ -52,12 +52,16 @@ impl OutcomeCache {
         with_facts: bool,
         keep_if_misses: bool,
     ) -> (FxHashMap<String, Outcome>, Vec<String>) {
+        if paths.is_empty() {
+            return (FxHashMap::default(), Vec::new());
+        }
         if self.entries.is_empty() {
             return (FxHashMap::default(), paths.to_vec());
         }
         let verified = with_discovered_file_stats(|cached_stats| self.verify_batch(paths, cached_stats));
         let any_miss = verified.iter().any(|&ok| !ok);
-        if keep_if_misses && any_miss {
+        let preserve_entries_for_compaction = keep_if_misses && any_miss;
+        if preserve_entries_for_compaction {
             return self.clone_verified(paths, &verified, with_facts);
         }
         self.take_verified(paths, &verified, with_facts)

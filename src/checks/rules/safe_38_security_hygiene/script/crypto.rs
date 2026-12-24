@@ -69,14 +69,14 @@ fn comparison_finding(parsed: &ParsedFile, expression: Node<'_>) -> Option<Findi
     ))
 }
 
-fn script_comparison_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    extend_findings(parsed.nodes_of(&["binary_expression"]), findings, |expression| {
+fn script_comparison_findings(parsed: &ParsedFile, binaries: &[Node<'_>], findings: &mut Vec<Finding>) {
+    extend_findings(binaries.iter().copied(), findings, |expression| {
         comparison_finding(parsed, expression)
     });
 }
 
-fn script_random_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    extend_findings(parsed.nodes_of(&["call_expression"]), findings, |call| {
+fn script_random_findings(parsed: &ParsedFile, calls: &[Node<'_>], findings: &mut Vec<Finding>) {
+    extend_findings(calls.iter().copied(), findings, |call| {
         if callee_of(&parsed.text, call) != "Math.random" {
             return None;
         }
@@ -86,15 +86,20 @@ fn script_random_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     });
 }
 
-pub(super) fn scan_script_crypto(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
+pub(super) fn scan_script_crypto(
+    parsed: &ParsedFile,
+    binaries: &[Node<'_>],
+    calls: &[Node<'_>],
+    findings: &mut Vec<Finding>,
+) {
     if (parsed.text.contains("==") || parsed.text.contains("!="))
         && has_comparison_hint(&parsed.text)
         && !is_browser_client_file(parsed)
     {
-        script_comparison_findings(parsed, findings);
+        script_comparison_findings(parsed, binaries, findings);
     }
     if parsed.text.contains("Math.random") {
-        script_random_findings(parsed, findings);
+        script_random_findings(parsed, calls, findings);
     }
 }
 
@@ -147,34 +152,46 @@ fn create_hash_finding(parsed: &ParsedFile, call: Node<'_>, callee: &str, args: 
     ))
 }
 
-fn script_call_findings(parsed: &ParsedFile, call: Node<'_>, findings: &mut Vec<Finding>) {
+fn script_call_findings(
+    parsed: &ParsedFile,
+    call: Node<'_>,
+    flags: (bool, bool, bool, bool),
+    findings: &mut Vec<Finding>,
+) {
+    let (storage, listener, hash, algorithms) = flags;
     let callee = callee_of(&parsed.text, call);
     let args = call.child_by_field_name("arguments");
-    let args_text = parsed.text_of(args).unwrap_or("");
-    if args_text.contains("algorithms") && regex_matches(&JWT_NONE_RE, args_text) {
+    if algorithms
+        && parsed
+            .text_of(args)
+            .is_some_and(|text| text.contains("algorithms") && regex_matches(&JWT_NONE_RE, text))
+    {
         findings.push(error_finding(parsed, call, JWT_MSG));
     }
-    if let Some(found) = storage_finding(parsed, call, &callee, args) {
+    if storage && let Some(found) = storage_finding(parsed, call, &callee, args) {
         findings.push(found);
     }
-    if let Some(found) = message_listener_finding(parsed, call, &callee, args) {
+    if listener && let Some(found) = message_listener_finding(parsed, call, &callee, args) {
         findings.push(found);
     }
-    if let Some(found) = create_hash_finding(parsed, call, &callee, args) {
+    if hash && let Some(found) = create_hash_finding(parsed, call, &callee, args) {
         findings.push(found);
     }
 }
 
-pub(super) fn scan_script_web_security(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
+pub(super) fn scan_script_web_security(parsed: &ParsedFile, calls: &[Node<'_>], findings: &mut Vec<Finding>) {
     let text = &parsed.text;
     tls::tls_findings(parsed, findings);
-    if !["Storage.setItem", "addEventListener", "createHash", "algorithms"]
-        .iter()
-        .any(|token| text.contains(token))
-    {
+    let flags = (
+        text.contains("Storage.setItem"),
+        text.contains("addEventListener"),
+        text.contains("createHash"),
+        text.contains("algorithms"),
+    );
+    if !(flags.0 || flags.1 || flags.2 || flags.3) {
         return;
     }
-    for call in parsed.nodes_of(&["call_expression"]) {
-        script_call_findings(parsed, call, findings);
+    for &call in calls {
+        script_call_findings(parsed, call, flags, findings);
     }
 }

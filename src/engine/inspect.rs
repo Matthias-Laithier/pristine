@@ -2,7 +2,9 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
-use crate::files::classification::{BINARY_SNIFF_BYTES, is_generated, is_minified, skip_reason};
+use crate::files::classification::{
+    BINARY_SNIFF_BYTES, SKIP_BINARY_FILE, TEXT_ONLY_BINARY_SIGNATURES, is_generated, is_minified, skip_reason,
+};
 use crate::files::path_roles::is_test_path;
 use crate::reports::outcomes::{CheckedOutcome, Outcome};
 use crate::syntax::{Language, ParsedFile};
@@ -17,10 +19,22 @@ fn read_head_stack(path: &Path, buf: &mut [u8; BINARY_SNIFF_BYTES]) -> std::io::
     file.read(buf)
 }
 
-fn head_outcome(path: &Path, head: &[u8]) -> Inspection {
-    let outcome = match skip_reason(path, head) {
-        Some(reason) => Outcome::Skipped(reason.to_string()),
-        None => Outcome::Unsupported("no grammar for this file type".to_string()),
+fn is_binary_head(content: &[u8]) -> bool {
+    let head = &content[..content.len().min(BINARY_SNIFF_BYTES)];
+    memchr::memchr(0, head).is_some()
+        || TEXT_ONLY_BINARY_SIGNATURES
+            .iter()
+            .any(|signature| content.starts_with(signature))
+}
+
+fn head_outcome(head: &[u8], known_reason: Option<&'static str>) -> Inspection {
+    let outcome = if is_binary_head(head) {
+        Outcome::Skipped(SKIP_BINARY_FILE.to_string())
+    } else {
+        match known_reason {
+            Some(reason) => Outcome::Skipped(reason.to_string()),
+            None => Outcome::Unsupported("no grammar for this file type".to_string()),
+        }
     };
     (outcome, Some(blake3::hash(head).into()))
 }
@@ -37,10 +51,10 @@ fn read_error_reason(err: &io::Error) -> String {
     format!("could not read the file: {reason}")
 }
 
-fn inspect_head(path: &Path) -> Inspection {
+fn inspect_head(path: &Path, known_reason: Option<&'static str>) -> Inspection {
     let mut head = [0u8; BINARY_SNIFF_BYTES];
     match read_head_stack(path, &mut head) {
-        Ok(count) => head_outcome(path, &head[..count]),
+        Ok(count) => head_outcome(&head[..count], known_reason),
         Err(err) => (Outcome::Unchecked(read_error_reason(&err)), None),
     }
 }
@@ -94,19 +108,19 @@ fn finish_inspection(
 pub(super) fn inspect_file_impl(shown_path: &str, plan: &mut FilePlan, needs: FactNeeds) -> Inspection {
     let path = Path::new(shown_path);
     let language = Language::from_path(path);
-    if language.is_none() || skip_reason(path, b"").is_some() {
-        return inspect_head(path);
+    if let Some(reason) = skip_reason(path, b"") {
+        return inspect_head(path, Some(reason));
     }
     let Some(language) = language else {
-        return (Outcome::Unsupported("no grammar for this file type".to_string()), None);
+        return inspect_head(path, None);
     };
     let content = match read_content(path) {
         Ok(content) => content,
         Err(error) => return (Outcome::Unchecked(error), None),
     };
     let digest = blake3::hash(&content).into();
-    if let Some(reason) = skip_reason(path, &content) {
-        return (Outcome::Skipped(reason.to_string()), Some(digest));
+    if is_binary_head(&content) {
+        return (Outcome::Skipped(SKIP_BINARY_FILE.to_string()), Some(digest));
     }
     let text = decode_content(content);
     if is_generated(&text) || is_minified(path, &text) {

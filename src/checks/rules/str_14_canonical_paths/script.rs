@@ -6,9 +6,7 @@ use crate::reports::findings::Finding;
 use crate::syntax::parsing::compact_str;
 use crate::syntax::{ParsedFile, named_children};
 
-use super::shared::{
-    MODULE_BINDING, TRIVIAL_LITERALS, collect_nodes_of, expand_bindings, matching_calls, path_finding,
-};
+use super::shared::{MODULE_BINDING, TRIVIAL_LITERALS, expand_bindings, matching_calls, path_finding};
 
 const SCRIPT_PATH_METHODS: &[&str] = &["join", "resolve"];
 const PATH_MODULES: &[&str] = &[
@@ -135,12 +133,14 @@ fn require_bindings(node: Node<'_>, parsed: &ParsedFile) -> Vec<(String, String)
 }
 
 fn script_targets(parsed: &ParsedFile) -> rustc_hash::FxHashSet<String> {
-    let kinds: &[&str] = if parsed.text.contains("require") {
-        &["import_statement", "variable_declarator"]
-    } else {
-        &["import_statement"]
+    let kinds: &[&str] = match (parsed.text.contains("import"), parsed.text.contains("require")) {
+        (true, true) => &["import_statement", "variable_declarator"],
+        (true, false) => &["import_statement"],
+        (false, true) => &["variable_declarator"],
+        (false, false) => return rustc_hash::FxHashSet::default(),
     };
-    let bindings: HashMap<String, String> = collect_nodes_of(parsed, kinds)
+    let bindings: HashMap<String, String> = parsed
+        .nodes_of(kinds)
         .into_iter()
         .flat_map(|node| {
             if node.kind() == "import_statement" {
@@ -163,7 +163,7 @@ pub(super) fn script_findings(parsed: &ParsedFile) -> Vec<Finding> {
     if targets.is_empty() {
         return Vec::new();
     }
-    matching_calls(parsed, collect_nodes_of(parsed, &["call_expression"]), &targets)
+    matching_calls(parsed, parsed.nodes_of(&["call_expression"]), &targets)
         .into_iter()
         .filter(|(_, _, arguments)| arguments.iter().any(|argument| hardcoded_script_arg(*argument, parsed)))
         .map(|(node, callee, _)| path_finding(parsed, node, &callee))

@@ -32,23 +32,57 @@ pub const CHECK: FileCheck = FileCheck {
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
 
+fn needs_bindings(parsed: &ParsedFile) -> bool {
+    let text = &parsed.text;
+    if !text.contains("import") {
+        return false;
+    }
+    let asyncio = text.contains("asyncio") && (text.contains("run") || text.contains("get_event_loop"));
+    let non_test = !parsed.is_test
+        && (text.contains("def")
+            || text.contains("lambda")
+            || text.contains("class")
+            || text.contains("subprocess")
+            || text.contains("Popen")
+            || text.contains("asyncio"));
+    asyncio || non_test
+}
+
+fn needs_calls(parsed: &ParsedFile) -> bool {
+    let text = &parsed.text;
+    let asyncio = text.contains("asyncio") && (text.contains("run") || text.contains("get_event_loop"));
+    let subprocess = !parsed.is_test && (text.contains("subprocess") || text.contains("Popen"));
+    let sync_primitive = !parsed.is_test
+        && text.contains("asyncio")
+        && ["Lock", "Semaphore", "Event", "Condition"]
+            .iter()
+            .any(|name| text.contains(name));
+    let alembic = !parsed.is_test && text.contains("add_column") && text.contains("nullable");
+    asyncio || subprocess || sync_primitive || alembic
+}
+
 pub fn check_python_pitfalls(parsed: &ParsedFile) -> Vec<Finding> {
     if parsed.language != Language::Python {
         return Vec::new();
     }
-    let bindings = if parsed.text.contains("import") {
+    let bindings = if needs_bindings(parsed) {
         crate::clients::syntax::import_bindings(parsed)
     } else {
         Default::default()
     };
+    let calls = if needs_calls(parsed) {
+        parsed.nodes_of(&["call"])
+    } else {
+        Vec::new()
+    };
     let mut findings = runtime::cargo_cult_async_findings(parsed);
-    findings.extend(runtime::asyncio_call_findings(parsed, &bindings));
+    findings.extend(runtime::asyncio_call_findings(parsed, &bindings, &calls));
     findings.extend(defaults::mutable_default_findings(parsed, &bindings));
     findings.extend(defaults::class_attribute_findings(parsed, &bindings));
     findings.extend(closures::closure_trap_findings(parsed));
     findings.extend(imports::import_findings(parsed));
     findings.extend(exceptions::exception_findings(parsed));
-    findings.extend(runtime::runtime_footgun_findings(parsed, &bindings));
+    findings.extend(runtime::runtime_footgun_findings(parsed, &bindings, &calls));
     findings.sort_by(|left, right| {
         left.line
             .cmp(&right.line)

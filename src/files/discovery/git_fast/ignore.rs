@@ -132,10 +132,11 @@ impl IgnoreRules {
     }
 
     pub(super) fn from_file(path: &Path, prefix: &str, ignore_case: bool) -> Option<Option<Arc<Self>>> {
-        if !path.try_exists().ok()? {
-            return Some(None);
-        }
-        let content = fs::read_to_string(path).ok()?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            Err(_) => return None,
+        };
         Self::from_str(&content, prefix, ignore_case)
     }
 }

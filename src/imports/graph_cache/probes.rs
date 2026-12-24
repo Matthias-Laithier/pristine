@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::imports::script_imports::tsconfig::TsConfigLookup;
 use crate::imports::script_imports::tsconfig_loader::{TsConfigProbeRecorder, read_verified_bytes};
 
 pub(super) const PROBE_LIMIT: usize = 100_000;
+const PARALLEL_PROBE_THRESHOLD: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct ConfigFileProbe {
@@ -89,22 +91,30 @@ fn verify_config_file(probe: &ConfigFileProbe) -> bool {
     read_verified_bytes(&resolved).is_some_and(|bytes| blake3::hash(&bytes).as_bytes() == &probe.content_hash)
 }
 
+fn all_probes<T: Sync>(items: &[T], check: impl Fn(&T) -> bool + Sync + Send) -> bool {
+    if items.len() >= PARALLEL_PROBE_THRESHOLD {
+        items.par_iter().all(check)
+    } else {
+        items.iter().all(check)
+    }
+}
+
 pub(super) fn verify_script_probes(probes: &ScriptResolutionProbes, current: &str) -> bool {
     let mut lookup = TsConfigLookup::default();
     let dirs_ok = probes
         .resolved_dirs
         .iter()
         .all(|(dir, expected)| lookup.resolve_dir(dir, Some(current)) == *expected);
-    let git_ok = probes
-        .git_probes
-        .iter()
-        .all(|(path, expected)| Path::new(path).exists() == *expected);
-    let absent_ok = probes.absent_files.iter().all(|path| !Path::new(path).is_file());
-    dirs_ok && git_ok && absent_ok && probes.config_files.iter().all(verify_config_file)
+    dirs_ok
+        && all_probes(&probes.git_probes, |(path, expected)| {
+            Path::new(path).exists() == *expected
+        })
+        && all_probes(&probes.absent_files, |path| !Path::new(path).is_file())
+        && all_probes(&probes.config_files, verify_config_file)
 }
 
 pub(super) fn verify_cargo_probes(probes: &[CargoProbe]) -> bool {
-    probes
-        .iter()
-        .all(|probe| Path::new(&probe.dir).join("Cargo.toml").is_file() == probe.has_cargo_toml)
+    all_probes(probes, |probe| {
+        Path::new(&probe.dir).join("Cargo.toml").is_file() == probe.has_cargo_toml
+    })
 }

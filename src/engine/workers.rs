@@ -15,8 +15,12 @@ use crate::imports::repository::graph::{
 };
 use crate::imports::rust_imports::RustImport;
 use crate::reports::findings::{Finding, FindingKind, Severity};
-use crate::reports::outcomes::{CheckedOutcome, Outcome, PythonImportRecord, ScriptSpecifierRecord};
+use crate::reports::outcomes::{Outcome, PythonImportRecord, ScriptSpecifierRecord};
 use crate::syntax::Language;
+
+const HEAVY_CHECK_IDS: &[&str] = &[
+    "DEP-6", "STR-9", "STR-22", "STR-10", "DEP-14", "DEP-12", "DEP-15", "STR-15", "STR-19", "TEST-9",
+];
 
 #[derive(Default)]
 struct ImportSeeds {
@@ -32,36 +36,38 @@ pub(super) struct PathRun<'a> {
     pub(super) outcomes: &'a FxHashMap<String, Outcome>,
 }
 
-fn python_import(record: &PythonImportRecord) -> PythonImport {
-    let (line, level, module, names) = record;
-    PythonImport {
-        line: *line,
-        level: *level,
-        module: module.clone(),
-        names: names.clone(),
-    }
-}
-
-fn seed_one(path: &str, checked: &CheckedOutcome, seeds: &mut ImportSeeds) {
-    if path.ends_with(".py") {
-        let imports = checked.py_imports.iter().map(python_import).collect();
-        seeds.python.insert(path.to_string(), imports);
-    } else if path.ends_with(".rs") {
-        seeds.rust.insert(path.to_string(), checked.rust_imports.clone());
-    } else if Language::from_path(Path::new(path)).is_some_and(Language::is_script) {
-        seeds.scripts.insert(path.to_string(), checked.script_specs.clone());
-    }
+fn python_imports(records: &[PythonImportRecord]) -> Vec<PythonImport> {
+    records
+        .iter()
+        .map(|&(line, level, ref m, ref n)| PythonImport {
+            line,
+            level,
+            module: m.clone(),
+            names: n.clone(),
+        })
+        .collect()
 }
 
 fn collect_seeds(outcomes: &FxHashMap<String, Outcome>) -> ImportSeeds {
     let mut seeds = ImportSeeds::default();
     for (path, outcome) in outcomes {
-        let Outcome::Checked(checked) = outcome else {
-            continue;
-        };
-        seed_one(path, checked, &mut seeds);
+        let Outcome::Checked(checked) = outcome else { continue };
+        if path.ends_with(".py") {
+            seeds.python.insert(path.clone(), python_imports(&checked.py_imports));
+        } else if path.ends_with(".rs") {
+            seeds.rust.insert(path.clone(), checked.rust_imports.clone());
+        } else if Language::from_path(Path::new(path)).is_some_and(Language::is_script) {
+            seeds.scripts.insert(path.clone(), checked.script_specs.clone());
+        }
     }
     seeds
+}
+
+pub(super) fn needs_graph_seed(checks: &[&PathCheck], need_edges: bool) -> bool {
+    need_edges
+        || checks
+            .iter()
+            .any(|check| check.facts.contains(&Fact::Graph) || check.facts.contains(&Fact::Imports))
 }
 
 pub(super) fn seed_graph(outcomes: &FxHashMap<String, Outcome>, cache_root: Option<&Path>) -> SharedGraphSession {
@@ -72,13 +78,6 @@ pub(super) fn seed_graph(outcomes: &FxHashMap<String, Outcome>, cache_root: Opti
         seed_all_worker_imports(seeds.python, seeds.scripts, seeds.rust);
     }
     session
-}
-
-fn check_targets<'a>(check: &PathCheck, files: &'a [String], graph: Option<&'a [String]>) -> &'a [String] {
-    match graph {
-        Some(graph) if check.facts.contains(&Fact::Graph) => graph,
-        _ => files,
-    }
 }
 
 fn path_panic(check_id: &str) -> Finding {
@@ -97,24 +96,28 @@ fn run_path_check(
     graph_files: Option<&[String]>,
     outcomes: &FxHashMap<String, Outcome>,
 ) -> Vec<Finding> {
-    let targets = check_targets(check, files, graph_files);
+    let targets = graph_files
+        .filter(|_| check.facts.contains(&Fact::Graph))
+        .unwrap_or(files);
     let ctx = PathCheckContext {
         files: targets,
         outcomes,
         graph_files,
     };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (check.run)(&ctx))) {
-        Ok(found) => found,
-        Err(_) => vec![path_panic(check.check_id)],
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (check.run)(&ctx)))
+        .unwrap_or_else(|_| vec![path_panic(check.check_id)])
 }
 
 fn check_order(checks: &[&PathCheck]) -> Vec<usize> {
-    let first = checks.iter().position(|check| check.facts.contains(&Fact::Graph));
-    let non_graph = (0..checks.len()).filter(|&index| !checks[index].facts.contains(&Fact::Graph));
-    let rest_graph =
-        (0..checks.len()).filter(|&index| checks[index].facts.contains(&Fact::Graph) && Some(index) != first);
-    first.into_iter().chain(non_graph).chain(rest_graph).collect()
+    let first = checks.iter().position(|c| c.facts.contains(&Fact::Graph));
+    let mut order: Vec<usize> = (0..checks.len()).collect();
+    order.sort_by_key(|&i| {
+        let is_graph = checks[i].facts.contains(&Fact::Graph);
+        let tier = if Some(i) == first { 0 } else { 1 + usize::from(is_graph) };
+        let rank = HEAVY_CHECK_IDS.iter().position(|&id| id == checks[i].check_id);
+        (tier, rank.unwrap_or(HEAVY_CHECK_IDS.len()), i)
+    });
+    order
 }
 
 struct PathPool<'a> {
@@ -179,14 +182,14 @@ pub(super) fn filter_graph_findings(files: &[String], graph_files: Option<&[Stri
     }
     let graph_ids: FxHashSet<_> = path_checks()
         .iter()
-        .filter(|check| check.facts.contains(&Fact::Graph))
-        .map(|check| check.check_id)
+        .filter(|c| c.facts.contains(&Fact::Graph))
+        .map(|c| c.check_id)
         .collect();
     let changed: FxHashSet<&str> = files.iter().map(String::as_str).collect();
-    findings.retain(|finding| {
-        finding.kind == FindingKind::Verification
-            || !graph_ids.contains(finding.check_id.as_str())
-            || changed.contains(finding.path.as_str())
+    findings.retain(|f| {
+        f.kind == FindingKind::Verification
+            || !graph_ids.contains(f.check_id.as_str())
+            || changed.contains(f.path.as_str())
     });
 }
 

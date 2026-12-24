@@ -128,7 +128,10 @@ fn load_single(
     seen: &FxHashSet<PathBuf>,
     mut recorder: Option<&mut TsConfigProbeRecorder>,
 ) -> (Option<String>, Option<TsPathConfig>) {
-    let resolved = resolve_existing(config_path);
+    let resolved = match recorder.as_deref_mut() {
+        Some(rec) => rec.resolve_existing(config_path),
+        None => resolve_existing(config_path),
+    };
     if seen.contains(&resolved) || !resolved.is_file() {
         if let Some(rec) = recorder {
             rec.unverifiable = true;

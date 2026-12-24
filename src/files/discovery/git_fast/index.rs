@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use memchr::memchr;
@@ -115,13 +116,16 @@ pub(super) fn parse_index_bytes(data: &[u8]) -> Option<FxHashSet<String>> {
 
 pub(super) fn read_tracked_paths(git_dir: &Path) -> Option<FxHashSet<String>> {
     let index_path = git_dir.join("index");
-    if !index_path.try_exists().ok()? {
-        return Some(FxHashSet::default());
-    }
-    let metadata = fs::metadata(&index_path).ok()?;
+    let mut file = match fs::File::open(&index_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Some(FxHashSet::default()),
+        Err(_) => return None,
+    };
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_INDEX_BYTES {
         return None;
     }
-    let data = fs::read(&index_path).ok()?;
+    let mut data = Vec::with_capacity(usize::try_from(metadata.len()).ok()?);
+    file.read_to_end(&mut data).ok()?;
     parse_index_bytes(&data)
 }

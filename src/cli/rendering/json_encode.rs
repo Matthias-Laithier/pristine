@@ -1,17 +1,6 @@
 pub(crate) const FINDINGS_CHUNK_SIZE: usize = 1_024;
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
-const NEEDS_ESCAPE: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut idx = 0usize;
-    while idx < 0x20 {
-        table[idx] = true;
-        idx += 1;
-    }
-    table[b'"' as usize] = true;
-    table[b'\\' as usize] = true;
-    table
-};
+pub(crate) use super::json_escape::push_json_str;
 
 pub(crate) struct JsonParts {
     pub(crate) header: Vec<u8>,
@@ -50,60 +39,6 @@ pub(crate) fn push_usize(out: &mut Vec<u8>, mut value: usize) {
         value /= 10;
     }
     out.extend_from_slice(&buf[pos..]);
-}
-
-fn push_escaped_byte(out: &mut Vec<u8>, byte: u8) {
-    let escaped: &[u8] = match byte {
-        b'"' => b"\\\"",
-        b'\\' => b"\\\\",
-        0x08 => b"\\b",
-        0x0c => b"\\f",
-        b'\n' => b"\\n",
-        b'\r' => b"\\r",
-        b'\t' => b"\\t",
-        other => {
-            out.extend_from_slice(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(other >> 4) as usize],
-                HEX[(other & 0x0f) as usize],
-            ]);
-            return;
-        }
-    };
-    out.extend_from_slice(escaped);
-}
-
-#[inline]
-pub(crate) fn push_json_str(out: &mut Vec<u8>, value: &str) {
-    let bytes = value.as_bytes();
-    out.push(b'"');
-    let Some(first) = bytes.iter().position(|&byte| NEEDS_ESCAPE[byte as usize]) else {
-        out.extend_from_slice(bytes);
-        out.push(b'"');
-        return;
-    };
-    push_json_escaped(out, bytes, first);
-    out.push(b'"');
-}
-
-#[cold]
-fn push_json_escaped(out: &mut Vec<u8>, bytes: &[u8], first: usize) {
-    out.extend_from_slice(&bytes[..first]);
-    push_escaped_byte(out, bytes[first]);
-    let tail_start = first + 1;
-    let mut start = tail_start;
-    for (offset, &byte) in bytes[tail_start..].iter().enumerate() {
-        if NEEDS_ESCAPE[byte as usize] {
-            let idx = tail_start + offset;
-            out.extend_from_slice(&bytes[start..idx]);
-            push_escaped_byte(out, byte);
-            start = idx + 1;
-        }
-    }
-    out.extend_from_slice(&bytes[start..]);
 }
 
 #[inline]

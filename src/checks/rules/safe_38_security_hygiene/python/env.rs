@@ -85,14 +85,18 @@ fn fallback_finding(parsed: &ParsedFile, node: Node<'_>, key: &str) -> Finding {
 pub(super) fn py_env_fallback_findings(
     parsed: &ParsedFile,
     bindings: &HashMap<String, String>,
+    calls: &[Node<'_>],
     findings: &mut Vec<Finding>,
 ) {
     findings.extend(
-        parsed
-            .nodes_of(&["call"])
-            .into_iter()
+        calls
+            .iter()
+            .copied()
             .filter_map(|call| env_call_hit(parsed, call, bindings).map(|key| fallback_finding(parsed, call, &key))),
     );
+    if !parsed.text.contains("or") {
+        return;
+    }
     findings.extend(
         parsed
             .nodes_of(&["boolean_operator"])

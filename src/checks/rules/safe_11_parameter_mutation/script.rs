@@ -1,7 +1,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
-use super::script_types::{collection_kind, shadowed_collections};
+use super::script_types::{ARRAY_METHODS, MAP_METHODS, SCAN_KINDS, collection_kind, shadowed_collections};
 use super::{Facts, Params};
 use crate::clients::script_calls::bound_names;
 use crate::syntax::parsing::top_level_statements;
@@ -20,10 +20,6 @@ const SCRIPT_SCOPES: &[&str] = &[
     "class",
     "abstract_class_declaration",
 ];
-const ARRAY_TEXT: &str = "push pop shift unshift splice sort reverse fill copyWithin";
-const MAP_TEXT: &str = "set delete clear";
-const SCAN_TEXT: &str = "assignment_expression augmented_assignment_expression update_expression unary_expression call_expression variable_declarator for_in_statement catch_clause";
-
 pub(super) const FACTS: Facts = Facts {
     python: false,
     candidate,
@@ -33,7 +29,7 @@ pub(super) const FACTS: Facts = Facts {
     rebound,
     shadowed: Some(shadowed_collections),
     scopes: SCRIPT_SCOPES,
-    scan_kinds: SCAN_TEXT,
+    scan_kinds: SCAN_KINDS,
 };
 
 type Uses<'a> = FxHashMap<&'a str, Vec<Node<'a>>>;
@@ -41,9 +37,9 @@ type Uses<'a> = FxHashMap<&'a str, Vec<Node<'a>>>;
 fn candidate(parsed: &ParsedFile) -> bool {
     parsed.text.contains('=')
         || ["++", "--", "delete"].iter().any(|token| parsed.text.contains(token))
-        || ARRAY_TEXT
-            .split_whitespace()
-            .chain(MAP_TEXT.split_whitespace())
+        || ARRAY_METHODS
+            .iter()
+            .chain(MAP_METHODS.iter())
             .any(|token| parsed.text.contains(token))
 }
 
@@ -75,7 +71,7 @@ fn functions(parsed: &ParsedFile) -> Vec<(Node<'_>, &str)> {
         .collect()
 }
 
-fn parameters(parsed: &ParsedFile, function: Node<'_>, shadowed: &FxHashSet<String>) -> Params {
+fn parameters(parsed: &ParsedFile, function: Node<'_>, shadowed: &FxHashSet<&str>) -> Params {
     let Some(parameters) = function.child_by_field_name("parameters") else {
         return Params::default();
     };
@@ -102,11 +98,11 @@ fn parameters(parsed: &ParsedFile, function: Node<'_>, shadowed: &FxHashSet<Stri
     }
 }
 
-fn mutators(kind: &str) -> &'static str {
+fn mutators(kind: &str) -> &'static [&'static str] {
     match kind {
-        "array" => ARRAY_TEXT,
-        "map" => MAP_TEXT,
-        _ => "",
+        "array" => ARRAY_METHODS,
+        "map" => MAP_METHODS,
+        _ => &[],
     }
 }
 
@@ -120,9 +116,7 @@ fn mutation<'a>(parsed: &'a ParsedFile, node: Node<'_>, params: &Params) -> Opti
             .filter(|node| node.kind() == "identifier")?;
         let property = parsed.text_of(callee.child_by_field_name("property")).unwrap_or("");
         let name = parsed.node_text(receiver);
-        let known = mutators(params.typed.get(name).copied()?)
-            .split_whitespace()
-            .any(|known| known == property);
+        let known = mutators(params.typed.get(name).copied()?).contains(&property);
         return known.then_some(name);
     }
     let target = match node.kind() {
@@ -142,8 +136,7 @@ fn mutation<'a>(parsed: &'a ParsedFile, node: Node<'_>, params: &Params) -> Opti
 }
 
 fn rebound<'a>(parsed: &'a ParsedFile, function: Node<'a>) -> FxHashSet<String> {
-    let kinds: Vec<&str> = SCAN_TEXT.split_whitespace().collect();
-    own_nodes(function, SCRIPT_SCOPES, Some(&kinds))
+    own_nodes(function, SCRIPT_SCOPES, Some(SCAN_KINDS))
         .into_iter()
         .filter_map(|node| {
             let field = binding_field(node.kind());

@@ -49,6 +49,15 @@ fn constructor_name<'text>(parsed: &'text ParsedFile, node: Node<'_>) -> Option<
     Some(parsed.node_text(constructor))
 }
 
+fn needs_calls(text: &str) -> bool {
+    (text.contains("forEach") && text.contains("async"))
+        || text.contains(".catch(")
+        || text.contains("sort")
+        || text.contains("reverse")
+        || (text.contains("reduce") && text.contains("..."))
+        || ((text.contains("test") || text.contains("exec")) && (text.contains("RegExp") || text.contains('/')))
+}
+
 pub fn check_script_pitfalls(parsed: &ParsedFile) -> Vec<Finding> {
     if !parsed.language.is_script()
         || parsed.is_test
@@ -56,11 +65,16 @@ pub fn check_script_pitfalls(parsed: &ParsedFile) -> Vec<Finding> {
     {
         return Vec::new();
     }
-    let mut findings = runtime::foreach_findings(parsed);
+    let calls = if needs_calls(&parsed.text) {
+        parsed.nodes_of(&["call_expression"])
+    } else {
+        Vec::new()
+    };
+    let mut findings = runtime::foreach_findings(parsed, &calls);
     findings.extend(runtime::promise_findings(parsed));
-    findings.extend(regex::regex_findings(parsed));
-    findings.extend(runtime::silent_catch_findings(parsed));
-    findings.extend(arrays::array_findings(parsed));
+    findings.extend(regex::regex_findings(parsed, &calls));
+    findings.extend(runtime::silent_catch_findings(parsed, &calls));
+    findings.extend(arrays::array_findings(parsed, &calls));
     findings.extend(types::type_findings(parsed));
     findings.extend(runtime::error_findings(parsed));
     if findings.len() > 1 {

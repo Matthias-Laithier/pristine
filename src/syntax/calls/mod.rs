@@ -4,8 +4,10 @@ use std::num::NonZeroU16;
 use tree_sitter::{Node, TreeCursor};
 
 use super::ParsedFile;
+use super::fields::{child_by_field_id, field_ids_for_node};
 pub use super::parsing::compact_str;
 use super::parsing::{compact_text, typed_subtree_nodes};
+use super::splat::named_children_with_cursor;
 
 mod arguments;
 pub use arguments::{BoundedCall, UNKNOWN_ARGUMENT_KINDS, has_unknown_argument};
@@ -13,7 +15,11 @@ pub use arguments::{BoundedCall, UNKNOWN_ARGUMENT_KINDS, has_unknown_argument};
 pub type Call<'tree, 'text> = (Node<'tree>, Cow<'text, str>, Vec<Node<'tree>>);
 
 pub fn callee_of<'a>(text: &'a str, call: Node<'_>) -> Cow<'a, str> {
-    compact_text(text, call.child_by_field_name("function"))
+    let function = field_ids_for_node(call).map_or_else(
+        || call.child_by_field_name("function"),
+        |ids| child_by_field_id(call, ids.function),
+    );
+    compact_text(text, function)
 }
 
 pub fn call_name<'a>(text: &'a str, call: Node<'_>) -> Cow<'a, str> {
@@ -27,10 +33,9 @@ fn call_parts_with_fields<'tree, 'text>(
     arguments_field: Option<NonZeroU16>,
     cursor: &mut TreeCursor<'tree>,
 ) -> Option<Call<'tree, 'text>> {
-    let arguments = arguments_field.and_then(|id| node.child_by_field_id(id.get()))?;
-    cursor.reset(arguments);
-    let values = arguments.named_children(cursor).collect();
-    let callee = compact_text(text, function_field.and_then(|id| node.child_by_field_id(id.get())));
+    let arguments = child_by_field_id(node, arguments_field)?;
+    let values = named_children_with_cursor(arguments, cursor);
+    let callee = compact_text(text, child_by_field_id(node, function_field));
     Some((node, callee, values))
 }
 
@@ -42,9 +47,16 @@ fn collect_calls<'tree, 'text>(
     if nodes.is_empty() {
         return Vec::new();
     }
-    let language = root.language();
-    let function_field = language.field_id_for_name("function");
-    let arguments_field = language.field_id_for_name("arguments");
+    let (function_field, arguments_field) = match field_ids_for_node(root) {
+        Some(ids) => (ids.function, ids.arguments),
+        None => {
+            let language = root.language();
+            (
+                language.field_id_for_name("function"),
+                language.field_id_for_name("arguments"),
+            )
+        }
+    };
     let mut cursor = root.walk();
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tree_sitter::{Node, Tree};
 
@@ -6,8 +7,9 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::files::classification::is_generated;
+use crate::imports::repository::graph::current_session;
 use crate::reports::findings::{Finding, Severity};
-use crate::reports::outcomes::Outcome;
+use crate::reports::outcomes::{CloneBlockRecord, Outcome};
 use crate::syntax::{Language, parse_file, parse_tree};
 
 use super::super::io::source as io;
@@ -18,6 +20,18 @@ pub const SYNTAX_RECOVERY_REASON: &str = "clone extraction could not parse JS/TS
 const PARSE_FAILURE_PREFIX: &str = "could not parse as ";
 const PARSE_FAILURE_SUFFIX: &str = ": the parser recovered from a syntax error";
 const SCRIPT_LANGUAGE_NAMES: &[&str] = &["javascript", "typescript", "tsx"];
+const SESSION_CACHE_LIMIT: usize = 8192;
+
+static SCRIPT_BLOCK_CACHE: OnceLock<Mutex<SessionBlockCache>> = OnceLock::new();
+
+pub type ScriptBlocks = (Vec<CloneBlockRecord>, Vec<CloneBlockRecord>);
+pub type CachedScriptBlocks = Result<Option<ScriptBlocks>, String>;
+type BlockCell = Arc<OnceLock<CachedScriptBlocks>>;
+
+struct SessionBlockCache {
+    session: usize,
+    entries: FxHashMap<String, BlockCell>,
+}
 
 pub struct ScriptSource {
     pub text: String,
@@ -49,7 +63,7 @@ pub fn is_parse_failure(reason: &str) -> bool {
     SCRIPT_LANGUAGE_NAMES.contains(&language)
 }
 
-pub fn load(path: &str, outcome: Option<&Outcome>) -> Result<Option<ScriptSource>, String> {
+pub fn load_blocks(path: &str, outcome: Option<&Outcome>) -> CachedScriptBlocks {
     if matches!(outcome, Some(Outcome::Skipped(reason)) if reason == "generated file") && io::has_generated_header(path)
     {
         return Ok(None);
@@ -59,6 +73,42 @@ pub fn load(path: &str, outcome: Option<&Outcome>) -> Result<Option<ScriptSource
     {
         return Err(SYNTAX_RECOVERY_REASON.to_string());
     }
+    let Some(session) = current_session() else {
+        return extract_uncached(path);
+    };
+    let cell = cached_cell(session, path);
+    cell.get_or_init(|| extract_uncached(path)).clone()
+}
+
+fn cached_cell(session: usize, path: &str) -> BlockCell {
+    let mut cache = SCRIPT_BLOCK_CACHE
+        .get_or_init(|| {
+            Mutex::new(SessionBlockCache {
+                session: 0,
+                entries: FxHashMap::default(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache.session != session {
+        cache.session = session;
+        cache.entries.clear();
+    }
+    if let Some(cell) = cache.entries.get(path) {
+        return cell.clone();
+    }
+    let cell = Arc::new(OnceLock::new());
+    if cache.entries.len() < SESSION_CACHE_LIMIT {
+        cache.entries.insert(path.to_string(), cell.clone());
+    }
+    cell
+}
+
+fn extract_uncached(path: &str) -> CachedScriptBlocks {
+    Ok(load_uncached(path)?.map(|source| super::structural::extract_source_blocks(&source)))
+}
+
+fn load_uncached(path: &str) -> Result<Option<ScriptSource>, String> {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
         Err(error) => return Err(format!("clone extraction failed: {error}")),

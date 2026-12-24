@@ -1,16 +1,36 @@
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
+use super::python_types::{MUTABLE_TYPES, bound_names, type_name};
 use super::{Facts, Params};
 use crate::syntax::python_scopes::{named_parameters, own_nodes};
 use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children};
 
-const IN_PLACE_TEXT: &str = "append extend insert pop remove clear update setdefault add discard sort reverse";
-const MUTABLE_TEXT: &str = "list dict set bytearray defaultdict OrderedDict deque List Dict Set DefaultDict Deque MutableMapping MutableSequence MutableSet";
-const SCAN_TEXT: &str = "assignment augmented_assignment delete_statement call";
-const BINDING_TEXT: &str = "global_statement nonlocal_statement assignment augmented_assignment for_statement for_in_clause named_expression as_pattern";
-const PATTERN_TEXT: &str =
-    "pattern_list tuple_pattern list_pattern list_splat_pattern as_pattern_target tuple list parenthesized_expression";
+const IN_PLACE_METHODS: &[&str] = &[
+    "append",
+    "extend",
+    "insert",
+    "pop",
+    "remove",
+    "clear",
+    "update",
+    "setdefault",
+    "add",
+    "discard",
+    "sort",
+    "reverse",
+];
+const SCAN_KINDS: &[&str] = &["assignment", "augmented_assignment", "delete_statement", "call"];
+const BINDING_KINDS: &[&str] = &[
+    "global_statement",
+    "nonlocal_statement",
+    "assignment",
+    "augmented_assignment",
+    "for_statement",
+    "for_in_clause",
+    "named_expression",
+    "as_pattern",
+];
 
 pub(super) const FACTS: Facts = Facts {
     python: true,
@@ -21,15 +41,12 @@ pub(super) const FACTS: Facts = Facts {
     rebound,
     shadowed: None,
     scopes: NESTED_SCOPE_KINDS,
-    scan_kinds: SCAN_TEXT,
+    scan_kinds: SCAN_KINDS,
 };
 
 fn candidate(parsed: &ParsedFile) -> bool {
     parsed.text.contains("def ")
-        && (parsed.text.contains('[')
-            || IN_PLACE_TEXT
-                .split_whitespace()
-                .any(|token| parsed.text.contains(token)))
+        && (parsed.text.contains('[') || IN_PLACE_METHODS.iter().any(|token| parsed.text.contains(token)))
 }
 
 fn functions(parsed: &ParsedFile) -> Vec<(Node<'_>, &str)> {
@@ -47,10 +64,10 @@ fn mutable_annotation(parsed: &ParsedFile, group: &Node<'_>) -> bool {
     group
         .child_by_field_name("type")
         .and_then(|annotation| type_name(parsed, annotation))
-        .is_some_and(|name| MUTABLE_TEXT.split_whitespace().any(|known| known == name))
+        .is_some_and(|name| MUTABLE_TYPES.contains(&name))
 }
 
-fn parameters(parsed: &ParsedFile, function: Node<'_>, _shadowed: &FxHashSet<String>) -> Params {
+fn parameters(parsed: &ParsedFile, function: Node<'_>, _shadowed: &FxHashSet<&str>) -> Params {
     let declared: Vec<(String, Node<'_>)> = named_parameters(&parsed.text, function)
         .into_iter()
         .filter(|(name, _)| !matches!(name.as_str(), "self" | "cls"))
@@ -82,13 +99,12 @@ fn mutation<'a>(parsed: &'a ParsedFile, node: Node<'_>, params: &Params) -> Opti
         .filter(|node| node.kind() == "identifier")?;
     let attribute = parsed.text_of(callee.child_by_field_name("attribute"))?;
     let name = parsed.node_text(receiver);
-    let in_place = IN_PLACE_TEXT.split_whitespace().any(|known| known == attribute);
+    let in_place = IN_PLACE_METHODS.contains(&attribute);
     (in_place && params.collections.contains(name)).then_some(name)
 }
 
 fn rebound<'a>(parsed: &'a ParsedFile, definition: Node<'a>) -> FxHashSet<String> {
-    let kinds: Vec<&str> = BINDING_TEXT.split_whitespace().collect();
-    own_nodes(definition, NESTED_SCOPE_KINDS, Some(&kinds))
+    own_nodes(definition, NESTED_SCOPE_KINDS, Some(BINDING_KINDS))
         .into_iter()
         .flat_map(|node| bound_names(parsed, node))
         .map(str::to_string)
@@ -129,68 +145,4 @@ fn subscript_root<'a>(parsed: &'a ParsedFile, target: Node<'_>) -> Option<&'a st
         }
     }
     None
-}
-
-fn binding_field(kind: &str) -> &'static str {
-    match kind {
-        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => "left",
-        "named_expression" => "name",
-        "as_pattern" => "alias",
-        _ => "",
-    }
-}
-
-fn expand_binding<'a>(
-    parsed: &'a ParsedFile,
-    current: Node<'a>,
-    names: &mut FxHashSet<&'a str>,
-    pending: &mut Vec<Node<'a>>,
-) {
-    if current.kind() == "identifier" {
-        names.insert(parsed.node_text(current));
-    } else if PATTERN_TEXT.split_whitespace().any(|known| known == current.kind()) {
-        pending.extend(named_children(current));
-    }
-}
-
-fn bound_names<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> FxHashSet<&'a str> {
-    let mut names = FxHashSet::default();
-    if matches!(node.kind(), "global_statement" | "nonlocal_statement") {
-        names.extend(named_children(node).into_iter().map(|name| parsed.node_text(name)));
-    }
-    let mut pending: Vec<Node<'a>> = node
-        .child_by_field_name(binding_field(node.kind()))
-        .into_iter()
-        .collect();
-    while let Some(current) = pending.pop() {
-        expand_binding(parsed, current, &mut names, &mut pending);
-    }
-    names
-}
-
-fn type_name<'a>(parsed: &'a ParsedFile, annotation: Node<'_>) -> Option<&'a str> {
-    let kind = annotation.kind();
-    if kind == "type" && annotation.named_child_count() > 0 {
-        return type_name(parsed, annotation.named_child(0)?);
-    }
-    if matches!(kind, "generic_type" | "subscript") && annotation.named_child_count() > 0 {
-        let outer = type_name(parsed, annotation.named_child(0)?)?;
-        return if outer == "Optional" {
-            type_name(parsed, named_children(annotation).last().copied()?)
-        } else {
-            Some(outer)
-        };
-    }
-    if kind == "union_type" {
-        let mut names: FxHashSet<Option<&str>> = named_children(annotation)
-            .into_iter()
-            .map(|member| type_name(parsed, member))
-            .collect();
-        names.remove(&Some("None"));
-        return (names.len() == 1).then(|| names.into_iter().next().flatten()).flatten();
-    }
-    matches!(kind, "identifier" | "attribute" | "none").then(|| {
-        let raw = parsed.node_text(annotation);
-        raw.rsplit_once('.').map_or(raw, |(_, name)| name)
-    })
 }

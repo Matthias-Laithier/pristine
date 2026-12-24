@@ -8,6 +8,9 @@ mod secret_names;
 #[cfg(test)]
 mod tests;
 
+use std::sync::LazyLock;
+
+use aho_corasick::AhoCorasick;
 use tree_sitter::Node;
 
 use crate::checks::boundaries::data_flow::common::finding_at;
@@ -60,6 +63,9 @@ const SCRIPT_HINTS: &[&str] = &[
     "algorithms",
 ];
 
+static PYTHON_HINTS_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(PYTHON_HINTS).ok());
+static SCRIPT_HINTS_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(SCRIPT_HINTS).ok());
+
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
     anchor: FindingScope::Line,
@@ -93,6 +99,13 @@ fn may_have_rust_security_hygiene_issue(text: &str) -> bool {
         || text.contains("sha1")
 }
 
+fn matches_hints(matcher: &LazyLock<Option<AhoCorasick>>, fallback: &[&str], text: &str) -> bool {
+    matcher.as_ref().map_or_else(
+        || fallback.iter().any(|token| text.contains(token)),
+        |ac| ac.is_match(text),
+    )
+}
+
 fn may_have_security_hygiene_issue(parsed: &ParsedFile) -> bool {
     if parsed.is_test
         || secret_names::DECLARATION_SUFFIXES
@@ -103,12 +116,12 @@ fn may_have_security_hygiene_issue(parsed: &ParsedFile) -> bool {
     }
     let text = &parsed.text;
     if parsed.language == Language::Python {
-        return PYTHON_HINTS.iter().any(|token| text.contains(token));
+        return matches_hints(&PYTHON_HINTS_AC, PYTHON_HINTS, text);
     }
     if parsed.language.is_rust() {
         return may_have_rust_security_hygiene_issue(text);
     }
-    parsed.language.is_script() && SCRIPT_HINTS.iter().any(|token| text.contains(token))
+    parsed.language.is_script() && matches_hints(&SCRIPT_HINTS_AC, SCRIPT_HINTS, text)
 }
 
 fn python_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {

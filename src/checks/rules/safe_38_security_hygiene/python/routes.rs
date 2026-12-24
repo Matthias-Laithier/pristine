@@ -34,8 +34,15 @@ pub(super) const WEB_FRAMEWORKS: &[&str] = &[
     "bottle",
 ];
 const IGNORED_ROUTE_PARAMS: &[&str] = &["self", "cls", "request", "response", "req", "res", "db", "session"];
-const PYTHON_RANDOM_CALLS: &str = "random.choice random.choices random.randint random.randrange random.randbytes \
-                                   random.getrandbits random.random";
+const PYTHON_RANDOM_CALLS: &[&str] = &[
+    "random.choice",
+    "random.choices",
+    "random.randint",
+    "random.randrange",
+    "random.randbytes",
+    "random.getrandbits",
+    "random.random",
+];
 const EQ_OPS: &[&str] = &["==", "!="];
 const TRIVIAL_LITERAL_KINDS: &[&str] = &["none", "true", "false", "integer", "float"];
 const COMPARE_FIX: &str = "use hmac.compare_digest() for constant-time secret comparison";
@@ -145,25 +152,35 @@ fn py_comparison_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     });
 }
 
-fn py_random_findings(parsed: &ParsedFile, bindings: &HashMap<String, String>, findings: &mut Vec<Finding>) {
-    extend_findings(parsed.nodes_of(&["call"]), findings, |call| {
+fn py_random_findings(
+    parsed: &ParsedFile,
+    bindings: &HashMap<String, String>,
+    calls: &[Node<'_>],
+    findings: &mut Vec<Finding>,
+) {
+    extend_findings(calls.iter().copied(), findings, |call| {
         let callee = callee_of(&parsed.text, call);
-        let qualified = qualified_callee(&callee, bindings).unwrap_or_else(|| callee.to_string());
-        let is_random = PYTHON_RANDOM_CALLS.split(' ').any(|call| call == qualified.as_str());
-        if !is_random {
+        let qualified = qualified_callee(&callee, bindings);
+        let target = qualified.as_deref().unwrap_or(callee.as_ref());
+        if !PYTHON_RANDOM_CALLS.contains(&target) {
             return None;
         }
         let context = python_random_context(parsed, call)?;
-        let message = format!("uses non-cryptographic '{qualified}()' for '{context}'; {RANDOM_FIX}");
+        let message = format!("uses non-cryptographic '{target}()' for '{context}'; {RANDOM_FIX}");
         Some(error_finding(parsed, call, message))
     });
 }
 
-pub(super) fn scan_python_crypto(parsed: &ParsedFile, bindings: &HashMap<String, String>, findings: &mut Vec<Finding>) {
+pub(super) fn scan_python_crypto(
+    parsed: &ParsedFile,
+    bindings: &HashMap<String, String>,
+    calls: &[Node<'_>],
+    findings: &mut Vec<Finding>,
+) {
     if parsed.text.contains("==") || parsed.text.contains("!=") {
         py_comparison_findings(parsed, findings);
     }
     if parsed.text.contains("random") || bindings.values().any(|value| value.starts_with("random.")) {
-        py_random_findings(parsed, bindings, findings);
+        py_random_findings(parsed, bindings, calls, findings);
     }
 }

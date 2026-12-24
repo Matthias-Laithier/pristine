@@ -66,10 +66,11 @@ pub(super) fn bound_names(binding: Node<'_>, parsed: &ParsedFile) -> Set {
     if binding.child_count() == 0 {
         return Set::default();
     }
-    let targets: Vec<Node<'_>> = NAME_FIELDS
-        .iter()
-        .flat_map(|field| field_children(binding, field))
-        .collect();
+    let mut targets = Vec::new();
+    let mut cursor = binding.walk();
+    for field in NAME_FIELDS {
+        targets.extend(binding.children_by_field_name(field, &mut cursor));
+    }
     if targets.len() == 1 {
         return single_target(targets[0], parsed);
     }

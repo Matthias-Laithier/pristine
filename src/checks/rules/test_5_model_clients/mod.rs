@@ -6,6 +6,7 @@ use crate::clients::tables::{ClientImport, client_table, library_names};
 use crate::files::path_roles::{PYTEST_CONFTEST, is_test_file};
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::{Language, ParsedFile};
+use aho_corasick::AhoCorasick;
 use regex::Regex;
 use rustc_hash::FxHashMap;
 use std::{ffi::OsStr, sync::LazyLock};
@@ -18,9 +19,39 @@ mod script;
 #[cfg(test)]
 mod tests;
 const CHECK_ID: &str = "TEST-5";
+const MODEL_SURFACE_HINTS: &[&str] = &[
+    ".chat.",
+    ".fim.",
+    ".embeddings.",
+    ".ocr.",
+    ".agents.",
+    ".conversations.",
+    ".classifiers.",
+    ".messages.",
+    ".responses.",
+    ".completions.",
+    ".generate_content",
+];
+static MODEL_SURFACE_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(MODEL_SURFACE_HINTS).ok());
 static MODEL_SURFACE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"\.(chat|fim|embeddings|ocr|agents|conversations|classifiers|messages|responses|completions)\.\w+|\.generate_content\b")
         .ok()
+});
+static PYTHON_CLIENT_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+    AhoCorasick::new(
+        PYTHON_MODEL_CLIENTS
+            .iter()
+            .map(|name| name.split('.').next().unwrap_or("")),
+    )
+    .ok()
+});
+static SCRIPT_CLIENT_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+    AhoCorasick::new(
+        SCRIPT_MODEL_CLIENTS
+            .iter()
+            .map(|name| name.split('/').next().unwrap_or("")),
+    )
+    .ok()
 });
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
@@ -89,14 +120,16 @@ fn live_client_finding(parsed: &ParsedFile, line: usize, key: Option<String>, cl
     Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Warning, message)
 }
 fn mentions_clients(parsed: &ParsedFile) -> bool {
-    let (names, separator): (&[&str], char) = if parsed.language == Language::Python {
-        (PYTHON_MODEL_CLIENTS, '.')
+    let matcher = if parsed.language == Language::Python {
+        &PYTHON_CLIENT_AC
     } else {
-        (SCRIPT_MODEL_CLIENTS, '/')
+        &SCRIPT_CLIENT_AC
     };
-    names
-        .iter()
-        .any(|name| parsed.text.contains(name.split(separator).next().unwrap_or("")))
+    matcher.as_ref().is_none_or(|ac| ac.is_match(&parsed.text))
+}
+fn mentions_model_surface(text: &str) -> bool {
+    MODEL_SURFACE_AC.as_ref().is_none_or(|ac| ac.is_match(text))
+        && MODEL_SURFACE.as_ref().is_some_and(|surface| surface.is_match(text))
 }
 pub fn check_model_clients_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
     if parsed.language == Language::Rust {
@@ -105,11 +138,7 @@ pub fn check_model_clients_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
     let Some(table) = client_table(parsed.language.as_str()).filter(|_| in_scope(parsed)) else {
         return Vec::new();
     };
-    if !mentions_clients(parsed)
-        || !MODEL_SURFACE
-            .as_ref()
-            .is_some_and(|surface| surface.is_match(&parsed.text))
-    {
+    if !mentions_clients(parsed) || !mentions_model_surface(&parsed.text) {
         return Vec::new();
     }
     let clients = table.model_clients(parsed);

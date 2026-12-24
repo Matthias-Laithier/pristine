@@ -117,7 +117,7 @@ impl VisitorPlan {
         active: &mut [ActiveVisitor<'a>],
         findings: &mut Vec<Finding>,
     ) {
-        if self.requested_kinds.is_empty() || parsed.tree.root_node().has_error() {
+        if self.requested_kinds.is_empty() {
             return;
         }
         let table = (self.kind_ranges.as_slice(), self.dispatch_indices.as_slice());

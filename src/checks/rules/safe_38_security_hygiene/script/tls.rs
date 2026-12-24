@@ -30,12 +30,6 @@ fn in_cookie_call(parsed: &ParsedFile, node: Node<'_>) -> bool {
     false
 }
 fn pair_finding(parsed: &ParsedFile, pair: Node<'_>, key: &str) -> Option<Finding> {
-    if !pair
-        .child_by_field_name("value")
-        .is_some_and(|value| value.kind() == "false")
-    {
-        return None;
-    }
     if key == "rejectUnauthorized" {
         return Some(error_finding(
             parsed,
@@ -48,14 +42,22 @@ fn pair_finding(parsed: &ParsedFile, pair: Node<'_>, key: &str) -> Option<Findin
     }
     None
 }
+fn false_pair_finding(parsed: &ParsedFile, pair: Node<'_>) -> Option<Finding> {
+    if !pair
+        .child_by_field_name("value")
+        .is_some_and(|value| value.kind() == "false")
+    {
+        return None;
+    }
+    let key = parsed
+        .text_of(pair.child_by_field_name("key"))
+        .unwrap_or("")
+        .trim_matches(['"', '\'']);
+    pair_finding(parsed, pair, key)
+}
 fn tls_and_cookie_pair_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     extend_findings(parsed.nodes_of(&["pair"]), findings, |pair| {
-        let key = parsed
-            .text_of(pair.child_by_field_name("key"))
-            .unwrap_or("")
-            .trim_matches(['"', '\''])
-            .to_string();
-        pair_finding(parsed, pair, &key)
+        false_pair_finding(parsed, pair)
     });
 }
 fn tls_env_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {

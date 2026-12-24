@@ -92,6 +92,7 @@ pub(crate) fn next_bounded(cursor: &mut TreeCursor<'_>, depth: &mut usize, min_d
     true
 }
 
+#[inline]
 pub(crate) fn advance(cursor: &mut TreeCursor<'_>) -> bool {
     if cursor.goto_first_child() {
         return true;
@@ -133,7 +134,7 @@ pub(crate) fn named_subtree<'a>(node: Node<'a>) -> Vec<Node<'a>> {
     out
 }
 
-pub(crate) fn named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+pub(crate) fn named_children_with_cursor<'a>(node: Node<'a>, cursor: &mut TreeCursor<'a>) -> Vec<Node<'a>> {
     let count = node.named_child_count();
     if count == 0 {
         return Vec::new();
@@ -141,8 +142,12 @@ pub(crate) fn named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
     if count == 1 {
         return node.named_child(0).into_iter().collect();
     }
+    cursor.reset(node);
+    collect_cursor_named_children(cursor, count)
+}
+
+fn collect_cursor_named_children<'a>(cursor: &mut TreeCursor<'a>, count: usize) -> Vec<Node<'a>> {
     let mut out = Vec::with_capacity(count);
-    let mut cursor = node.walk();
     if !cursor.goto_first_child() {
         return out;
     }
@@ -153,6 +158,34 @@ pub(crate) fn named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
         }
         if !cursor.goto_next_sibling() {
             return out;
+        }
+    }
+}
+
+pub(crate) fn named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+    let count = node.named_child_count();
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return node.named_child(0).into_iter().collect();
+    }
+    let mut cursor = node.walk();
+    collect_cursor_named_children(&mut cursor, count)
+}
+
+pub(crate) fn for_each_named_child<'a>(node: Node<'a>, mut visit: impl FnMut(Node<'a>)) {
+    let mut cursor = node.walk();
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        let child = cursor.node();
+        if child.is_named() {
+            visit(child);
+        }
+        if !cursor.goto_next_sibling() {
+            return;
         }
     }
 }

@@ -7,14 +7,6 @@ use crate::syntax::calls::compact_str;
 use crate::syntax::is_in_rust_test_scope;
 use crate::syntax::{ParsedFile, line_of};
 
-const MARKERS: &[&str] = &[
-    "Local::now",
-    "NaiveDateTime",
-    "NaiveDate",
-    "PrimitiveDateTime",
-    "naive_utc",
-    "naive_local",
-];
 const LOCAL_NOW: &[&str] = &["Local::now", "chrono::Local::now"];
 const NAIVE_CONSTRUCTORS: &[&str] = &[
     "NaiveDateTime::new",
@@ -89,8 +81,15 @@ fn call_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     Some(finding(parsed, line_of(call), CHECK_ID, Severity::Error, message))
 }
 
+fn may_have_naive_rust_call(text: &str) -> bool {
+    text.contains("naive_utc")
+        || text.contains("naive_local")
+        || (text.contains("Local") && text.contains("now"))
+        || ((text.contains("NaiveDateTime") || text.contains("PrimitiveDateTime")) && text.contains("new"))
+}
+
 pub(super) fn rust_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if parsed.is_test || !MARKERS.iter().any(|marker| parsed.text.contains(marker)) {
+    if parsed.is_test || !may_have_naive_rust_call(&parsed.text) {
         return Vec::new();
     }
     parsed

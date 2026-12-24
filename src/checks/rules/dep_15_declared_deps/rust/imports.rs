@@ -1,8 +1,10 @@
+use std::path::Path;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::CHECK_ID;
 use super::CargoDeps;
-use super::cached::{cached_clear, collect_scoped_names, runtime_imported_names, sibling_module};
+use super::cached::{collect_scoped_names, runtime_external_crates, runtime_imported_names};
 use crate::checks::composition::architecture_b::common::{
     absolute_path, ends_with_ignore_ascii_case, production_text_at,
 };
@@ -142,6 +144,37 @@ fn cached_findings(
     local_names.extend(dep_facts.1.iter().map(String::as_str));
     let directory = absolute_path(current, dirname(path));
     collect_external_findings(path, &directory, externals, &local_names, dep_facts.0, deps)
+}
+
+fn sibling_module(directory: &str, name: &str) -> bool {
+    let dir = Path::new(directory);
+    dir.join(format!("{name}.rs")).is_file() || dir.join(name).is_dir()
+}
+
+pub(super) fn needs_deps(path: &str, outcomes: &FxHashMap<String, Outcome>) -> bool {
+    !matches!(
+        outcomes.get(path),
+        Some(Outcome::Checked(c)) if runtime_external_crates(&c.rust_imports).next().is_none()
+    )
+}
+
+fn cached_clear(imports: &[RustImport], deps: &CargoDeps, directory: &str) -> bool {
+    let mut imported: Option<FxHashSet<&str>> = None;
+    let mut siblings: FxHashMap<&str, bool> = FxHashMap::default();
+    for name in runtime_external_crates(imports) {
+        if deps.own_crates.contains(name) || deps.is_direct_runtime(name) {
+            continue;
+        }
+        let leaves = imported.get_or_insert_with(|| runtime_imported_names(imports));
+        if leaves.contains(name) {
+            continue;
+        }
+        let is_sibling = *siblings.entry(name).or_insert_with(|| sibling_module(directory, name));
+        if !is_sibling && deps.finding_for(name).is_some() {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn findings(

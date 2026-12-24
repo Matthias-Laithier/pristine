@@ -130,7 +130,11 @@ pub fn run(parsed: &ParsedFile) -> Vec<Finding> {
     if parsed.language == Language::Rust {
         return rust::rust_findings(parsed);
     }
-    if parsed.language != Language::Python || !parsed.text.contains("datetime") {
+    let text = parsed.text.as_str();
+    if parsed.language != Language::Python
+        || !text.contains("datetime")
+        || !(text.contains("now") || text.contains("today") || text.contains("fromtimestamp"))
+    {
         return Vec::new();
     }
     let bindings = parsed.import_bindings();

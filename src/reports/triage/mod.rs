@@ -89,8 +89,9 @@ fn scan_contiguous(findings: &[Finding]) -> ContiguousScan {
 }
 
 fn topo_order(slices: Vec<TriageSlice>, edges: &[DependencyEdge]) -> Vec<TriageSlice> {
-    let paths: Vec<String> = slices.iter().map(|slice| slice.path.clone()).collect();
-    ModuleGraph::build(&paths, edges).order(slices)
+    let indices = ModuleGraph::build(&slices, edges).order_indices(&slices);
+    let mut slots: Vec<Option<TriageSlice>> = slices.into_iter().map(Some).collect();
+    indices.into_iter().filter_map(|index| slots[index].take()).collect()
 }
 
 fn order_by_density(slices: Vec<TriageSlice>) -> Vec<TriageSlice> {

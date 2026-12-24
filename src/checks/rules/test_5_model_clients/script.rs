@@ -115,7 +115,33 @@ fn api_key_node<'a>(parsed: &ParsedFile, call: Node<'a>) -> Option<Node<'a>> {
         .into_iter()
         .find_map(|entry| api_key_entry(parsed, entry))
 }
+fn live_client_call<'a>(
+    parsed: &ParsedFile,
+    call: Node<'a>,
+    clients: &FxHashSet<String>,
+    declared: &FxHashMap<String, Vec<Node<'a>>>,
+) -> Option<(usize, Option<String>)> {
+    let field = if call.kind() == "new_expression" {
+        "constructor"
+    } else {
+        "function"
+    };
+    let callee = parsed.text_of(call.child_by_field_name(field)).unwrap_or("");
+    if !clients.contains(callee.split('.').next().unwrap_or("")) {
+        return None;
+    }
+    let Some(key) = api_key_node(parsed, call) else {
+        return is_implicit_script_live_client(parsed, call)
+            .then_some(None)
+            .map(|key| (line_of(call), key));
+    };
+    let (is_environment, name) = script_env_key(parsed, key, Some(declared));
+    is_environment.then_some(name).map(|key| (line_of(call), key))
+}
 pub(super) fn live_clients(parsed: &ParsedFile) -> Option<(usize, Option<String>)> {
+    if !parsed.text.contains("import") {
+        return None;
+    }
     let clients = imported_clients(parsed);
     if clients.is_empty() {
         return None;
@@ -124,23 +150,5 @@ pub(super) fn live_clients(parsed: &ParsedFile) -> Option<(usize, Option<String>
     parsed
         .nodes_of(&["new_expression", "call_expression"])
         .into_iter()
-        .find_map(|call| {
-            let field = if call.kind() == "new_expression" {
-                "constructor"
-            } else {
-                "function"
-            };
-            let callee = parsed.text_of(call.child_by_field_name(field)).unwrap_or("");
-            if !clients.contains(callee.split('.').next().unwrap_or("")) {
-                return None;
-            }
-            let key = api_key_node(parsed, call);
-            let Some(key) = key else {
-                return is_implicit_script_live_client(parsed, call)
-                    .then_some(None)
-                    .map(|key| (line_of(call), key));
-            };
-            let (is_environment, name) = script_env_key(parsed, key, Some(&declared));
-            is_environment.then_some(name).map(|key| (line_of(call), key))
-        })
+        .find_map(|call| live_client_call(parsed, call, &clients, &declared))
 }

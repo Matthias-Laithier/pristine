@@ -5,7 +5,8 @@ use std::cmp::Reverse;
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
-use super::{ParsedFile, is_in_rust_test_scope};
+use super::fields::{child_by_field_id, field_ids};
+use super::{Language, ParsedFile, is_in_rust_test_scope};
 use uses::{ParentFrame, UseScope, advance_sibling_or_pop, may_have_use_or_mod, rust_kinds};
 
 pub use uses::{RustUseBindings, collect_use_declaration, is_module_container};
@@ -125,8 +126,7 @@ impl RustFileSemantics {
     fn record_mod_item(&mut self, parsed: &ParsedFile, node: Node<'_>, check_tests: bool) {
         self.has_mod_item = true;
         if check_tests
-            && node
-                .child_by_field_name("name")
+            && child_by_field_id(node, field_ids(Language::Rust).name)
                 .is_some_and(|name| parsed.node_text(name) == "tests")
         {
             self.tests_mod_ranges.push((node.start_byte(), node.end_byte()));

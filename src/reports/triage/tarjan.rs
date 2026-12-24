@@ -1,7 +1,5 @@
-use rustc_hash::FxHashSet;
-
-struct Tarjan {
-    adjacency: Vec<Vec<usize>>,
+struct Tarjan<'a> {
+    adjacency: &'a [Vec<usize>],
     cursor: Vec<usize>,
     index: Vec<i64>,
     lowlink: Vec<i64>,
@@ -11,14 +9,11 @@ struct Tarjan {
     next_index: i64,
 }
 
-impl Tarjan {
-    fn new(adjacency: &[FxHashSet<usize>]) -> Self {
+impl<'a> Tarjan<'a> {
+    fn new(adjacency: &'a [Vec<usize>]) -> Self {
         let nodes = adjacency.len();
         Self {
-            adjacency: adjacency
-                .iter()
-                .map(|targets| targets.iter().copied().collect())
-                .collect(),
+            adjacency,
             cursor: vec![0; nodes],
             index: vec![-1; nodes],
             lowlink: vec![0; nodes],
@@ -103,7 +98,7 @@ impl Tarjan {
     }
 }
 
-pub(super) fn ranks(adjacency: &[FxHashSet<usize>]) -> Vec<i64> {
+pub(super) fn ranks(adjacency: &[Vec<usize>]) -> Vec<i64> {
     let mut tarjan = Tarjan::new(adjacency);
     for start in 0..adjacency.len() {
         if tarjan.index[start] == -1 {

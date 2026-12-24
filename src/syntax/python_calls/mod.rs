@@ -112,16 +112,17 @@ fn is_ascii_identifier(name: &str) -> bool {
 }
 
 pub(super) fn collect_import_nodes<'a>(text: &str, root: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
+    static IMPORT_FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"import"));
     let bytes = text.as_bytes();
-    let finder = memchr::memmem::Finder::new(b"import");
     let slice = bytes.get(root.start_byte()..root.end_byte()).unwrap_or(&[]);
-    if finder.find(slice).is_none() {
+    if IMPORT_FINDER.find(slice).is_none() {
         return Vec::new();
     }
     let language = root.language();
     let import_id = language.id_for_node_kind("import_statement", true);
     let from_id = language.id_for_node_kind("import_from_statement", true);
-    walk_import_nodes(bytes, &finder, root, import_id, from_id)
+    walk_import_nodes(bytes, &IMPORT_FINDER, root, import_id, from_id)
 }
 
 fn advance_cursor(cursor: &mut tree_sitter::TreeCursor<'_>) -> bool {

@@ -1,4 +1,5 @@
 mod python;
+mod python_types;
 mod scan;
 mod script;
 mod script_types;
@@ -45,12 +46,12 @@ pub(super) struct Facts {
     pub(super) python: bool,
     pub(super) candidate: fn(&ParsedFile) -> bool,
     pub(super) functions: for<'a> fn(&'a ParsedFile) -> Vec<(Node<'a>, &'a str)>,
-    pub(super) parameters: fn(&ParsedFile, Node<'_>, &FxHashSet<String>) -> Params,
+    pub(super) parameters: fn(&ParsedFile, Node<'_>, &FxHashSet<&str>) -> Params,
     pub(super) mutation: for<'a> fn(&'a ParsedFile, Node<'_>, &Params) -> Option<&'a str>,
     pub(super) rebound: for<'a> fn(&'a ParsedFile, Node<'a>) -> FxHashSet<String>,
-    pub(super) shadowed: Option<fn(&ParsedFile) -> FxHashSet<String>>,
+    pub(super) shadowed: Option<for<'a> fn(&'a ParsedFile) -> FxHashSet<&'a str>>,
     pub(super) scopes: &'static [&'static str],
-    pub(super) scan_kinds: &'static str,
+    pub(super) scan_kinds: &'static [&'static str],
 }
 
 pub(super) fn mutation_finding(path: &str, node: Node<'_>, function: &str, parameter: &str) -> Finding {

@@ -1,7 +1,8 @@
 use tree_sitter::Node;
 
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::splat::{KindSet, next_bounded};
-use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children, node_text};
+use crate::syntax::{Language, NESTED_SCOPE_KINDS, ParsedFile, named_children, node_text};
 
 mod parameters;
 
@@ -39,10 +40,13 @@ pub fn enclosing_functions<'a>(node: Node<'a>) -> Vec<Node<'a>> {
 pub fn enclosing_scope<'a>(node: Node<'a>) -> Node<'a> {
     let mut ancestor = node.parent();
     while let Some(current) = ancestor {
-        if NESTED_SCOPE_KINDS.contains(&current.kind()) || current.parent().is_none() {
+        if NESTED_SCOPE_KINDS.contains(&current.kind()) {
             return current;
         }
-        ancestor = current.parent();
+        let Some(parent) = current.parent() else {
+            return current;
+        };
+        ancestor = Some(parent);
     }
     node
 }
@@ -97,7 +101,7 @@ pub fn receiver_name<'a>(text: &'a str, function: Node<'_>) -> Option<&'a str> {
     if function.kind() != FUNCTION_KIND || !is_method(function) {
         return None;
     }
-    let declared = function.child_by_field_name("parameters")?;
+    let declared = child_by_field_id(function, field_ids(Language::Python).parameters)?;
     named_children(declared)
         .into_iter()
         .filter(|group| !is_variadic(*group))
@@ -106,20 +110,22 @@ pub fn receiver_name<'a>(text: &'a str, function: Node<'_>) -> Option<&'a str> {
 }
 
 pub fn assigned_values<'a>(text: &str, scope: Node<'a>, target: &str) -> Vec<Node<'a>> {
+    let fields = field_ids(Language::Python);
     own_nodes(scope, NESTED_SCOPE_KINDS, Some(&[ASSIGNMENT_KIND]))
         .into_iter()
         .filter_map(|node| {
-            let left = node.child_by_field_name("left")?;
-            let value = node.child_by_field_name("right")?;
+            let left = child_by_field_id(node, fields.left)?;
+            let value = child_by_field_id(node, fields.right)?;
             (node_text(text, left) == target).then_some(value)
         })
         .collect()
 }
 
 pub fn defined_function<'a>(text: &str, scope: Node<'a>, name: Option<&str>) -> Option<Node<'a>> {
+    let name_field = field_ids(Language::Python).name;
     own_nodes(scope, NESTED_SCOPE_KINDS, Some(&[FUNCTION_KIND]))
         .into_iter()
-        .find(|node| node.child_by_field_name("name").map(|found| node_text(text, found)) == name)
+        .find(|node| child_by_field_id(*node, name_field).map(|found| node_text(text, found)) == name)
 }
 
 pub fn returned_values<'a>(definition: Node<'a>) -> Vec<Option<Node<'a>>> {

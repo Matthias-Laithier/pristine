@@ -32,7 +32,7 @@ pub const CHECK: FileCheck = FileCheck {
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
 
-type Banned<'a> = (Cow<'a, str>, String);
+type Banned<'a> = (Cow<'a, str>, &'a str);
 type Candidates<'a> = Vec<(Node<'a>, Banned<'a>)>;
 
 #[derive(Default)]
@@ -72,6 +72,9 @@ impl<'a> EffectBindings<'a> {
 
     fn of(parsed: &'a ParsedFile) -> Self {
         let mut bindings = Self::default();
+        if !parsed.text.contains("import") {
+            return bindings;
+        }
         for statement in parsed.nodes_of(&["import_statement"]) {
             let source = text_of(parsed, statement.child_by_field_name("source")).trim_matches(['"', '\'']);
             let raw = parsed.node_text(statement);
@@ -102,15 +105,15 @@ impl<'a> EffectBindings<'a> {
 fn report_calls(
     parsed: &ParsedFile,
     candidates: Candidates<'_>,
-    counts: &FxHashMap<String, usize>,
+    counts: &FxHashMap<&str, usize>,
     imported: &FxHashSet<&str>,
 ) -> Vec<Finding> {
     let mut scopes = ScriptScopes::new();
     let mut found = Vec::new();
     for (call, (callee, head)) in candidates {
-        let accounted = counts[&head] + usize::from(imported.contains(head.as_str()));
-        if parsed.text.matches(head.as_str()).take(accounted + 1).count() > accounted
-            && scopes.is_shadowed(parsed, call, &head, false)
+        let accounted = counts[head] + usize::from(imported.contains(head));
+        if parsed.text.matches(head).take(accounted + 1).count() > accounted
+            && scopes.is_shadowed(parsed, call, head, false)
         {
             continue;
         }
@@ -120,12 +123,18 @@ fn report_calls(
     found
 }
 
-fn use_effect_calls(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Finding> {
+fn call_head<'a>(parsed: &'a ParsedFile, call: Node<'a>, callee: &Cow<'a, str>) -> &'a str {
+    if let Cow::Borrowed(text) = callee {
+        return text.split('.').next().unwrap_or("");
+    }
+    let text = parsed.node_text(call.child_by_field_name("function").unwrap_or(call));
+    text.split('.').next().unwrap_or("").trim()
+}
+fn use_effect_calls<'a>(parsed: &'a ParsedFile, context: &ScriptContext<'a>) -> Vec<Finding> {
     let mut bindings = EffectBindings::of(parsed);
     let imported: FxHashSet<&str> = bindings.direct.iter().chain(&bindings.namespaces).copied().collect();
-    bindings.assume_react(context.has_jsx());
-    let mut counts: FxHashMap<String, usize> = FxHashMap::default();
-    let mut candidates = Vec::new();
+    bindings.assume_react(!bindings.has_react_import && context.has_jsx());
+    let (mut counts, mut candidates) = (FxHashMap::<&str, usize>::default(), Vec::new());
     for call in parsed.nodes_of(&["call_expression"]) {
         let callee = callee_text(parsed, call);
         let qualified = callee
@@ -134,8 +143,8 @@ fn use_effect_calls(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Fin
         if !bindings.direct.contains(callee.as_ref()) && !qualified {
             continue;
         }
-        let head = callee.split('.').next().unwrap_or("").to_string();
-        *counts.entry(head.clone()).or_default() += 1;
+        let head = call_head(parsed, call, &callee);
+        *counts.entry(head).or_default() += 1;
         candidates.push((call, (callee, head)));
     }
     report_calls(parsed, candidates, &counts, &imported)

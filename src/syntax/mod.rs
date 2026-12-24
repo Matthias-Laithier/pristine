@@ -8,6 +8,7 @@ use self::{csr::compute_line_starts, splat::normalized_python_splat_bytes};
 pub mod calls;
 pub mod constants;
 mod csr;
+pub mod fields;
 pub mod index;
 pub mod parsing;
 pub mod python_calls;
@@ -24,6 +25,7 @@ pub use constants::{
     DOCSTRING_CONTAINERS, DOCSTRING_LANGUAGES, DOCUMENTATION_PREFIXES, ELSE_CONTAINERS, FUNCTION_KINDS, IF_KINDS,
     LEVEL_KINDS, Language, NAME_BINDING_KINDS, NAMED_FUNCTION_KINDS, NESTED_SCOPE_KINDS, kind_id_for,
 };
+pub use fields::field_id_for;
 pub use index::{CommentText, FunctionSpan, NodeRef, ParsedFile};
 pub use parsing::{is_first_docstring, normalized_script_bytes, parse_file};
 pub use rust_test_scope::{is_in_rust_test_scope, is_rust_cfg_test_attribute, is_rust_test_attribute};

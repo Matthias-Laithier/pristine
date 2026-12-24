@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::probes::{ScriptResolutionProbes, verify_script_probes};
@@ -7,8 +8,10 @@ use super::types::{LanguageResolutionStats, ResolutionMode};
 use crate::imports::edges::{ImportEdge, SourceFile};
 use crate::imports::script_imports::edges::EdgeResolver;
 use crate::imports::script_imports::tsconfig::TsConfigLookup;
+use crate::imports::script_imports::tsconfig_loader::TsConfigProbeRecorder;
 
 type ScriptOutcome = LangOutcome<Vec<ImportEdge>, ScriptEdgeCache>;
+const PARALLEL_THRESHOLD: usize = 64;
 
 fn digest_script_specs(specs: &[(String, usize)]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -21,15 +24,24 @@ fn digest_script_specs(specs: &[(String, usize)]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn resolve_subset(
+fn merge_recorders(mut acc: TsConfigProbeRecorder, next: TsConfigProbeRecorder) -> TsConfigProbeRecorder {
+    acc.unverifiable |= next.unverifiable;
+    acc.resolved_dirs.extend(next.resolved_dirs);
+    acc.git_probes.extend(next.git_probes);
+    acc.absent_files.extend(next.absent_files);
+    acc.config_files.extend(next.config_files);
+    acc
+}
+
+fn resolve_chunk(
     paths: &[String],
-    indices: &[usize],
+    chunk: &[usize],
+    known: &FxHashSet<String>,
     imports: &FxHashMap<String, Vec<(String, usize)>>,
     current: &str,
-) -> (Vec<Vec<ImportEdge>>, Option<ScriptResolutionProbes>) {
-    let known: FxHashSet<String> = paths.iter().cloned().collect();
-    let mut resolver = EdgeResolver::new(&known, current, TsConfigLookup::with_recorder());
-    let resolved = indices
+) -> (Vec<Vec<ImportEdge>>, TsConfigProbeRecorder) {
+    let mut resolver = EdgeResolver::new(known, current, TsConfigLookup::with_recorder());
+    let resolved = chunk
         .iter()
         .map(|&idx| {
             let path = &paths[idx];
@@ -38,6 +50,31 @@ fn resolve_subset(
         })
         .collect();
     let recorder = resolver.lookup.into_recorder().unwrap_or_default();
+    (resolved, recorder)
+}
+
+fn resolve_subset(
+    paths: &[String],
+    indices: &[usize],
+    imports: &FxHashMap<String, Vec<(String, usize)>>,
+    current: &str,
+) -> (Vec<Vec<ImportEdge>>, Option<ScriptResolutionProbes>) {
+    let known: FxHashSet<String> = paths.iter().cloned().collect();
+    if indices.len() < PARALLEL_THRESHOLD {
+        let (resolved, recorder) = resolve_chunk(paths, indices, &known, imports, current);
+        return (resolved, ScriptResolutionProbes::from_recorder(recorder));
+    }
+    let chunk_size = indices.len().div_ceil(rayon::current_num_threads().max(1)).max(16);
+    let results: Vec<_> = indices
+        .par_chunks(chunk_size)
+        .map(|chunk| resolve_chunk(paths, chunk, &known, imports, current))
+        .collect();
+    let mut resolved = Vec::with_capacity(indices.len());
+    let mut recorder = TsConfigProbeRecorder::default();
+    for (chunk_edges, chunk_recorder) in results {
+        resolved.extend(chunk_edges);
+        recorder = merge_recorders(recorder, chunk_recorder);
+    }
     (resolved, ScriptResolutionProbes::from_recorder(recorder))
 }
 

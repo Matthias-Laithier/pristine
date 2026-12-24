@@ -79,51 +79,83 @@ fn double_assertion_through_unknown(parsed: &ParsedFile, node: Node<'_>) -> bool
     remains_unknown(parsed, intermediate) && !remains_unknown(parsed, target)
 }
 
-fn any_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    parsed
-        .nodes_of(&["predefined_type"])
-        .into_iter()
-        .filter(|node| parsed.node_text(*node) == "any")
-        .map(|node| escape_finding(parsed, node, Severity::Error, format!("'any' type; {ANY_FIX}")))
-        .collect()
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
-fn non_null_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    parsed
-        .nodes_of(&["non_null_expression"])
-        .into_iter()
-        .map(|node| {
-            escape_finding(
-                parsed,
-                node,
-                Severity::Warning,
-                format!("non-null assertion '{}'; {ASSERTION_FIX}", parsed.node_text(node)),
-            )
-        })
-        .collect()
+fn has_keyword(text: &str, keyword: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = keyword.len();
+    text.match_indices(keyword).any(|(start, _)| {
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let end = start + len;
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        before_ok && after_ok
+    })
 }
 
-fn double_assertion_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    parsed
-        .nodes_of(ASSERTION_KINDS)
-        .into_iter()
-        .filter(|node| double_assertion_through_unknown(parsed, *node))
-        .map(|node| {
-            escape_finding(
-                parsed,
-                node,
-                Severity::Warning,
-                format!("double assertion through 'unknown' asserts a type the checker cannot verify; {CAST_FIX}"),
-            )
-        })
-        .collect()
+fn push_any_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {
+    if !has_keyword(&parsed.text, "any") {
+        return;
+    }
+    out.extend(
+        parsed
+            .nodes_of(&["predefined_type"])
+            .into_iter()
+            .filter(|node| parsed.node_text(*node) == "any")
+            .map(|node| escape_finding(parsed, node, Severity::Error, format!("'any' type; {ANY_FIX}"))),
+    );
+}
+
+fn push_non_null_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {
+    if !parsed.text.contains('!') {
+        return;
+    }
+    out.extend(parsed.nodes_of(&["non_null_expression"]).into_iter().map(|node| {
+        escape_finding(
+            parsed,
+            node,
+            Severity::Warning,
+            format!("non-null assertion '{}'; {ASSERTION_FIX}", parsed.node_text(node)),
+        )
+    }));
+}
+
+fn push_double_assertion_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {
+    let text = parsed.text.as_str();
+    if !has_keyword(text, "unknown") {
+        return;
+    }
+    let has_as = has_keyword(text, "as");
+    let has_angle = text.contains('<');
+    let kinds: &[&str] = match (has_as, has_angle) {
+        (true, true) => ASSERTION_KINDS,
+        (true, false) => &["as_expression"],
+        (false, true) => &["type_assertion"],
+        (false, false) => return,
+    };
+    out.extend(
+        parsed
+            .nodes_of(kinds)
+            .into_iter()
+            .filter(|node| double_assertion_through_unknown(parsed, *node))
+            .map(|node| {
+                escape_finding(
+                    parsed,
+                    node,
+                    Severity::Warning,
+                    format!("double assertion through 'unknown' asserts a type the checker cannot verify; {CAST_FIX}"),
+                )
+            }),
+    );
 }
 
 pub fn script_escapes(parsed: &ParsedFile) -> Vec<Finding> {
-    [any_findings, non_null_findings, double_assertion_findings]
-        .into_iter()
-        .flat_map(|findings| findings(parsed))
-        .collect()
+    let mut findings = Vec::new();
+    push_any_findings(parsed, &mut findings);
+    push_non_null_findings(parsed, &mut findings);
+    push_double_assertion_findings(parsed, &mut findings);
+    findings
 }
 
 fn is_declaration_file(path: &str) -> bool {
@@ -131,6 +163,9 @@ fn is_declaration_file(path: &str) -> bool {
 }
 
 pub fn run(parsed: &ParsedFile) -> Vec<Finding> {
+    if is_declaration_file(&parsed.path) {
+        return Vec::new();
+    }
     let text = parsed.text.as_str();
     let may_escape = if parsed.language == Language::Python {
         !parsed.is_ascii()
@@ -138,10 +173,13 @@ pub fn run(parsed: &ParsedFile) -> Vec<Finding> {
             || (text.contains("typing") && (text.contains("Any") || text.contains("cast")))
     } else {
         SCRIPT_LANGUAGES.contains(&parsed.language)
-            && !is_declaration_file(&parsed.path)
-            && (text.contains("any") || text.contains('!') || text.contains("unknown") || text.contains("@ts-"))
+            && (has_keyword(text, "any")
+                || text.contains('!')
+                || has_keyword(text, "unknown")
+                || text.contains("@ts-ignore")
+                || text.contains("@ts-nocheck"))
     };
-    if !may_escape || is_declaration_file(&parsed.path) {
+    if !may_escape {
         return Vec::new();
     }
     let mut findings = if parsed.language == Language::Python {

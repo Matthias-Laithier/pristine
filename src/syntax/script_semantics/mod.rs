@@ -56,7 +56,7 @@ pub struct ScriptTestSemantics {
 impl ScriptTestSemantics {
     pub(crate) fn build(parsed: &ParsedFile) -> Self {
         let mut imports = FxHashMap::default();
-        if parsed.has_kind("import_statement") {
+        if parsed.text.contains("import") && parsed.has_kind("import_statement") {
             for statement in parsed.nodes_of(&["import_statement"]) {
                 imports.extend(script_imported_names(parsed, statement));
             }

@@ -10,8 +10,7 @@ use crate::syntax::python_scopes::own_nodes;
 
 fn first_mutations<'a>(parsed: &'a ParsedFile, function: Node<'a>, params: &Params, facts: &Facts) -> Mutations<'a> {
     let mut first: FxHashMap<&str, Node<'a>> = FxHashMap::default();
-    let kinds: Vec<&str> = facts.scan_kinds.split_whitespace().collect();
-    for node in own_nodes(function, facts.scopes, Some(&kinds)) {
+    for node in own_nodes(function, facts.scopes, Some(facts.scan_kinds)) {
         if let Some(name) = (facts.mutation)(parsed, node, params) {
             first.entry(name).or_insert(node);
         }
@@ -39,10 +38,11 @@ fn emit<'a>(parsed: &'a ParsedFile, candidates: Vec<(&'a str, Mutations<'a>)>) -
 fn collect<'a>(
     parsed: &'a ParsedFile,
     facts: &Facts,
-    shadowed: &FxHashSet<String>,
+    functions: Vec<(Node<'a>, &'a str)>,
+    shadowed: &FxHashSet<&str>,
 ) -> Vec<(Node<'a>, &'a str, Mutations<'a>)> {
     let mut candidates = Vec::new();
-    for (function, name) in (facts.functions)(parsed) {
+    for (function, name) in functions {
         let params = (facts.parameters)(parsed, function, shadowed);
         if params.declared.is_empty() {
             continue;
@@ -81,8 +81,12 @@ pub(super) fn check(parsed: &ParsedFile, facts: &Facts) -> Vec<Finding> {
     if !(facts.candidate)(parsed) {
         return Vec::new();
     }
+    let functions = (facts.functions)(parsed);
+    if functions.is_empty() {
+        return Vec::new();
+    }
     let shadowed = facts.shadowed.map(|compute| compute(parsed)).unwrap_or_default();
-    let candidates = collect(parsed, facts, &shadowed);
+    let candidates = collect(parsed, facts, functions, &shadowed);
     if candidates.is_empty() {
         return Vec::new();
     }

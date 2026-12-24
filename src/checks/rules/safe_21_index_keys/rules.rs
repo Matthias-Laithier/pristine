@@ -72,11 +72,13 @@ fn index_key_value(parsed: &ParsedFile, value: Option<Node<'_>>, index_name: &st
         _ => false,
     }
 }
-fn random_key_findings(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Finding> {
-    if !["random", "uuid", "nanoid", "Date.now"]
+fn has_random_token(text: &str) -> bool {
+    ["random", "uuid", "nanoid", "Date.now"]
         .iter()
-        .any(|token| parsed.text.contains(token))
-    {
+        .any(|token| text.contains(token))
+}
+fn random_key_findings(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Finding> {
+    if !has_random_token(&parsed.text) {
         return Vec::new();
     }
     context
@@ -134,9 +136,15 @@ fn index_key_findings(parsed: &ParsedFile) -> Vec<Finding> {
 }
 pub fn check_index_keys(parsed: &ParsedFile) -> Vec<Finding> {
     let text = &parsed.text;
-    let context = ScriptContext::new(parsed);
-    if !is_eligible(parsed, JSX_LANGUAGES, false) || !text.contains("key") || !text.contains('<') || !context.has_jsx()
+    if !is_eligible(parsed, JSX_LANGUAGES, false)
+        || !text.contains("key")
+        || !text.contains('<')
+        || (!text.contains(".map") && !has_random_token(text))
     {
+        return Vec::new();
+    }
+    let context = ScriptContext::new(parsed);
+    if !context.has_jsx() {
         return Vec::new();
     }
     let mut findings = Vec::new();

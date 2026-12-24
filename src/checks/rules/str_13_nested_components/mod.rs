@@ -9,7 +9,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::{HOC_WRAPPERS, JSX_KINDS, node_text, returns_jsx};
-use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, line_of, named_children};
+use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, line_of};
 
 const COMPONENT_FUNCTION_KINDS: &[&str] = &["function_declaration", "arrow_function", "function_expression"];
 
@@ -48,8 +48,9 @@ fn hoc_call_node<'a>(text: &str, holder: Node<'a>, argument: Node<'a>) -> Option
         return None;
     }
     let call = holder.parent().filter(|call| call.kind() == "call_expression")?;
-    let first = named_children(holder)
-        .into_iter()
+    let mut cursor = holder.walk();
+    let first = holder
+        .named_children(&mut cursor)
         .find(|child| child.kind() != "comment");
     if first.map(|child| child.id()) != Some(argument.id()) {
         return None;
@@ -75,46 +76,55 @@ fn unwrap_hoc_holder<'a>(text: &str, node: Node<'a>) -> Option<Node<'a>> {
     None
 }
 
-fn component_name(parsed: &ParsedFile, node: Node<'_>, cache: &mut FxHashMap<usize, Option<String>>) -> Option<String> {
-    if let Some(cached) = cache.get(&node.id()) {
-        return cached.clone();
+fn has_enclosing_function(node: Node<'_>) -> bool {
+    std::iter::successors(node.parent(), |current| current.parent())
+        .any(|current| FUNCTION_KINDS.contains(&current.kind()))
+}
+
+fn component_name<'a>(
+    parsed: &'a ParsedFile,
+    node: Node<'_>,
+    cache: &mut FxHashMap<usize, Option<&'a str>>,
+) -> Option<&'a str> {
+    if let Some(&cached) = cache.get(&node.id()) {
+        return cached;
     }
     let name = parsed.script_function_name(node);
     let result = if !FUNCTION_KINDS.contains(&node.kind()) {
         None
     } else if name.is_some_and(is_component_name) && returns_jsx(node) {
-        name.map(str::to_string)
+        name
     } else if unwrap_hoc_holder(&parsed.text, node).is_some_and(|holder| holder.kind() == "export_statement")
         && returns_jsx(node)
     {
-        Some("default".to_string())
+        Some("default")
     } else {
         None
     };
-    cache.insert(node.id(), result.clone());
+    cache.insert(node.id(), result);
     result
 }
 
-fn enclosing_component_name(
-    parsed: &ParsedFile,
+fn enclosing_component_name<'a>(
+    parsed: &'a ParsedFile,
     node: Node<'_>,
-    cache: &mut FxHashMap<usize, Option<String>>,
-) -> Option<String> {
+    cache: &mut FxHashMap<usize, Option<&'a str>>,
+) -> Option<&'a str> {
     std::iter::successors(node.parent(), |current| current.parent())
         .filter(|current| FUNCTION_KINDS.contains(&current.kind()))
         .find_map(|current| component_name(parsed, current, cache))
 }
 
-fn nested_component(
-    parsed: &ParsedFile,
+fn nested_component<'a>(
+    parsed: &'a ParsedFile,
     node: Node<'_>,
-    cache: &mut FxHashMap<usize, Option<String>>,
+    cache: &mut FxHashMap<usize, Option<&'a str>>,
 ) -> Option<Finding> {
     let name = parsed.script_function_name(node)?;
-    if !is_component_name(name) || !returns_jsx(node) {
+    if !is_component_name(name) || !has_enclosing_function(node) || !returns_jsx(node) {
         return None;
     }
-    cache.insert(node.id(), Some(name.to_string()));
+    cache.insert(node.id(), Some(name));
     let parent = enclosing_component_name(parsed, node, cache)?;
     let message = format!("component '{name}' is defined inside '{parent}'; {COMPONENT_FIX}");
     Some(Finding::code(

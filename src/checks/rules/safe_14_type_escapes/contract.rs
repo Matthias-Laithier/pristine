@@ -56,8 +56,12 @@ fn directive<'a>(regex: &LazyLock<Option<Regex>>, comment: &'a str, skip_coded: 
 
 pub(super) fn suppression_findings(parsed: &ParsedFile) -> Vec<Finding> {
     let python = parsed.language == Language::Python;
-    let hint = if python { "ignore" } else { "@ts-" };
-    if !parsed.text.contains(hint) {
+    let may_suppress = if python {
+        parsed.text.contains("ignore")
+    } else {
+        parsed.text.contains("@ts-ignore") || parsed.text.contains("@ts-nocheck")
+    };
+    if !may_suppress {
         return Vec::new();
     }
     parsed
@@ -163,7 +167,13 @@ pub fn python_escapes(parsed: &ParsedFile) -> Vec<Finding> {
     let bindings = parsed.import_bindings();
     let any_targets = bound_targets(&bindings, ANY_NAMES, "Any");
     let cast_targets = bound_targets(&bindings, CAST_NAMES, "cast");
-    let mut findings = python_any_findings(parsed, &any_targets);
-    findings.extend(python_cast_findings(parsed, &cast_targets));
+    let mut findings = if any_targets.is_empty() {
+        Vec::new()
+    } else {
+        python_any_findings(parsed, &any_targets)
+    };
+    if !cast_targets.is_empty() {
+        findings.extend(python_cast_findings(parsed, &cast_targets));
+    }
     findings
 }

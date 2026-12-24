@@ -2,9 +2,10 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::splat::next_sibling_or_up;
-use crate::syntax::{ParsedFile, node_text};
+use crate::syntax::{Language, ParsedFile, node_text};
 
 use super::{FUNCTION_KIND, SPLATS};
 
@@ -33,20 +34,32 @@ pub(super) fn first_identifier<'a>(group: Node<'a>) -> Option<Node<'a>> {
 }
 
 pub fn parameter_groups<'a>(text: &str, function: Node<'a>) -> Vec<(String, Node<'a>)> {
-    let declared = function
-        .child_by_field_name("parameters")
-        .filter(|_| function.kind() == FUNCTION_KIND);
-    let Some(declared) = declared else {
+    if function.kind() != FUNCTION_KIND {
+        return Vec::new();
+    }
+    let Some(declared) = child_by_field_id(function, field_ids(Language::Python).parameters) else {
         return Vec::new();
     };
+    let count = declared.named_child_count();
+    if count == 0 {
+        return Vec::new();
+    }
     let mut cursor = declared.walk();
-    declared
-        .named_children(&mut cursor)
-        .filter_map(|group| {
-            let name = first_identifier(group)?;
-            Some((node_text(text, name).to_string(), group))
-        })
-        .collect()
+    if !cursor.goto_first_child() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    loop {
+        let group = cursor.node();
+        if group.is_named()
+            && let Some(name) = first_identifier(group)
+        {
+            out.push((node_text(text, name).to_string(), group));
+        }
+        if !cursor.goto_next_sibling() {
+            return out;
+        }
+    }
 }
 
 pub fn parameters<'a>(text: &str, function: Node<'a>) -> HashMap<String, Node<'a>> {
@@ -61,9 +74,18 @@ pub fn is_variadic(parameter: Node<'_>) -> bool {
         return false;
     }
     let mut cursor = parameter.walk();
-    parameter
-        .named_children(&mut cursor)
-        .any(|child| SPLATS.contains(&child.kind()))
+    if !cursor.goto_first_child() {
+        return false;
+    }
+    loop {
+        let child = cursor.node();
+        if child.is_named() && SPLATS.contains(&child.kind()) {
+            return true;
+        }
+        if !cursor.goto_next_sibling() {
+            return false;
+        }
+    }
 }
 
 pub fn named_parameter_groups<'a>(text: &str, function: Node<'a>) -> Vec<(String, Node<'a>)> {
@@ -86,6 +108,9 @@ pub fn parameter_names(text: &str, function: Node<'_>) -> Vec<String> {
 
 pub fn all_parameter_names_ref(source: &ParsedFile) -> &[String] {
     source.python_parameter_names.get_or_init(|| {
+        if !source.text.contains("def") {
+            return Vec::new();
+        }
         source
             .nodes_of(&[FUNCTION_KIND])
             .into_iter()

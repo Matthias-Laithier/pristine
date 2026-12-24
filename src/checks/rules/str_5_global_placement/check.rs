@@ -150,6 +150,15 @@ fn rust_findings(parsed: &ParsedFile) -> Vec<Finding> {
     findings
 }
 
+fn has_placement_candidate(parsed: &ParsedFile, spec: LanguageSpec) -> bool {
+    let text = parsed.text.as_str();
+    if spec == LanguageSpec::Python {
+        return text.contains('=') && (text.contains("def") || text.contains("class") || text.contains("lambda"));
+    }
+    (text.contains("function") || text.contains("class") || text.contains("=>"))
+        && (parsed.has_kind("lexical_declaration") || parsed.has_kind("variable_declaration"))
+}
+
 pub(crate) fn check_global_placement(parsed: &ParsedFile) -> Vec<Finding> {
     if parsed.language.is_rust() {
         return rust_findings(parsed);
@@ -157,7 +166,7 @@ pub(crate) fn check_global_placement(parsed: &ParsedFile) -> Vec<Finding> {
     let Some(spec) = language_spec(parsed.language) else {
         return Vec::new();
     };
-    if spec == LanguageSpec::Python && !parsed.text.contains('=') {
+    if !has_placement_candidate(parsed, spec) {
         return Vec::new();
     }
     let statements = top_level_statements(parsed);

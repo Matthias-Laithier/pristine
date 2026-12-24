@@ -1,12 +1,15 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
 use super::config::{parse_jsonc, read_json};
 
 const CONFIG_FILE_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
+type CachedJson = (Option<Arc<Map<String, Value>>>, Option<[u8; 32]>);
 
 #[derive(Debug, Default)]
 pub(crate) struct TsConfigProbeRecorder {
@@ -15,6 +18,8 @@ pub(crate) struct TsConfigProbeRecorder {
     pub(crate) absent_files: Vec<String>,
     pub(crate) config_files: Vec<(String, String, [u8; 32])>,
     pub(crate) unverifiable: bool,
+    resolved_paths: FxHashMap<PathBuf, PathBuf>,
+    parsed_configs: FxHashMap<PathBuf, CachedJson>,
 }
 
 impl TsConfigProbeRecorder {
@@ -33,6 +38,34 @@ impl TsConfigProbeRecorder {
 
     pub(crate) fn record_absent(&mut self, path: impl Into<String>) {
         self.absent_files.push(path.into());
+    }
+
+    pub(super) fn resolve_existing(&mut self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.resolved_paths.get(path) {
+            return cached.clone();
+        }
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.resolved_paths.insert(path.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn load_cached_json(&mut self, resolved: &Path) -> CachedJson {
+        if let Some(cached) = self.parsed_configs.get(resolved) {
+            return cached.clone();
+        }
+        let entry = match read_verified_bytes(resolved) {
+            Some(bytes) => {
+                let hash: [u8; 32] = blake3::hash(&bytes).into();
+                let text = String::from_utf8_lossy(&bytes);
+                let data = parse_jsonc(&text)
+                    .and_then(|value| value.as_object().cloned())
+                    .map(Arc::new);
+                (data, Some(hash))
+            }
+            None => (read_json(resolved).map(Arc::new), None),
+        };
+        self.parsed_configs.insert(resolved.to_path_buf(), entry.clone());
+        entry
     }
 }
 
@@ -118,20 +151,18 @@ pub(super) fn read_json_recorded(
     requested: &Path,
     resolved: &Path,
     recorder: Option<&mut TsConfigProbeRecorder>,
-) -> Option<Map<String, Value>> {
+) -> Option<Arc<Map<String, Value>>> {
     let Some(recorder) = recorder else {
-        return read_json(resolved);
+        return read_json(resolved).map(Arc::new);
     };
-    let Some(bytes) = read_verified_bytes(resolved) else {
-        recorder.unverifiable = true;
-        return read_json(resolved);
-    };
-    let hash: [u8; 32] = blake3::hash(&bytes).into();
-    recorder.config_files.push((
-        requested.to_string_lossy().into_owned(),
-        resolved.to_string_lossy().into_owned(),
-        hash,
-    ));
-    let text = String::from_utf8_lossy(&bytes);
-    parse_jsonc(&text)?.as_object().cloned()
+    let (data, hash) = recorder.load_cached_json(resolved);
+    match hash {
+        Some(hash) => recorder.config_files.push((
+            requested.to_string_lossy().into_owned(),
+            resolved.to_string_lossy().into_owned(),
+            hash,
+        )),
+        None => recorder.unverifiable = true,
+    }
+    data
 }

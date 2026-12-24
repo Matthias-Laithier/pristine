@@ -40,13 +40,13 @@ fn first_arg(node: Node<'_>) -> Option<Node<'_>> {
         .flatten()
 }
 
-pub(super) fn foreach_findings(parsed: &ParsedFile) -> Vec<Finding> {
+pub(super) fn foreach_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
     if !parsed.text.contains("forEach") || !parsed.text.contains("async") {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["call_expression"])
-        .into_iter()
+    calls
+        .iter()
+        .copied()
         .filter(|call| method_name(parsed, *call) == Some("forEach") && is_async_callback(first_arg(*call)))
         .map(|call| error(parsed, CHECK_ID, line_of(call), FOREACH_MSG))
         .collect()
@@ -85,13 +85,13 @@ fn is_dynamic_import(parsed: &ParsedFile, call: Node<'_>) -> bool {
         .is_some_and(|object| parsed.node_text(object).contains("import("))
 }
 
-pub(super) fn silent_catch_findings(parsed: &ParsedFile) -> Vec<Finding> {
+pub(super) fn silent_catch_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
     if !parsed.text.contains(".catch(") {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["call_expression"])
-        .into_iter()
+    calls
+        .iter()
+        .copied()
         .filter(|call| method_name(parsed, *call) == Some("catch") && !is_dynamic_import(parsed, *call))
         .filter(|call| is_silent_catch_handler(first_arg(*call)))
         .map(|call| warning(parsed, CHECK_ID, line_of(call), SILENT_CATCH_MSG))

@@ -1,3 +1,4 @@
+mod barrels;
 mod cycles;
 #[cfg(test)]
 mod tests;
@@ -11,12 +12,12 @@ use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext
 use crate::checks::rules::RustCoverage;
 use crate::files::path_roles::{PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path};
 use crate::files::paths::{is_ancestor, rpartition};
-use crate::imports::barrels::{SCRIPT_INDEX_NAMES, is_pure_barrel_source};
+use crate::imports::barrels::SCRIPT_INDEX_NAMES;
 use crate::imports::cycles::cyclic_components;
 use crate::imports::edges::ImportEdge;
 use crate::imports::repository::graph::repository_import_graph_arc;
-use crate::imports::repository::session::ImportGraph;
 use crate::reports::findings::Finding;
+use barrels::extend_barrels;
 use cycles::{CHECK_ID, Directories, PartitionedEdges, ancestor_pair_finding, directory_cycle_finding};
 
 pub const CHECK: PathCheck = PathCheck {
@@ -61,7 +62,7 @@ fn production_directories(paths: &[String], barrels: &mut FxHashSet<String>) -> 
             || name == PYTEST_CONFTEST
             || ((name.contains("test") || name.contains(".spec.")) && TEST_FILE_NAME.is_match(name));
         let in_tests = tests
-            .entry(directory.to_string())
+            .entry(directory)
             .or_insert_with(|| directory.split('/').any(holds_test_material));
         if test_file || *in_tests {
             continue;
@@ -119,21 +120,6 @@ fn partition_edges(edges: &[ImportEdge], directories: &Directories, barrels: &Fx
         targets.dedup();
     }
     partitioned
-}
-
-fn extend_barrels(repository: &ImportGraph, directories: &Directories, barrels: &mut FxHashSet<String>) {
-    barrels.extend(
-        repository
-            .edges
-            .iter()
-            .flat_map(|edge| [&edge.source, &edge.target])
-            .filter(|path| {
-                directories.contains_key(*path)
-                    && path.ends_with("__init__.py")
-                    && repository.sources.get(*path).is_some_and(is_pure_barrel_source)
-            })
-            .cloned(),
-    );
 }
 
 fn cycle_findings(
