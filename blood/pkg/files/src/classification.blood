@@ -1,0 +1,209 @@
+namespace pristine.files
+
+pub const BINARY_SNIFF_BYTES: u64 = 8192
+pub const GENERATED_MARKER_LINES: u64 = 15
+pub const PROSE_MARKER_LINES: u64 = 5
+pub const MINIFIED_SNIFF_LINES: u64 = 5
+pub const MINIFIED_LINE_LENGTH: u64 = 1000
+
+pub const SKIP_BINARY_FILE: str = "binary file"
+pub const SKIP_LOCKFILE: str = "lockfile"
+pub const SKIP_PROSE_OR_DATA: str = "prose or data file, exempt from these checks"
+pub const SKIP_GENERATED: str = "generated file"
+
+// Lowercase ASCII copy of `text`. Non-ASCII bytes are copied verbatim.
+pub fn ascii_lower(text: str) -> str {
+    let n = text.len()
+    let has_upper = for i in 0..n {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// Matches `\A\.?[\w-]*ignore\z` from `src/files/classification/consts.rs`.
+pub fn is_ignore_list_name(name: str) -> bool {
+    let n = name.len()
+    if n < 6 {
+        return false
+    }
+    if !name.ends_with("ignore") {
+        return false
+    }
+    let body_end = n - 6
+    let start: u64 = if name.byte(0) == '.' { 1 } else { 0 }
+    if start > body_end {
+        return false
+    }
+    for i in start..body_end {
+        let b = name.byte(i)
+        if !is_word_byte(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_lockfile_name(name: str) -> bool {
+    match name {
+        "uv.lock" => true,
+        "poetry.lock" => true,
+        "Pipfile.lock" => true,
+        "package-lock.json" => true,
+        "pnpm-lock.yaml" => true,
+        "yarn.lock" => true,
+        "bun.lock" => true,
+        "Cargo.lock" => true,
+        "go.sum" => true,
+        "Gemfile.lock" => true,
+        "composer.lock" => true,
+        "flake.lock" => true,
+        "mix.lock" => true,
+        "pubspec.lock" => true,
+        // Blood package lockfile.
+        "package.lock" => true,
+        _ => false,
+    }
+}
+
+priv fn is_prose_or_data_suffix(suffix_lower: str) -> bool {
+    match suffix_lower {
+        ".md" => true,
+        ".mdx" => true,
+        ".rst" => true,
+        ".txt" => true,
+        ".adoc" => true,
+        ".json" => true,
+        ".jsonc" => true,
+        ".json5" => true,
+        ".yaml" => true,
+        ".yml" => true,
+        ".toml" => true,
+        ".ini" => true,
+        ".cfg" => true,
+        ".conf" => true,
+        ".env" => true,
+        ".csv" => true,
+        ".tsv" => true,
+        ".xml" => true,
+        ".svg" => true,
+        ".html" => true,
+        ".htm" => true,
+        ".css" => true,
+        ".lock" => true,
+        ".properties" => true,
+        ".po" => true,
+        ".log" => true,
+        ".example" => true,
+        ".typed" => true,
+        ".dat" => true,
+        ".in" => true,
+        ".out" => true,
+        ".golden" => true,
+        ".snap" => true,
+        ".csproj" => true,
+        ".fsproj" => true,
+        ".vbproj" => true,
+        ".props" => true,
+        ".targets" => true,
+        ".config" => true,
+        ".resx" => true,
+        ".nuspec" => true,
+        ".sln" => true,
+        ".aml" => true,
+        ".plist" => true,
+        ".pbxproj" => true,
+        ".xcscheme" => true,
+        ".xctestplan" => true,
+        ".xcworkspacedata" => true,
+        ".storyboard" => true,
+        ".xib" => true,
+        ".entitlements" => true,
+        _ => false,
+    }
+}
+
+priv fn is_prose_or_data_exact_name(name: str) -> bool {
+    match name {
+        ".gitattributes" => true,
+        ".gitkeep" => true,
+        ".npmrc" => true,
+        ".nvmrc" => true,
+        ".python-version" => true,
+        ".editorconfig" => true,
+        "LICENSE" => true,
+        "NOTICE" => true,
+        "README" => true,
+        "CODEOWNERS" => true,
+        "py.typed" => true,
+        _ => false,
+    }
+}
+
+pub fn is_prose_or_data_name(name: str) -> bool {
+    let suffix = ascii_lower(python_suffix(name))
+    is_prose_or_data_suffix(suffix)
+        || is_prose_or_data_exact_name(name)
+        || is_ignore_list_name(name)
+}
+
+priv fn starts_with_pdf(content: [u8]) -> bool {
+    content.len >= 5
+        && content[0] == '%'
+        && content[1] == 'P'
+        && content[2] == 'D'
+        && content[3] == 'F'
+        && content[4] == '-'
+}
+
+pub fn is_binary_bytes(content: [u8]) -> bool {
+    let limit = if content.len < BINARY_SNIFF_BYTES {
+        content.len
+    } else {
+        BINARY_SNIFF_BYTES
+    }
+    for i in 0..limit {
+        if content[i] == 0 {
+            return true
+        }
+    }
+    starts_with_pdf(content)
+}
+
+pub fn skip_reason_for_path(path: str) -> Option<str> {
+    let name = python_name(path)
+    if is_lockfile_name(name) {
+        return .Some(SKIP_LOCKFILE)
+    }
+    if is_prose_or_data_name(name) {
+        return .Some(SKIP_PROSE_OR_DATA)
+    }
+    .None
+}
+
+pub fn skip_reason(path: str, content: [u8]) -> Option<str> {
+    if is_binary_bytes(content) {
+        return .Some(SKIP_BINARY_FILE)
+    }
+    skip_reason_for_path(path)
+}

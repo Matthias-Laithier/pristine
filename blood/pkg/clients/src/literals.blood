@@ -1,0 +1,31 @@
+/// String literal node kinds and unquoting helpers for client analysis.
+namespace pristine.clients
+
+pub const STRING_LITERAL_KINDS: [str; 1] = ["string"]
+
+priv fn is_quote_byte(b: u8) -> bool {
+    b == '"' || b == '\'' || b == '`'
+}
+
+/// Returns the text of a string literal node with leading/trailing quotes trimmed.
+pub fn string_content(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(id) = node else {
+        return .None
+    }
+    if !pristine.syntax.contains_str(STRING_LITERAL_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, id)) {
+        return .None
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, id)
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && is_quote_byte(text.byte(start)) {
+        start += 1
+    }
+    while end > start && is_quote_byte(text.byte(end - 1)) {
+        end -= 1
+    }
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return .Some("")
+    }
+    .Some(text[start..end].clone())
+}

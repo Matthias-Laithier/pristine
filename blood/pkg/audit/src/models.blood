@@ -1,0 +1,85 @@
+namespace pristine.audit
+
+pub const DUPLICATE_FIELDS: str = "native JSON has duplicate fields"
+pub const NONFINITE_NUMBER: str = "native JSON has a nonfinite number"
+
+@derive(Eq, Show)
+pub struct DependencyFinding {
+    pub source_path: str,
+    pub source_type: str,
+    pub package: str,
+    pub version: str,
+    pub ecosystem: str,
+    pub advisory_id: str,
+    pub aliases: Vec<str>,
+    pub fixed_versions: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct SourceEvidence {
+    pub path: str,
+    pub source_type: str,
+    pub package_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct AuditReport {
+    pub findings: Vec<DependencyFinding>,
+    pub sources: Vec<SourceEvidence>,
+    pub problems: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuditCounts {
+    pub advisory_records: u64,
+    pub packages: u64,
+    pub sources: u64,
+    pub verification_failures: u64,
+}
+
+pub fn AuditReport.new(
+    move findings: Vec<DependencyFinding>,
+    move sources: Vec<SourceEvidence>,
+    move problems: Vec<str>,
+) -> AuditReport {
+    AuditReport {
+        findings: move findings,
+        sources: move sources,
+        problems: move problems,
+    }
+}
+
+pub fn AuditReport.verification_failed(report: AuditReport) -> bool {
+    if (!report.problems.is_empty()) {
+        return true
+    }
+    for i in 0..report.sources.len() {
+        if (report.sources[i].package_count > 0) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn AuditReport.verification_status(report: AuditReport) -> str {
+    if (report.verification_failed()) {
+        "incomplete"
+    } else {
+        "complete"
+    }
+}
+
+pub fn AuditReport.counts(report: AuditReport) -> AuditCounts {
+    let failed: u64 = if (report.verification_failed()) { 1 } else { 0 }
+    let packages: u64 = 0
+    for i in 0..report.sources.len() {
+        packages += report.sources[i].package_count
+    }
+    let verification_failures = std.num.max(report.problems.len(), failed)
+    AuditCounts {
+        advisory_records: report.findings.len(),
+        packages: packages,
+        sources: report.sources.len(),
+        verification_failures: verification_failures,
+    }
+}

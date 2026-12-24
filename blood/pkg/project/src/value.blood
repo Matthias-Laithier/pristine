@@ -1,0 +1,884 @@
+namespace pristine.project
+
+// Unified dynamic value for TOML, JSON, JSONC, and ESLint flat configs.
+pub struct DocField {
+    pub key: str,
+    pub value: DocValue,
+}
+
+pub enum DocValue {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Array { items: Vec<DocValue> },
+    Object { fields: Vec<DocField> },
+}
+
+pub fn DocValue.is_null(val: DocValue) -> bool {
+    val is .Null
+}
+
+pub fn DocValue.is_bool(val: DocValue) -> bool {
+    val is .Bool { .. }
+}
+
+pub fn DocValue.is_array(val: DocValue) -> bool {
+    val is .Array { .. }
+}
+
+pub fn DocValue.is_object(val: DocValue) -> bool {
+    val is .Object { .. }
+}
+
+pub fn DocValue.as_bool(val: DocValue) -> Option<bool> {
+    match val {
+        .Bool { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn DocValue.as_i64(val: DocValue) -> Option<i64> {
+    match val {
+        .Int { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn DocValue.as_f64(val: DocValue) -> Option<f64> {
+    match val {
+        .Float { v } => .Some(v),
+        .Int { v } => .Some(v.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn DocValue.as_str(val: DocValue) -> Option<str> {
+    match val {
+        .Str { v } => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+pub fn DocValue.as_array(val: DocValue) -> Option<Vec<DocValue>> {
+    match val {
+        .Array { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn DocValue.as_object(val: DocValue) -> Option<Vec<DocField>> {
+    match val {
+        .Object { fields } => .Some(fields.clone()),
+        _ => .None,
+    }
+}
+
+pub fn doc_empty_obj() -> Vec<DocField> {
+    []
+}
+
+pub fn obj_get(fields: Vec<DocField>, key: str) -> Option<DocValue> {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            return .Some(fields[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn obj_contains(fields: Vec<DocField>, key: str) -> bool {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn obj_set(mut fields: Vec<DocField>, key: str, move value: DocValue) {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            fields[i].value = move value
+            return
+        }
+    }
+    fields.push(DocField { key: key.clone(), value: move value })
+}
+
+pub fn obj_remove(mut fields: Vec<DocField>, key: str) -> Option<DocValue> {
+    let idx: Option<u64> = .None
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(found) = idx else {
+        return .None
+    }
+    let out = fields[found].value.clone()
+    let rebuilt: Vec<DocField> = []
+    for i in 0..fields.len() {
+        if i != found {
+            rebuilt.push(fields[i].clone())
+        }
+    }
+    fields = move rebuilt
+    .Some(out)
+}
+
+pub fn obj_merge_shallow(base: Vec<DocField>, overlay: Vec<DocField>) -> Vec<DocField> {
+    let out = base.clone()
+    for i in 0..overlay.len() {
+        obj_set(mut out, overlay[i].key, overlay[i].value.clone())
+    }
+    out
+}
+
+pub fn obj_merge_deep(base: Vec<DocField>, overlay: Vec<DocField>) -> Vec<DocField> {
+    let out = base.clone()
+    for i in 0..overlay.len() {
+        let k = overlay[i].key
+        let v = overlay[i].value.clone()
+        let next: DocValue = match (obj_get(out, k), v) {
+            (.Some(.Object { fields: prior }), .Object { fields: child }) => {
+                .Object { fields: obj_merge_deep(prior, child) }
+            },
+            (_, other) => other,
+        }
+        obj_set(mut out, k, move next)
+    }
+    out
+}
+
+pub fn doc_table(fields: Vec<DocField>, key: str) -> Vec<DocField> {
+    match obj_get(fields, key) {
+        .Some(.Object { fields: inner }) => inner,
+        _ => [],
+    }
+}
+
+pub fn doc_nested_table(fields: Vec<DocField>, key: str) -> Vec<DocField> {
+    doc_table(fields, key)
+}
+
+pub fn doc_array(fields: Vec<DocField>, key: str) -> Vec<DocValue> {
+    match obj_get(fields, key) {
+        .Some(.Array { items }) => items,
+        _ => [],
+    }
+}
+
+pub fn doc_string_list(fields: Vec<DocField>, key: str) -> Vec<str> {
+    match obj_get(fields, key) {
+        .Some(.Str { v }) => [v],
+        .Some(.Array { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i] is .Str { v } {
+                    out.push(v.clone())
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+pub fn doc_truthy(val: Option<DocValue>) -> bool {
+    match val {
+        .None => false,
+        .Some(.Null) => false,
+        .Some(.Bool { v }) => v,
+        .Some(.Int { v }) => v != 0,
+        .Some(.Float { v }) => v != 0.0,
+        .Some(.Str { v }) => !v.is_empty(),
+        .Some(.Array { items }) => !items.is_empty(),
+        .Some(.Object { fields }) => !fields.is_empty(),
+    }
+}
+
+pub fn doc_value_eq(a: DocValue, b: DocValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { v: av }, .Bool { v: bv }) => av == bv,
+        (.Int { v: av }, .Int { v: bv }) => av == bv,
+        (.Float { v: av }, .Float { v: bv }) => av == bv,
+        (.Str { v: av }, .Str { v: bv }) => av == bv,
+        (.Array { items: ai }, .Array { items: bi }) => {
+            if ai.len() != bi.len() {
+                return false
+            }
+            for i in 0..ai.len() {
+                if !doc_value_eq(ai[i], bi[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object { fields: af }, .Object { fields: bf }) => {
+            if af.len() != bf.len() {
+                return false
+            }
+            for i in 0..af.len() {
+                match obj_get(bf, af[i].key) {
+                    .Some(bv) => {
+                        if !doc_value_eq(af[i].value, bv) {
+                            return false
+                        }
+                    },
+                    .None => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn doc_str_array(items: Vec<str>) -> DocValue {
+    let out: Vec<DocValue> = []
+    for i in 0..items.len() {
+        out.push(.Str { v: items[i].clone() })
+    }
+    .Array { items: out }
+}
+
+// Convert a parsed `toml.Value` into `DocValue`.
+pub fn toml_to_doc(val: toml.Value) -> DocValue {
+    match val {
+        .Str { v } => .Str { v: v.clone() },
+        .Int { v } => .Int { v },
+        .Float { v } => .Float { v },
+        .Bool { v } => .Bool { v },
+        .DateTime { raw, .. } => .Str { v: raw.clone() },
+        .Array { items } => {
+            let out: Vec<DocValue> = []
+            for i in 0..items.len() {
+                out.push(toml_to_doc(items[i]))
+            }
+            .Array { items: out }
+        },
+        .Table { entries } => {
+            let out: Vec<DocField> = []
+            for i in 0..entries.len() {
+                out.push(DocField {
+                    key: entries[i].key.clone(),
+                    value: toml_to_doc(entries[i].value),
+                })
+            }
+            .Object { fields: out }
+        },
+    }
+}
+
+pub fn parse_toml_doc(text: str) -> Result<Vec<DocField>, str> {
+    let parsed: Result<toml.Value, str> = try {
+        .Ok(toml.parse(text)?)
+    } catch {
+        toml.Error { msg, .. } => .Err(first_line(msg)),
+    }
+    let val = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match toml_to_doc(val) {
+        .Object { fields } => .Ok(fields),
+        _ => .Err("the top level is not a TOML table"),
+    }
+}
+
+// JSON & JSONC parser returning DocValue.
+priv const MAX_JSON_DEPTH: u64 = 128
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex4(input: str, start: u64) -> Option<u32> {
+    if start + 4 > input.len() {
+        return .None
+    }
+    let v: u32 = 0
+    for i in 0..4 {
+        let .Some(d) = hex_val(input.byte(start + i)) else {
+            return .None
+        }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7f {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp <= 0xffff {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn slice_matches(input: str, pos: u64, token: str) -> bool {
+    let tlen = token.len()
+    if pos + tlen > input.len() {
+        return false
+    }
+    for i in 0..tlen {
+        if input.byte(pos + i) != token.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct JsonParser {
+    input: str,
+    len: u64,
+    pos: u64,
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    while p.pos < p.len && is_json_ws(p.input.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser) -> Result<str, str> {
+    if p.pos >= p.len || p.input.byte(p.pos) != '"' {
+        return .Err("expected string")
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.len {
+        let b = p.input.byte(p.pos)
+        if b == '"' {
+            p.pos += 1
+            return try {
+                .Ok(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => .Err("invalid UTF-8 in JSON string"),
+            }
+        }
+        if b < 0x20 {
+            return .Err("unescaped control character in JSON string")
+        }
+        if b == '\\' {
+            p.pos += 1
+            if p.pos >= p.len {
+                return .Err("unterminated escape sequence")
+            }
+            let esc = p.input.byte(p.pos)
+            p.pos += 1
+            match esc {
+                0x22 => out.push_byte(0x22),
+                0x5c => out.push_byte(0x5c),
+                0x2f => out.push_byte(0x2f),
+                0x62 => out.push_byte(0x08),
+                0x66 => out.push_byte(0x0c),
+                0x6e => out.push_byte(0x0a),
+                0x72 => out.push_byte(0x0d),
+                0x74 => out.push_byte(0x09),
+                0x75 => {
+                    let .Some(first) = parse_hex4(p.input, p.pos) else {
+                        return .Err("invalid unicode escape")
+                    }
+                    p.pos += 4
+                    if first >= 0xd800 && first <= 0xdbff {
+                        if p.pos + 6 > p.len || p.input.byte(p.pos) != '\\' || p.input.byte(p.pos + 1) != 'u' {
+                            return .Err("unpaired surrogate")
+                        }
+                        let .Some(second) = parse_hex4(p.input, p.pos + 2) else {
+                            return .Err("invalid surrogate escape")
+                        }
+                        if second < 0xdc00 || second > 0xdfff {
+                            return .Err("invalid low surrogate")
+                        }
+                        p.pos += 6
+                        let cp: u32 = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                        push_utf8_cp(mut out, cp)
+                    } else if first >= 0xdc00 && first <= 0xdfff {
+                        return .Err("unpaired low surrogate")
+                    } else {
+                        push_utf8_cp(mut out, first)
+                    }
+                },
+                _ => return .Err("invalid escape sequence"),
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    .Err("unterminated JSON string")
+}
+
+priv fn JsonParser.parse_number(mut p: JsonParser) -> Result<DocValue, str> {
+    let start = p.pos
+    if p.pos < p.len && p.input.byte(p.pos) == '-' {
+        p.pos += 1
+    }
+    if p.pos >= p.len {
+        return .Err("invalid number")
+    }
+    let first = p.input.byte(p.pos)
+    if first == '0' {
+        p.pos += 1
+        if p.pos < p.len {
+            let next = p.input.byte(p.pos)
+            if next >= '0' && next <= '9' {
+                return .Err("leading zero in number")
+            }
+        }
+    } else if first >= '1' && first <= '9' {
+        p.pos += 1
+        while p.pos < p.len && p.input.byte(p.pos) >= '0' && p.input.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+    } else {
+        return .Err("invalid number")
+    }
+    let is_float = false
+    if p.pos < p.len && p.input.byte(p.pos) == '.' {
+        is_float = true
+        p.pos += 1
+        let frac = p.pos
+        while p.pos < p.len && p.input.byte(p.pos) >= '0' && p.input.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+        if p.pos == frac {
+            return .Err("missing fractional digits")
+        }
+    }
+    if p.pos < p.len && (p.input.byte(p.pos) == 'e' || p.input.byte(p.pos) == 'E') {
+        is_float = true
+        p.pos += 1
+        if p.pos < p.len && (p.input.byte(p.pos) == '+' || p.input.byte(p.pos) == '-') {
+            p.pos += 1
+        }
+        let exp = p.pos
+        while p.pos < p.len && p.input.byte(p.pos) >= '0' && p.input.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+        if p.pos == exp {
+            return .Err("missing exponent digits")
+        }
+    }
+    let slice = p.input[start..p.pos]
+    if !is_float {
+        let iv: Result<i64, str> = try {
+            .Ok(std.num.parse_i64(slice)?)
+        } catch {
+            std.Malformed { .. } => .Err("bad int"),
+            std.Overflow { .. } => .Err("overflow"),
+        }
+        if iv is .Ok(v) {
+            return .Ok(.Int { v })
+        }
+    }
+    try {
+        .Ok(.Float { v: std.num.parse_f64(slice)? })
+    } catch {
+        std.Malformed { .. } => .Err("invalid float"),
+    }
+}
+
+priv fn JsonParser.parse_array(mut p: JsonParser, depth: u64) -> Result<DocValue, str> {
+    if depth > MAX_JSON_DEPTH {
+        return .Err("nesting too deep")
+    }
+    p.pos += 1
+    p.skip_ws()
+    let items: Vec<DocValue> = []
+    if p.pos < p.len && p.input.byte(p.pos) == ']' {
+        p.pos += 1
+        return .Ok(.Array { items })
+    }
+    loop {
+        let val = match p.parse_value(depth + 1) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        items.push(move val)
+        p.skip_ws()
+        if p.pos >= p.len {
+            return .Err("unterminated array")
+        }
+        let b = p.input.byte(p.pos)
+        if b == ',' {
+            p.pos += 1
+            p.skip_ws()
+        } else if b == ']' {
+            p.pos += 1
+            return .Ok(.Array { items })
+        } else {
+            return .Err("expected ',' or ']'")
+        }
+    }
+}
+
+priv fn JsonParser.parse_object(mut p: JsonParser, depth: u64) -> Result<DocValue, str> {
+    if depth > MAX_JSON_DEPTH {
+        return .Err("nesting too deep")
+    }
+    p.pos += 1
+    p.skip_ws()
+    let fields: Vec<DocField> = []
+    if p.pos < p.len && p.input.byte(p.pos) == '}' {
+        p.pos += 1
+        return .Ok(.Object { fields })
+    }
+    loop {
+        p.skip_ws()
+        let key = match p.parse_string() {
+            .Ok(k) => k,
+            .Err(e) => return .Err(e),
+        }
+        p.skip_ws()
+        if p.pos >= p.len || p.input.byte(p.pos) != ':' {
+            return .Err("expected ':'")
+        }
+        p.pos += 1
+        p.skip_ws()
+        let val = match p.parse_value(depth + 1) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        obj_set(mut fields, key, move val)
+        p.skip_ws()
+        if p.pos >= p.len {
+            return .Err("unterminated object")
+        }
+        let b = p.input.byte(p.pos)
+        if b == ',' {
+            p.pos += 1
+            p.skip_ws()
+        } else if b == '}' {
+            p.pos += 1
+            return .Ok(.Object { fields })
+        } else {
+            return .Err("expected ',' or '}'")
+        }
+    }
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser, depth: u64) -> Result<DocValue, str> {
+    p.skip_ws()
+    if p.pos >= p.len {
+        return .Err("unexpected end of JSON")
+    }
+    let b = p.input.byte(p.pos)
+    if b == '{' {
+        p.parse_object(depth)
+    } else if b == '[' {
+        p.parse_array(depth)
+    } else if b == '"' {
+        match p.parse_string() {
+            .Ok(s) => .Ok(.Str { v: s }),
+            .Err(e) => .Err(e),
+        }
+    } else if slice_matches(p.input, p.pos, "true") {
+        p.pos += 4
+        .Ok(.Bool { v: true })
+    } else if slice_matches(p.input, p.pos, "false") {
+        p.pos += 5
+        .Ok(.Bool { v: false })
+    } else if slice_matches(p.input, p.pos, "null") {
+        p.pos += 4
+        .Ok(.Null)
+    } else if b == '-' || (b >= '0' && b <= '9') {
+        p.parse_number()
+    } else {
+        .Err("unexpected token in JSON")
+    }
+}
+
+pub fn parse_json(text: str) -> Result<DocValue, str> {
+    let p = JsonParser { input: text.clone(), len: text.len(), pos: 0 }
+    let val = match p.parse_value(0) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    p.skip_ws()
+    if p.pos != p.len {
+        return .Err("trailing characters after JSON value")
+    }
+    .Ok(val)
+}
+
+// JSONC stripping: UTF-8 BOM, // comments, /* */ comments, trailing commas.
+priv fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 0xef && text.byte(1) == 0xbb && text.byte(2) == 0xbf {
+        text[3..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn copy_json_string(text: str, start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = text.len()
+    let i = start
+    while i < n {
+        let b = text.byte(i)
+        out.push_byte(b)
+        i += 1
+        if b == '\\' && i < n {
+            out.push_byte(text.byte(i))
+            i += 1
+            continue
+        }
+        if b == '"' && i > start + 1 {
+            break
+        }
+    }
+    i
+}
+
+priv fn strip_json_comments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' {
+            i = copy_json_string(text, i, mut out)
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+            out.push_byte(' ')
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                i += 1
+            }
+            i = if i + 2 < n { i + 2 } else { n }
+            out.push_byte(' ')
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn is_trailing_comma(text: str, idx: u64) -> bool {
+    let n = text.len()
+    let k = idx + 1
+    while k < n && is_json_ws(text.byte(k)) {
+        k += 1
+    }
+    k < n && (text.byte(k) == '}' || text.byte(k) == ']')
+}
+
+priv fn strip_trailing_commas(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' {
+            i = copy_json_string(text, i, mut out)
+            continue
+        }
+        if b == ',' && is_trailing_comma(text, i) {
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn parse_jsonc(text: str) -> Result<DocValue, str> {
+    let stripped = strip_utf8_bom(text)
+    if parse_json(stripped) is .Ok(v) {
+        return .Ok(v)
+    }
+    let cleaned = strip_trailing_commas(strip_json_comments(stripped))
+    parse_json(cleaned)
+}
+
+// INI parser (for mypy.ini, .mypy.ini, setup.cfg).
+pub struct IniSection {
+    pub name: str,
+    pub values: Map<str, str>,
+}
+
+pub struct Ini {
+    pub defaults: Map<str, str>,
+    pub sections: Vec<IniSection>,
+}
+
+pub fn Ini.empty() -> Ini {
+    Ini { defaults: Map.new(), sections: [] }
+}
+
+priv fn Ini.find_section_index(ini: Ini, name: str) -> Option<u64> {
+    for i in 0..ini.sections.len() {
+        if ini.sections[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Ini.has_section(ini: Ini, name: str) -> bool {
+    ini.find_section_index(name).is_some()
+}
+
+pub fn Ini.section(ini: Ini, name: str) -> Map<str, str> {
+    let out = ini.defaults.clone()
+    let .Some(idx) = ini.find_section_index(name) else {
+        return out
+    }
+    let keys = ini.sections[idx].values.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(v) = ini.sections[idx].values.lookup(k) else { continue }
+        out.insert(k.clone(), v)
+    }
+    out
+}
+
+pub fn Ini.section_pairs(ini: Ini) -> Vec<(str, Map<str, str>)> {
+    let out: Vec<(str, Map<str, str>)> = []
+    for i in 0..ini.sections.len() {
+        let name = ini.sections[i].name
+        out.push((name.clone(), ini.section(name)))
+    }
+    out
+}
+
+priv fn find_ini_sep(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '=' || b == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rfind_byte_in(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Ini.parse(text: str) -> Result<Ini, str> {
+    let ini = Ini.empty()
+    let current: Option<str> = .None
+    let option: Option<str> = .None
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let number = i + 1
+        let stripped = raw.trim()
+        if stripped.is_empty() || stripped.starts_with("#") || stripped.starts_with(";") {
+            continue
+        }
+        if raw.starts_with(" ") || raw.starts_with("\t") {
+            let .Some(opt) = option else {
+                return .Err("source contains parsing errors near line ${number}")
+            }
+            let .Some(sec_name) = current else {
+                return .Err("missing section header")
+            }
+            if sec_name == "DEFAULT" {
+                let .Some(prev) = ini.defaults.lookup(opt) else {
+                    return .Err("source contains parsing errors near line ${number}")
+                }
+                ini.defaults.insert(opt.clone(), "${prev}\n${stripped}")
+            } else {
+                let .Some(idx) = ini.find_section_index(sec_name) else {
+                    return .Err("missing section '${sec_name}'")
+                }
+                let .Some(prev) = ini.sections[idx].values.lookup(opt) else {
+                    return .Err("source contains parsing errors near line ${number}")
+                }
+                ini.sections[idx].values.insert(opt.clone(), "${prev}\n${stripped}")
+            }
+            continue
+        }
+        if stripped.starts_with("[") {
+            let .Some(closing) = rfind_byte_in(stripped, ']') else {
+                return .Err("source contains parsing errors near line ${number}")
+            }
+            let name = stripped[1..closing].clone()
+            if name.is_empty() {
+                return .Err("source contains parsing errors near line ${number}")
+            }
+            option = .None
+            current = .Some(name.clone())
+            if name == "DEFAULT" {
+                continue
+            }
+            if ini.has_section(name) {
+                return .Err("duplicate section '${name}'")
+            }
+            ini.sections.push(IniSection { name, values: Map.new() })
+            continue
+        }
+        let .Some(sep) = find_ini_sep(stripped) else {
+            return .Err("source contains parsing errors near line ${number}")
+        }
+        let opt_name = to_ascii_lower(stripped[0..sep].trim())
+        if opt_name.is_empty() {
+            return .Err("source contains parsing errors near line ${number}")
+        }
+        let val = stripped[(sep + 1)..stripped.len()].trim()
+        let .Some(sec_name) = current else {
+            return .Err("missing section header near line ${number}")
+        }
+        if sec_name == "DEFAULT" {
+            if ini.defaults.contains(opt_name) {
+                return .Err("duplicate option '${opt_name}'")
+            }
+            ini.defaults.insert(opt_name.clone(), val)
+        } else {
+            let .Some(idx) = ini.find_section_index(sec_name) else {
+                return .Err("missing section '${sec_name}'")
+            }
+            if ini.sections[idx].values.contains(opt_name) {
+                return .Err("duplicate option '${opt_name}'")
+            }
+            ini.sections[idx].values.insert(opt_name.clone(), val)
+        }
+        option = .Some(opt_name)
+    }
+    .Ok(ini)
+}

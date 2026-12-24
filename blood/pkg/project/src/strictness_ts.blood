@@ -1,0 +1,394 @@
+namespace pristine.project
+
+// TypeScript & Biome strictness checks.
+// Mirrors src/project/strictness/typescript_strictness.rs and src/project/strictness/linting/biome.rs.
+
+priv const TYPESCRIPT_CONFIG: str = "tsconfig.json"
+priv const TYPESCRIPT_FIX: str = "set \"strict\": true in compilerOptions"
+priv const STRICT_SUBFLAGS: str = "noImplicitAny strictNullChecks strictFunctionTypes strictBindCallApply strictPropertyInitialization noImplicitThis useUnknownInCatchVariables alwaysStrict"
+priv const UNCHECKED_INDEX_WARNING: str = "TypeScript does not enable \"noUncheckedIndexedAccess\"; set \"noUncheckedIndexedAccess\": true in compilerOptions"
+priv const VERBATIM_MODULE_WARNING: str = "TypeScript explicitly disables \"verbatimModuleSyntax\"; remove \"verbatimModuleSyntax\": false or set it to true in compilerOptions"
+priv const VITE_MODULE_WARNING: str = "Vite TypeScript project explicitly disables both \"verbatimModuleSyntax\" and \"isolatedModules\"; enable \"verbatimModuleSyntax\": true in compilerOptions"
+priv const ERASABLE_SYNTAX_WARNING: str = "TypeScript explicitly disables \"erasableSyntaxOnly\"; remove \"erasableSyntaxOnly\": false or set it to true in compilerOptions"
+priv const IMPLICIT_OVERRIDE_WARNING: str = "TypeScript explicitly disables \"noImplicitOverride\"; remove \"noImplicitOverride\": false or set it to true in compilerOptions"
+
+priv const BIOME_FIX: str = "enable linter.rules.recommended = true with noExplicitAny (plus useExhaustiveDependencies and a11y in React projects)"
+priv const BROAD_BIOME_IGNORES: str = "* ** **/* src src/* src/** app app/* app/**"
+
+priv fn ts_config_suffixes() -> Vec<str> {
+    ["", ".json", "/tsconfig.json"]
+}
+
+priv fn local_extension(origin: str, name: str) -> Result<(), UnverifiedConfigError> {
+    if name.starts_with("./") || name.starts_with("../") {
+        .Ok(())
+    } else {
+        .Err(unverified_err(origin, "${origin} extends ${name}, which is not a local file"))
+    }
+}
+
+pub fn compiler_option(
+    mut project: Project,
+    path: str,
+    option: str,
+    visited: Set<str>,
+) -> Result<Option<bool>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if visited.contains(path) {
+        return .Err(unverified_err(path, "the extends chain of ${path} is circular"))
+    }
+    let doc = match read_json_config(mut project, path) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    match obj_get(doc_nested_table(doc, "compilerOptions"), option) {
+        .Some(.Bool { v }) => return .Ok(.Some(v)),
+        _ => {},
+    }
+    let bases = doc_string_list(doc, "extends")
+    let next_visited = visited.clone()
+    let _ = next_visited.insert(path.clone())
+    let i = bases.len()
+    while i > 0 {
+        i -= 1
+        let name = bases[i]
+        match local_extension(path, name) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        let base = match resolve_local_relative(project, path, name, ts_config_suffixes()) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        match compiler_option(mut project, base, option, next_visited) {
+            .Ok(.Some(v)) => return .Ok(.Some(v)),
+            .Ok(.None) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn ts_checked_configs(mut project: Project) -> Result<Vec<str>, UnverifiedConfigError> needs { std.sys.Fs } {
+    let doc = match read_json_config(mut project, TYPESCRIPT_CONFIG) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let refs = doc_array(doc, "references")
+    let names: Vec<str> = []
+    for i in 0..refs.len() {
+        if refs[i] is .Object { fields } {
+            if obj_get(fields, "path") is .Some(.Str { v }) {
+                names.push(v.clone())
+            }
+        }
+    }
+    let files_is_empty = match obj_get(doc, "files") {
+        .Some(.Array { items }) => items.is_empty(),
+        _ => false,
+    }
+    if !files_is_empty || obj_contains(doc, "include") || names.is_empty() {
+        return .Ok([TYPESCRIPT_CONFIG])
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let resolved = match resolve_local_relative(project, TYPESCRIPT_CONFIG, names[i], ts_config_suffixes()) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        out.push(resolved)
+    }
+    .Ok(out)
+}
+
+priv fn ts_config_shortfall(mut project: Project, path: str) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    let strict = match compiler_option(mut project, path, "strict", Set.new()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if strict != .Some(true) {
+        return .Ok(.Some(Shortfall { path: path.clone(), fix: TYPESCRIPT_FIX }))
+    }
+    let subflags = split_ws(STRICT_SUBFLAGS)
+    let disabled: Vec<str> = []
+    for i in 0..subflags.len() {
+        let opt = subflags[i]
+        let val = match compiler_option(mut project, path, opt, Set.new()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if val == .Some(false) {
+            disabled.push(opt.clone())
+        }
+    }
+    if !disabled.is_empty() {
+        return .Ok(.Some(Shortfall {
+            path: path.clone(),
+            fix: "remove explicit false overrides on strict sub-flags (${std.text.join(disabled, ", ")}) in compilerOptions",
+        }))
+    }
+    .Ok(.None)
+}
+
+pub fn typescript_shortfall(mut project: Project, calls: Vec<Vec<str>>) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if passes_strict_flag(calls) || !project.entries.contains(TYPESCRIPT_CONFIG) {
+        return .Ok(.None)
+    }
+    let configs = match ts_checked_configs(mut project) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..configs.len() {
+        match ts_config_shortfall(mut project, configs[i]) {
+            .Ok(.Some(sf)) => return .Ok(.Some(sf)),
+            .Ok(.None) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn is_vite_project(project: Project) -> bool {
+    match project.root_manifest(.JavaScript) {
+        .Some(m) => {
+            if m.dependencies.contains("vite") {
+                return true
+            }
+        },
+        .None => {},
+    }
+    let items = project.entries.items_view()
+    for i in 0..items.len() {
+        if items[i].starts_with("vite.config.") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn safe_compiler_option(mut project: Project, path: str, option: str) -> (Option<bool>, bool) needs { std.sys.Fs } {
+    match compiler_option(mut project, path, option, Set.new()) {
+        .Ok(v) => (v, true),
+        .Err(_) => (.None, false),
+    }
+}
+
+pub fn typescript_advisories(mut project: Project) -> Vec<(str, str)> needs { std.sys.Fs } {
+    if !project.entries.contains(TYPESCRIPT_CONFIG) {
+        return []
+    }
+    let .Ok(configs) = ts_checked_configs(mut project) else {
+        return []
+    }
+    let vite = is_vite_project(project)
+    let out: Vec<(str, str)> = []
+    for i in 0..configs.len() {
+        let path = configs[i]
+        let (strict, _ok) = safe_compiler_option(mut project, path, "strict")
+        if strict != .Some(true) {
+            continue
+        }
+        let (unchecked, verified) = safe_compiler_option(mut project, path, "noUncheckedIndexedAccess")
+        if verified && unchecked != .Some(true) {
+            out.push((path.clone(), UNCHECKED_INDEX_WARNING))
+        }
+        let (verbatim, _vok) = safe_compiler_option(mut project, path, "verbatimModuleSyntax")
+        let (isolated, _iok) = safe_compiler_option(mut project, path, "isolatedModules")
+        if vite && verbatim == .Some(false) && isolated == .Some(false) {
+            out.push((path.clone(), VITE_MODULE_WARNING))
+        } else if verbatim == .Some(false) {
+            out.push((path.clone(), VERBATIM_MODULE_WARNING))
+        }
+        let (erasable, _eok) = safe_compiler_option(mut project, path, "erasableSyntaxOnly")
+        if erasable == .Some(false) {
+            out.push((path.clone(), ERASABLE_SYNTAX_WARNING))
+        }
+        let (override_opt, _ook) = safe_compiler_option(mut project, path, "noImplicitOverride")
+        if override_opt == .Some(false) {
+            out.push((path.clone(), IMPLICIT_OVERRIDE_WARNING))
+        }
+    }
+    out
+}
+
+pub fn react_declared(project: Project) -> bool {
+    match project.root_manifest(.JavaScript) {
+        .Some(m) => m.dependencies.contains("react") || m.dependencies.contains("react-dom"),
+        .None => false,
+    }
+}
+
+// Biome strictness.
+priv fn biome_config_path(project: Project) -> Option<str> {
+    let names: Vec<str> = ["biome.json", "biome.jsonc"]
+    for i in 0..names.len() {
+        if project.entries.contains(names[i]) {
+            return .Some(names[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn load_biome(mut project: Project, path: str, visited: Set<str>) -> Result<Vec<DocField>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if visited.contains(path) {
+        return .Err(unverified_err(path, "the extends chain of ${path} is circular"))
+    }
+    let doc = match read_json_config(mut project, path) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let bases = doc_string_list(doc, "extends")
+    if bases.is_empty() {
+        return .Ok(doc)
+    }
+    let merged: Vec<DocField> = []
+    for i in 0..bases.len() {
+        let name = bases[i]
+        if !name.starts_with("./") && !name.starts_with("../") {
+            return .Err(unverified_err(path, "${path} extends ${name}, which is not a local file"))
+        }
+        let target = match resolve_local_relative(project, path, name, [""]) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let next_visited = visited.clone()
+        let _ = next_visited.insert(path.clone())
+        let base_doc = match load_biome(mut project, target, next_visited) {
+            .Ok(bd) => bd,
+            .Err(e) => return .Err(e),
+        }
+        merged = obj_merge_deep(merged, base_doc)
+    }
+    .Ok(obj_merge_deep(merged, doc))
+}
+
+priv fn biome_rule_enabled(val: DocValue) -> bool {
+    let level: Option<str> = match val {
+        .Str { v } => .Some(v.clone()),
+        .Object { fields } => match obj_get(fields, "level") {
+            .Some(.Str { v }) => .Some(v.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    match level {
+        .Some(l) => l == "error" || l == "warn" || l == "on",
+        .None => false,
+    }
+}
+
+priv fn biome_group_active(group_val: Option<DocValue>, inherited: bool, rule_name: Option<str>) -> bool {
+    let group: Vec<DocField> = match group_val {
+        .Some(.Object { fields }) => fields,
+        .Some(.Str { v }) => {
+            if v == "off" { return false }
+            if v == "on" { return true }
+            return inherited
+        },
+        _ => return inherited,
+    }
+    match rule_name {
+        .Some(name) => {
+            match obj_get(group, name) {
+                .Some(rv) => return biome_rule_enabled(rv),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let all_flag: Option<bool> = match obj_get(group, "all") {
+        .Some(.Bool { v }) => .Some(v),
+        _ => .None,
+    }
+    let rec_flag: Option<bool> = match obj_get(group, "recommended") {
+        .Some(.Bool { v }) => .Some(v),
+        _ => .None,
+    }
+    if all_flag.is_none() && rec_flag.is_none() {
+        return inherited
+    }
+    all_flag == .Some(true) || rec_flag == .Some(true)
+}
+
+priv fn biome_has_broad_ignore(doc: Vec<DocField>) -> bool {
+    let patterns = doc_string_list(doc_table(doc, "files"), "ignore")
+    let li = doc_string_list(doc_table(doc, "linter"), "ignore")
+    for i in 0..li.len() {
+        patterns.push(li[i].clone())
+    }
+    let inc = doc_string_list(doc_table(doc, "files"), "includes")
+    for i in 0..inc.len() {
+        match strip_prefix_str(inc[i], "!") {
+            .Some(p) => patterns.push(p),
+            .None => {},
+        }
+    }
+    for i in 0..patterns.len() {
+        let pat = trim_end_char(patterns[i].trim(), '/')
+        if contains_word(BROAD_BIOME_IGNORES, pat) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn biome_shortfall(mut project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    if !typescript_configured(project, "biome") {
+        return []
+    }
+    let .Some(path) = biome_config_path(project) else {
+        return [error_finding(
+            project,
+            "package.json",
+            "Biome has no biome.json or biome.jsonc enabling the required rule sets; ${BIOME_FIX}",
+        )]
+    }
+    let config = match load_biome(mut project, path, Set.new()) {
+        .Ok(c) => c,
+        .Err(err) => {
+            return [unverified_finding(
+                project,
+                err.path,
+                "cannot verify that the Biome rule sets are configured: ${err.reason}",
+            )]
+        },
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    if biome_has_broad_ignore(config) {
+        findings.push(error_finding(
+            project,
+            path,
+            "Biome ignores source directories broadly; remove broad source patterns from files/linter ignore",
+        ))
+    }
+    let linter = doc_table(config, "linter")
+    let missing: Vec<str> = []
+    if obj_get(linter, "enabled") is .Some(.Bool { v: false }) {
+        missing.push("linter.enabled")
+    } else {
+        let rules = doc_table(linter, "rules")
+        let recommended = obj_get(rules, "all") is .Some(.Bool { v: true })
+            || !(obj_get(rules, "recommended") is .Some(.Bool { v: false }))
+        if !recommended {
+            missing.push("recommended")
+        }
+        if !biome_group_active(obj_get(rules, "suspicious"), recommended, .Some("noExplicitAny")) {
+            missing.push("noExplicitAny")
+        }
+        if react_declared(project) {
+            if !biome_group_active(obj_get(rules, "correctness"), recommended, .Some("useExhaustiveDependencies")) {
+                missing.push("useExhaustiveDependencies")
+            }
+            if !biome_group_active(obj_get(rules, "a11y"), recommended, .None) {
+                missing.push("a11y")
+            }
+        }
+    }
+    if !missing.is_empty() {
+        findings.push(error_finding(
+            project,
+            path,
+            "Biome does not enable the required rule sets (${std.text.join(missing, ", ")}); ${BIOME_FIX}",
+        ))
+    }
+    findings
+}

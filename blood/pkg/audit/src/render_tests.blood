@@ -1,0 +1,88 @@
+namespace pristine.audit
+
+priv fn sample_report() -> AuditReport {
+    let f1 = DependencyFinding {
+        source_path: "/repo/uv.lock",
+        source_type: "lockfile",
+        package: "protobuf",
+        version: "4.25.5",
+        ecosystem: "PyPI",
+        advisory_id: "ADV-1",
+        aliases: ["CVE-1", "GHSA-1"],
+        fixed_versions: ["5.0.0"],
+    }
+    let f2 = DependencyFinding {
+        source_path: "/repo/uv.lock",
+        source_type: "lockfile",
+        package: "protobuf",
+        version: "4.25.5",
+        ecosystem: "PyPI",
+        advisory_id: "ADV-2",
+        aliases: [],
+        fixed_versions: [],
+    }
+    let src = SourceEvidence {
+        path: "/repo/uv.lock",
+        source_type: "lockfile",
+        package_count: 2,
+    }
+    AuditReport.new([move f1, move f2], [move src], [])
+}
+
+test "renders text with and without limit" {
+    let report = sample_report()
+    let full = render_text(report, .None)
+    assert(full.starts_with("Dependency audit\n"))
+    assert(full.contains("/repo/uv.lock (lockfile)"))
+    assert(full.contains("  2 packages; 2 advisory records"))
+    assert(full.contains("    - ADV-1; aliases: CVE-1, GHSA-1; fixed releases: 5.0.0"))
+    assert(full.contains("    - ADV-2; fixed releases: not reported"))
+    assert(full.contains("summary: 2 advisory records, 2 packages, 1 sources, 0 verification failures"))
+    assert(full.ends_with("verification: complete"))
+
+    let capped = render_text(report, .Some(1))
+    assert(capped.contains("... 1 findings omitted; raise --max or remove --max to see them all"))
+    assert(capped.contains("summary: 2 advisory records, 2 packages, 1 sources, 0 verification failures"))
+}
+
+test "renders ascii escaped json with limit" {
+    let f = DependencyFinding {
+        source_path: "/café/uv.lock",
+        source_type: "lockfile",
+        package: "emoji",
+        version: "1.0.0",
+        ecosystem: "PyPI",
+        advisory_id: "ADV-😀",
+        aliases: [],
+        fixed_versions: [],
+    }
+    let src = SourceEvidence {
+        path: "/café/uv.lock",
+        source_type: "lockfile",
+        package_count: 1,
+    }
+    let report = AuditReport.new([move f], [move src], [])
+    let rendered = render_json(report, .Some(0))
+    assert(rendered.contains(r#""/caf\u00e9/uv.lock""#))
+    assert(rendered.contains(r#""omitted": 1"#))
+    assert(rendered.contains(r#""findings": []"#))
+    assert(rendered.contains(r#""verification_status": "complete""#))
+
+    let full = render_json(report, .None)
+    assert(full.contains(r#""ADV-\ud83d\ude00""#))
+}
+
+test "evaluates scanner evidence contradictions" {
+    let stdout = r#"{"results":[{"source":{"path":"/repo/uv.lock","type":"lockfile"},"packages":[{"package":{"name":"emoji","version":"2.14.0","ecosystem":"PyPI"}}]}]}"#
+    let res = ScannerResult {
+        stdout: stdout,
+        returncode: .Some(1),
+        problem: .None,
+        target_path: .Some("/repo/uv.lock"),
+        extracted_packages: .Some(9),
+    }
+    let report = evaluate_scanner(res)
+    assert(report.problems.contains("native extraction count contradicts its package evidence"))
+    assert(report.problems.contains("OSV-Scanner exit status contradicts its advisory findings"))
+    assert(audit_exit_code(report) == 3)
+}

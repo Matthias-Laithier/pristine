@@ -1,0 +1,301 @@
+namespace pristine.project
+
+// SourceReader and manifest parsers (Python, JavaScript, Rust, Blood).
+// Mirrors src/project/repository/manifests/{mod,formats}.rs.
+
+pub struct SourceReader {
+    pub root: str,
+    priv resolved_root: str,
+    pub checked: Set<str>,
+    pub unchecked: Map<str, str>,
+    priv cache: Map<str, Option<str>>,
+}
+
+pub fn SourceReader.new(root: str) -> SourceReader needs { std.sys.Fs } {
+    let resolved = pristine.files.realpath(root)
+    SourceReader {
+        root: root.clone(),
+        resolved_root: resolved,
+        checked: Set.new(),
+        unchecked: Map.new(),
+        cache: Map.new(),
+    }
+}
+
+pub fn SourceReader.text(mut r: SourceReader, relative: str) -> Option<str> needs { std.sys.Fs } {
+    match r.cache.lookup(relative) {
+        .Some(cached) => return cached,
+        .None => {},
+    }
+    let full = join(r.root, relative)
+    let result: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(full)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("unreadable: I/O error"),
+        std.Malformed { .. } => .Err("unreadable: invalid UTF-8"),
+    }
+    match result {
+        .Ok(content) => {
+            let _ = r.checked.insert(relative.clone())
+            r.cache.insert(relative.clone(), .Some(content.clone()))
+            .Some(content)
+        },
+        .Err(reason) => {
+            r.unchecked.insert(relative.clone(), reason)
+            r.cache.insert(relative.clone(), .None)
+            .None
+        },
+    }
+}
+
+pub fn SourceReader.reject(mut r: SourceReader, relative: str, reason: str) {
+    let _ = r.checked.remove(relative)
+    r.unchecked.insert(relative.clone(), reason.clone())
+}
+
+pub fn SourceReader.is_local_file(r: SourceReader, relative: str) -> bool needs { std.sys.Fs } {
+    let full = join(r.root, relative)
+    if !pristine.files.path_exists(full) {
+        return false
+    }
+    let candidate = pristine.files.realpath(full)
+    let inside = candidate == r.resolved_root
+        || (candidate.starts_with(r.resolved_root)
+            && candidate.len() > r.resolved_root.len()
+            && candidate.byte(r.resolved_root.len()) == '/')
+    inside && pristine.files.is_file(candidate)
+}
+
+pub struct Manifest {
+    pub path: str,
+    pub dependencies: Set<str>,
+    pub settings: Vec<DocField>,
+    pub scripts: Map<str, str>,
+    pub pins_runtime: bool,
+}
+
+pub fn Manifest.declares(m: Manifest, tool: Tool) -> bool {
+    for i in 0..tool.packages.len() {
+        if m.dependencies.contains(tool.packages[i]) {
+            return true
+        }
+    }
+    for i in 0..tool.settings_keys.len() {
+        if obj_contains(m.settings, tool.settings_keys[i]) {
+            return true
+        }
+    }
+    false
+}
+
+// PEP 503 Python distribution name normalization.
+pub fn python_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let sep = b == '-' || b == '_' || b == '.'
+        if sep {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            out.push_byte(lower)
+            prev_dash = false
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => to_ascii_lower(name) }
+}
+
+priv fn extract_req_name(req: str) -> Option<str> {
+    let s = trim_start_ws(req)
+    if s.is_empty() || !is_ascii_alnum(s.byte(0)) {
+        return .None
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    .Some(python_name(s[0..i].clone()))
+}
+
+priv fn collect_req_array(items: Vec<DocValue>, mut deps: Set<str>) {
+    for i in 0..items.len() {
+        if items[i] is .Str { v } {
+            match extract_req_name(v) {
+                .Some(n) => { let _ = deps.insert(n) },
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn collect_array_groups(parent: Vec<DocField>, key: str, mut deps: Set<str>) {
+    let groups = doc_table(parent, key)
+    for i in 0..groups.len() {
+        if groups[i].value is .Array { items } {
+            collect_req_array(items, mut deps)
+        }
+    }
+}
+
+priv fn collect_keys_as_python_deps(tbl: Vec<DocField>, mut deps: Set<str>) {
+    for i in 0..tbl.len() {
+        let _ = deps.insert(python_name(tbl[i].key))
+    }
+}
+
+pub fn read_pyproject(path: str, text: str) -> Result<Manifest, str> {
+    let document = match parse_toml_doc(text) {
+        .Ok(doc) => doc,
+        .Err(e) => return .Err(e),
+    }
+    let project_tbl = doc_table(document, "project")
+    let tool_tbl = doc_table(document, "tool")
+    let poetry = doc_table(tool_tbl, "poetry")
+    let pins_runtime = obj_contains(project_tbl, "requires-python")
+        || obj_contains(doc_table(poetry, "dependencies"), "python")
+
+    let deps: Set<str> = Set.new()
+    collect_req_array(doc_array(project_tbl, "dependencies"), mut deps)
+    collect_req_array(doc_array(doc_table(tool_tbl, "uv"), "dev-dependencies"), mut deps)
+    collect_array_groups(project_tbl, "optional-dependencies", mut deps)
+    collect_array_groups(document, "dependency-groups", mut deps)
+    collect_keys_as_python_deps(doc_table(poetry, "dependencies"), mut deps)
+    collect_keys_as_python_deps(doc_table(poetry, "dev-dependencies"), mut deps)
+    let poetry_groups = doc_table(poetry, "group")
+    for i in 0..poetry_groups.len() {
+        if poetry_groups[i].value is .Object { fields } {
+            collect_keys_as_python_deps(doc_table(fields, "dependencies"), mut deps)
+        }
+    }
+
+    .Ok(Manifest {
+        path: path.clone(),
+        dependencies: deps,
+        settings: tool_tbl,
+        scripts: Map.new(),
+        pins_runtime,
+    })
+}
+
+pub fn read_package_json(path: str, text: str) -> Result<Manifest, str> {
+    let val = match parse_json(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Object { fields: document } = val else {
+        return .Err("the top level is not a JSON object")
+    }
+    let deps: Set<str> = Set.new()
+    let dep_tables: Vec<str> = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+    for i in 0..dep_tables.len() {
+        let tbl = doc_table(document, dep_tables[i])
+        for j in 0..tbl.len() {
+            let _ = deps.insert(tbl[j].key.clone())
+        }
+    }
+    let scripts: Map<str, str> = Map.new()
+    let scripts_tbl = doc_table(document, "scripts")
+    for i in 0..scripts_tbl.len() {
+        if scripts_tbl[i].value is .Str { v } {
+            scripts.insert(scripts_tbl[i].key.clone(), v.clone())
+        }
+    }
+    let pm_bun = match obj_get(document, "packageManager") {
+        .Some(.Str { v }) => v.starts_with("bun@"),
+        _ => false,
+    }
+    let engines = doc_table(document, "engines")
+    let pins_runtime = pm_bun || obj_contains(engines, "node") || obj_contains(engines, "bun")
+
+    .Ok(Manifest {
+        path: path.clone(),
+        dependencies: deps,
+        settings: document,
+        scripts,
+        pins_runtime,
+    })
+}
+
+pub fn cargo_lints(document: Vec<DocField>) -> Vec<DocField> {
+    let ws_lints = doc_table(doc_table(document, "workspace"), "lints")
+    let pkg_lints = doc_table(document, "lints")
+    obj_merge_deep(ws_lints, pkg_lints)
+}
+
+priv fn collect_cargo_dep_tables(tbl: Vec<DocField>, mut deps: Set<str>) {
+    let keys: Vec<str> = ["dependencies", "dev-dependencies", "build-dependencies"]
+    for i in 0..keys.len() {
+        let d = doc_table(tbl, keys[i])
+        for j in 0..d.len() {
+            let _ = deps.insert(d[j].key.clone())
+        }
+    }
+}
+
+pub fn read_cargo_toml(path: str, text: str) -> Result<Manifest, str> {
+    let document = match parse_toml_doc(text) {
+        .Ok(doc) => doc,
+        .Err(e) => return .Err(e),
+    }
+    let package = doc_table(document, "package")
+    let workspace = doc_table(document, "workspace")
+    let pins_runtime = obj_contains(package, "rust-version")
+        || obj_contains(doc_table(workspace, "package"), "rust-version")
+    let settings = document.clone()
+    let lints = cargo_lints(document)
+    if !lints.is_empty() {
+        obj_set(mut settings, "lints", .Object { fields: lints })
+    }
+    let deps: Set<str> = Set.new()
+    collect_cargo_dep_tables(document, mut deps)
+    collect_cargo_dep_tables(workspace, mut deps)
+    let targets = doc_table(document, "target")
+    for i in 0..targets.len() {
+        if targets[i].value is .Object { fields } {
+            collect_cargo_dep_tables(fields, mut deps)
+        }
+    }
+    .Ok(Manifest {
+        path: path.clone(),
+        dependencies: deps,
+        settings,
+        scripts: Map.new(),
+        pins_runtime,
+    })
+}
+
+pub fn read_blood_manifest(path: str, text: str) -> Result<Manifest, str> {
+    let trimmed = text.trim()
+    if !trimmed.contains("Package") && !trimmed.contains("Workspace") {
+        return .Err("expected Package { ... } or Workspace { ... }")
+    }
+    let settings: Vec<DocField> = []
+    if trimmed.contains("Workspace") {
+        obj_set(mut settings, "workspace", .Bool { v: true })
+    }
+    .Ok(Manifest {
+        path: path.clone(),
+        dependencies: Set.new(),
+        settings,
+        scripts: Map.new(),
+        pins_runtime: false,
+    })
+}
+
+pub fn read_manifest_for(eco: Ecosystem, path: str, text: str) -> Result<Manifest, str> {
+    match eco {
+        .Python => read_pyproject(path, text),
+        .JavaScript => read_package_json(path, text),
+        .Rust => read_cargo_toml(path, text),
+        .Blood => read_blood_manifest(path, text),
+    }
+}

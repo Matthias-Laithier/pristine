@@ -1,0 +1,62 @@
+namespace pristine.checks.rules.proj_2_verification_gates
+
+priv const CHECK_ID: str = "PROJ-2"
+priv const TITLE: str = "Verification Gates"
+priv const CHECKED_BY: str = "project"
+priv const SUMMARY: str = "The complete gate includes the fast gate."
+
+pub fn project_spec() -> pristine.checks.ProjectCheckSpec {
+    pristine.checks.make_project_spec(CHECK_ID, TITLE, CHECKED_BY, SUMMARY)
+}
+
+pub fn run_project(
+    proj: pristine.project.Project,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    pristine.project.check_proj_2_gates(proj)
+}
+
+test "proj_2_spec_matches_contract" {
+    let spec = project_spec()
+    assert spec.entry.check_id == "PROJ-2"
+    assert spec.entry.title == "Verification Gates"
+    assert spec.entry.checked_by == "project"
+    assert spec.entry.scope == .Project
+}
+
+test "proj_2_complete_gate_with_pristine_passes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proj2-clean-") catch { std.sys.IoError { .. } => return }
+        defer dir.close() catch { std.sys.IoError { .. } => {} }
+        let mk = "dev:\n\t./run\ncheck:\n\tpytest\n\tpristine check .\ncheck-all: check\n\tpytest -m slow\n"
+        std.sys.write_text(std.path.join(dir.path(), "Makefile"), mk) catch { std.sys.IoError { .. } => return }
+        let proj = pristine.project.load_project(dir.path())
+        let found = run_project(proj)
+        assert found.len() == 0
+    }
+}
+
+test "proj_2_disconnected_gate_and_missing_pristine" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proj2-bad-") catch { std.sys.IoError { .. } => return }
+        defer dir.close() catch { std.sys.IoError { .. } => {} }
+        let mk = "dev:\n\t./run\ncheck:\n\tpytest\ncheck-all:\n\tpytest -m slow\n"
+        std.sys.write_text(std.path.join(dir.path(), "Makefile"), mk) catch { std.sys.IoError { .. } => return }
+        let proj = pristine.project.load_project(dir.path())
+        let found = run_project(proj)
+        assert found.len() == 2
+        let saw_disconnected = false
+        let saw_missing = false
+        for i in 0..found.len() {
+            assert found[i].check_id == "PROJ-2"
+            assert found[i].severity == .Error
+            if found[i].message.contains("'check-all' does not run 'check'") {
+                saw_disconnected = true
+            }
+            if found[i].message.contains("make check does not run pristine") {
+                saw_missing = true
+            }
+        }
+        assert saw_disconnected
+        assert saw_missing
+    }
+}

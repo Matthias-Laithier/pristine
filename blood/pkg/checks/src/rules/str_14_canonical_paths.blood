@@ -1,0 +1,595 @@
+namespace pristine.checks.rules.str_14_canonical_paths
+
+priv const CHECK_ID: str = "STR-14"
+priv const TITLE: str = "Canonical Filesystem Paths"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Hardcoded filesystem paths in Rust Path/PathBuf and filesystem calls, Python pathlib/os.path/open or JS/TS path.join/path.resolve outside a canonical paths module (paths.*, paths/, or contract path_files). Variable-only path calls, tests, migrations, and .d.ts files are exempt."
+priv const MODULE_BINDING: str = "*"
+priv const MOVE_FIX: str = "move filesystem path construction into a canonical paths module (paths.py/paths.ts or paths/)"
+priv const PATHS_NAME: str = "paths"
+priv const TRIVIAL_LITERALS: [str; 3] = ["", ".", ".."]
+priv const RUST_ABSOLUTE_ROOTS: [str; 5] = ["/tmp/", "/Users/", "/home/", "/var/", "/etc/"]
+priv const RUST_QUOTED_ROOTS: [str; 5] = ["\"/tmp/", "\"/Users/", "\"/home/", "\"/var/", "\"/etc/"]
+priv const RUST_PATH_CALLS: [str; 3] = ["Path::new", "PathBuf::from", "File::open"]
+priv const PYTHON_PATH_CALLS: [str; 4] = ["pathlib.Path", "os.path.join", "os.path.abspath", "os.path.expanduser"]
+priv const PY_IMPORT_MODS: [str; 4] = ["pathlib", "os", "os.path", "builtins"]
+priv const SCRIPT_PATH_METHODS: [str; 2] = ["join", "resolve"]
+priv const PATH_MODULES: [str; 6] = [
+    "path", "node:path", "path/posix", "node:path/posix", "path/win32", "node:path/win32",
+]
+priv const SCRIPT_PATH_ANCHORS: [str; 4] = ["__dirname", "__filename", "import.meta.dirname", "import.meta.filename"]
+priv const RUST_SKIPPED_KINDS: [str; 16] = [
+    "use_declaration", "struct_item", "enum_item", "union_item", "type_item",
+    "macro_invocation", "macro_definition", "attribute_item", "inner_attribute_item",
+    "line_comment", "block_comment", "doc_comment",
+    "string_literal", "raw_string_literal", "extern_crate_declaration", "foreign_mod_item",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn path_stem(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i == 0 {
+                return name.clone()
+            }
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn is_statically_exempt(path: str) -> bool {
+    let low_full = ascii_lower(path)
+    if !low_full.contains("paths")
+        && !low_full.contains("alembic")
+        && !low_full.contains("migrat")
+        && !low_full.contains(".d.ts")
+        && !low_full.contains(".config.")
+    {
+        return false
+    }
+    let name = pristine.checks.core.base_name(path)
+    if path_stem(name) == PATHS_NAME || name.ends_with(".d.ts") || ascii_lower(name).contains(".config.") {
+        return true
+    }
+    let parts = pristine.checks.core.parent_parts(path)
+    for i in 0..parts.len() {
+        let low = ascii_lower(parts[i])
+        if low == PATHS_NAME || low == "alembic" || low == "migrate" || low.contains("migration") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_finding(parsed: pristine.syntax.ParsedFile, node: u32, callee: str) -> pristine.model.Finding {
+    let line = pristine.syntax.ParsedFile.line_of(parsed, node)
+    let message = "hardcoded filesystem path in '${callee}(...)'; ${MOVE_FIX}"
+    pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Error, message)
+}
+
+priv fn has_quoted_root(text: str) -> bool {
+    for i in 0..RUST_QUOTED_ROOTS.len() {
+        if text.contains(RUST_QUOTED_ROOTS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_literal_content(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind != "string_literal" && kind != "raw_string_literal" {
+        return .None
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let quote = raw.find("\"") catch { NotFound { .. } => return .None }
+    let hashes: u64 = 0
+    for i in 0..quote {
+        if raw.byte(i) == '#' {
+            hashes += 1
+        }
+    }
+    if raw.len() < quote + 2 + hashes {
+        return .None
+    }
+    .Some(raw[(quote + 1)..(raw.len() - 1 - hashes)].clone())
+}
+
+priv fn is_rust_path_call(callee: str) -> bool {
+    for i in 0..RUST_PATH_CALLS.len() {
+        if callee.ends_with(RUST_PATH_CALLS[i]) {
+            return true
+        }
+    }
+    callee.starts_with("fs::") || callee.contains("::fs::")
+}
+
+priv fn unwrap_rust_arg(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    loop {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if kind != "reference_expression" && kind != "parenthesized_expression" {
+            return cur
+        }
+        let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, cur) else {
+            return cur
+        }
+        cur = inner
+    }
+}
+
+priv fn rust_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !has_quoted_root(parsed.text)
+        || !parsed.text.contains("::")
+        || (!parsed.text.contains("Path") && !parsed.text.contains("File") && !parsed.text.contains("fs"))
+    {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let stack: Vec<u32> = [pristine.syntax.ParsedFile.root(parsed)]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let n = pristine.syntax.ParsedFile.node(parsed, cur)
+        if n.child_count == 0 {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if kind == "call_expression" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "function") is .Some(func) {
+                let callee = pristine.syntax.ParsedFile.compact_text(parsed, func)
+                if is_rust_path_call(callee) {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "arguments") is .Some(args) {
+                        if pristine.syntax.ParsedFile.first_named_child(parsed, args) is .Some(arg) {
+                            let inner = unwrap_rust_arg(parsed, arg)
+                            if rust_literal_content(parsed, inner) is .Some(val) {
+                                let hardcoded = false
+                                for r in 0..RUST_ABSOLUTE_ROOTS.len() {
+                                    if val.starts_with(RUST_ABSOLUTE_ROOTS[r]) {
+                                        hardcoded = true
+                                        break
+                                    }
+                                }
+                                if hardcoded && !pristine.syntax.is_in_rust_test_scope(parsed, cur) {
+                                    out.push(path_finding(parsed, cur, callee))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if kind == "mod_item" || kind == "function_item" {
+            if pristine.syntax.is_in_rust_test_scope(parsed, cur) || !has_quoted_root(pristine.syntax.ParsedFile.text_of(parsed, cur)) {
+                continue
+            }
+        } else if str_in(RUST_SKIPPED_KINDS, kind) {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.children(parsed, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+priv fn target_suffixes(target: str) -> Vec<str> {
+    if target == "pathlib" {
+        [".Path"]
+    } else if target == "os" {
+        [".path.join", ".path.abspath", ".path.expanduser"]
+    } else if target == "os.path" {
+        [".join", ".abspath", ".expanduser"]
+    } else if target == "builtins" {
+        [".open"]
+    } else if target == MODULE_BINDING {
+        [".join", ".resolve", ".posix.join", ".posix.resolve", ".win32.join", ".win32.resolve"]
+    } else if target == "posix" || target == "win32" {
+        [".join", ".resolve"]
+    } else {
+        []
+    }
+}
+
+priv fn expand_bindings(bindings: Map<str, str>, direct: [str], keys: [str]) -> Set<str> {
+    let targets: Set<str> = Set.new()
+    let bkeys = bindings.keys_view()
+    for i in 0..bkeys.len() {
+        let local = bkeys[i]
+        let .Some(target) = bindings.lookup(local) else {
+            continue
+        }
+        if str_in(direct, target) {
+            targets.insert(local.clone())
+        }
+        if str_in(keys, target) {
+            let exts = target_suffixes(target)
+            for j in 0..exts.len() {
+                targets.insert("${local}${exts[j]}")
+            }
+        }
+    }
+    targets
+}
+
+priv fn python_literal_str(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "concatenated_string" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        let out = std.bytes.Bytes.new()
+        for i in 0..kids.len() {
+            let .Some(part) = python_literal_str(parsed, kids[i]) else {
+                return .None
+            }
+            out.push_str(part)
+        }
+        let joined = out.to_str() catch { std.Malformed { .. } => return .None }
+        return .Some(joined)
+    }
+    if kind != "string" {
+        return .None
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let q_idx: Option<u64> = .None
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\'' || b == '"' {
+            q_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(qi) = q_idx else {
+        return .None
+    }
+    for i in 0..qi {
+        let b = raw.byte(i)
+        if b == 'b' || b == 'B' || b == 'f' || b == 'F' {
+            return .None
+        }
+    }
+    let quote = raw.byte(qi)
+    let rest = raw[qi..raw.len()]
+    let triple = rest.len() >= 3 && rest.byte(1) == quote && rest.byte(2) == quote
+    let delim: u64 = if triple { 3 } else { 1 }
+    if rest.len() < delim * 2 {
+        return .None
+    }
+    for i in (rest.len() - delim)..rest.len() {
+        if rest.byte(i) != quote {
+            return .None
+        }
+    }
+    .Some(rest[delim..(rest.len() - delim)].clone())
+}
+
+priv fn python_has_import(parsed: pristine.syntax.ParsedFile) -> bool {
+    let text = parsed.text
+    if !text.contains("import") || (!text.contains("pathlib") && !text.contains("os") && !text.contains("builtins")) {
+        return false
+    }
+    let stmts = pristine.syntax.ParsedFile.nodes_of_any(parsed, ["import_from_statement", "import_statement"])
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "import_from_statement" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "module_name") is .Some(m) {
+                if str_in(PY_IMPORT_MODS, pristine.syntax.ParsedFile.text_of(parsed, m)) {
+                    return true
+                }
+            }
+        } else {
+            let names = pristine.syntax.ParsedFile.children_by_field(parsed, stmt, "name")
+            for j in 0..names.len() {
+                let txt = pristine.syntax.ParsedFile.text_of(parsed, names[j])
+                let head = txt.split(".")[0].split(" ")[0]
+                if str_in(PY_IMPORT_MODS, head) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn python_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let path_targets: Set<str> = Set.new()
+    let open_targets: Set<str> = Set.new()
+    if python_has_import(parsed) {
+        let bindings = pristine.syntax.python_import_bindings(parsed)
+        path_targets = expand_bindings(bindings, PYTHON_PATH_CALLS, ["pathlib", "os", "os.path"])
+        open_targets = expand_bindings(bindings, ["builtins.open"], ["builtins"])
+    }
+    if parsed.text.contains("open(") {
+        open_targets.insert("open")
+        open_targets.insert("builtins.open")
+    }
+    if path_targets.len() == 0 && open_targets.len() == 0 {
+        return []
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+        if fk != "identifier" && fk != "attribute" && fk != "member_expression" {
+            continue
+        }
+        let callee = pristine.syntax.ParsedFile.compact_text(parsed, func)
+        let is_path = path_targets.contains(callee)
+        if !is_path && !open_targets.contains(callee) {
+            continue
+        }
+        let .Some(args_node) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+            continue
+        }
+        let args = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+        let flagged = false
+        if is_path {
+            for j in 0..args.len() {
+                let a = args[j]
+                if pristine.syntax.ParsedFile.kind_of(parsed, a) == "keyword_argument" {
+                    continue
+                }
+                if pristine.syntax.ParsedFile.kind_of(parsed, a) == "identifier"
+                    && pristine.syntax.ParsedFile.text_of(parsed, a) == "__file__"
+                {
+                    flagged = true
+                    break
+                }
+                if python_literal_str(parsed, a) is .Some(v) {
+                    if !str_in(TRIVIAL_LITERALS, v) {
+                        flagged = true
+                        break
+                    }
+                }
+            }
+        } else {
+            let target: Option<u32> = .None
+            for j in 0..args.len() {
+                let a = args[j]
+                if pristine.syntax.ParsedFile.kind_of(parsed, a) != "keyword_argument" {
+                    target = .Some(a)
+                    break
+                }
+            }
+            if target.is_none() {
+                for j in 0..args.len() {
+                    let a = args[j]
+                    if pristine.syntax.ParsedFile.kind_of(parsed, a) == "keyword_argument" {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, a, "name") is .Some(nn) {
+                            if pristine.syntax.ParsedFile.text_of(parsed, nn) == "file" {
+                                target = pristine.syntax.ParsedFile.child_by_field(parsed, a, "value")
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if target is .Some(t) {
+                if python_literal_str(parsed, t) is .Some(v) {
+                    flagged = !str_in(TRIVIAL_LITERALS, v)
+                }
+            }
+        }
+        if flagged {
+            out.push(path_finding(parsed, call, callee))
+        }
+    }
+    out
+}
+
+priv fn script_str(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(nid) = node else {
+        return .None
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+    if kind != "string" && kind != "template_string" {
+        return .None
+    }
+    if kind == "template_string" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, nid)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "template_substitution" {
+                return .None
+            }
+        }
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, nid)
+    if text.len() >= 2 {
+        .Some(text[1..(text.len() - 1)].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn script_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("path") || (!parsed.text.contains("join") && !parsed.text.contains("resolve")) {
+        return []
+    }
+    let bindings: Map<str, str> = Map.new()
+    let kinds: Vec<str> = if parsed.text.contains("require") {
+        ["import_statement", "variable_declarator"]
+    } else {
+        ["import_statement"]
+    }
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        if kind == "import_statement" {
+            let src = script_str(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "source"))
+            if src is .Some(s) && str_in(PATH_MODULES, s) {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+                for j in 0..kids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "import_clause" {
+                        let ck = pristine.syntax.ParsedFile.named_children(parsed, kids[j])
+                        for k in 0..ck.len() {
+                            let c = ck[k]
+                            let ck_kind = pristine.syntax.ParsedFile.kind_of(parsed, c)
+                            if ck_kind == "identifier" || ck_kind == "namespace_import" {
+                                let local = pristine.syntax.ParsedFile.first_named_child(parsed, c) ?? c
+                                bindings.insert(pristine.syntax.ParsedFile.text_of(parsed, local), MODULE_BINDING.clone())
+                            } else if ck_kind == "named_imports" {
+                                let specs = pristine.syntax.ParsedFile.named_children(parsed, c)
+                                for m in 0..specs.len() {
+                                    let sp = specs[m]
+                                    let name_txt = match pristine.syntax.ParsedFile.child_by_field(parsed, sp, "name") {
+                                        .Some(nn) => pristine.syntax.ParsedFile.text_of(parsed, nn)
+                                        .None => ""
+                                    }
+                                    let local_txt = match pristine.syntax.ParsedFile.child_by_field(parsed, sp, "alias") {
+                                        .Some(an) => pristine.syntax.ParsedFile.text_of(parsed, an)
+                                        .None => name_txt.clone()
+                                    }
+                                    bindings.insert(local_txt, name_txt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, val) != "call_expression" {
+                continue
+            }
+            let .Some(fn_n) = pristine.syntax.ParsedFile.child_by_field(parsed, val, "function") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.text_of(parsed, fn_n) != "require" {
+                continue
+            }
+            let .Some(args_n) = pristine.syntax.ParsedFile.child_by_field(parsed, val, "arguments") else {
+                continue
+            }
+            let first = pristine.syntax.ParsedFile.first_named_child(parsed, args_n)
+            if script_str(parsed, first) is .Some(mod_s) && str_in(PATH_MODULES, mod_s) {
+                let target = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") ?? node
+                let tk = pristine.syntax.ParsedFile.kind_of(parsed, target)
+                if tk == "identifier" {
+                    bindings.insert(pristine.syntax.ParsedFile.text_of(parsed, target), MODULE_BINDING.clone())
+                } else if tk == "object_pattern" {
+                    let props = pristine.syntax.ParsedFile.named_children(parsed, target)
+                    for p in 0..props.len() {
+                        let item = props[p]
+                        let k_txt = match pristine.syntax.ParsedFile.child_by_field(parsed, item, "key") {
+                            .Some(kn) => pristine.syntax.ParsedFile.text_of(parsed, kn)
+                            .None => pristine.syntax.ParsedFile.text_of(parsed, item)
+                        }
+                        let v_txt = match pristine.syntax.ParsedFile.child_by_field(parsed, item, "value") {
+                            .Some(vn) => pristine.syntax.ParsedFile.text_of(parsed, vn)
+                            .None => pristine.syntax.ParsedFile.text_of(parsed, item)
+                        }
+                        bindings.insert(v_txt, k_txt)
+                    }
+                }
+            }
+        }
+    }
+    let targets = expand_bindings(bindings, SCRIPT_PATH_METHODS, [MODULE_BINDING, "posix", "win32"])
+    if targets.len() == 0 {
+        return []
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+        if fk != "identifier" && fk != "attribute" && fk != "member_expression" {
+            continue
+        }
+        let callee = pristine.syntax.ParsedFile.compact_text(parsed, func)
+        if !targets.contains(callee) {
+            continue
+        }
+        let .Some(args_n) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+            continue
+        }
+        let args = pristine.syntax.ParsedFile.named_children(parsed, args_n)
+        for j in 0..args.len() {
+            let a = args[j]
+            let is_lit = match script_str(parsed, .Some(a)) {
+                .Some(s) => !str_in(TRIVIAL_LITERALS, s)
+                .None => false
+            }
+            let is_anchor = str_in(SCRIPT_PATH_ANCHORS, pristine.syntax.ParsedFile.compact_text(parsed, a))
+            if is_lit || is_anchor {
+                out.push(path_finding(parsed, call, callee))
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || is_statically_exempt(parsed.path) {
+        return []
+    }
+    match parsed.language {
+        .Python => python_findings(parsed)
+        .Rust => rust_findings(parsed)
+        .JavaScript | .TypeScript | .Tsx => script_findings(parsed)
+        .Blood => []
+    }
+}
+
+test "str_14_spec_matches_contract" {
+    let fc = file_check()
+    assert fc.entry.check_id == "STR-14"
+    assert fc.entry.title == "Canonical Filesystem Paths"
+    assert fc.lang_mask == pristine.checks.LANGS_ALL_CORE
+}
+
+test "str_14_flags_rust_hardcoded_path_exempts_paths_module" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "use std::path::Path;\npub fn load() -> &'static Path { Path::new(\"/var/app/orders.json\") }\n"
+        let bad = pristine.syntax.ParsedFile.parse("src/orders/loader.rs", .Rust, src, false)
+        let found = run(bad)
+        assert found.len() == 1
+        assert found[0].check_id == "STR-14"
+        assert found[0].severity == .Error
+
+        let ok = pristine.syntax.ParsedFile.parse("src/paths.rs", .Rust, src, false)
+        assert run(ok).len() == 0
+    }
+}

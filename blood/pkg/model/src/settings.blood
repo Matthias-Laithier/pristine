@@ -1,0 +1,19 @@
+namespace pristine.model
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub cache_dir: Option<str>,
+    pub grammar_cache_dir: Option<str>,
+}
+
+pub fn Settings.from_env() -> Settings needs { std.sys.Env } {
+    let cache = std.sys.Env.var("PRISTINE_CACHE_DIR")
+    let grammar: Option<str> = match std.sys.Env.var("TREE_SITTER_LANGUAGE_PACK_CACHE_DIR") {
+        .Some(v) => .Some(v),
+        .None => std.sys.Env.var("TSLP_CACHE_DIR"),
+    }
+    Settings {
+        cache_dir: cache,
+        grammar_cache_dir: grammar,
+    }
+}

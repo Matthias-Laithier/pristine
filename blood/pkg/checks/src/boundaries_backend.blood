@@ -1,0 +1,850 @@
+/// Shared backend (Python decorator/framework and Rust Axum/Actix/Rocket) boundary helpers.
+namespace pristine.checks.boundaries
+
+pub const RESOURCES_CHECK_ID: str = "SAFE-28"
+pub const CACHES_CHECK_ID: str = "SAFE-29"
+pub const FASTAPI_CHECK_ID: str = "SAFE-30"
+pub const SQLALCHEMY_CHECK_ID: str = "SAFE-31"
+pub const LOOPS_CHECK_ID: str = "SAFE-32"
+pub const PYDANTIC_CHECK_ID: str = "SAFE-33"
+pub const PY_FUNCTION: str = "function_definition"
+pub const PY_DECORATED: str = "decorated_definition"
+pub const PY_CALL: str = "call"
+pub const SCOPE_BREAK: [str; 2] = ["function_definition", "lambda"]
+pub const PY_SCOPE_BREAK: [str; 3] = ["function_definition", "lambda", "class_definition"]
+
+priv const RUST_LOCAL_DEF_KINDS: [str; 5] = ["struct_item", "enum_item", "type_item", "function_item", "mod_item"]
+priv const RUST_RELATIVE_ROOTS: [str; 3] = ["crate", "self", "super"]
+priv const RUST_ROUTE_ATTRS: [str; 5] = ["get", "post", "put", "patch", "delete"]
+priv const RUST_PAREN_ROUTE_ATTRS: [str; 3] = ["head", "options", "route"]
+priv const RUST_ROUTE_METHODS: [str; 8] = ["get", "post", "put", "patch", "delete", "head", "options", "any"]
+priv const RUST_GENERIC_EXTRACTORS: [str; 4] = ["State", "Json", "Path", "Query"]
+priv const RUST_AXUM_GENERIC_EXTRACTORS: [str; 4] = ["Extension", "ConnectInfo", "Form", "TypedHeader"]
+priv const CACHE_DECORATORS: [str; 2] = ["functools.cache", "functools.lru_cache"]
+priv const CLASSMETHODS: [str; 2] = ["classmethod", "builtins.classmethod"]
+priv const NON_PARAM_KINDS: [str; 3] = ["positional_separator", "keyword_separator", "comment"]
+
+pub fn token_set(tokens: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let cur = ""
+    let idx: u64 = 0
+    while idx < tokens.len() {
+        let dec = std.text.decode_char(tokens, idx)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        let ch = dec.c
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if !cur.is_empty() {
+                out.insert(move cur)
+                cur = ""
+            }
+        } else {
+            cur.push(tokens[idx..(idx + step)])
+        }
+        idx += step
+    }
+    if !cur.is_empty() {
+        out.insert(move cur)
+    }
+    out
+}
+
+pub fn mentions_any(haystack: str, tokens: [str]) -> bool {
+    for i in 0..tokens.len() {
+        if haystack.contains(tokens[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn head(callee_name: str) -> str {
+    let dot = callee_name.find(".") catch { NotFound { .. } => callee_name.len() }
+    callee_name[0..dot].clone()
+}
+
+pub fn arguments_without_comments(parsed: pristine.syntax.ParsedFile, call: u32) -> Vec<u32> {
+    call_arguments(parsed, call)
+}
+
+pub fn decorator_expr(parsed: pristine.syntax.ParsedFile, decorator: u32) -> Option<u32> {
+    pristine.syntax.ParsedFile.first_named_child(parsed, decorator)
+}
+
+pub fn expr_callee(parsed: pristine.syntax.ParsedFile, expr: u32) -> str {
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) == PY_CALL {
+        callee(parsed, expr)
+    } else {
+        pristine.syntax.ParsedFile.text_of(parsed, expr)
+    }
+}
+
+pub fn heads_for(bindings: Map<str, str>, targets: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    bindings.for_each { k, v =>
+        if targets.contains(v) {
+            let _ = out.insert(k.clone())
+        }
+    }
+    out
+}
+
+pub fn imports_under(bindings: Map<str, str>, root: str) -> bool {
+    let found = false
+    let prefix = "${root}."
+    bindings.for_each { _, target =>
+        if target == root || target.starts_with(prefix) {
+            found = true
+        }
+    }
+    found
+}
+
+pub fn call_arg_or_kw(
+    parsed: pristine.syntax.ParsedFile,
+    call: u32,
+    key: str,
+    prefer_kw: bool,
+) -> Option<u32> {
+    let args = arguments_without_comments(parsed, call)
+    let kws = keyword_values(parsed, args.view_of())
+    let kw = kws.lookup(key)
+    if prefer_kw && kw.is_some() {
+        return kw
+    }
+    let pos = positional_arguments(parsed, args.view_of())
+    if pos.len() > 0 {
+        .Some(pos[0])
+    } else {
+        kw
+    }
+}
+
+pub fn decorator_target(parsed: pristine.syntax.ParsedFile, decorator: u32) -> (Option<u32>, str) {
+    let .Some(expr) = decorator_expr(parsed, decorator) else {
+        return (.None, "")
+    }
+    (.Some(expr), expr_callee(parsed, expr))
+}
+
+pub fn has_decorator(parsed: pristine.syntax.ParsedFile, decorated: u32, names: [str]) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, decorated)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "decorator" {
+            let (_, raw) = decorator_target(parsed, kids[i])
+            if pristine.syntax.contains_str(names, raw) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn decorator_parameter_count(parsed: pristine.syntax.ParsedFile, decorated: u32, func: u32) -> u64 {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else {
+        return 0
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    let count: u64 = 0
+    for i in 0..kids.len() {
+        if !pristine.syntax.contains_str(NON_PARAM_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            count += 1
+        }
+    }
+    if has_decorator(parsed, decorated, CLASSMETHODS) && count > 0 {
+        count - 1
+    } else {
+        count
+    }
+}
+
+priv fn is_zero_maxsize(parsed: pristine.syntax.ParsedFile, expr: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) != PY_CALL {
+        return false
+    }
+    let .Some(node) = call_arg_or_kw(parsed, expr, "maxsize", true) else {
+        return false
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '(' || raw.byte(start) == ')' || raw.byte(start) == ' ') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '(' || raw.byte(end - 1) == ')' || raw.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    let trimmed = raw[start..end].clone()
+    trimmed == "0" || trimmed == "False"
+}
+
+priv fn is_cache_decorator_expr(parsed: pristine.syntax.ParsedFile, expr: u32, bindings: Map<str, str>) -> bool {
+    let .Some(q) = qualified(expr_callee(parsed, expr), bindings) else {
+        return false
+    }
+    if q == "functools.cache" {
+        true
+    } else if q == "functools.lru_cache" {
+        !is_zero_maxsize(parsed, expr)
+    } else {
+        false
+    }
+}
+
+pub fn has_cache_decorator(parsed: pristine.syntax.ParsedFile, func: u32, bindings: Map<str, str>) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, func) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != PY_DECORATED {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "decorator" {
+            if decorator_expr(parsed, kids[i]) is .Some(expr) {
+                if is_cache_decorator_expr(parsed, expr, bindings) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn maxsize_arg(parsed: pristine.syntax.ParsedFile, arguments: [u32]) -> Option<u32> {
+    let kws = keyword_values(parsed, arguments)
+    let maxsize: Option<u32> = kws.lookup("maxsize")
+    if maxsize.is_none() {
+        let pos = positional_arguments(parsed, arguments)
+        if pos.len() > 0 {
+            maxsize = .Some(pos[0])
+        }
+    }
+    while maxsize is .Some(node) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "parenthesized_expression" {
+            break
+        }
+        maxsize = pristine.syntax.ParsedFile.first_named_child(parsed, node)
+    }
+    maxsize
+}
+
+pub fn attribute_call(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(u32, str)> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" {
+        return .None
+    }
+    let m = node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute"))
+    .Some((func, m))
+}
+
+pub fn py_string_content(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    let out = ""
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "string_content" {
+            out.push(pristine.syntax.ParsedFile.text_of(parsed, kids[i]))
+        }
+    }
+    out
+}
+
+pub fn backend_error(parsed: pristine.syntax.ParsedFile, line: u64, check_id: str, message: str) -> pristine.model.Finding {
+    pristine.model.Finding.code(parsed.path, line, check_id, .Error, message)
+}
+
+pub fn backend_warning(parsed: pristine.syntax.ParsedFile, line: u64, check_id: str, message: str) -> pristine.model.Finding {
+    pristine.model.Finding.code(parsed.path, line, check_id, .Warning, message)
+}
+
+pub fn sorted_findings(move findings: Vec<pristine.model.Finding>) -> Vec<pristine.model.Finding> {
+    if findings.len() > 1 {
+        findings.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    move findings
+}
+
+pub fn unwrap_await_expr(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<u32> {
+    let cur = node
+    while cur is .Some(id) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, id)
+        if kind != "await" && kind != "parenthesized_expression" {
+            return .Some(id)
+        }
+        cur = pristine.syntax.ParsedFile.first_named_child(parsed, id)
+    }
+    .None
+}
+
+// Rust backend support helpers (Axum / Actix / Rocket)
+
+pub fn rust_function_node(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let field_name = if pristine.syntax.ParsedFile.kind_of(parsed, call) == "macro_invocation" {
+        "macro"
+    } else {
+        "function"
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, field_name) else {
+        return .None
+    }
+    while pristine.syntax.ParsedFile.kind_of(parsed, func) == "generic_function" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "function") else {
+            return .None
+        }
+        func = inner
+    }
+    .Some(func)
+}
+
+priv fn rust_full_path_text(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "generic_function" || kind == "generic_type" || kind == "generic_type_with_turbofish" {
+        let inner: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") {
+            .Some(n) => .Some(n),
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, node, "type"),
+        }
+        return match inner {
+            .Some(n) => rust_full_path_text(parsed, n),
+            .None => "",
+        }
+    }
+    if kind == "scoped_identifier" || kind == "scoped_type_identifier" {
+        let p = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "path") {
+            .Some(n) => rust_full_path_text(parsed, n),
+            .None => "",
+        }
+        let n = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "name"))
+        return if p.is_empty() { n } else { "${p}::${n}" }
+    }
+    if kind == "field_expression" {
+        let v = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") {
+            .Some(n) => rust_full_path_text(parsed, n),
+            .None => "",
+        }
+        let f = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "field"))
+        return "${v}.${f}"
+    }
+    compact_node(parsed, node)
+}
+
+pub fn rust_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    let .Some(func) = rust_function_node(parsed, call) else {
+        return ""
+    }
+    let path = rust_full_path_text(parsed, func)
+    if pristine.syntax.ParsedFile.text_of(parsed, func).starts_with("::") && !path.starts_with("::") {
+        "::${path}"
+    } else {
+        path
+    }
+}
+
+pub fn rust_method(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(func) = rust_function_node(parsed, call) else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+        .Some(compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field")))
+    } else {
+        .None
+    }
+}
+
+pub fn rust_path_matches(value: str, target: str) -> bool {
+    if value == target {
+        return true
+    }
+    if value.ends_with(target) && value.len() > target.len() + 1 {
+        let prefix_end = value.len() - target.len()
+        return value.byte(prefix_end - 1) == ':' && value.byte(prefix_end - 2) == ':'
+    }
+    false
+}
+
+priv fn rust_import_root(text: str, root: str) -> bool {
+    let start = text.find("use") catch { NotFound { .. } => return false }
+    let i = start + 3
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    while i + 1 < text.len() && text.byte(i) == ':' && text.byte(i + 1) == ':' {
+        i += 2
+    }
+    let rest = text[i..text.len()].clone()
+    if !rest.starts_with(root) {
+        return false
+    }
+    let after_idx = root.len()
+    if after_idx >= rest.len() {
+        return true
+    }
+    let b = rest.byte(after_idx)
+    b == ':' || b == ';' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn rust_in_nested_mod(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "mod_item" {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+pub fn rust_has_import(parsed: pristine.syntax.ParsedFile, roots: [str]) -> bool {
+    let sem = pristine.syntax.RustFileSemantics.build(parsed)
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "use_declaration")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if pristine.syntax.RustFileSemantics.in_test_scope(sem, parsed, d)
+            || (sem.has_mod_item && rust_in_nested_mod(parsed, d))
+        {
+            continue
+        }
+        let text = pristine.syntax.ParsedFile.text_of(parsed, d)
+        for j in 0..roots.len() {
+            if rust_import_root(text, roots[j]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn rust_string_value(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind != "string_literal" && kind != "raw_string_literal" {
+        return .None
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let quote = raw.find("\"") catch { NotFound { .. } => return .None }
+    let hashes: u64 = 0
+    for i in 0..quote {
+        if raw.byte(i) == '#' {
+            hashes += 1
+        }
+    }
+    if raw.len() < quote + 2 + hashes {
+        return .None
+    }
+    let end = raw.len() - 1 - hashes
+    .Some(raw[(quote + 1)..end].clone())
+}
+
+pub fn rust_first_argument(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    rust_nth_argument(parsed, call, 0)
+}
+
+pub fn rust_second_argument(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    rust_nth_argument(parsed, call, 1)
+}
+
+pub fn rust_first_string(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) == "macro_invocation" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, call)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "token_tree" {
+                let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, kids[i])
+                for j in 0..sub.len() {
+                    if rust_string_value(parsed, sub[j]) is .Some(val) {
+                        return .Some(val)
+                    }
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    let .Some(arg) = rust_first_argument(parsed, call) else {
+        return .None
+    }
+    rust_string_value(parsed, arg)
+}
+
+pub fn is_usize_max(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let raw = compact_node(parsed, node)
+    let i: u64 = 0
+    while i + 1 < raw.len() && raw.byte(i) == ':' && raw.byte(i + 1) == ':' {
+        i += 2
+    }
+    let t = raw[i..raw.len()].clone()
+    t == "usize::MAX" || t == "std::usize::MAX" || t == "core::usize::MAX"
+}
+
+pub struct RustBindings {
+    pub aliases: Map<str, str>
+    pub globs: Set<str>
+    pub roots: Set<str>
+    pub local_defs: Set<str>
+}
+
+priv fn join_rust_use_path(prefix: str, segment: str) -> str {
+    let i: u64 = 0
+    while i + 1 < segment.len() && segment.byte(i) == ':' && segment.byte(i + 1) == ':' {
+        i += 2
+    }
+    let seg = segment[i..segment.len()].clone()
+    if seg.is_empty() || (seg == "self" && !prefix.is_empty()) {
+        return prefix.clone()
+    }
+    if prefix.is_empty() {
+        seg
+    } else {
+        "${prefix}::${seg}"
+    }
+}
+
+priv fn record_rust_root(mut b: RustBindings, full: str) {
+    let root = full.clone()
+    let i: u64 = 0
+    while i + 1 < full.len() {
+        if full.byte(i) == ':' && full.byte(i + 1) == ':' {
+            root = full[0..i].clone()
+            break
+        }
+        i += 1
+    }
+    if !root.is_empty() && !pristine.syntax.contains_str(RUST_RELATIVE_ROOTS, root) {
+        let _ = b.roots.insert(root.clone())
+    }
+}
+
+priv fn collect_rust_binding_tree(
+    parsed: pristine.syntax.ParsedFile,
+    mut b: RustBindings,
+    node: u32,
+    prefix: str,
+) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "identifier" || kind == "scoped_identifier" || kind == "self" {
+        let path = join_rust_use_path(prefix, compact_node(parsed, node))
+        record_rust_root(mut b, path)
+        let leaf = rust_path_tail(path)
+        if !leaf.is_empty() {
+            b.aliases.insert(move leaf, move path)
+        }
+    } else if kind == "use_as_clause" {
+        let alias = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "alias"))
+        let raw_path = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "path"))
+        let full = join_rust_use_path(prefix, raw_path)
+        record_rust_root(mut b, full)
+        if !alias.is_empty() && alias != "_" && !full.is_empty() {
+            b.aliases.insert(move alias, move full)
+        }
+    } else if kind == "use_wildcard" {
+        let inner = match pristine.syntax.ParsedFile.first_named_child(parsed, node) {
+            .Some(c) => compact_node(parsed, c),
+            .None => "",
+        }
+        let full = join_rust_use_path(prefix, inner)
+        if !full.is_empty() {
+            record_rust_root(mut b, full)
+            let _ = b.globs.insert(move full)
+        }
+    } else if kind == "scoped_use_list" {
+        let next_prefix = join_rust_use_path(
+            prefix,
+            compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "path")),
+        )
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "list") is .Some(list) {
+            collect_rust_binding_tree(parsed, mut b, list, next_prefix)
+        }
+    } else if kind == "use_list" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            collect_rust_binding_tree(parsed, mut b, kids[i], prefix)
+        }
+    }
+}
+
+pub fn RustBindings.from_container(parsed: pristine.syntax.ParsedFile, container: u32) -> RustBindings {
+    let b = RustBindings {
+        aliases: Map.new(),
+        globs: Set.new(),
+        roots: Set.new(),
+        local_defs: Set.new(),
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, container)
+    for i in 0..kids.len() {
+        let item = kids[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, item) {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, item)
+        if kind == "use_declaration" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, item, "argument") is .Some(arg) {
+                collect_rust_binding_tree(parsed, mut b, arg, "")
+            }
+        } else if pristine.syntax.contains_str(RUST_LOCAL_DEF_KINDS, kind) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, item, "name") is .Some(n) {
+                b.local_defs.insert(pristine.syntax.ParsedFile.text_of(parsed, n))
+            }
+        }
+    }
+    b
+}
+
+pub fn RustBindings.has_root(b: RustBindings, roots: [str]) -> bool {
+    for i in 0..roots.len() {
+        if b.roots.contains(roots[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RustBindings.resolve(b: RustBindings, raw: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < raw.len() && raw.byte(i) == ':' && raw.byte(i + 1) == ':' {
+        i += 2
+    }
+    let trimmed = raw[i..raw.len()].clone()
+    let j: u64 = 0
+    while j + 1 < trimmed.len() {
+        if trimmed.byte(j) == ':' && trimmed.byte(j + 1) == ':' {
+            let h = trimmed[0..j].clone()
+            let rest = trimmed[(j + 2)..trimmed.len()].clone()
+            return match b.aliases.lookup(h) {
+                .Some(target) => .Some("${target}::${rest}"),
+                .None => .None,
+            }
+        }
+        j += 1
+    }
+    b.aliases.lookup(trimmed)
+}
+
+pub fn RustBindings.matches_any(b: RustBindings, raw: str, targets: [str]) -> bool {
+    if raw.starts_with("::") {
+        let abs = raw[2..raw.len()].clone()
+        return pristine.syntax.contains_str(targets, abs)
+    }
+    if RustBindings.resolve(b, raw) is .Some(resolved) {
+        return pristine.syntax.contains_str(targets, resolved)
+    }
+    let h = raw.clone()
+    let j: u64 = 0
+    while j + 1 < raw.len() {
+        if raw.byte(j) == ':' && raw.byte(j + 1) == ':' {
+            h = raw[0..j].clone()
+            break
+        }
+        j += 1
+    }
+    if pristine.syntax.contains_str(RUST_RELATIVE_ROOTS, h) || b.local_defs.contains(h) {
+        return false
+    }
+    if pristine.syntax.contains_str(targets, raw) {
+        return true
+    }
+    let found = false
+    let globs = b.globs.items_view()
+    for i in 0..globs.len() {
+        let candidate = "${globs[i]}::${raw}"
+        if pristine.syntax.contains_str(targets, candidate) {
+            found = true
+            break
+        }
+    }
+    found
+}
+
+pub struct RouteContext {
+    pub axum: bool
+    pub actix: bool
+    pub registered_handlers: Set<str>
+    pub route_attr_fns: Set<u64>
+}
+
+priv fn is_rust_route_attribute(parsed: pristine.syntax.ParsedFile, attribute: u32) -> bool {
+    let text = compact_node(parsed, attribute)
+    let inner = if text.starts_with("#[") && text.ends_with("]") {
+        text[2..(text.len() - 1)].clone()
+    } else if text.starts_with("#![") && text.ends_with("]") {
+        text[3..(text.len() - 1)].clone()
+    } else {
+        return false
+    }
+    let has_parens = inner.contains("(")
+    let paren_idx = inner.find("(") catch { NotFound { .. } => inner.len() }
+    let leaf = rust_path_tail(inner[0..paren_idx].clone())
+    pristine.syntax.contains_str(RUST_ROUTE_ATTRS, leaf)
+        || (has_parens && pristine.syntax.contains_str(RUST_PAREN_ROUTE_ATTRS, leaf))
+}
+
+priv fn next_non_attr_sibling(parsed: pristine.syntax.ParsedFile, attr: u32) -> Option<u32> {
+    let cur = pristine.syntax.ParsedFile.next_named_sibling(parsed, attr)
+    while cur is .Some(node) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        if k != "attribute_item"
+            && k != "attributes"
+            && k != "line_comment"
+            && k != "block_comment"
+            && k != "doc_comment"
+        {
+            return .Some(node)
+        }
+        cur = pristine.syntax.ParsedFile.next_named_sibling(parsed, node)
+    }
+    .None
+}
+
+priv fn is_axum_method_router_call(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    if rust_method(parsed, call) is .Some(name) {
+        return pristine.syntax.contains_str(RUST_ROUTE_METHODS, name)
+    }
+    let leaf = rust_path_tail(rust_callee(parsed, call))
+    pristine.syntax.contains_str(RUST_ROUTE_METHODS, leaf)
+}
+
+priv fn is_actix_route_chain(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(func) = rust_function_node(parsed, call) else {
+        return false
+    }
+    let text = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "value"))
+    text.contains("web::") || text.contains("resource(") || text.contains("route(")
+}
+
+priv fn add_handler_ident(parsed: pristine.syntax.ParsedFile, call: u32, mut handlers: Set<str>) {
+    if rust_first_argument(parsed, call) is .Some(arg) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, arg) == "identifier" {
+            let _ = handlers.insert(pristine.syntax.ParsedFile.text_of(parsed, arg))
+        }
+    }
+}
+
+priv fn unwrap_extractor_type(parsed: pristine.syntax.ParsedFile, ty: u32) -> u32 {
+    let cur = ty
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "reference_type" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type") else {
+            break
+        }
+        cur = inner
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, cur) != "generic_type" {
+        return cur
+    }
+    let base = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type"))
+    let leaf = rust_path_tail(base)
+    if leaf != "Option" && leaf != "Result" {
+        return cur
+    }
+    let .Some(targs) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type_arguments") else {
+        return cur
+    }
+    let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, targs) else {
+        return cur
+    }
+    unwrap_extractor_type(parsed, first)
+}
+
+priv fn is_extractor_type(parsed: pristine.syntax.ParsedFile, ty: u32, axum: bool, actix: bool) -> bool {
+    let unwrapped = unwrap_extractor_type(parsed, ty)
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, unwrapped)
+    if kind == "generic_type" {
+        let raw = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, unwrapped, "type"))
+        let i: u64 = 0
+        while i + 1 < raw.len() && raw.byte(i) == ':' && raw.byte(i + 1) == ':' {
+            i += 2
+        }
+        let base = raw[i..raw.len()].clone()
+        let leaf = rust_path_tail(base)
+        return base.starts_with("axum::extract::")
+            || pristine.syntax.contains_str(RUST_GENERIC_EXTRACTORS, leaf)
+            || rust_path_matches(base, "web::Data")
+            || rust_path_matches(base, "web::Form")
+            || (axum && pristine.syntax.contains_str(RUST_AXUM_GENERIC_EXTRACTORS, leaf))
+            || (actix && leaf == "Data")
+    }
+    if kind == "type_identifier" || kind == "scoped_type_identifier" {
+        let raw = compact_node(parsed, unwrapped)
+        let i: u64 = 0
+        while i + 1 < raw.len() && raw.byte(i) == ':' && raw.byte(i + 1) == ':' {
+            i += 2
+        }
+        let base = raw[i..raw.len()].clone()
+        let leaf = rust_path_tail(base)
+        return base.starts_with("axum::extract::")
+            || leaf == "HttpRequest"
+            || rust_path_matches(base, "web::Payload")
+            || (axum && leaf == "Multipart")
+    }
+    false
+}
+
+pub fn RouteContext.new(parsed: pristine.syntax.ParsedFile) -> RouteContext {
+    let axum = rust_has_import(parsed, ["axum"])
+    let actix = rust_has_import(parsed, ["actix_web"])
+    let handlers: Set<str> = Set.new()
+    if axum || actix {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if rust_method(parsed, call) is .Some(m) {
+                if m == "route" && axum {
+                    if rust_second_argument(parsed, call) is .Some(router_arg) {
+                        let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, router_arg)
+                        for j in 0..sub.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, sub[j]) == "call_expression"
+                                && is_axum_method_router_call(parsed, sub[j])
+                            {
+                                add_handler_ident(parsed, sub[j], mut handlers)
+                            }
+                        }
+                    }
+                } else if m == "to" && actix && is_actix_route_chain(parsed, call) {
+                    add_handler_ident(parsed, call, mut handlers)
+                }
+            }
+        }
+    }
+    let attr_fns: Set<u64> = Set.new()
+    if parsed.text.contains("#") && parsed.text.contains("[") {
+        let attr_kinds: [str; 2] = ["attribute_item", "attributes"]
+        let attrs = pristine.syntax.ParsedFile.nodes_of_any(parsed, attr_kinds)
+        for i in 0..attrs.len() {
+            if is_rust_route_attribute(parsed, attrs[i]) {
+                if next_non_attr_sibling(parsed, attrs[i]) is .Some(target) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, target) == "function_item" {
+                        attr_fns.insert(pristine.syntax.ParsedFile.node(parsed, target).start_byte.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    RouteContext {
+        axum: axum,
+        actix: actix,
+        registered_handlers: move handlers,
+        route_attr_fns: move attr_fns,
+    }
+}
+
+pub fn RouteContext.is_route_function(ctx: RouteContext, parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    if ctx.route_attr_fns.contains(pristine.syntax.ParsedFile.node(parsed, func).start_byte.to_u64()) {
+        return true
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "name") is .Some(n) {
+        if ctx.registered_handlers.contains(pristine.syntax.ParsedFile.text_of(parsed, n)) {
+            return true
+        }
+    }
+    if pristine.syntax.ParsedFile.is_async(parsed, func) {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") is .Some(params) {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+            for i in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "parameter" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "type") is .Some(ty) {
+                        if is_extractor_type(parsed, ty, ctx.axum, ctx.actix) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,986 @@
+namespace pristine.project
+
+// ESLint flat config static parser & ESLint strictness checks.
+// Mirrors src/project/strictness/linting/eslint_flat/* and src/project/strictness/linting/typescript.rs.
+
+pub const ESLINT_SUPPORTED_CONFIG: str = ".eslintrc.json"
+pub const ESLINT_PACKAGE_CONFIG: str = "package.json"
+priv const ESLINT_PACKAGE_KEY: str = "eslintConfig"
+pub const ESLINT_UNSUPPORTED_MODE: str = "uses a configuration mode pristine does not statically support"
+pub const ESLINT_UNSUPPORTED_LOCATION: str = "uses a configuration location pristine does not statically support"
+pub const ESLINT_DYNAMIC_FLAT: str = "uses dynamic flat configuration that pristine cannot statically verify"
+pub const ESLINT_STRICT_PRESET: str = "@typescript-eslint/strict-type-checked"
+pub const ESLINT_REACT_HOOKS_PRESET: str = "plugin:react-hooks/recommended"
+pub const ESLINT_JSX_A11Y_PRESET: str = "plugin:jsx-a11y/recommended"
+
+priv const ESLINT_FIX: str = "enable @typescript-eslint/strict-type-checked, no-floating-promises, no-explicit-any, no-misused-promises, and switch-exhaustiveness-check (plus react-hooks and jsx-a11y in React projects)"
+priv const ESLINT_UNUSED_DISABLE_WARNING: str = "ESLint explicitly disables \"reportUnusedDisableDirectives\"; remove the override or set it to \"warn\" or \"error\""
+priv const ESLINT_UNPROVED_PRESET: str = "the explicit rules do not prove the @typescript-eslint/strict-type-checked preset"
+priv const ESLINT_UNKNOWN_EXTENDS: str = "the extends configuration does not include a supported strict preset"
+priv const BROAD_ESLINT_FILES: str = "* ** **/*.ts **/*.tsx **/*.{ts,tsx} **/*.{js,jsx,ts,tsx} src/** src/**/*.ts src/**/*.tsx app/** app/**/*.ts app/**/*.tsx"
+priv const STRICT_TS_NAMES: str = "strictTypeChecked strictTypeCheckedOnly recommendedTypeChecked recommendedTypeCheckedOnly strict-type-checked recommended-type-checked"
+priv const BENIGN_TS_NAMES: str = "recommended strict stylistic stylisticTypeChecked stylisticTypeCheckedOnly base eslintRecommended"
+priv const MAX_FLAT_DEPTH: u64 = 64
+
+pub fn supported_flat_configs() -> Vec<str> {
+    ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts"]
+}
+
+@derive(Copy, Eq, Show)
+pub enum EsTokenKind {
+    Str,
+    Dyn,
+    Spread,
+    Num,
+    Id,
+    Punct,
+    Other,
+}
+
+@derive(Eq, Show)
+pub struct EsToken {
+    pub kind: EsTokenKind,
+    pub value: str,
+}
+
+priv fn es_punct(ch: str) -> EsToken {
+    EsToken { kind: .Punct, value: ch.clone() }
+}
+
+priv fn EsToken.is_punct(tok: EsToken, ch: str) -> bool {
+    tok.kind == .Punct && tok.value == ch
+}
+
+priv fn EsToken.is_id(tok: EsToken, name: str) -> bool {
+    tok.kind == .Id && tok.value == name
+}
+
+priv fn is_es_id_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn is_es_decl_kw(v: str) -> bool {
+    v == "const" || v == "let" || v == "var"
+}
+
+priv fn is_es_punct_byte(b: u8) -> bool {
+    b == '{' || b == '}' || b == '(' || b == ')' || b == '[' || b == ']' || b == ':' || b == ',' || b == '.' || b == ';' || b == '=' || b == '?'
+}
+
+priv fn es_literal_end(text: str, start: u64, quote: u8, literal_only: bool) -> Option<u64> {
+    let n = text.len()
+    let i = start + 1
+    while i < n {
+        let b = text.byte(i)
+        if b == '\\' {
+            if (literal_only && quote == '`') || i + 1 >= n || text.byte(i + 1) == '\n' {
+                return .None
+            }
+            i += 2
+            continue
+        }
+        if b == '\n' && quote != '`' {
+            return .None
+        }
+        if literal_only && quote == '`' && b == '$' {
+            return .None
+        }
+        if b == quote {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn es_tokenize(text: str) -> Vec<EsToken> {
+    let n = text.len()
+    let tokens: Vec<EsToken> = []
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if is_ascii_ws(b) {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            let found_end: Option<u64> = .None
+            let k = i + 2
+            while k + 1 < n {
+                if text.byte(k) == '*' && text.byte(k + 1) == '/' {
+                    found_end = .Some(k + 2)
+                    break
+                }
+                k += 1
+            }
+            match found_end {
+                .Some(e) => { i = e },
+                .None => {
+                    tokens.push(EsToken { kind: .Other, value: "/" })
+                    i += 1
+                },
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            match es_literal_end(text, i, b, false) {
+                .Some(e) => {
+                    tokens.push(EsToken { kind: .Str, value: text[(i + 1)..(e - 1)].clone() })
+                    i = e
+                },
+                .None => {
+                    tokens.push(EsToken { kind: .Other, value: text[i..(i + 1)].clone() })
+                    i += 1
+                },
+            }
+            continue
+        }
+        if b == '`' {
+            match es_literal_end(text, i, '`', true) {
+                .Some(e) => {
+                    tokens.push(EsToken { kind: .Str, value: text[(i + 1)..(e - 1)].clone() })
+                    i = e
+                },
+                .None => {
+                    match es_literal_end(text, i, '`', false) {
+                        .Some(e2) => {
+                            tokens.push(EsToken { kind: .Dyn, value: text[i..e2].clone() })
+                            i = e2
+                        },
+                        .None => {
+                            tokens.push(EsToken { kind: .Other, value: "`" })
+                            i += 1
+                        },
+                    }
+                },
+            }
+            continue
+        }
+        if b == '=' && i + 1 < n && text.byte(i + 1) == '>' {
+            tokens.push(EsToken { kind: .Dyn, value: "=>" })
+            i += 2
+            continue
+        }
+        if b == '.' && i + 2 < n && text.byte(i + 1) == '.' && text.byte(i + 2) == '.' {
+            tokens.push(EsToken { kind: .Spread, value: "..." })
+            i += 3
+            continue
+        }
+        if is_ascii_digit(b) {
+            let e = i
+            while e < n && is_ascii_digit(text.byte(e)) { e += 1 }
+            if e + 1 < n && text.byte(e) == '.' && is_ascii_digit(text.byte(e + 1)) {
+                e += 1
+                while e < n && is_ascii_digit(text.byte(e)) { e += 1 }
+            }
+            tokens.push(EsToken { kind: .Num, value: text[i..e].clone() })
+            i = e
+            continue
+        }
+        if is_es_id_start(b) {
+            let e = i + 1
+            while e < n && (is_es_id_start(text.byte(e)) || is_ascii_digit(text.byte(e))) { e += 1 }
+            tokens.push(EsToken { kind: .Id, value: text[i..e].clone() })
+            i = e
+            continue
+        }
+        let d = std.text.decode_char(text, i)
+        let step = if d.len > 0 { d.len } else { 1 }
+        let kind: EsTokenKind = if step == 1 && is_es_punct_byte(b) { .Punct } else { .Other }
+        tokens.push(EsToken { kind, value: text[i..(i + step)].clone() })
+        i += step
+    }
+    tokens
+}
+
+// Import aliases.
+priv fn es_package_role(pkg: str) -> Option<str> {
+    if pkg == "typescript-eslint" { .Some("tseslint") }
+    else if pkg == "@eslint/js" { .Some("js") }
+    else if pkg == "eslint-plugin-react-hooks" { .Some("react-hooks") }
+    else if pkg == "eslint-plugin-jsx-a11y" { .Some("jsx-a11y") }
+    else if pkg == "eslint-plugin-react-refresh" { .Some("react-refresh") }
+    else if pkg == "eslint-config-prettier" || pkg == "eslint-config-prettier/flat" { .Some("prettier") }
+    else { .None }
+}
+
+priv fn es_named_role(pkg: str, name: str) -> Option<str> {
+    if pkg == "eslint/config" && name == "defineConfig" { .Some("defineConfig") }
+    else if pkg == "eslint/config" && name == "globalIgnores" { .Some("globalIgnores") }
+    else if pkg == "typescript-eslint" && name == "config" { .Some("defineConfig") }
+    else if pkg == "typescript-eslint" && name == "configs" { .Some("tseslint-configs") }
+    else { .None }
+}
+
+priv fn set_alias(mut aliases: Map<str, str>, local: str, role: Option<str>) {
+    let _ = aliases.remove(local)
+    match role {
+        .Some(r) => aliases.insert(local.clone(), r.clone()),
+        .None => {},
+    }
+}
+
+pub fn es_extract_aliases(tokens: Vec<EsToken>, limit: u64) -> Map<str, str> {
+    let aliases: Map<str, str> = Map.new()
+    aliases.insert("tseslint", "tseslint")
+    aliases.insert("js", "js")
+    aliases.insert("eslint", "js")
+    aliases.insert("reactHooks", "react-hooks")
+    aliases.insert("jsxA11y", "jsx-a11y")
+    aliases.insert("reactRefresh", "react-refresh")
+    aliases.insert("prettier", "prettier")
+    aliases.insert("eslintConfigPrettier", "prettier")
+    aliases.insert("defineConfig", "defineConfig")
+    aliases.insert("globalIgnores", "globalIgnores")
+
+    let i: u64 = 0
+    while i < limit {
+        let tok = tokens[i]
+        if tok.is_id("import") {
+            let cur = i + 1
+            if cur >= limit { break }
+            if tokens[cur].is_id("type") {
+                i = cur + 1
+                continue
+            }
+            if cur + 3 <= limit && tokens[cur].kind == .Id && tokens[cur + 1].is_id("from") && tokens[cur + 2].kind == .Str {
+                set_alias(mut aliases, tokens[cur].value, es_package_role(tokens[cur + 2].value))
+                i = cur + 3
+                continue
+            }
+            if cur + 5 <= limit && tokens[cur].kind == .Other && tokens[cur].value == "*" && tokens[cur + 1].is_id("as") && tokens[cur + 2].kind == .Id && tokens[cur + 3].is_id("from") && tokens[cur + 4].kind == .Str {
+                set_alias(mut aliases, tokens[cur + 2].value, es_package_role(tokens[cur + 4].value))
+                i = cur + 5
+                continue
+            }
+            if tokens[cur].is_punct("{") {
+                let start = cur + 1
+                let end = start
+                while end < limit && !tokens[end].is_punct("}") { end += 1 }
+                if end + 2 < limit && tokens[end + 1].is_id("from") && tokens[end + 2].kind == .Str {
+                    let pkg = tokens[end + 2].value
+                    let pos = start
+                    while pos < end {
+                        if tokens[pos].kind != .Id {
+                            pos += 1
+                            continue
+                        }
+                        let has_as = pos + 2 < end && tokens[pos + 1].is_id("as") && tokens[pos + 2].kind == .Id
+                        let local = if has_as { tokens[pos + 2].value } else { tokens[pos].value }
+                        set_alias(mut aliases, local, es_named_role(pkg, tokens[pos].value))
+                        pos += if has_as { 3 } else { 1 }
+                    }
+                    i = end + 3
+                } else {
+                    i = end + 1
+                }
+                continue
+            }
+            i = cur
+            continue
+        }
+        if tok.kind == .Id && is_es_decl_kw(tok.value) {
+            let cur = i + 1
+            if cur + 6 <= limit && tokens[cur].kind == .Id && tokens[cur + 1].is_punct("=") && tokens[cur + 2].is_id("require") && tokens[cur + 3].is_punct("(") && tokens[cur + 4].kind == .Str && tokens[cur + 5].is_punct(")") {
+                set_alias(mut aliases, tokens[cur].value, es_package_role(tokens[cur + 4].value))
+                i = cur + 6
+                continue
+            }
+            i = cur
+            continue
+        }
+        i += 1
+    }
+    aliases
+}
+
+// Preset classification.
+priv fn tail_eq(tail: Vec<str>, expected: Vec<str>) -> bool {
+    if tail.len() != expected.len() {
+        return false
+    }
+    for i in 0..tail.len() {
+        if tail[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn classify_flat_preset(role: Option<str>, tail: Vec<str>) -> (Option<str>, bool) {
+    let .Some(r) = role else { return (.None, false) }
+    if r == "tseslint" && tail.len() == 2 && tail[0] == "configs" {
+        if contains_word(STRICT_TS_NAMES, tail[1]) {
+            return (.Some(ESLINT_STRICT_PRESET), true)
+        }
+        return (.None, contains_word(BENIGN_TS_NAMES, tail[1]))
+    }
+    if r == "tseslint-configs" && tail.len() == 1 {
+        if contains_word(STRICT_TS_NAMES, tail[0]) {
+            return (.Some(ESLINT_STRICT_PRESET), true)
+        }
+        return (.None, contains_word(BENIGN_TS_NAMES, tail[0]))
+    }
+    if r == "react-hooks" {
+        let ok = tail_eq(tail, ["configs", "recommended"])
+            || tail_eq(tail, ["configs", "recommended-latest"])
+            || tail_eq(tail, ["configs", "flat", "recommended"])
+            || tail_eq(tail, ["configs", "flat", "recommended-latest"])
+            || tail_eq(tail, ["configs", "flat/recommended"])
+            || tail_eq(tail, ["configs", "flat/recommended-latest"])
+            || tail_eq(tail, ["flatConfigs", "recommended"])
+            || tail_eq(tail, ["flatConfigs", "recommended-latest"])
+        if ok {
+            return (.Some(ESLINT_REACT_HOOKS_PRESET), true)
+        }
+    }
+    if r == "jsx-a11y" {
+        let ok = tail_eq(tail, ["flatConfigs", "recommended"])
+            || tail_eq(tail, ["flatConfigs", "strict"])
+            || tail_eq(tail, ["configs", "recommended"])
+            || tail_eq(tail, ["configs", "strict"])
+        if ok {
+            return (.Some(ESLINT_JSX_A11Y_PRESET), true)
+        }
+    }
+    let benign = (r == "js" && (tail_eq(tail, ["configs", "recommended"]) || tail_eq(tail, ["configs", "all"])))
+        || (r == "react-refresh" && (tail_eq(tail, ["configs", "vite"]) || tail_eq(tail, ["configs", "recommended"]) || tail_eq(tail, ["configs", "flat", "vite"]) || tail_eq(tail, ["configs", "flat", "recommended"])))
+        || (r == "prettier" && tail.is_empty())
+    (.None, benign)
+}
+
+// Binding & member chain helpers.
+priv fn close_by_open(ch: str) -> Option<str> {
+    if ch == "{" { .Some("}") }
+    else if ch == "[" { .Some("]") }
+    else if ch == "(" { .Some(")") }
+    else { .None }
+}
+
+priv fn skip_balanced_end(tokens: Vec<EsToken>, idx: u64, open_ch: str) -> Option<u64> {
+    if idx >= tokens.len() || !tokens[idx].is_punct(open_ch) {
+        return .None
+    }
+    let .Some(close_ch) = close_by_open(open_ch) else { return .None }
+    let depth: u64 = 1
+    let pos = idx + 1
+    while depth > 0 {
+        if pos >= tokens.len() { return .None }
+        let tok = tokens[pos]
+        pos += 1
+        if tok.is_punct(open_ch) {
+            depth += 1
+        } else if tok.is_punct(close_ch) {
+            depth -= 1
+        }
+    }
+    .Some(pos)
+}
+
+priv fn skip_until_end(tokens: Vec<EsToken>, idx: u64, stops: Vec<str>) -> Option<u64> {
+    let pos = idx
+    while pos < tokens.len() {
+        let tok = tokens[pos]
+        if tok.kind == .Punct && vec_contains_str(stops, tok.value) {
+            return .Some(pos)
+        }
+        if tok.kind == .Punct {
+            match close_by_open(tok.value) {
+                .Some(_) => {
+                    let .Some(next) = skip_balanced_end(tokens, pos, tok.value) else { return .None }
+                    pos = next
+                    continue
+                },
+                .None => {},
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+pub fn es_read_member_chain(tokens: Vec<EsToken>, idx: u64) -> Option<(Vec<str>, u64)> {
+    if idx >= tokens.len() || tokens[idx].kind != .Id {
+        return .None
+    }
+    let parts: Vec<str> = [tokens[idx].value.clone()]
+    let pos = idx + 1
+    while pos < tokens.len() {
+        let cur = tokens[pos]
+        if cur.is_punct(".") && pos + 1 < tokens.len() && tokens[pos + 1].kind == .Id {
+            parts.push(tokens[pos + 1].value.clone())
+            pos += 2
+        } else if cur.is_punct("[") && pos + 1 < tokens.len() && tokens[pos + 1].kind == .Str {
+            if pos + 2 >= tokens.len() || !tokens[pos + 2].is_punct("]") {
+                return .None
+            }
+            parts.push(tokens[pos + 1].value.clone())
+            pos += 3
+        } else {
+            break
+        }
+    }
+    .Some((parts, pos))
+}
+
+priv fn is_trailing_delimiter(tok: Option<EsToken>) -> bool {
+    match tok {
+        .None => true,
+        .Some(t) => t.is_punct(";") || (t.kind == .Id && (t.value == "as" || t.value == "satisfies")),
+    }
+}
+
+pub fn es_find_export(tokens: Vec<EsToken>) -> Option<(u64, u64)> {
+    let total = tokens.len()
+    for i in 0..total {
+        if tokens[i].is_id("export") && i + 1 < total && tokens[i + 1].is_id("default") {
+            return .Some((i, i + 2))
+        }
+        if tokens[i].is_id("module") && i + 4 <= total && tokens[i + 1].is_punct(".") && tokens[i + 2].is_id("exports") && tokens[i + 3].is_punct("=") {
+            return .Some((i, i + 4))
+        }
+    }
+    .None
+}
+
+priv fn es_binding_value_index(tokens: Vec<EsToken>, idx: u64, limit: u64) -> Option<u64> {
+    if idx >= limit { return .None }
+    if tokens[idx].is_punct("=") { return .Some(idx + 1) }
+    if !tokens[idx].is_punct(":") { return .None }
+    let pos = idx + 1
+    while pos < limit {
+        if tokens[pos].is_punct("=") { return .Some(pos + 1) }
+        if tokens[pos].is_punct(";") || tokens[pos].is_id("export") { return .None }
+        pos += 1
+    }
+    .None
+}
+
+pub fn es_resolve_local_binding(tokens: Vec<EsToken>, export_start: u64, export_value: u64) -> (u64, Option<u64>) {
+    if export_value >= tokens.len() || tokens[export_value].kind != .Id || !is_trailing_delimiter(tokens.get_cloned(export_value + 1)) {
+        return (export_value, .None)
+    }
+    let target = tokens[export_value].clone()
+    let end = if export_start >= 2 { export_start - 2 } else { 0 }
+    for i in 0..end {
+        if tokens[i].kind == .Id && is_es_decl_kw(tokens[i].value) && tokens[i + 1] == target {
+            match es_binding_value_index(tokens, i + 2, export_start) {
+                .Some(vi) => return (vi, .Some(export_start)),
+                .None => {},
+            }
+        }
+    }
+    (export_value, .None)
+}
+
+priv fn has_valid_tail(tokens: Vec<EsToken>, idx: u64, bound_end: Option<u64>) -> bool {
+    let .Some(be) = bound_end else {
+        return is_trailing_delimiter(tokens.get_cloned(idx))
+    }
+    let pos = idx
+    if pos < be && tokens[pos].kind == .Id && (tokens[pos].value == "as" || tokens[pos].value == "satisfies") {
+        pos += 1
+        while pos < be && !tokens[pos].is_punct(";") {
+            if tokens[pos].is_punct("(") || tokens[pos].is_punct("=") {
+                return false
+            }
+            pos += 1
+        }
+    }
+    pos == be || (pos + 1 == be && pos < tokens.len() && tokens[pos].is_punct(";"))
+}
+
+priv fn scalar_literal(tok: EsToken) -> Option<DocValue> {
+    match tok.kind {
+        .Str => .Some(.Str { v: tok.value.clone() }),
+        .Num => {
+            if tok.value == "0" { .Some(.Int { v: 0 }) }
+            else if tok.value == "1" { .Some(.Int { v: 1 }) }
+            else if tok.value == "2" { .Some(.Int { v: 2 }) }
+            else { .None }
+        },
+        .Id => {
+            if tok.value == "true" { .Some(.Bool { v: true }) }
+            else if tok.value == "false" { .Some(.Bool { v: false }) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_narrow_files_filter(tokens: Vec<EsToken>, start: u64, end: u64) -> bool {
+    for i in start..end {
+        if tokens[i].kind == .Str && contains_word(BROAD_ESLINT_FILES, tokens[i].value) {
+            return false
+        }
+    }
+    true
+}
+
+// FlatParser state machine.
+priv struct FlatParser {
+    path: str,
+    tokens: Vec<EsToken>,
+    aliases: Map<str, str>,
+    index: u64,
+    bound_end: Option<u64>,
+    depth: u64,
+    extends: Vec<str>,
+    rules: Vec<DocField>,
+    linter_options: Vec<DocField>,
+}
+
+priv fn FlatParser.fail_err(p: FlatParser) -> UnverifiedConfigError {
+    unverified_err(p.path, "${p.path} ${ESLINT_DYNAMIC_FLAT}")
+}
+
+priv fn FlatParser.peek_is(p: FlatParser, ch: str) -> bool {
+    p.index < p.tokens.len() && p.tokens[p.index].is_punct(ch)
+}
+
+priv fn FlatParser.consume(mut p: FlatParser, ch: str) -> Result<(), UnverifiedConfigError> {
+    if !p.peek_is(ch) {
+        return .Err(p.fail_err())
+    }
+    p.index += 1
+    .Ok(())
+}
+
+priv fn FlatParser.read_key(mut p: FlatParser) -> Result<str, UnverifiedConfigError> {
+    if p.index >= p.tokens.len() {
+        return .Err(p.fail_err())
+    }
+    let tok = p.tokens[p.index]
+    if tok.kind != .Str && tok.kind != .Id {
+        return .Err(p.fail_err())
+    }
+    let key = tok.value.clone()
+    p.index += 1
+    match p.consume(":") {
+        .Ok(_) => .Ok(key),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn FlatParser.read_chain(mut p: FlatParser) -> Result<Vec<str>, UnverifiedConfigError> {
+    let .Some((parts, next)) = es_read_member_chain(p.tokens, p.index) else {
+        return .Err(p.fail_err())
+    }
+    p.index = next
+    .Ok(parts)
+}
+
+priv fn FlatParser.enter_nested(mut p: FlatParser) -> Result<(), UnverifiedConfigError> {
+    p.depth += 1
+    if p.depth > MAX_FLAT_DEPTH {
+        return .Err(p.fail_err())
+    }
+    .Ok(())
+}
+
+priv fn FlatParser.classify_preset(mut p: FlatParser, parts: Vec<str>, allow_rules_suffix: bool) -> Result<(), UnverifiedConfigError> {
+    let role = p.aliases.lookup(parts[0])
+    let strip_rules = allow_rules_suffix && parts.len() > 1 && parts[parts.len() - 1] == "rules"
+    let end = if strip_rules { parts.len() - 1 } else { parts.len() }
+    let tail = parts.slice(1, end)
+    let (preset, known) = classify_flat_preset(role, tail)
+    if !known {
+        return .Err(p.fail_err())
+    }
+    match preset {
+        .Some(pr) => p.extends.push(pr),
+        .None => {},
+    }
+    .Ok(())
+}
+
+priv fn FlatParser.parse_scalar(mut p: FlatParser) -> Result<DocValue, UnverifiedConfigError> {
+    if p.index >= p.tokens.len() {
+        return .Err(p.fail_err())
+    }
+    let .Some(val) = scalar_literal(p.tokens[p.index]) else {
+        return .Err(p.fail_err())
+    }
+    p.index += 1
+    .Ok(val)
+}
+
+priv fn FlatParser.parse_sequence(mut p: FlatParser, open_ch: str) -> Result<(), UnverifiedConfigError> {
+    match p.enter_nested() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let .Some(close_ch) = close_by_open(open_ch) else { return .Err(p.fail_err()) }
+    match p.consume(open_ch) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    while p.index < p.tokens.len() && !p.peek_is(close_ch) {
+        match p.parse_item() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        if p.peek_is(",") {
+            p.index += 1
+        }
+    }
+    match p.consume(close_ch) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    p.depth -= 1
+    .Ok(())
+}
+
+priv fn FlatParser.parse_wrapper_call(mut p: FlatParser, parts: Vec<str>) -> Result<(), UnverifiedConfigError> {
+    let role = p.aliases.lookup(parts[0])
+    let tail = parts.slice(1, parts.len())
+    let ignore_wrapper = role == .Some("globalIgnores") && tail.is_empty()
+    let config_wrapper = (role == .Some("defineConfig") && tail.is_empty())
+        || (role == .Some("tseslint") && tail.len() == 1 && tail[0] == "config")
+        || (role == .Some("js") && tail.len() == 1 && tail[0] == "defineConfig")
+    if ignore_wrapper {
+        let .Some(next) = skip_balanced_end(p.tokens, p.index, "(") else {
+            return .Err(p.fail_err())
+        }
+        p.index = next
+        return .Ok(())
+    }
+    if config_wrapper {
+        return p.parse_sequence("(")
+    }
+    .Err(p.fail_err())
+}
+
+priv fn FlatParser.parse_item(mut p: FlatParser) -> Result<(), UnverifiedConfigError> {
+    if p.index < p.tokens.len() && p.tokens[p.index].kind == .Spread {
+        p.index += 1
+        let parts = match p.read_chain() { .Ok(ps) => ps, .Err(e) => return .Err(e) }
+        if p.peek_is("(") {
+            return .Err(p.fail_err())
+        }
+        return p.classify_preset(parts, false)
+    }
+    if p.peek_is("[") {
+        return p.parse_sequence("[")
+    }
+    if p.peek_is("{") {
+        return p.parse_object()
+    }
+    let parts = match p.read_chain() { .Ok(ps) => ps, .Err(e) => return .Err(e) }
+    if p.peek_is("(") {
+        p.parse_wrapper_call(parts)
+    } else {
+        p.classify_preset(parts, false)
+    }
+}
+
+priv fn FlatParser.parse_object(mut p: FlatParser) -> Result<(), UnverifiedConfigError> {
+    match p.enter_nested() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match p.consume("{") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let has_files = false
+    let has_extends = false
+    let options: Vec<DocField> = []
+    let rules: Vec<DocField> = []
+    while p.index < p.tokens.len() && !p.peek_is("}") {
+        let key = match p.read_key() { .Ok(k) => k, .Err(e) => return .Err(e) }
+        if key == "extends" {
+            has_extends = true
+            match p.parse_item() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        } else if key == "rules" {
+            match p.enter_nested() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            match p.consume("{") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            while p.index < p.tokens.len() && !p.peek_is("}") {
+                if p.tokens[p.index].kind == .Spread {
+                    p.index += 1
+                    let parts = match p.read_chain() { .Ok(ps) => ps, .Err(e) => return .Err(e) }
+                    match p.classify_preset(parts, true) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+                } else {
+                    let rkey = match p.read_key() { .Ok(k) => k, .Err(e) => return .Err(e) }
+                    let rval: DocValue = if p.peek_is("[") {
+                        p.index += 1
+                        let first = match p.parse_scalar() { .Ok(v) => v, .Err(e) => return .Err(e) }
+                        let .Some(end) = skip_until_end(p.tokens, p.index, ["]"]) else { return .Err(p.fail_err()) }
+                        p.index = end
+                        match p.consume("]") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+                        .Array { items: [first] }
+                    } else {
+                        match p.parse_scalar() { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    }
+                    obj_set(mut rules, rkey, move rval)
+                }
+                if p.peek_is(",") {
+                    p.index += 1
+                }
+            }
+            match p.consume("}") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            p.depth -= 1
+        } else if key == "linterOptions" {
+            match p.enter_nested() { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            match p.consume("{") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            while p.index < p.tokens.len() && !p.peek_is("}") {
+                let lkey = match p.read_key() { .Ok(k) => k, .Err(e) => return .Err(e) }
+                if lkey == "reportUnusedDisableDirectives" {
+                    let lval = match p.parse_scalar() { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    obj_set(mut options, lkey, move lval)
+                } else {
+                    let .Some(end) = skip_until_end(p.tokens, p.index, [",", "}"]) else { return .Err(p.fail_err()) }
+                    p.index = end
+                }
+                if p.peek_is(",") {
+                    p.index += 1
+                }
+            }
+            match p.consume("}") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            p.depth -= 1
+        } else {
+            let start = p.index
+            let .Some(end) = skip_until_end(p.tokens, p.index, [",", "}"]) else { return .Err(p.fail_err()) }
+            p.index = end
+            if key == "files" && is_narrow_files_filter(p.tokens, start, p.index) {
+                has_files = true
+            }
+        }
+        if p.peek_is(",") {
+            p.index += 1
+        }
+    }
+    match p.consume("}") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    p.depth -= 1
+    if !has_files || has_extends {
+        p.rules = obj_merge_shallow(p.rules, rules)
+        p.linter_options = obj_merge_shallow(p.linter_options, options)
+    }
+    .Ok(())
+}
+
+pub fn parse_flat_config(mut project: Project, path: str) -> Result<Vec<DocField>, UnverifiedConfigError> needs { std.sys.Fs } {
+    let .Some(text) = project.reader.text(path) else {
+        return .Err(unverified_err(path, "${path} is unreadable"))
+    }
+    let tokens = es_tokenize(text)
+    let .Some((export_start, export_value)) = es_find_export(tokens) else {
+        return .Err(unverified_err(path, "${path} ${ESLINT_DYNAMIC_FLAT}"))
+    }
+    let (start, bound_end) = es_resolve_local_binding(tokens, export_start, export_value)
+    let aliases = es_extract_aliases(tokens, export_value)
+    let parser = FlatParser {
+        path: path.clone(),
+        tokens,
+        aliases,
+        index: start,
+        bound_end,
+        depth: 0,
+        extends: [],
+        rules: [],
+        linter_options: [],
+    }
+    if parser.peek_is("[") {
+        match parser.parse_sequence("[") { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    } else {
+        let parts = match parser.read_chain() { .Ok(ps) => ps, .Err(e) => return .Err(e) }
+        if parser.peek_is("(") {
+            match parser.parse_wrapper_call(parts) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        } else {
+            return .Err(parser.fail_err())
+        }
+    }
+    if !has_valid_tail(parser.tokens, parser.index, parser.bound_end) {
+        return .Err(parser.fail_err())
+    }
+    let doc: Vec<DocField> = []
+    obj_set(mut doc, "extends", doc_str_array(parser.extends))
+    obj_set(mut doc, "rules", .Object { fields: parser.rules })
+    obj_set(mut doc, "linterOptions", .Object { fields: parser.linter_options })
+    .Ok(doc)
+}
+
+pub fn eslint_resolve_config(project: Project, manifests: Vec<Manifest>) -> (str, Option<str>) {
+    let supported = supported_flat_configs()
+    for i in 0..supported.len() {
+        if project.entries.contains(supported[i]) {
+            return (supported[i].clone(), .None)
+        }
+    }
+    let entries = project.entries.items_view()
+    for i in 0..entries.len() {
+        if entries[i].starts_with("eslint.config.") {
+            return (entries[i].clone(), .Some(ESLINT_UNSUPPORTED_MODE))
+        }
+    }
+    if project.entries.contains(ESLINT_SUPPORTED_CONFIG) {
+        return (ESLINT_SUPPORTED_CONFIG, .None)
+    }
+    for i in 0..entries.len() {
+        if entries[i].starts_with(".eslintrc") {
+            return (entries[i].clone(), .Some(ESLINT_UNSUPPORTED_MODE))
+        }
+    }
+    for i in 0..manifests.len() {
+        if manifests[i].path != ESLINT_PACKAGE_CONFIG && obj_contains(manifests[i].settings, ESLINT_PACKAGE_KEY) {
+            return (manifests[i].path.clone(), .Some(ESLINT_UNSUPPORTED_LOCATION))
+        }
+    }
+    (ESLINT_PACKAGE_CONFIG, .None)
+}
+
+pub fn eslint_rule_enabled(severity: DocValue) -> bool {
+    let level = match severity {
+        .Array { items } => {
+            if items.is_empty() { return false }
+            items[0].clone()
+        },
+        other => other,
+    }
+    match level {
+        .Str { v } => v == "error" || v == "warn",
+        .Int { v } => v == 1 || v == 2,
+        _ => false,
+    }
+}
+
+priv fn is_disabled_directive(val: Option<DocValue>) -> bool {
+    match val {
+        .Some(.Bool { v }) => !v,
+        .Some(.Str { v }) => v == "off",
+        .Some(.Int { v }) => v == 0,
+        _ => false,
+    }
+}
+
+priv fn has_any_preset(extends: Vec<str>, presets: Vec<str>) -> bool {
+    for i in 0..extends.len() {
+        if vec_contains_str(presets, extends[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unverified_eslint(project: Project, path: str, detail: str) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    [unverified_finding(project, path, "cannot verify that the ESLint rule sets are configured: ${detail}")]
+}
+
+pub fn eslint_shortfall(mut project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    if !typescript_configured(project, "eslint") {
+        return []
+    }
+    let (path, limitation) = eslint_resolve_config(project, project.manifests(.JavaScript))
+    match limitation {
+        .Some(lim) => return unverified_eslint(project, path, "${path} ${lim}"),
+        .None => {},
+    }
+    let doc_res: Result<Vec<DocField>, UnverifiedConfigError> = if path == ESLINT_PACKAGE_CONFIG {
+        match project.root_manifest(.JavaScript) {
+            .Some(m) => .Ok(doc_table(m.settings, ESLINT_PACKAGE_KEY)),
+            .None => .Err(unverified_err(ESLINT_PACKAGE_CONFIG, "${ESLINT_PACKAGE_CONFIG} is unreadable")),
+        }
+    } else if vec_contains_str(supported_flat_configs(), path) {
+        parse_flat_config(mut project, path)
+    } else {
+        read_json_config(mut project, path)
+    }
+    let doc = match doc_res {
+        .Ok(d) => d,
+        .Err(err) => return unverified_eslint(project, err.path, err.reason),
+    }
+
+    let extends = doc_string_list(doc, "extends")
+    let rules = doc_table(doc, "rules")
+    let strict_presets: Vec<str> = [
+        "@typescript-eslint/strict-type-checked",
+        "plugin:@typescript-eslint/strict-type-checked",
+    ]
+    let base_rules: Vec<str> = [
+        "@typescript-eslint/no-floating-promises",
+        "@typescript-eslint/no-explicit-any",
+        "@typescript-eslint/no-misused-promises",
+    ]
+    let missing: Vec<str> = []
+    let reason = ""
+    if has_any_preset(extends, strict_presets) {
+        for i in 0..base_rules.len() {
+            match obj_get(rules, base_rules[i]) {
+                .Some(sev) => {
+                    if !eslint_rule_enabled(sev) {
+                        missing.push(base_rules[i].clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+        let req_rule = "@typescript-eslint/switch-exhaustiveness-check"
+        let req_ok = match obj_get(rules, req_rule) {
+            .Some(sev) => eslint_rule_enabled(sev),
+            .None => false,
+        }
+        if !req_ok {
+            missing.push(req_rule)
+        }
+    } else if !extends.is_empty() {
+        reason = ESLINT_UNKNOWN_EXTENDS
+    } else {
+        let first_two = false
+        match (obj_get(rules, base_rules[0]), obj_get(rules, base_rules[1])) {
+            (.Some(a), .Some(b)) => {
+                first_two = eslint_rule_enabled(a) && eslint_rule_enabled(b)
+            },
+            _ => {},
+        }
+        if first_two {
+            reason = ESLINT_UNPROVED_PRESET
+        } else {
+            missing.push(ESLINT_STRICT_PRESET.clone())
+        }
+    }
+
+    if reason.is_empty() && react_declared(project) {
+        let hooks_disabled = false
+        let hooks_rules: Vec<str> = ["react-hooks/rules-of-hooks", "react-hooks/exhaustive-deps"]
+        for i in 0..hooks_rules.len() {
+            match obj_get(rules, hooks_rules[i]) {
+                .Some(sev) => {
+                    if !eslint_rule_enabled(sev) {
+                        hooks_disabled = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !has_any_preset(extends, ["plugin:react-hooks/recommended"]) || hooks_disabled {
+            missing.push("react-hooks")
+        }
+        let a11y_disabled = match obj_get(rules, "jsx-a11y/alt-text") {
+            .Some(sev) => !eslint_rule_enabled(sev),
+            .None => false,
+        }
+        if !has_any_preset(extends, ["plugin:jsx-a11y/recommended", "plugin:jsx-a11y/strict"]) || a11y_disabled {
+            missing.push("jsx-a11y")
+        }
+    }
+
+    let linter_opts = doc_table(doc, "linterOptions")
+    let out: Vec<pristine.model.Finding> = []
+    if !missing.is_empty() {
+        out.push(pristine.model.Finding.code(
+            project.shown(path),
+            1,
+            PROJ_3_CHECK_ID,
+            .Error,
+            "ESLint does not enable the required rule sets (${std.text.join(missing, ", ")}); ${ESLINT_FIX}",
+        ))
+    } else if !reason.is_empty() {
+        out.push(unverified_finding(
+            project,
+            path,
+            "cannot verify that the ESLint rule sets are configured: ${reason}",
+        ))
+    }
+    if is_disabled_directive(obj_get(doc, "reportUnusedDisableDirectives"))
+        || is_disabled_directive(obj_get(linter_opts, "reportUnusedDisableDirectives"))
+    {
+        out.push(pristine.model.Finding.code(
+            project.shown(path),
+            1,
+            PROJ_3_CHECK_ID,
+            .Warning,
+            ESLINT_UNUSED_DISABLE_WARNING,
+        ))
+    }
+    out
+}

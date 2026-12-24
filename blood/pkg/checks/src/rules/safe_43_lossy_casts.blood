@@ -1,0 +1,683 @@
+/// Lossy Numeric Conversions at External Data Boundaries (`SAFE-43`).
+namespace pristine.checks.rules.safe_43_lossy_casts
+
+priv const CHECK_ID: str = "SAFE-43"
+priv const TITLE: str = "Lossy Numeric Conversions at External Data Boundaries"
+priv const SUMMARY: str = "Demonstrably lossy Rust `as` integer casts (truncation, sign loss, or float-to-int, accounting for 32/64-bit `usize`/`isize`) on values extracted from JSON/TOML/parse boundary calls (`as_i64`, `as_u64`, `as_f64`, `as_integer`, `as_float`, `parse::<T>`) or lexically resolved typed inputs in external boundary parsers/handlers (warning). Widening casts, bit-masked/clamped expressions, shadowed bindings, and test/`#[cfg(test)]` scopes are exempt."
+
+priv const INT_TYPE_HINTS: [str; 12] = [
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+]
+priv const EXTRACTOR_HINTS: [str; 6] = ["as_i64", "as_integer", "as_u64", "as_f64", "as_float", "parse"]
+priv const BOUNDARY_HINTS: [str; 21] = [
+    "as_i64",
+    "as_integer",
+    "as_u64",
+    "as_f64",
+    "as_float",
+    "parse",
+    "decode_",
+    "deserialize_",
+    "from_json",
+    "from_bytes",
+    "from_wire",
+    "from_header",
+    "Json",
+    "Query",
+    "Path",
+    "Form",
+    "HeaderMap",
+    "Request",
+    "Payload",
+    "Value",
+    "Row",
+]
+priv const UNWRAP_METHODS: [str; 5] = ["unwrap", "expect", "unwrap_or", "unwrap_or_default", "unwrap_or_else"]
+priv const BOUNDARY_EXACT_TYPES: [str; 10] = [
+    "Json",
+    "Query",
+    "Path",
+    "Form",
+    "HeaderMap",
+    "Request",
+    "HttpRequest",
+    "PgRow",
+    "SqliteRow",
+    "Payload",
+]
+priv const BOUNDARY_QUALIFIED_TYPES: [str; 8] = [
+    "serde_json::Value",
+    "toml::Value",
+    "serde_yaml::Value",
+    "sqlx::Row",
+    "rusqlite::Row",
+    "axum::Json",
+    "http::Request",
+    "http::HeaderMap",
+]
+priv const BOUNDARY_FN_PREFIXES: [str; 7] = [
+    "parse_",
+    "decode_",
+    "deserialize_",
+    "from_json",
+    "from_bytes",
+    "from_wire",
+    "from_header",
+]
+priv const BOUNDED_METHODS: [str; 6] = [
+    "clamp",
+    "min",
+    "rem_euclid",
+    "trailing_zeros",
+    "leading_zeros",
+    "count_ones",
+]
+
+// NumType encoded as u8:
+// 1=u8, 2=u16, 3=u32, 4=u64, 5=u128, 6=usize
+// 7=i8, 8=i16, 9=i32, 10=i64, 11=i128, 12=isize
+// 13=f32, 14=f64
+priv const NT_U64: u8 = 4
+priv const NT_I64: u8 = 10
+priv const NT_F64: u8 = 14
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_RUST_ONLY,
+        run,
+    )
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && (s.byte(start) == ' ' || s.byte(start) == '\t' || s.byte(start) == '\n' || s.byte(start) == '\r') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t' || s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    if start >= end { "" } else { s[start..end].clone() }
+}
+
+priv fn has_any_substr(text: str, hints: [str]) -> bool {
+    for i in 0..hints.len() {
+        if text.contains(hints[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_num_type(raw: str) -> Option<u8> {
+    let t = trim_ws(raw)
+    if t == "u8" { .Some(1) }
+    else if t == "u16" { .Some(2) }
+    else if t == "u32" { .Some(3) }
+    else if t == "u64" { .Some(4) }
+    else if t == "u128" { .Some(5) }
+    else if t == "usize" { .Some(6) }
+    else if t == "i8" { .Some(7) }
+    else if t == "i16" { .Some(8) }
+    else if t == "i32" { .Some(9) }
+    else if t == "i64" { .Some(10) }
+    else if t == "i128" { .Some(11) }
+    else if t == "isize" { .Some(12) }
+    else if t == "f32" { .Some(13) }
+    else if t == "f64" { .Some(14) }
+    else { .None }
+}
+
+priv fn num_type_str(nt: u8) -> str {
+    if nt == 1 { "u8" }
+    else if nt == 2 { "u16" }
+    else if nt == 3 { "u32" }
+    else if nt == 4 { "u64" }
+    else if nt == 5 { "u128" }
+    else if nt == 6 { "usize" }
+    else if nt == 7 { "i8" }
+    else if nt == 8 { "i16" }
+    else if nt == 9 { "i32" }
+    else if nt == 10 { "i64" }
+    else if nt == 11 { "i128" }
+    else if nt == 12 { "isize" }
+    else if nt == 13 { "f32" }
+    else { "f64" }
+}
+
+priv fn is_int(nt: u8) -> bool {
+    nt >= 1 && nt <= 12
+}
+
+priv fn is_signed(nt: u8) -> bool {
+    nt >= 7 && nt <= 12
+}
+
+priv fn bit_min(nt: u8) -> u16 {
+    if nt == 1 || nt == 7 { 8 }
+    else if nt == 2 || nt == 8 { 16 }
+    else if nt == 3 || nt == 9 || nt == 13 || nt == 6 || nt == 12 { 32 }
+    else if nt == 4 || nt == 10 || nt == 14 { 64 }
+    else { 128 }
+}
+
+priv fn bit_max(nt: u8) -> u16 {
+    if nt == 1 || nt == 7 { 8 }
+    else if nt == 2 || nt == 8 { 16 }
+    else if nt == 3 || nt == 9 || nt == 13 { 32 }
+    else if nt == 4 || nt == 10 || nt == 14 || nt == 6 || nt == 12 { 64 }
+    else { 128 }
+}
+
+priv fn is_lossy_int_cast(src: u8, dst: u8) -> bool {
+    if !is_int(dst) || src == dst {
+        return false
+    }
+    if !is_int(src) {
+        return true
+    }
+    if is_signed(src) && !is_signed(dst) {
+        return true
+    }
+    let src_max = bit_max(src)
+    let dst_min = bit_min(dst)
+    if !is_signed(src) && is_signed(dst) {
+        return dst_min <= src_max
+    }
+    dst_min < src_max
+}
+
+priv fn method_call_with_type_args(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(u32, str, Option<u32>)> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call_expression" {
+        return .None
+    }
+    let .Some(func_node) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    let type_args: Option<u32> = .None
+    let cur = func_node
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "generic_function" {
+        if type_args.is_none() {
+            type_args = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "type_arguments")
+        }
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "function") else {
+            return .None
+        }
+        cur = inner
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, cur) != "field_expression" {
+        return .None
+    }
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "value") else {
+        return .None
+    }
+    let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "field") else {
+        return .None
+    }
+    .Some((recv, pristine.syntax.ParsedFile.text_of(parsed, field), type_args))
+}
+
+priv fn peel_wrapper_step(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "try_expression" {
+        return pristine.syntax.ParsedFile.first_named_child(parsed, node)
+    }
+    if kind == "call_expression" {
+        let .Some((recv, method, _)) = method_call_with_type_args(parsed, node) else {
+            return .None
+        }
+        if pristine.syntax.contains_str(UNWRAP_METHODS, method) {
+            return .Some(recv)
+        }
+    }
+    .None
+}
+
+priv fn unwrap_value_wrappers(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    while peel_wrapper_step(parsed, pristine.checks.core.unwrap_parens(parsed, cur)) is .Some(next) {
+        cur = next
+    }
+    pristine.checks.core.unwrap_parens(parsed, cur)
+}
+
+priv fn parse_turbofish_num(raw: str) -> Option<u8> {
+    let trimmed = trim_ws(raw)
+    let after_open = if trimmed.starts_with("::<") {
+        trimmed[3..trimmed.len()].clone()
+    } else if trimmed.starts_with("<") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        return .None
+    }
+    if !after_open.ends_with(">") {
+        return .None
+    }
+    parse_num_type(after_open[0..(after_open.len() - 1)].clone())
+}
+
+priv fn extractor_num_type(parsed: pristine.syntax.ParsedFile, expr: u32) -> Option<u8> {
+    let inner = unwrap_value_wrappers(parsed, expr)
+    let .Some((_, method, type_args)) = method_call_with_type_args(parsed, inner) else {
+        return .None
+    }
+    if method == "as_i64" || method == "as_integer" {
+        .Some(NT_I64)
+    } else if method == "as_u64" {
+        .Some(NT_U64)
+    } else if method == "as_f64" || method == "as_float" {
+        .Some(NT_F64)
+    } else if method == "parse" {
+        match type_args {
+            .Some(ta) => parse_turbofish_num(pristine.syntax.ParsedFile.text_of(parsed, ta)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn is_type_ident_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == ':'
+}
+
+priv fn has_boundary_type_token(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && !is_type_ident_char(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < text.len() && is_type_ident_char(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = text[start..i].clone()
+            if pristine.syntax.contains_str(BOUNDARY_EXACT_TYPES, tok)
+                || pristine.syntax.contains_str(BOUNDARY_QUALIFIED_TYPES, tok)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_boundary_function(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "name") is .Some(n) {
+        let name = pristine.syntax.ParsedFile.text_of(parsed, n)
+        for i in 0..BOUNDARY_FN_PREFIXES.len() {
+            if name.starts_with(BOUNDARY_FN_PREFIXES[i]) {
+                return true
+            }
+        }
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") is .Some(params) {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "type") is .Some(ty) {
+                if has_boundary_type_token(pristine.syntax.ParsedFile.text_of(parsed, ty)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv struct BindingEntry {
+    pub num_type: u8
+    pub from_extractor: bool
+}
+
+priv struct LexicalScopes {
+    pub frames: Vec<Map<str, Option<BindingEntry>>>
+}
+
+priv fn scopes_new() -> LexicalScopes {
+    let first: Map<str, Option<BindingEntry>> = Map.new()
+    LexicalScopes { frames: [move first] }
+}
+
+priv fn scopes_push(mut scopes: LexicalScopes) {
+    let frame: Map<str, Option<BindingEntry>> = Map.new()
+    scopes.frames.push(move frame)
+}
+
+priv fn scopes_pop(mut scopes: LexicalScopes) {
+    if scopes.frames.len() > 1 {
+        let _ = scopes.frames.pop() catch { NotFound { .. } => return }
+    }
+}
+
+priv fn scopes_bind(mut scopes: LexicalScopes, name: str, entry: Option<BindingEntry>) {
+    if scopes.frames.len() > 0 {
+        let top_idx = scopes.frames.len() - 1
+        let frame = scopes.frames[top_idx].clone()
+        frame.insert(name.clone(), entry.clone())
+        scopes.frames[top_idx] = move frame
+    }
+}
+
+priv fn scopes_lookup(scopes: LexicalScopes, name: str) -> Option<BindingEntry> {
+    let idx = scopes.frames.len()
+    while idx > 0 {
+        idx -= 1
+        if scopes.frames[idx].lookup(name) is .Some(entry) {
+            return entry
+        }
+    }
+    .None
+}
+
+priv fn bind_pattern_shadow(parsed: pristine.syntax.ParsedFile, node: u32, mut scopes: LexicalScopes) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "identifier" || kind == "shorthand_field_identifier" {
+        scopes_bind(mut scopes, pristine.syntax.ParsedFile.text_of(parsed, node), .None)
+        return
+    }
+    let guard = pristine.syntax.ParsedFile.child_by_field(parsed, node, "condition")
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if guard != .Some(kids[i]) {
+            bind_pattern_shadow(parsed, kids[i], mut scopes)
+        }
+    }
+}
+
+priv fn bind_typed_param(parsed: pristine.syntax.ParsedFile, param: u32, mut scopes: LexicalScopes) {
+    let .Some(pattern) = pristine.syntax.ParsedFile.child_by_field(parsed, param, "pattern") else {
+        return
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, pattern) != "identifier" {
+        bind_pattern_shadow(parsed, pattern, mut scopes)
+        return
+    }
+    let entry: Option<BindingEntry> = match pristine.syntax.ParsedFile.child_by_field(parsed, param, "type") {
+        .Some(ty_node) => match parse_num_type(pristine.syntax.ParsedFile.text_of(parsed, ty_node)) {
+            .Some(nt) => .Some(BindingEntry { num_type: nt, from_extractor: false }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    scopes_bind(mut scopes, pristine.syntax.ParsedFile.text_of(parsed, pattern), entry)
+}
+
+priv fn bind_fn_params(parsed: pristine.syntax.ParsedFile, func: u32, mut scopes: LexicalScopes) {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else {
+        return
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "parameter" {
+            bind_typed_param(parsed, kids[i], mut scopes)
+        }
+    }
+}
+
+priv fn bind_closure_params(parsed: pristine.syntax.ParsedFile, closure: u32, mut scopes: LexicalScopes) {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, closure, "parameters") else {
+        return
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "parameter" {
+            bind_typed_param(parsed, kids[i], mut scopes)
+        } else {
+            bind_pattern_shadow(parsed, kids[i], mut scopes)
+        }
+    }
+}
+
+priv fn is_bounded_or_literal(parsed: pristine.syntax.ParsedFile, expr: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, expr)
+    if kind == "integer_literal" || kind == "float_literal" {
+        return true
+    }
+    if kind == "binary_expression" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, expr, "operator") is .Some(op) {
+            let op_text = pristine.syntax.ParsedFile.text_of(parsed, op)
+            return op_text == "&" || op_text == "%" || op_text == ">>"
+        }
+        return false
+    }
+    if kind == "call_expression" {
+        if method_call_with_type_args(parsed, expr) is .Some((_, method, _)) {
+            return pristine.syntax.contains_str(BOUNDED_METHODS, method)
+        }
+    }
+    false
+}
+
+priv fn boundary_source_type(
+    parsed: pristine.syntax.ParsedFile,
+    expr: u32,
+    boundary_fn: bool,
+    scopes: LexicalScopes,
+) -> Option<u8> {
+    if extractor_num_type(parsed, expr) is .Some(extracted) {
+        return .Some(extracted)
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) != "identifier" {
+        return .None
+    }
+    let .Some(entry) = scopes_lookup(scopes, pristine.syntax.ParsedFile.text_of(parsed, expr)) else {
+        return .None
+    }
+    if entry.from_extractor || boundary_fn {
+        .Some(entry.num_type)
+    } else {
+        .None
+    }
+}
+
+priv fn cast_finding(
+    parsed: pristine.syntax.ParsedFile,
+    cast: u32,
+    boundary_fn: bool,
+    scopes: LexicalScopes,
+) -> Option<pristine.model.Finding> {
+    let .Some(ty_node) = pristine.syntax.ParsedFile.child_by_field(parsed, cast, "type") else {
+        return .None
+    }
+    let .Some(dst) = parse_num_type(pristine.syntax.ParsedFile.text_of(parsed, ty_node)) else {
+        return .None
+    }
+    let .Some(raw_val) = pristine.syntax.ParsedFile.child_by_field(parsed, cast, "value") else {
+        return .None
+    }
+    let value = pristine.checks.core.unwrap_parens(parsed, raw_val)
+    if !is_int(dst) || is_bounded_or_literal(parsed, value) {
+        return .None
+    }
+    let .Some(src) = boundary_source_type(parsed, value, boundary_fn, scopes) else {
+        return .None
+    }
+    if !is_lossy_int_cast(src, dst) {
+        return .None
+    }
+    let src_name = num_type_str(src)
+    let dst_name = num_type_str(dst)
+    let advice = if is_int(src) {
+        "use `${dst_name}::try_from(...)` and reject out-of-range values"
+    } else {
+        "validate `is_finite()` and target range bounds before converting"
+    }
+    let message = "lossy cast `${src_name} as ${dst_name}` at external data boundary can silently truncate or wrap; ${advice}"
+    .Some(pristine.checks.core.finding_at(parsed, cast, CHECK_ID, .Warning, message))
+}
+
+priv fn walk_scoped_child(
+    parsed: pristine.syntax.ParsedFile,
+    child: u32,
+    boundary_fn: bool,
+    mut scopes: LexicalScopes,
+    mut findings: Vec<pristine.model.Finding>,
+) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, child)
+    if kind == "let_chain" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, child)
+        for i in 0..kids.len() {
+            walk_scoped_child(parsed, kids[i], boundary_fn, mut scopes, mut findings)
+        }
+        return
+    }
+    if kind != "let_condition" {
+        walk_lexical(parsed, child, boundary_fn, mut scopes, mut findings)
+        return
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, child, "value") is .Some(val) {
+        walk_lexical(parsed, val, boundary_fn, mut scopes, mut findings)
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, child, "pattern") is .Some(pat) {
+        bind_pattern_shadow(parsed, pat, mut scopes)
+    }
+}
+
+priv fn walk_scoped(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    boundary_fn: bool,
+    mut scopes: LexicalScopes,
+    mut findings: Vec<pristine.model.Finding>,
+) {
+    scopes_push(mut scopes)
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "pattern") is .Some(pat) {
+        bind_pattern_shadow(parsed, pat, mut scopes)
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, c) == "else_clause" {
+            scopes_pop(mut scopes)
+            walk_lexical(parsed, c, boundary_fn, mut scopes, mut findings)
+            return
+        }
+        walk_scoped_child(parsed, c, boundary_fn, mut scopes, mut findings)
+    }
+    scopes_pop(mut scopes)
+}
+
+priv fn walk_lexical(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    boundary_fn: bool,
+    mut scopes: LexicalScopes,
+    mut findings: Vec<pristine.model.Finding>,
+) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "function_item"
+        || ((kind == "let_declaration" || kind == "type_cast_expression") && pristine.checks.core.is_in_test(parsed, node))
+    {
+        return
+    }
+    if kind == "let_declaration" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") is .Some(val) {
+            walk_lexical(parsed, val, boundary_fn, mut scopes, mut findings)
+        }
+        let .Some(pat) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "pattern") else {
+            return
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, pat) != "identifier" {
+            bind_pattern_shadow(parsed, pat, mut scopes)
+            return
+        }
+        let entry: Option<BindingEntry> = .None
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") is .Some(val) {
+            if extractor_num_type(parsed, val) is .Some(nt) {
+                entry = .Some(BindingEntry { num_type: nt, from_extractor: true })
+            }
+        }
+        if entry.is_none() {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "type") is .Some(ty_node) {
+                if parse_num_type(pristine.syntax.ParsedFile.text_of(parsed, ty_node)) is .Some(nt) {
+                    entry = .Some(BindingEntry { num_type: nt, from_extractor: false })
+                }
+            }
+        }
+        scopes_bind(mut scopes, pristine.syntax.ParsedFile.text_of(parsed, pat), entry)
+        return
+    }
+    if kind == "closure_expression" {
+        scopes_push(mut scopes)
+        bind_closure_params(parsed, node, mut scopes)
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") is .Some(body) {
+            walk_lexical(parsed, body, boundary_fn, mut scopes, mut findings)
+        }
+        scopes_pop(mut scopes)
+        return
+    }
+    if kind == "block"
+        || kind == "match_arm"
+        || kind == "for_expression"
+        || kind == "while_expression"
+        || kind == "loop_expression"
+        || kind == "if_expression"
+    {
+        walk_scoped(parsed, node, boundary_fn, mut scopes, mut findings)
+        return
+    }
+    if kind == "type_cast_expression" {
+        if cast_finding(parsed, node, boundary_fn, scopes) is .Some(f) {
+            findings.push(move f)
+        }
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        walk_lexical(parsed, kids[i], boundary_fn, mut scopes, mut findings)
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if pristine.checks.core.is_exempt_rust_file(parsed) {
+        return []
+    }
+    if !parsed.text.contains("as")
+        || !has_any_substr(parsed.text, INT_TYPE_HINTS)
+        || !has_any_substr(parsed.text, BOUNDARY_HINTS)
+    {
+        return []
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    for i in 0..funcs.len() {
+        let func = funcs[i]
+        let ftext = pristine.syntax.ParsedFile.text_of(parsed, func)
+        if !ftext.contains("as") || pristine.checks.core.is_in_test(parsed, func) {
+            continue
+        }
+        let boundary_fn = is_boundary_function(parsed, func)
+        if !boundary_fn && !has_any_substr(ftext, EXTRACTOR_HINTS) {
+            continue
+        }
+        let scopes = scopes_new()
+        bind_fn_params(parsed, func, mut scopes)
+        if pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") is .Some(body) {
+            walk_lexical(parsed, body, boundary_fn, mut scopes, mut findings)
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut findings)
+}
+
+test "safe_43 flags lossy casts at external boundaries" {
+    provide { pristine.ts_ffi.TsC } {
+        let bad = "fn decode(val: &serde_json::Value) -> u32 {\n    val.as_i64().unwrap_or(0) as u32\n}\n"
+        let p = pristine.syntax.ParsedFile.parse("src/casts.rs", .Rust, bad, false)
+        let hits = run(p)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "SAFE-43")
+        assert(hits[0].severity == .Warning)
+
+        let ok_widen = "fn widen(val: &serde_json::Value) -> u128 {\n    val.as_u64().unwrap_or(0) as u128\n}\n"
+        let p2 = pristine.syntax.ParsedFile.parse("src/casts.rs", .Rust, ok_widen, false)
+        assert(run(p2).len() == 0)
+
+        let ok_masked = "fn masked(val: &serde_json::Value) -> u8 {\n    (val.as_u64().unwrap_or(0) & 0xff) as u8\n}\n"
+        let p3 = pristine.syntax.ParsedFile.parse("src/casts.rs", .Rust, ok_masked, false)
+        assert(run(p3).len() == 0)
+    }
+}

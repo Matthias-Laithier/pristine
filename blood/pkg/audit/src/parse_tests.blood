@@ -1,0 +1,204 @@
+namespace pristine.audit
+
+priv const CLEAN_FIXTURE: str = """
+{
+  "results": [
+    {
+      "source": {
+        "path": "/fixtures/clean/uv.lock",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "emoji",
+            "version": "2.14.0",
+            "ecosystem": "PyPI",
+            "purl": "pkg:pypi/emoji@2.14.0"
+          }
+        }
+      ]
+    }
+  ],
+  "experimental_config": {
+    "licenses": {
+      "summary": false,
+      "allowlist": null
+    }
+  }
+}
+"""
+
+priv const VULNERABLE_SAMPLE: str = """
+{
+  "results": [
+    {
+      "source": {
+        "path": "/fixtures/vulnerable/uv.lock",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "emoji",
+            "version": "2.14.0",
+            "ecosystem": "PyPI",
+            "purl": "pkg:pypi/emoji@2.14.0"
+          }
+        },
+        {
+          "package": {
+            "name": "protobuf",
+            "version": "4.25.5",
+            "ecosystem": "PyPI",
+            "purl": "pkg:pypi/protobuf@4.25.5"
+          },
+          "groups": [
+            {
+              "ids": ["PYSEC-2026-1805", "GHSA-7gcm-g887-7qv7"],
+              "aliases": ["CVE-2026-0994", "GHSA-7gcm-g887-7qv7", "PYSEC-2026-1805"],
+              "max_severity": "8.2"
+            }
+          ],
+          "vulnerabilities": [
+            {
+              "id": "PYSEC-2026-1805",
+              "aliases": ["CVE-2026-0994", "GHSA-7gcm-g887-7qv7"],
+              "affected": [
+                {
+                  "package": {"ecosystem": "PyPI", "name": "protobuf", "purl": "pkg:pypi/protobuf"},
+                  "ranges": [
+                    {
+                      "type": "ECOSYSTEM",
+                      "events": [
+                        {"introduced": "0"},
+                        {"fixed": "5.29.6"},
+                        {"introduced": "6.30.0rc1"},
+                        {"fixed": "6.33.5"}
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "GHSA-7gcm-g887-7qv7",
+              "aliases": ["CVE-2026-0994", "PYSEC-2026-1805"],
+              "affected": [
+                {
+                  "package": {"ecosystem": "PyPI", "name": "protobuf", "purl": "pkg:pypi/protobuf"},
+                  "ranges": [
+                    {
+                      "type": "ECOSYSTEM",
+                      "events": [{"introduced": "6.30.0rc1"}, {"fixed": "6.33.5"}]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "experimental_config": {
+    "licenses": {
+      "summary": false,
+      "allowlist": null
+    }
+  }
+}
+"""
+
+test "parses clean fixture" {
+    let report = parse(CLEAN_FIXTURE)
+    assert(report.problems.is_empty())
+    assert(report.findings.is_empty())
+    assert(report.sources.len() == 1)
+    assert(report.sources[0].path == "/fixtures/clean/uv.lock")
+    assert(report.sources[0].source_type == "lockfile")
+    assert(report.sources[0].package_count == 1)
+    assert(!report.verification_failed())
+    assert(audit_exit_code(report) == 0)
+}
+
+test "parses vulnerable fixture" {
+    let report = parse(VULNERABLE_SAMPLE)
+    assert(report.problems.is_empty())
+    assert(report.sources.len() == 1)
+    assert(report.sources[0].package_count == 2)
+    assert(report.findings.len() == 2)
+    assert(report.findings[0].advisory_id == "PYSEC-2026-1805")
+    assert(report.findings[0].fixed_versions.len() == 2)
+    assert(report.findings[0].fixed_versions[0] == "5.29.6")
+    assert(report.findings[0].fixed_versions[1] == "6.33.5")
+    assert(audit_exit_code(report) == 1)
+}
+
+test "rejects unsupported source type and ecosystem" {
+    let doc = r#"{
+      "results": [{
+        "source": {"path": "/a/requirements.txt", "type": "sbom"},
+        "packages": [{"package": {"name": "x", "version": "1.0", "ecosystem": "npm"}}]
+      }]
+    }"#
+    let report = parse(doc)
+    assert(report.verification_failed())
+    assert(audit_exit_code(report) == 3)
+    assert(report.problems.contains("unsupported native source type"))
+    assert(report.problems.contains("unsupported native package ecosystem"))
+}
+
+test "rejects git fixed and unknown range type" {
+    let doc = r#"{
+      "results": [{
+        "source": {"path": "/a/uv.lock", "type": "lockfile"},
+        "packages": [{
+          "package": {"name": "demo", "version": "1.0.0", "ecosystem": "PyPI"},
+          "vulnerabilities": [{
+            "id": "ADV-1",
+            "affected": [{
+              "package": {"name": "demo", "ecosystem": "PyPI"},
+              "ranges": [
+                {"type": "GIT", "events": [{"introduced": "abc"}, {"fixed": "def"}]},
+                {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}
+              ]
+            }]
+          }]
+        }]
+      }]
+    }"#
+    let report = parse(doc)
+    assert(report.problems.is_empty())
+    assert(report.findings.len() == 1)
+    assert(report.findings[0].fixed_versions.len() == 1)
+    assert(report.findings[0].fixed_versions[0] == "1.0.1")
+}
+
+test "rejects control and bidi chars in text" {
+    let doc = "{\"results\":[{\"source\":{\"path\":\"/a/uv.lock\",\"type\":\"lockfile\"},\"packages\":[{\"package\":{\"name\":\"pkg\\u202ename\",\"version\":\"1.0\",\"ecosystem\":\"PyPI\"}}]}]}"
+    let report = parse(doc)
+    assert(report.verification_failed())
+    assert(!report.problems.is_empty())
+}
+
+test "empty output with problem preserves problem" {
+    let report = parse_osv_json("", ["scanner failed"])
+    assert(report.problems.len() == 1)
+    assert(report.problems[0] == "scanner failed")
+    assert(audit_exit_code(report) == 3)
+}
+
+test "rejects group referencing unreported advisory" {
+    let doc = r#"{
+      "results": [{
+        "source": {"path": "/a/uv.lock", "type": "lockfile"},
+        "packages": [{
+          "package": {"name": "demo", "version": "1.0.0", "ecosystem": "PyPI"},
+          "groups": [{"ids": ["MISSING-1"]}]
+        }]
+      }]
+    }"#
+    let report = parse(doc)
+    assert(report.problems.contains("native groups refer to unreported advisories"))
+}

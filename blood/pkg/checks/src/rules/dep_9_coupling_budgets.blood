@@ -1,0 +1,210 @@
+namespace pristine.checks.rules.dep_9_coupling_budgets
+
+priv const CHECK_ID: str = "DEP-9"
+priv const TITLE: str = "Module Fan-Out and Unstable Hubs"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Measures per-module internal efferent coupling (Ce, excluding intra-package helpers in nested feature directories) and afferent coupling (Ca). Warns when Ce > 12, errors when Ce > 20, and warns on unstable hubs (Ca >= 8, Ce >= 5, Ce / (Ca + Ce) > 0.35). Skips tests, pure barrels, and composition roots."
+
+priv const PYTHON_INIT: str = "__init__.py"
+priv const FAN_OUT_WARN: u64 = 12
+priv const FAN_OUT_ERROR: u64 = 20
+priv const HUB_MIN_CA: u64 = 8
+priv const HUB_MIN_CE: u64 = 5
+priv const HUB_MAX_INSTABILITY: f64 = 0.35
+priv const COMPOSITION_ROOTS: [str; 9] = [
+    "main.py", "app.py", "cli.py", "registry.py", "App.tsx", "__main__.py", "routes.py", "router.ts", "router.tsx",
+]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS,
+    )
+}
+
+priv fn is_local_package_import(source_dir: str, target_dir: str) -> bool {
+    if source_dir == "/" || !source_dir.contains("/") {
+        return false
+    }
+    if target_dir == source_dir {
+        return true
+    }
+    target_dir.len() > source_dir.len()
+        && target_dir.byte(source_dir.len()) == '/'
+        && target_dir.starts_with(source_dir)
+}
+
+priv fn skips_basename(path: str) -> bool {
+    let name = pristine.files.basename(path)
+    pristine.syntax.contains_str(pristine.imports.SCRIPT_INDEX_NAMES, name)
+        || pristine.syntax.contains_str(COMPOSITION_ROOTS, name)
+}
+
+priv fn add_edge_set(mut map: Map<str, Set<str>>, key: str, value: str) {
+    let s: Set<str> = match map.get_view(key) {
+        .Some(existing) => {
+            let out: Set<str> = Set.new()
+            let items = existing.items_view()
+            for i in 0..items.len() {
+                out.insert(items[i].clone())
+            }
+            out
+        },
+        .None => Set.new(),
+    }
+    s.insert(value.clone())
+    map.insert(key.clone(), move s)
+}
+
+pub fn detect_from_edges(
+    files: [str],
+    edges: [pristine.imports.ImportEdge],
+    barrels: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let seen: Set<str> = Set.new()
+    let candidates: Vec<str> = []
+    let cand_set: Set<str> = Set.new()
+    for i in 0..files.len() {
+        let p = files[i]
+        if !seen.insert(p.clone()) || skips_basename(p) || pristine.files.is_test_path(p) {
+            continue
+        }
+        cand_set.insert(p.clone())
+        candidates.push(p.clone())
+    }
+    candidates.sort()
+    let efferent: Map<str, Set<str>> = Map.new()
+    let afferent: Map<str, Set<str>> = Map.new()
+    let init_afferent: Map<str, Set<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let src_in = cand_set.contains(e.source)
+        let dst_in = cand_set.contains(e.target)
+        if e.source == e.target || (!src_in && !dst_in) {
+            continue
+        }
+        if (!src_in && pristine.files.is_test_path(e.source))
+            || (!dst_in && pristine.files.is_test_path(e.target))
+        {
+            continue
+        }
+        if src_in {
+            let sd = pristine.checks.composition.dir_of(e.source)
+            let td = pristine.checks.composition.dir_of(e.target)
+            if !is_local_package_import(sd, td) {
+                add_edge_set(mut efferent, e.source, e.target)
+            }
+        }
+        if dst_in {
+            let sname = pristine.files.basename(e.source)
+            if sname == PYTHON_INIT {
+                add_edge_set(mut init_afferent, e.target, e.source)
+            } else if !pristine.syntax.contains_str(pristine.imports.SCRIPT_INDEX_NAMES, sname) {
+                add_edge_set(mut afferent, e.target, e.source)
+            }
+        }
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        let ce: u64 = match efferent.get_view(p) { .Some(s) => s.len(), .None => 0 }
+        let base_ca: u64 = match afferent.get_view(p) { .Some(s) => s.len(), .None => 0 }
+        let init_count: u64 = match init_afferent.get_view(p) { .Some(s) => s.len(), .None => 0 }
+        let may_fan_out = ce > FAN_OUT_WARN
+        let may_hub = ce >= HUB_MIN_CE && (base_ca + init_count) >= HUB_MIN_CA
+        if (!may_fan_out && !may_hub) || (pristine.files.basename(p) == PYTHON_INIT && barrels.contains(p)) {
+            continue
+        }
+        if may_fan_out {
+            let sev: pristine.model.Severity = if ce > FAN_OUT_ERROR { .Error } else { .Warning }
+            findings.push(pristine.model.Finding.code(
+                p,
+                1,
+                CHECK_ID,
+                sev,
+                "imports ${ce} internal modules (target ${FAN_OUT_WARN}, hard limit ${FAN_OUT_ERROR}); split orchestration or introduce a facade",
+            ))
+        }
+        if may_hub {
+            let extra: u64 = 0
+            if init_afferent.get_view(p) is .Some(iset) {
+                let items = iset.items_view()
+                for j in 0..items.len() {
+                    if !barrels.contains(items[j]) {
+                        extra += 1
+                    }
+                }
+            }
+            let ca = base_ca + extra
+            let total = ca + ce
+            if ca >= HUB_MIN_CA && total > 0 && (ce.to_f64() / total.to_f64()) > HUB_MAX_INSTABILITY {
+                findings.push(pristine.model.Finding.code(
+                    p,
+                    1,
+                    CHECK_ID,
+                    .Warning,
+                    "unstable hub (${ca} importers, ${ce} internal imports); extract stable contracts into a leaf module with minimal dependencies",
+                ))
+            }
+        }
+    }
+    findings
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            outcomes.insert(k.clone(), checked.clone())
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    let barrels = pristine.imports.pure_barrels(graph.sources)
+    detect_from_edges(ctx.files.view_of(), graph.edges.view_of(), barrels)
+}
+
+test "dep_9_flags_high_fan_out_warning_and_error" {
+    let files: Vec<str> = ["src/hub/orchestrator.rs"]
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..13 {
+        let target = "src/leaves/m${i}.rs"
+        files.push(target.clone())
+        edges.push(pristine.imports.ImportEdge { source: "src/hub/orchestrator.rs", target: target, line: i + 1 })
+    }
+    let found = detect_from_edges(files.view_of(), edges.view_of(), Set.new())
+    assert found.len() == 1
+    assert found[0].severity == .Warning
+    assert found[0].message.contains("imports 13 internal modules (target 12, hard limit 20)")
+}
+
+test "dep_9_flags_unstable_hub" {
+    let files: Vec<str> = ["src/core/hub.rs"]
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..8 {
+        let caller = "src/app/c${i}.rs"
+        files.push(caller.clone())
+        edges.push(pristine.imports.ImportEdge { source: caller, target: "src/core/hub.rs", line: 1 })
+    }
+    for i in 0..5 {
+        let dep = "src/sub/d${i}.rs"
+        files.push(dep.clone())
+        edges.push(pristine.imports.ImportEdge { source: "src/core/hub.rs", target: dep, line: i + 1 })
+    }
+    let found = detect_from_edges(files.view_of(), edges.view_of(), Set.new())
+    assert found.len() == 1
+    assert found[0].severity == .Warning
+    assert found[0].message.contains("unstable hub (8 importers, 5 internal imports)")
+}

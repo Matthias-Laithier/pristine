@@ -1,0 +1,223 @@
+namespace pristine.checks.rules.str_6_service_placement
+
+priv const CHECK_ID: str = "STR-6"
+priv const TITLE: str = "Service Placement"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Files importing an external-system client library (HTTP, cloud SDK, database, broker, LLM, mail) outside a services/ folder. Rust checks use declarations for known client crates. Tests and composition roots are exempt, as are type-only imports in languages that distinguish them."
+priv const SERVICES_DIRECTORY: str = "services"
+priv const COMPOSITION_ROOTS: [str; 11] = [
+    "main.py", "__main__.py", "app.py",
+    "main.ts", "index.ts", "server.ts",
+    "main.js", "index.js", "server.js",
+    "main.rs", "lib.rs",
+]
+priv const RUST_CLIENT_CRATES: [str; 16] = [
+    "async_openai", "diesel", "hyper", "lapin", "lettre", "mongodb",
+    "postgres", "rdkafka", "redis", "reqwest", "rusqlite", "sqlx",
+    "surf", "tokio_postgres", "tonic", "ureq",
+]
+priv const RUST_CLIENT_PREFIXES: [str; 2] = ["aws_sdk_", "google_cloud_"]
+priv const RUST_SKIPPED_KINDS: [str; 15] = [
+    "struct_item", "enum_item", "union_item", "type_item",
+    "macro_invocation", "macro_definition", "attribute_item", "inner_attribute_item",
+    "line_comment", "block_comment", "doc_comment",
+    "string_literal", "raw_string_literal", "extern_crate_declaration", "foreign_mod_item",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_services_parent(path: str) -> bool {
+    let parts = pristine.checks.core.parent_parts(path)
+    for i in 0..parts.len() {
+        if parts[i] == SERVICES_DIRECTORY {
+            return true
+        }
+    }
+    false
+}
+
+priv fn excluded_file(parsed: pristine.syntax.ParsedFile) -> bool {
+    parsed.is_test
+        || str_in(COMPOSITION_ROOTS, pristine.checks.core.base_name(parsed.path))
+        || has_services_parent(parsed.path)
+}
+
+priv fn rust_client_crate(argument: str) -> Option<str> {
+    let trimmed = argument.trim()
+    let stripped = if trimmed.starts_with("::") { trimmed[2..trimmed.len()].clone() } else { trimmed.clone() }
+    let first = stripped.split("::")[0].trim()
+    if str_in(RUST_CLIENT_CRATES, first) {
+        return .Some(first)
+    }
+    for i in 0..RUST_CLIENT_PREFIXES.len() {
+        if first.starts_with(RUST_CLIENT_PREFIXES[i]) {
+            return .Some(first)
+        }
+    }
+    .None
+}
+
+priv fn mentions_rust_client(text: str) -> bool {
+    for i in 0..RUST_CLIENT_CRATES.len() {
+        if text.contains(RUST_CLIENT_CRATES[i]) {
+            return true
+        }
+    }
+    for i in 0..RUST_CLIENT_PREFIXES.len() {
+        if text.contains(RUST_CLIENT_PREFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_clients(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.clients.ClientImport> {
+    if !parsed.text.contains("use") || !mentions_rust_client(parsed.text) {
+        return []
+    }
+    let out: Vec<pristine.clients.ClientImport> = []
+    let stack: Vec<u32> = [pristine.syntax.ParsedFile.root(parsed)]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let n = pristine.syntax.ParsedFile.node(parsed, cur)
+        if n.child_count == 0 {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if kind == "use_declaration" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "argument") is .Some(arg) {
+                if rust_client_crate(pristine.syntax.ParsedFile.text_of(parsed, arg)) is .Some(client) {
+                    if !pristine.syntax.is_in_rust_test_scope(parsed, cur) {
+                        out.push(pristine.clients.ClientImport {
+                            line: pristine.syntax.ParsedFile.line_of(parsed, cur),
+                            client: move client,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+        if kind == "mod_item" {
+            if pristine.syntax.is_in_rust_test_scope(parsed, cur) || !pristine.syntax.ParsedFile.text_of(parsed, cur).contains("use") {
+                continue
+            }
+        } else if kind == "function_item" || kind == "impl_item" || kind == "trait_item" {
+            if !pristine.syntax.ParsedFile.text_of(parsed, cur).contains("use") {
+                continue
+            }
+        } else if str_in(RUST_SKIPPED_KINDS, kind) {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.children(parsed, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+priv fn client_finding(
+    parsed: pristine.syntax.ParsedFile,
+    clients: [pristine.clients.ClientImport],
+) -> Vec<pristine.model.Finding> {
+    if clients.len() == 0 {
+        return []
+    }
+    let min_line = clients[0].line
+    for i in 1..clients.len() {
+        if clients[i].line < min_line {
+            min_line = clients[i].line
+        }
+    }
+    let names = pristine.clients.library_names(clients)
+    let message = "imports external-system client library ${names} outside a services/ folder; wrap it in a service under services/ and build it in the composition root"
+    [pristine.model.Finding.code(parsed.path, min_line, CHECK_ID, .Warning, message)]
+}
+
+priv fn language_key(lang: pristine.syntax.Language) -> str {
+    match lang {
+        .Python => "python"
+        .JavaScript => "javascript"
+        .TypeScript => "typescript"
+        .Tsx => "tsx"
+        .Rust => "rust"
+        .Blood => "blood"
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if excluded_file(parsed) {
+        return []
+    }
+    if parsed.language == .Rust {
+        let found = rust_clients(parsed)
+        return client_finding(parsed, found.view_of())
+    }
+    let name = pristine.checks.core.base_name(parsed.path)
+    if name.ends_with(".d.ts") || name.contains(".stories.") {
+        return []
+    }
+    if parsed.language == .Python {
+        if !parsed.text.contains("import") {
+            return []
+        }
+    } else if !parsed.text.contains("import") && !parsed.text.contains("require") {
+        return []
+    }
+    let .Some(table) = pristine.clients.client_table(language_key(parsed.language)) else {
+        return []
+    }
+    let found = pristine.clients.ClientTable.clients(table, parsed)
+    client_finding(parsed, found.view_of())
+}
+
+test "str_6_spec_matches_contract" {
+    let fc = file_check()
+    assert fc.entry.check_id == "STR-6"
+    assert fc.entry.title == "Service Placement"
+    assert fc.lang_mask == pristine.checks.LANGS_ALL_CORE
+}
+
+test "str_6_flags_rust_client_outside_services" {
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse(
+            "src/orders/handler.rs",
+            .Rust,
+            "use reqwest::Client;\npub fn build() -> Client { Client::new() }\n",
+            false,
+        )
+        let found = run(parsed)
+        assert found.len() == 1
+        assert found[0].check_id == "STR-6"
+        assert found[0].severity == .Warning
+        assert found[0].message.contains("reqwest")
+
+        let ok = pristine.syntax.ParsedFile.parse(
+            "src/services/http.rs",
+            .Rust,
+            "use reqwest::Client;\npub fn build() -> Client { Client::new() }\n",
+            false,
+        )
+        assert run(ok).len() == 0
+    }
+}

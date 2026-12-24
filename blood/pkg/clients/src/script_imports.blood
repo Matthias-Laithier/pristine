@@ -1,0 +1,320 @@
+/// JS/TS client import and require/import() binding resolution.
+namespace pristine.clients
+
+pub const SCRIPT_LOADER_NAMES: [str; 2] = ["require", "import"]
+pub const THROW_KIND: str = "throw_statement"
+pub const DECLARATOR_KIND: str = "variable_declarator"
+pub const BINDING_KINDS: [str; 2] = ["identifier", "shorthand_property_identifier_pattern"]
+
+/// Collected call and receiver references in a JS/TS file (excluding thrown expressions).
+pub struct CalledReferences {
+    pub callees: Set<str>
+    pub receivers: Set<str>
+}
+
+pub fn CalledReferences.calls_export(refs: CalledReferences, name: str) -> bool {
+    refs.callees.contains(name)
+}
+
+pub fn CalledReferences.calls_into_module(refs: CalledReferences, name: str) -> bool {
+    refs.receivers.contains(name)
+}
+
+priv fn calling_kind_field(kind: str) -> Option<str> {
+    if kind == "call_expression" {
+        .Some("function")
+    } else if kind == "new_expression" {
+        .Some("constructor")
+    } else {
+        .None
+    }
+}
+
+/// Collects all non-thrown call and `new` references in a JS/TS file.
+pub fn script_called_references(parsed: pristine.syntax.ParsedFile) -> CalledReferences {
+    let callees: Set<str> = Set.new()
+    let receivers: Set<str> = Set.new()
+    let kinds: [str; 2] = ["call_expression", "new_expression"]
+    let calls = typed_nodes(parsed, kinds)
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let thrown = match pristine.syntax.ParsedFile.parent_of(parsed, call) {
+            .Some(parent) => pristine.syntax.ParsedFile.kind_of(parsed, parent) == THROW_KIND,
+            .None => false,
+        }
+        if thrown {
+            continue
+        }
+        let .Some(field) = calling_kind_field(pristine.syntax.ParsedFile.kind_of(parsed, call)) else {
+            continue
+        }
+        let callee = compact_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, field))
+        let head = callee.split("(")[0].clone()
+        let prefixes = dotted_prefixes(head)
+        let items = prefixes.items_view()
+        for j in 0..items.len() {
+            receivers.insert(items[j].clone())
+        }
+        callees.insert(move callee)
+    }
+    CalledReferences {
+        callees: move callees,
+        receivers: move receivers,
+    }
+}
+
+/// Whether a JS/TS import statement or import specifier carries a `type` modifier.
+pub fn is_type_only_import(parsed: pristine.syntax.ParsedFile, statement: u32) -> bool {
+    let children = pristine.syntax.ParsedFile.children(parsed, statement)
+    for i in 0..children.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, children[i]) == "type" {
+            return true
+        }
+    }
+    false
+}
+
+/// Named binding nodes inside a JS/TS `import_statement`'s `import_clause`.
+pub fn script_import_bindings(parsed: pristine.syntax.ParsedFile, statement: u32) -> Vec<u32> {
+    let children = named_children(parsed, statement)
+    for i in 0..children.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, children[i]) == "import_clause" {
+            return named_children(parsed, children[i])
+        }
+    }
+    []
+}
+
+/// Local bound identifier name for a JS/TS import binding node.
+pub fn script_bound_name(parsed: pristine.syntax.ParsedFile, binding: u32) -> str {
+    if pristine.syntax.ParsedFile.kind_of(parsed, binding) == "namespace_import" {
+        let kids = named_children(parsed, binding)
+        if kids.len() > 0 {
+            return node_text(parsed, kids[0])
+        }
+        return ""
+    }
+    node_text(parsed, binding)
+}
+
+priv fn join_slash(base: str, name: str) -> str {
+    let out = base.clone()
+    out.push("/")
+    out.push(name)
+    out
+}
+
+priv fn named_binding_targets(
+    parsed: pristine.syntax.ParsedFile,
+    binding: u32,
+    source: str,
+    runtime_only: bool,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let specs = named_children(parsed, binding)
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        if runtime_only && is_type_only_import(parsed, spec) {
+            continue
+        }
+        let name = match pristine.syntax.ParsedFile.child_by_field(parsed, spec, "name") {
+            .Some(n) => node_text(parsed, n),
+            .None => "",
+        }
+        let local = match pristine.syntax.ParsedFile.child_by_field(parsed, spec, "alias") {
+            .Some(a) => node_text(parsed, a),
+            .None => name.clone(),
+        }
+        out.push((local, join_slash(source, name)))
+    }
+    out
+}
+
+/// Maps a JS/TS import binding node to `(local_name, qualified_target)` pairs.
+pub fn script_binding_targets(
+    parsed: pristine.syntax.ParsedFile,
+    binding: u32,
+    source: str,
+    runtime_only: bool,
+) -> Vec<(str, str)> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, binding)
+    if kind == "named_imports" {
+        named_binding_targets(parsed, binding, source, runtime_only)
+    } else if kind == "namespace_import" {
+        [(script_bound_name(parsed, binding), source.clone())]
+    } else {
+        [(script_bound_name(parsed, binding), join_slash(source, "default"))]
+    }
+}
+
+/// Used named export targets (`source/Export`) from a JS/TS `named_imports` clause.
+pub fn named_import_targets(
+    parsed: pristine.syntax.ParsedFile,
+    source: str,
+    named_imports: u32,
+    called: CalledReferences,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let specs = named_children(parsed, named_imports)
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        if is_type_only_import(parsed, spec) {
+            continue
+        }
+        let local_node: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, spec, "alias") {
+            .Some(a) => .Some(a),
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, spec, "name"),
+        }
+        let local = match local_node {
+            .Some(n) => node_text(parsed, n),
+            .None => "",
+        }
+        if !CalledReferences.calls_export(called, local) {
+            continue
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, spec, "name") is .Some(name_node) {
+            out.push(join_slash(source, node_text(parsed, name_node)))
+        }
+    }
+    out
+}
+
+/// Used import targets from a JS/TS `import_statement`.
+pub fn script_import_targets(
+    parsed: pristine.syntax.ParsedFile,
+    statement: u32,
+    called: CalledReferences,
+) -> Vec<str> {
+    let .Some(source) = string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, statement, "source")) else {
+        return []
+    }
+    if is_type_only_import(parsed, statement) {
+        return []
+    }
+    let targets: Vec<str> = []
+    let bindings = script_import_bindings(parsed, statement)
+    for i in 0..bindings.len() {
+        let binding = bindings[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, binding) == "named_imports" {
+            let named = named_import_targets(parsed, source, binding, called)
+            for j in 0..named.len() {
+                targets.push(named[j].clone())
+            }
+        } else if CalledReferences.calls_into_module(called, script_bound_name(parsed, binding)) {
+            targets.push(source.clone())
+        }
+    }
+    targets
+}
+
+priv fn loader_source(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if !pristine.syntax.contains_str(SCRIPT_LOADER_NAMES, node_text(parsed, func)) {
+        return .None
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    if parsed.nodes[args.to_u64()].named_child_count != 1 {
+        return .None
+    }
+    let kids = named_children(parsed, args)
+    if kids.len() == 0 {
+        return .None
+    }
+    string_content(parsed, .Some(kids[0]))
+}
+
+priv fn matches_script_packages(module: str, packages: Option<Set<str>>) -> bool {
+    let .Some(pkgs) = packages else {
+        return true
+    }
+    matches_prefix(module, pkgs, '/')
+}
+
+priv fn candidate_source(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "import_statement" {
+        if is_type_only_import(parsed, node) {
+            return .None
+        }
+        return string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "source"))
+    }
+    loader_source(parsed, node)
+}
+
+/// Whether a `require(...)` or `import(...)` call binds a name that is subsequently called.
+pub fn is_used_load(parsed: pristine.syntax.ParsedFile, call: u32, called: CalledReferences) -> bool {
+    let .Some(declarator) = pristine.syntax.ParsedFile.parent_of(parsed, call) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, declarator) != DECLARATOR_KIND {
+        return false
+    }
+    let .Some(declared) = pristine.syntax.ParsedFile.child_by_field(parsed, declarator, "name") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, declared) == "identifier" {
+        return CalledReferences.calls_into_module(called, node_text(parsed, declared))
+    }
+    let pending: Vec<u32> = [declared]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        if cur == pristine.syntax.NONE_NODE {
+            continue
+        }
+        if pristine.syntax.contains_str(BINDING_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, cur)) {
+            if CalledReferences.calls_export(called, node_text(parsed, cur)) {
+                return true
+            }
+        }
+        let kids = named_children(parsed, cur)
+        for i in 0..kids.len() {
+            pending.push(kids[i])
+        }
+    }
+    false
+}
+
+/// Extracts `(target, 1-based line)` pairs for used JS/TS client imports and loads.
+pub fn script_import_modules(
+    parsed: pristine.syntax.ParsedFile,
+    packages: Option<Set<str>>,
+) -> Vec<(str, u64)> {
+    let kinds: [str; 2] = ["import_statement", "call_expression"]
+    let nodes = typed_nodes(parsed, kinds)
+    let cand_nodes: Vec<u32> = []
+    let cand_modules: Vec<str> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let .Some(module) = candidate_source(parsed, node) else {
+            continue
+        }
+        if matches_script_packages(module, packages) {
+            cand_nodes.push(node)
+            cand_modules.push(move module)
+        }
+    }
+    if cand_nodes.len() == 0 {
+        return []
+    }
+    let called = script_called_references(parsed)
+    let out: Vec<(str, u64)> = []
+    for i in 0..cand_nodes.len() {
+        let node = cand_nodes[i]
+        let module = cand_modules[i]
+        let line = pristine.syntax.ParsedFile.line_of(parsed, node)
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "import_statement" {
+            if is_used_load(parsed, node, called) {
+                out.push((module.clone(), line))
+            }
+        } else {
+            let targets = script_import_targets(parsed, node, called)
+            for j in 0..targets.len() {
+                out.push((targets[j].clone(), line))
+            }
+        }
+    }
+    out
+}

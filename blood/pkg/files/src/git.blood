@@ -1,0 +1,436 @@
+namespace pristine.files
+
+pub const GIT_ENTRY: str = ".git"
+pub const GIT_TIMEOUT_NS: u64 = 30000000000
+priv const OCTAL_BASE: u64 = 8
+
+pub fn run_git_bytes(dir: str, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let full_args: Vec<str> = ["-C", dir.clone()]
+    for i in 0..args.len() {
+        full_args.push(args[i].clone())
+    }
+    let cmd = std.sys.Command {
+        program: "git",
+        args: full_args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: GIT_TIMEOUT_NS,
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out || out.truncated {
+        return .None
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0 { .Some(out.stdout) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn run_git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let .Some(bytes) = run_git_bytes(dir, args) else {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn decode_nul_entry(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn split_nul_nonempty(bytes: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = bytes.len()
+    for i in 0..n {
+        if bytes[i] == 0 {
+            if i > start {
+                match decode_nul_entry(bytes.items.slice(start, i)) {
+                    .Some(s) => {
+                        if !s.is_empty() {
+                            out.push(s)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        match decode_nul_entry(bytes.items.slice(start, n)) {
+            .Some(s) => {
+                if !s.is_empty() {
+                    out.push(s)
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn git_repo_root(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = realpath(dir)
+    let cur = if is_dir(resolved) {
+        resolved
+    } else {
+        let p = dirname(resolved)
+        if p.is_empty() {
+            return .None
+        }
+        p
+    }
+    loop {
+        let candidate = join_path(cur, GIT_ENTRY)
+        let exists = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return .Some(cur)
+        }
+        let parent = dirname(cur)
+        if parent.is_empty() || parent == cur {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+pub fn git_ls_files(dir: str, options: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process } {
+    let args: Vec<str> = ["ls-files"]
+    for i in 0..options.len() {
+        args.push(options[i].clone())
+    }
+    args.push("-z")
+    let .Some(bytes) = run_git_bytes(dir, args) else {
+        return .None
+    }
+    .Some(split_nul_nonempty(bytes))
+}
+
+pub fn git_unignored_files(dir: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    git_ls_files(dir, ["--cached", "--others", "--exclude-standard"])
+}
+
+pub fn git_tracked_files(dir: str) -> Option<Set<str>> needs { std.sys.Process } {
+    let .Some(names) = git_ls_files(dir, ["--cached"]) else {
+        return .None
+    }
+    let set: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let _ = set.insert(names[i].clone())
+    }
+    .Some(set)
+}
+
+pub fn git_ref_exists(root: str, reference: str) -> bool needs { std.sys.Process } {
+    run_git(root, ["rev-parse", "--verify", "--quiet", reference.clone()]).is_some()
+}
+
+priv fn read_git_file(path: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    try {
+        .Some(.Some(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { .Some(.None) } else { .None }
+        },
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn packed_has_ref(packed: Option<str>, reference: str) -> bool {
+    let .Some(text) = packed else {
+        return false
+    }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() || line.starts_with("#") || line.starts_with("^") {
+            continue
+        }
+        let .Some(idx) = try { .Some(line.find(" ")?) } catch { NotFound => .None } else {
+            continue
+        }
+        let name = line[(idx + 1)..line.len()].clone()
+        let nlen = name.len()
+        let trimmed = if nlen > 0 && name.byte(nlen - 1) == '\r' {
+            name[0..(nlen - 1)].clone()
+        } else {
+            name
+        }
+        if trimmed == reference {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn loose_ref_exists(git_dir: str, reference: str) -> Option<bool> needs { std.sys.Fs } {
+    let .Some(maybe_text) = read_git_file(join_path(git_dir, reference)) else {
+        return .None
+    }
+    let .Some(contents) = maybe_text else {
+        return .Some(false)
+    }
+    let trimmed = contents.trim()
+    let len = trimmed.len()
+    if len != 40 && len != 64 {
+        return .Some(false)
+    }
+    for i in 0..len {
+        if !is_ascii_hex(trimmed.byte(i)) {
+            return .Some(false)
+        }
+    }
+    .Some(true)
+}
+
+priv fn can_read_refs_directly(git_dir: str) -> bool needs { std.sys.Fs } {
+    if !is_dir(git_dir) {
+        return false
+    }
+    !path_exists(join_path(git_dir, "commondir"))
+        && !path_exists(join_path(git_dir, "reftable"))
+        && !path_exists(join_path(git_dir, "refs/reftable"))
+}
+
+priv fn fast_default_branch(git_dir: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    if !can_read_refs_directly(git_dir) {
+        return .None
+    }
+    let .Some(head_opt) = read_git_file(join_path(git_dir, "refs/remotes/origin/HEAD")) else {
+        return .None
+    }
+    match head_opt {
+        .Some(head) => {
+            let t = head.trim()
+            if t.starts_with("ref: ") {
+                return .Some(.Some(t[5..t.len()].trim()))
+            }
+        },
+        .None => {},
+    }
+    let .Some(packed) = read_git_file(join_path(git_dir, "packed-refs")) else {
+        return .None
+    }
+    let fallbacks: Vec<str> = ["refs/remotes/origin/main", "refs/remotes/origin/master"]
+    for i in 0..fallbacks.len() {
+        let reference = fallbacks[i]
+        let .Some(loose) = loose_ref_exists(git_dir, reference) else {
+            return .None
+        }
+        if loose || packed_has_ref(packed, reference) {
+            return .Some(.Some(reference.clone()))
+        }
+    }
+    .Some(.None)
+}
+
+pub fn default_branch(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    match fast_default_branch(join_path(root, GIT_ENTRY)) {
+        .Some(found) => return found,
+        .None => {},
+    }
+    match run_git(root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
+        .Some(head) => return .Some(head.trim()),
+        .None => {},
+    }
+    let fallbacks: Vec<str> = ["refs/remotes/origin/main", "refs/remotes/origin/master"]
+    for i in 0..fallbacks.len() {
+        if git_ref_exists(root, fallbacks[i]) {
+            return .Some(fallbacks[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn is_complete_history(root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let git_dir = join_path(root, GIT_ENTRY)
+    if is_dir(git_dir) && !path_exists(join_path(git_dir, "shallow")) {
+        return true
+    }
+    match run_git(root, ["rev-parse", "--is-shallow-repository"]) {
+        .Some(out) => out.trim() == "false",
+        .None => false,
+    }
+}
+
+pub fn content_edited(entry: str) -> bool {
+    let parts = entry.split("\t")
+    if parts.len() < 3 {
+        return false
+    }
+    !(parts[0] == "0" && parts[1] == "0")
+}
+
+pub fn edited_since_default_branch(cwd: str, paths: Vec<str>) -> Option<Set<str>> needs { std.sys.Fs, std.sys.Process } {
+    if !is_complete_history(cwd) {
+        return .None
+    }
+    let .Some(branch) = default_branch(cwd) else {
+        return .None
+    }
+    let args: Vec<str> = [
+        "diff",
+        "--merge-base",
+        branch,
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-textconv",
+        "--ignore-all-space",
+        "--ignore-blank-lines",
+        "--diff-filter=M",
+        "--",
+    ]
+    for i in 0..paths.len() {
+        args.push(paths[i].clone())
+    }
+    let .Some(bytes) = run_git_bytes(cwd, args) else {
+        return .None
+    }
+    let entries = split_nul_nonempty(bytes)
+    let out: Set<str> = Set.new()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if content_edited(entry) {
+            let .Some(t1) = try { .Some(entry.find("\t")?) } catch { NotFound => .None } else { continue }
+            let .Some(t2) = try { .Some(entry.find_from("\t", t1 + 1)?) } catch { NotFound => .None } else { continue }
+            let _ = out.insert(entry[(t2 + 1)..entry.len()].clone())
+        }
+    }
+    .Some(out)
+}
+
+pub fn resolve_diff_target(root: str, diff_ref: Option<str>) -> Option<Vec<str>> needs { std.sys.Process } {
+    match diff_ref {
+        .None => {
+            let head = if git_ref_exists(root, "HEAD") { "HEAD" } else { "--cached" }
+            .Some([head])
+        },
+        .Some(base) => {
+            if !git_ref_exists(root, base) {
+                return .None
+            }
+            let target = match run_git(root, ["merge-base", "HEAD", base.clone()]) {
+                .Some(out) => out.trim(),
+                .None => base.clone(),
+            }
+            .Some([target])
+        },
+    }
+}
+
+pub fn git_changed_files(cwd: str, diff_ref: Option<str>) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(root) = git_repo_root(cwd) else {
+        return .None
+    }
+    let .Some(target) = resolve_diff_target(root, diff_ref) else {
+        return .None
+    }
+    let args: Vec<str> = ["diff", "--name-only", "-z", "--diff-filter=ACMR"]
+    for i in 0..target.len() {
+        args.push(target[i].clone())
+    }
+    args.push("--")
+    let .Some(bytes) = run_git_bytes(root, args) else {
+        return .None
+    }
+    let .Some(untracked) = git_ls_files(root, ["--others", "--exclude-standard"]) else {
+        return .None
+    }
+    let seen: Set<str> = Set.new()
+    let diff_names = split_nul_nonempty(bytes)
+    for i in 0..diff_names.len() {
+        let _ = seen.insert(diff_names[i].clone())
+    }
+    for i in 0..untracked.len() {
+        let _ = seen.insert(untracked[i].clone())
+    }
+    let out: Vec<str> = []
+    let items = seen.items_view()
+    for i in 0..items.len() {
+        let full = join_path(root, items[i])
+        if is_file(full) {
+            out.push(full)
+        }
+    }
+    out.sort()
+    .Some(out)
+}
+
+priv fn escape_value(b: u8) -> Option<u8> {
+    match b {
+        'a' => .Some(7),
+        'b' => .Some(8),
+        'f' => .Some(12),
+        'n' => .Some(10),
+        'r' => .Some(13),
+        't' => .Some(9),
+        'v' => .Some(11),
+        '\\' => .Some('\\'),
+        '"' => .Some('"'),
+        _ => .None,
+    }
+}
+
+priv fn is_octal_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+pub fn unescape_git_path(quoted: str) -> str {
+    let n = quoted.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = quoted.byte(i)
+        if b == '\\' && i + 1 < n {
+            if i + 3 < n
+                && is_octal_digit(quoted.byte(i + 1))
+                && is_octal_digit(quoted.byte(i + 2))
+                && is_octal_digit(quoted.byte(i + 3))
+            {
+                let d1 = (quoted.byte(i + 1) - '0').to_u64()
+                let d2 = (quoted.byte(i + 2) - '0').to_u64()
+                let d3 = (quoted.byte(i + 3) - '0').to_u64()
+                let val = d1 * OCTAL_BASE * OCTAL_BASE + d2 * OCTAL_BASE + d3
+                out.push_byte((val % 256).to_u8())
+                i += 4
+                continue
+            }
+            match escape_value(quoted.byte(i + 1)) {
+                .Some(esc) => {
+                    out.push_byte(esc)
+                    i += 2
+                    continue
+                },
+                .None => {},
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => quoted.clone() }
+}

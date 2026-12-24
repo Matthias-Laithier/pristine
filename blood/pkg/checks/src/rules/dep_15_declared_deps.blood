@@ -1,0 +1,321 @@
+namespace pristine.checks.rules.dep_15_declared_deps
+
+priv const CHECK_ID: str = "DEP-15"
+priv const TITLE: str = "Declared Package Dependencies"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Production JS/TS, Python, and Rust files importing packages listed only as dev dependencies (error) or missing from package.json, pyproject.toml, or the nearest Cargo.toml (warning). Skips stdlib, Node and Rust builtin crates, local Rust items and glob-shadowed names, TYPE_CHECKING and ImportError-guarded optional imports, URLs, tsconfig path aliases, configs, scripts, stories, tests, .d.ts, and test-only, example, bench, or generated Rust code."
+
+priv const RUST_BUILTIN_CRATES: [str; 8] = ["std", "core", "alloc", "proc_macro", "test", "crate", "self", "super"]
+priv const NODE_BUILTINS: [str; 35] = [
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2",
+    "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode",
+    "querystring", "readline", "repl", "stream", "string_decoder", "timers", "tls", "trace_events",
+    "tty", "url",
+]
+priv const NODE_BUILTINS_MORE: [str; 6] = ["util", "v8", "vm", "wasi", "worker_threads", "zlib"]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS,
+    )
+}
+
+priv fn norm_crate(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn find_nearest_file(start_path: str, filename: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let dir = pristine.imports.dirname(start_path)
+    let cur = dir.clone()
+    loop {
+        let candidate = if cur.is_empty() { filename.clone() } else { "${cur}/${filename}" }
+        let text = std.sys.Fs.read_text(candidate) catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        if !text.is_empty() {
+            return .Some((candidate, text))
+        }
+        if cur.is_empty() || cur == "/" || cur == "." {
+            return .None
+        }
+        let parent = pristine.imports.dirname(cur)
+        if parent == cur {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+priv fn parse_cargo_deps(text: str) -> (Set<str>, Set<str>) {
+    let deps: Set<str> = Set.new()
+    let dev_deps: Set<str> = Set.new()
+    let section = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..(line.len() - 1)].clone().trim()
+            continue
+        }
+        let eq = line.find("=") catch { NotFound { .. } => continue }
+        let key = pristine.checks.boundaries.trim_quotes(line[0..eq].clone().trim())
+        if key.is_empty() {
+            continue
+        }
+        let norm = norm_crate(key)
+        if section == "dependencies" || section.ends_with(".dependencies") {
+            deps.insert(move norm)
+        } else if section == "dev-dependencies" || section.ends_with(".dev-dependencies") {
+            dev_deps.insert(move norm)
+        }
+    }
+    (deps, dev_deps)
+}
+
+priv fn is_rust_builtin(name: str) -> bool {
+    pristine.syntax.contains_str(RUST_BUILTIN_CRATES, name)
+}
+
+priv fn is_node_builtin(spec: str) -> bool {
+    if spec.starts_with("node:") {
+        return true
+    }
+    let root = try {
+        let pos = spec.find("/")?
+        spec[0..pos].clone()
+    } catch {
+        NotFound { .. } => spec.clone(),
+    }
+    pristine.syntax.contains_str(NODE_BUILTINS, root) || pristine.syntax.contains_str(NODE_BUILTINS_MORE, root)
+}
+
+priv fn js_package_name(spec: str) -> Option<str> {
+    if spec.is_empty() || spec.starts_with(".") || spec.starts_with("/") || spec.contains("://") || spec.starts_with("data:") {
+        return .None
+    }
+    if is_node_builtin(spec) {
+        return .None
+    }
+    if spec.starts_with("@") {
+        let parts = spec.split("/")
+        if parts.len() >= 2 {
+            return .Some("${parts[0]}/${parts[1]}")
+        }
+        return .None
+    }
+    let root = try {
+        let pos = spec.find("/")?
+        spec[0..pos].clone()
+    } catch {
+        NotFound { .. } => spec.clone(),
+    }
+    if root.is_empty() { .None } else { .Some(root) }
+}
+
+priv fn parse_package_json_section(text: str, section: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let marker = "\"${section}\""
+    let pos = text.find(marker) catch { NotFound { .. } => return out }
+    let after = text[(pos + marker.len())..text.len()].clone()
+    let brace = after.find("{") catch { NotFound { .. } => return out }
+    let body = after[(brace + 1)..after.len()].clone()
+    let close = body.find("}") catch { NotFound { .. } => body.len() }
+    let lines = body[0..close].clone().lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("\"") {
+            let rest = line[1..line.len()].clone()
+            let end_q = rest.find("\"") catch { NotFound { .. } => continue }
+            let pkg = rest[0..end_q].clone()
+            if !pkg.is_empty() {
+                out.insert(move pkg)
+            }
+        }
+    }
+    out
+}
+
+pub fn check_rust_imports(
+    path: str,
+    imports: [pristine.model.RustImport],
+    deps: Set<str>,
+    dev_deps: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..imports.len() {
+        let imp = imports[i]
+        if imp.in_test || imp.is_mod_decl {
+            continue
+        }
+        let cleaned = if imp.path.starts_with("::") { imp.path[2..imp.path.len()].clone() } else { imp.path.clone() }
+        let root = try {
+            let pos = cleaned.find("::")?
+            cleaned[0..pos].clone()
+        } catch {
+            NotFound { .. } => cleaned.clone(),
+        }
+        if root.is_empty() || is_rust_builtin(root) {
+            continue
+        }
+        let norm = norm_crate(root)
+        if !seen.insert(norm.clone()) || deps.contains(norm) {
+            continue
+        }
+        if dev_deps.contains(norm) {
+            out.push(pristine.model.Finding.code(
+                path,
+                imp.line,
+                CHECK_ID,
+                .Error,
+                "production Rust file imports dev-dependency '${root}'; move it to [dependencies] in Cargo.toml",
+            ))
+        } else {
+            out.push(pristine.model.Finding.code(
+                path,
+                imp.line,
+                CHECK_ID,
+                .Warning,
+                "imports undeclared crate '${root}'; add it to [dependencies] in Cargo.toml",
+            ))
+        }
+    }
+    out
+}
+
+pub fn check_script_specs(
+    path: str,
+    specs: [pristine.model.ScriptSpecifierRecord],
+    deps: Set<str>,
+    dev_deps: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let .Some(pkg) = js_package_name(sp.specifier) else { continue }
+        if !seen.insert(pkg.clone()) || deps.contains(pkg) {
+            continue
+        }
+        if dev_deps.contains(pkg) {
+            out.push(pristine.model.Finding.code(
+                path,
+                sp.line,
+                CHECK_ID,
+                .Error,
+                "production file imports devDependency '${pkg}'; move it to dependencies in package.json",
+            ))
+        } else {
+            out.push(pristine.model.Finding.code(
+                path,
+                sp.line,
+                CHECK_ID,
+                .Warning,
+                "imports undeclared package '${pkg}'; add it to dependencies in package.json",
+            ))
+        }
+    }
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if pristine.files.is_test_path(p) || pristine.checks.composition.is_declaration_name(p) {
+            continue
+        }
+        if p.ends_with(".rs") {
+            if pristine.imports.is_rust_test_support(p) { continue }
+            let .Some((_, manifest)) = find_nearest_file(p, "Cargo.toml") else { continue }
+            let (deps, dev_deps) = parse_cargo_deps(manifest)
+            let imports: Vec<pristine.model.RustImport> = match ctx.outcomes.get_view(p) {
+                .Some(.Checked { checked: co }) => co.rust_imports.clone(),
+                _ => {
+                    let text = std.sys.Fs.read_text(p) catch {
+                        std.sys.IoError { .. } => continue,
+                        std.Malformed { .. } => continue,
+                    }
+                    let parsed = pristine.syntax.ParsedFile.parse(p, .Rust, text, false)
+                    let (imps, _, _) = pristine.imports.extract_rust_imports(parsed)
+                    imps
+                },
+            }
+            let rf = check_rust_imports(p, imports.view_of(), deps, dev_deps)
+            for j in 0..rf.len() { out.push(rf[j].clone()) }
+        } else if pristine.checks.composition.is_script_singleton_eligible(p) {
+            let .Some((_, manifest)) = find_nearest_file(p, "package.json") else { continue }
+            let deps = parse_package_json_section(manifest, "dependencies")
+            let peer = parse_package_json_section(manifest, "peerDependencies")
+            let p_items = peer.items_view()
+            for j in 0..p_items.len() { deps.insert(p_items[j].clone()) }
+            let dev_deps = parse_package_json_section(manifest, "devDependencies")
+            let specs: Vec<pristine.model.ScriptSpecifierRecord> = match ctx.outcomes.get_view(p) {
+                .Some(.Checked { checked: co }) => co.script_specs.clone(),
+                _ => {
+                    let text = std.sys.Fs.read_text(p) catch {
+                        std.sys.IoError { .. } => continue,
+                        std.Malformed { .. } => continue,
+                    }
+                    pristine.imports.raw_script_specifiers(text)
+                },
+            }
+            let sf = check_script_specs(p, specs.view_of(), deps, dev_deps)
+            for j in 0..sf.len() { out.push(sf[j].clone()) }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) }
+        else if a.line != b.line { a.line.cmp(b.line) }
+        else { a.message.cmp(b.message) }
+    }
+    out
+}
+
+test "dep_15_flags_dev_and_undeclared_rust_crates" {
+    let imps: Vec<pristine.model.RustImport> = [
+        pristine.model.RustImport { line: 1, path: "serde::Serialize", is_mod_decl: false, in_test: false },
+        pristine.model.RustImport { line: 2, path: "proptest::prelude::*", is_mod_decl: false, in_test: false },
+        pristine.model.RustImport { line: 3, path: "mystery::Thing", is_mod_decl: false, in_test: false },
+        pristine.model.RustImport { line: 4, path: "std::collections::HashMap", is_mod_decl: false, in_test: false },
+    ]
+    let deps: Set<str> = Set.new()
+    deps.insert("serde")
+    let dev_deps: Set<str> = Set.new()
+    dev_deps.insert("proptest")
+    let found = check_rust_imports("src/lib.rs", imps.view_of(), deps, dev_deps)
+    assert found.len() == 2
+    assert found[0].severity == .Error
+    assert found[0].message.contains("dev-dependency 'proptest'")
+    assert found[1].severity == .Warning
+    assert found[1].message.contains("undeclared crate 'mystery'")
+}
+
+test "dep_15_flags_dev_and_undeclared_js_packages" {
+    let specs: Vec<pristine.model.ScriptSpecifierRecord> = [
+        pristine.model.ScriptSpecifierRecord { specifier: "react", line: 1 },
+        pristine.model.ScriptSpecifierRecord { specifier: "vitest", line: 2 },
+        pristine.model.ScriptSpecifierRecord { specifier: "node:fs", line: 3 },
+        pristine.model.ScriptSpecifierRecord { specifier: "chalk", line: 4 },
+    ]
+    let deps: Set<str> = Set.new()
+    deps.insert("react")
+    let dev_deps: Set<str> = Set.new()
+    dev_deps.insert("vitest")
+    let found = check_script_specs("src/app.ts", specs.view_of(), deps, dev_deps)
+    assert found.len() == 2
+    assert found[0].severity == .Error
+    assert found[0].message.contains("devDependency 'vitest'")
+    assert found[1].severity == .Warning
+    assert found[1].message.contains("undeclared package 'chalk'")
+}

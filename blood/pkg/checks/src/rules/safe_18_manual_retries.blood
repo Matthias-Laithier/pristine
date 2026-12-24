@@ -1,0 +1,427 @@
+/// Hand-Rolled Retry Loops (`SAFE-18`).
+namespace pristine.checks.rules.safe_18_manual_retries
+
+priv const CHECK_ID: str = "SAFE-18"
+priv const TITLE: str = "Hand-Rolled Retry Loops"
+priv const SUMMARY: str = "Manual retry loops combining for/while with error handling and sleep/backoff or explicit retry counters. Python should use tenacity (@retry / AsyncRetrying); JS/TS and Rust should use bounded retry helpers. Tests are exempt."
+
+priv const EXIT_KINDS: [str; 2] = ["return_statement", "break_statement"]
+priv const PYTHON_LOOPS: [str; 2] = ["for_statement", "while_statement"]
+priv const PYTHON_SCOPE_STOPS: [str; 3] = ["function_definition", "lambda", "class_definition"]
+priv const PYTHON_SLEEPS: [str; 4] = ["time.sleep", "asyncio.sleep", "anyio.sleep", "trio.sleep"]
+priv const PYTHON_SLEEP_ROOTS: [str; 4] = ["time", "asyncio", "anyio", "trio"]
+priv const PYTHON_FIX: str = "use tenacity (@retry(...) / AsyncRetrying) instead of manual try/except sleep loops"
+
+priv const SCRIPT_LOOPS: [str; 4] = ["for_statement", "for_in_statement", "while_statement", "do_statement"]
+priv const SCRIPT_SLEEPS: [str; 3] = ["setTimeout", "globalThis.setTimeout", "window.setTimeout"]
+priv const SCRIPT_STOPS: [str; 11] = [
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "arrow_function",
+    "function_expression",
+    "generator_function",
+    "function_definition",
+    "class_declaration",
+    "abstract_class_declaration",
+    "class",
+    "lambda",
+]
+priv const SCRIPT_FIX: str = "use a dedicated retry utility with bounded attempts, backoff, and jitter instead of manual catch/setTimeout loops"
+
+priv const RUST_LOOPS: [str; 3] = ["for_expression", "while_expression", "loop_expression"]
+priv const RUST_RETRY_HINTS: [str; 4] = ["sleep", "retry", "attempt", "backoff"]
+priv const RUST_SLEEP_CALLS: [str; 4] = ["thread::sleep", "std::thread::sleep", "tokio::time::sleep", "async_std::task::sleep"]
+priv const RUST_RETRY_WORDS: [str; 3] = ["retry", "attempt", "backoff"]
+priv const RUST_ASSIGN_KINDS: [str; 2] = ["assignment_expression", "compound_assignment_expr"]
+priv const RUST_STOPS: [str; 10] = [
+    "function_item",
+    "closure_expression",
+    "for_expression",
+    "while_expression",
+    "loop_expression",
+    "async_block",
+    "mod_item",
+    "impl_item",
+    "trait_item",
+    "function_definition",
+]
+priv const RUST_FIX: str = "use a bounded retry utility with backoff and jitter instead of manual Err/sleep loops"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn retry_finding(parsed: pristine.syntax.ParsedFile, loop_node: u32, fix: str) -> pristine.model.Finding {
+    pristine.checks.boundaries.exec_error(
+        parsed,
+        CHECK_ID,
+        pristine.syntax.ParsedFile.line_of(parsed, loop_node),
+        "hand-rolled retry loop; ${fix}",
+    )
+}
+
+priv fn try_exits_on_success(parsed: pristine.syntax.ParsedFile, try_node: u32, stops: [str]) -> bool {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, try_node, "body") else {
+        return false
+    }
+    let nodes = pristine.clients.own_nodes(parsed, body, stops)
+    for i in 0..nodes.len() {
+        if pristine.syntax.contains_str(EXIT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, nodes[i])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_sleep(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call" {
+        return false
+    }
+    match pristine.checks.boundaries.qualified_call(parsed, node, bindings) {
+        .Some(q) => pristine.syntax.contains_str(PYTHON_SLEEPS, q),
+        .None => false,
+    }
+}
+
+priv fn py_retries(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("sleep") || !parsed.text.contains("except") || !parsed.text.contains("try") {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let has_sleep = false
+    bindings.for_each { _, target =>
+        if pristine.syntax.contains_str(PYTHON_SLEEP_ROOTS, pristine.checks.boundaries.head(target)) {
+            has_sleep = true
+        }
+    }
+    if !has_sleep {
+        return []
+    }
+    let loop_stops: [str; 5] = ["function_definition", "lambda", "class_definition", "for_statement", "while_statement"]
+    let out: Vec<pristine.model.Finding> = []
+    let loops = pristine.syntax.ParsedFile.nodes_of_any(parsed, PYTHON_LOOPS)
+    for i in 0..loops.len() {
+        let lp = loops[i]
+        let owned = pristine.clients.own_nodes(parsed, lp, loop_stops)
+        let loop_has_sleep = false
+        let tries: Vec<u32> = []
+        for j in 0..owned.len() {
+            let n = owned[j]
+            if pristine.syntax.ParsedFile.kind_of(parsed, n) == "try_statement" {
+                tries.push(n)
+            }
+            if !loop_has_sleep && py_is_sleep(parsed, n, bindings) {
+                loop_has_sleep = true
+            }
+        }
+        let is_retry = false
+        for j in 0..tries.len() {
+            let tr = tries[j]
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, tr)
+            let has_except = false
+            let except_sleep = false
+            for k in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[k]) == "except_clause" {
+                    has_except = true
+                    let enodes = pristine.clients.own_nodes(parsed, kids[k], PYTHON_SCOPE_STOPS)
+                    for m in 0..enodes.len() {
+                        if py_is_sleep(parsed, enodes[m], bindings) {
+                            except_sleep = true
+                            break
+                        }
+                    }
+                }
+            }
+            if has_except && (except_sleep || (loop_has_sleep && try_exits_on_success(parsed, tr, PYTHON_SCOPE_STOPS))) {
+                is_retry = true
+                break
+            }
+        }
+        if is_retry {
+            out.push(retry_finding(parsed, lp, PYTHON_FIX))
+        }
+    }
+    out
+}
+
+priv fn is_promise_executor(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k != "arrow_function" && k != "function_expression" {
+        return false
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "arguments" {
+        return false
+    }
+    let .Some(new_expr) = pristine.syntax.ParsedFile.parent_of(parsed, parent) else {
+        return false
+    }
+    pristine.syntax.ParsedFile.kind_of(parsed, new_expr) == "new_expression"
+        && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, new_expr, "constructor")) == "Promise"
+}
+
+priv fn script_has_sleep(parsed: pristine.syntax.ParsedFile, root: u32, stops: [str]) -> bool {
+    let pending: Vec<u32> = []
+    let rkids = pristine.syntax.ParsedFile.named_children(parsed, root)
+    let ri = rkids.len()
+    while ri > 0 {
+        ri -= 1
+        pending.push(rkids[ri])
+    }
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => break }
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(stops, ck) && !is_promise_executor(parsed, cur) {
+            continue
+        }
+        if ck == "call_expression" && pristine.syntax.contains_str(SCRIPT_SLEEPS, pristine.checks.boundaries.callee(parsed, cur)) {
+            return true
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            pending.push(kids[ki])
+        }
+    }
+    false
+}
+
+priv fn script_retries(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("setTimeout") || !parsed.text.contains("catch") || !parsed.text.contains("try") {
+        return []
+    }
+    let loop_stops: [str; 15] = [
+        "function_declaration", "generator_function_declaration", "method_definition",
+        "arrow_function", "function_expression", "generator_function", "function_definition",
+        "class_declaration", "abstract_class_declaration", "class", "lambda",
+        "for_statement", "for_in_statement", "while_statement", "do_statement",
+    ]
+    let out: Vec<pristine.model.Finding> = []
+    let loops = pristine.syntax.ParsedFile.nodes_of_any(parsed, SCRIPT_LOOPS)
+    for i in 0..loops.len() {
+        let lp = loops[i]
+        let owned = pristine.clients.own_nodes(parsed, lp, loop_stops)
+        let tries: Vec<u32> = []
+        for j in 0..owned.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, owned[j]) == "try_statement" {
+                tries.push(owned[j])
+            }
+        }
+        if tries.len() == 0 {
+            continue
+        }
+        let loop_has_sleep = script_has_sleep(parsed, lp, loop_stops)
+        let is_retry = false
+        for j in 0..tries.len() {
+            let tr = tries[j]
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, tr)
+            let has_catch = false
+            let catch_sleep = false
+            for k in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[k]) == "catch_clause" {
+                    has_catch = true
+                    if script_has_sleep(parsed, kids[k], SCRIPT_STOPS) {
+                        catch_sleep = true
+                        break
+                    }
+                }
+            }
+            if has_catch && (catch_sleep || (loop_has_sleep && try_exits_on_success(parsed, tr, SCRIPT_STOPS))) {
+                is_retry = true
+                break
+            }
+        }
+        if is_retry {
+            out.push(retry_finding(parsed, lp, SCRIPT_FIX))
+        }
+    }
+    out
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_utf8([b + 32]) catch { Malformed { .. } => "" })
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn has_retry_ident(parsed: pristine.syntax.ParsedFile, root: u32) -> bool {
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, root)
+    for i in 0..sub.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, sub[i]) == "identifier" {
+            let low = to_ascii_lower(pristine.syntax.ParsedFile.text_of(parsed, sub[i]))
+            if pristine.checks.boundaries.mentions_any(low, RUST_RETRY_WORDS) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_err_pattern(parsed: pristine.syntax.ParsedFile, pat_opt: Option<u32>) -> bool {
+    let .Some(root) = pat_opt else {
+        return false
+    }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, root)
+    for i in 0..sub.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, sub[i]) == "tuple_struct_pattern" {
+            let name = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, sub[i], "type"))
+            while name.starts_with("::") {
+                name = name[2..name.len()].clone()
+            }
+            if name == "Err" || name == "Result::Err" || name == "std::result::Result::Err" || name == "core::result::Result::Err" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_is_zero_arg_method(parsed: pristine.syntax.ParsedFile, node: u32, method: str) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call_expression" {
+        return false
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+        return false
+    }
+    if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field")) != method {
+        return false
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, node, "arguments") {
+        .Some(args) => pristine.syntax.ParsedFile.node(parsed, args).named_child_count == 0,
+        .None => false,
+    }
+}
+
+priv fn rust_retries(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("continue")
+        || (!parsed.text.contains("Err") && !parsed.text.contains("is_err"))
+        || !pristine.checks.boundaries.mentions_any(parsed.text, RUST_RETRY_HINTS)
+    {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let loops = pristine.syntax.ParsedFile.nodes_of_any(parsed, RUST_LOOPS)
+    for i in 0..loops.len() {
+        let lp = loops[i]
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, lp)
+        if !txt.contains("continue") || (!txt.contains("Err") && !txt.contains("is_err")) {
+            continue
+        }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, lp, "body") else {
+            continue
+        }
+        let nodes = pristine.clients.own_nodes(parsed, body, RUST_STOPS)
+        let has_try_wait = false
+        let has_err = false
+        let has_continue = false
+        let has_sleep = false
+        let has_counter_assign = false
+        for j in 0..nodes.len() {
+            let n = nodes[j]
+            let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+            if nk == "continue_expression" {
+                has_continue = true
+            } else if nk == "call_expression" {
+                if rust_is_zero_arg_method(parsed, n, "try_wait") {
+                    has_try_wait = true
+                    break
+                }
+                if rust_is_zero_arg_method(parsed, n, "is_err") {
+                    has_err = true
+                }
+                let callee = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "function"))
+                while callee.starts_with("::") {
+                    callee = callee[2..callee.len()].clone()
+                }
+                if pristine.syntax.contains_str(RUST_SLEEP_CALLS, callee) {
+                    has_sleep = true
+                }
+            } else if nk == "match_arm" || nk == "let_condition" {
+                if is_err_pattern(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "pattern")) {
+                    has_err = true
+                }
+            } else if pristine.syntax.contains_str(RUST_ASSIGN_KINDS, nk) {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, n, "left") is .Some(l) {
+                    if has_retry_ident(parsed, l) {
+                        has_counter_assign = true
+                    }
+                }
+            }
+        }
+        if has_try_wait || !has_err || !has_continue {
+            continue
+        }
+        let lk = pristine.syntax.ParsedFile.kind_of(parsed, lp)
+        let has_counter_header = if lk == "for_expression" {
+            match pristine.syntax.ParsedFile.child_by_field(parsed, lp, "pattern") {
+                .Some(p) => has_retry_ident(parsed, p),
+                .None => false,
+            }
+        } else if lk == "while_expression" {
+            match pristine.syntax.ParsedFile.child_by_field(parsed, lp, "condition") {
+                .Some(c) => has_retry_ident(parsed, c),
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if (has_sleep || has_counter_header || has_counter_assign)
+            && !pristine.syntax.is_in_rust_test_scope(parsed, lp)
+            && !pristine.checks.testing.in_tests_module(parsed, lp)
+        {
+            out.push(retry_finding(parsed, lp, RUST_FIX))
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    if parsed.language == .Python {
+        return py_retries(parsed)
+    }
+    if pristine.syntax.Language.is_script(parsed.language) {
+        return script_retries(parsed)
+    }
+    if parsed.language == .Rust {
+        return rust_retries(parsed)
+    }
+    []
+}
+
+test "safe_18 flags manual retry loops in python script and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = "import time\ndef f():\n    for _ in range(3):\n        try:\n            return call()\n        except Exception:\n            time.sleep(1)\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("r.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 3)
+
+        let rs = "async fn retry(client: &Client, url: &str) -> Result<Response, Error> {\n    for _ in 0..3 {\n        match client.get(url).send().await {\n            Ok(resp) => return Ok(resp),\n            Err(_) => { tokio::time::sleep(Duration::from_millis(50)).await; continue; }\n        }\n    }\n    Err(Error)\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/retry.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+    }
+}

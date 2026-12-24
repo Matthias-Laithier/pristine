@@ -1,0 +1,83 @@
+/// Line-start offsets and compressed sparse row (CSR) kind index.
+namespace pristine.syntax
+
+/// Computes the byte offset of each 1-based line in `text`.
+///
+/// Matches `src/syntax/csr.rs::compute_line_starts`: empty text yields `[]`,
+/// and a trailing newline does not add an extra empty line entry.
+pub fn compute_line_starts(text: str) -> Vec<u64> {
+    let n = text.len()
+    if n == 0 {
+        return []
+    }
+    let starts: Vec<u64> = Vec.with_capacity(n / 32 + 1)
+    starts.push(0)
+    for i in 0..n {
+        if text.byte(i) == '\n' && i + 1 < n {
+            starts.push(i + 1)
+        }
+    }
+    starts
+}
+
+/// CSR index grouping named preorder node IDs by `kind_id`.
+pub struct CsrIndex {
+    pub offsets: Vec<u32>
+    pub nodes: Vec<u32>
+}
+
+/// Returns an empty CSR index for `kind_count` symbol kinds.
+pub fn empty_csr(kind_count: u64) -> CsrIndex {
+    let offsets: Vec<u32> = Vec.with_capacity(kind_count + 1)
+    for _ in 0..=kind_count {
+        offsets.push(0)
+    }
+    CsrIndex {
+        offsets: offsets,
+        nodes: [],
+    }
+}
+
+/// Builds a CSR index in O(N + K) from parallel arrays of node kind IDs and named flags.
+pub fn build_csr_from_kinds(kind_ids: [u16], named: [bool], kind_count: u64) -> CsrIndex {
+    let n = kind_ids.len()
+    if n == 0 || kind_count == 0 {
+        return empty_csr(kind_count)
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(kind_count + 1)
+    for _ in 0..=kind_count {
+        offsets.push(0)
+    }
+    let total_named: u64 = 0
+    for i in 0..n {
+        if named[i] {
+            let k = kind_ids[i].to_u64()
+            if k < kind_count {
+                offsets[k + 1] = offsets[k + 1] + 1
+                total_named += 1
+            }
+        }
+    }
+    for k in 1..=kind_count {
+        offsets[k] = offsets[k] + offsets[k - 1]
+    }
+    let next: Vec<u32> = offsets.slice(0, offsets.len())
+    let flat: Vec<u32> = Vec.with_capacity(total_named)
+    for _ in 0..total_named {
+        flat.push(0)
+    }
+    for i in 0..n {
+        if named[i] {
+            let k = kind_ids[i].to_u64()
+            if k < kind_count {
+                let slot = next[k].to_u64()
+                flat[slot] = i.to_u32()
+                next[k] = next[k] + 1
+            }
+        }
+    }
+    CsrIndex {
+        offsets: offsets,
+        nodes: flat,
+    }
+}

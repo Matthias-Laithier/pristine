@@ -1,0 +1,132 @@
+namespace pristine.audit
+
+pub const PROCESS_TIMEOUT_IN_SECONDS: u64 = 300
+pub const PROCESS_REAP_TIMEOUT_IN_SECONDS: u64 = 5
+pub const OUTPUT_LIMIT_IN_BYTES: u64 = 8 * 1024 * 1024
+pub const PROCESS_READ_CHUNK_IN_BYTES: u64 = 65536
+
+@derive(Eq, Show)
+pub struct ProcessResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub returncode: Option<i32>,
+    pub problem: Option<str>,
+}
+
+pub fn ProcessResult.new(
+    move stdout: Vec<u8>,
+    move stderr: Vec<u8>,
+    returncode: Option<i32>,
+    move problem: Option<str>,
+) -> ProcessResult {
+    ProcessResult {
+        stdout: move stdout,
+        stderr: move stderr,
+        returncode: returncode,
+        problem: move problem,
+    }
+}
+
+priv fn process_failure(problem: str) -> ProcessResult {
+    ProcessResult.new([], [], .None, .Some(problem.clone()))
+}
+
+priv fn exit_to_returncode(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+pub fn run_process(
+    command: [str],
+    cwd: str,
+    timeout_ns: u64,
+    output_limit_in_bytes: u64,
+) -> ProcessResult needs { std.sys.Process, std.sys.Clock } {
+    if (timeout_ns == 0) {
+        return process_failure("native tool process bounds must be positive")
+    }
+    if (command.len() == 0) {
+        return process_failure("native tool could not start")
+    }
+    let args: Vec<str> = []
+    for i in 1..command.len() {
+        args.push(command[i].clone())
+    }
+    let cmd = std.sys.Command {
+        program: command[0].clone(),
+        args: move args,
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: timeout_ns,
+        raw_win_args: .None,
+    }
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        _ => return process_failure("native tool could not start"),
+    }
+    child.close_stdin()
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let problem: Option<str> = .None
+    let out_open = true
+    let err_open = true
+    while ((out_open || err_open) && problem.is_none()) {
+        let now = std.sys.Clock.now()
+        let elapsed = if (now >= started) { now - started } else { 0 }
+        if (elapsed >= timeout_ns) {
+            problem = .Some("native tool timed out")
+            break
+        }
+        let remaining = timeout_ns - elapsed
+        let wait_ns = std.num.min(remaining, 10_000_000)
+        if (out_open) {
+            let n = child.read_stdout_within(mut out_buf, wait_ns) catch {
+                _ => {
+                    problem = .Some("native tool output could not be read")
+                    break
+                },
+            }
+            if (n == 0 && (child.try_wait() catch { _ => .None }).is_some()) {
+                out_open = false
+            }
+            if (out_buf.len() + err_buf.len() > output_limit_in_bytes) {
+                problem = .Some("native tool exceeded the output limit")
+                break
+            }
+        }
+        if (err_open && problem.is_none()) {
+            let n = child.read_stderr_within(mut err_buf, wait_ns) catch {
+                _ => {
+                    problem = .Some("native tool output could not be read")
+                    break
+                },
+            }
+            if (n == 0 && (child.try_wait() catch { _ => .None }).is_some()) {
+                err_open = false
+            }
+            if (out_buf.len() + err_buf.len() > output_limit_in_bytes) {
+                problem = .Some("native tool exceeded the output limit")
+                break
+            }
+        }
+    }
+    let code: Option<i32> = if (problem.is_some()) {
+        child.abort()
+        .None
+    } else {
+        try {
+            .Some(exit_to_returncode(child.close_exit()?))
+        } catch {
+            _ => {
+                problem = .Some("native tool process could not be reaped")
+                .None
+            },
+        }
+    }
+    ProcessResult.new(std.bytes.Bytes.into_vec(move out_buf), std.bytes.Bytes.into_vec(move err_buf), code, problem)
+}

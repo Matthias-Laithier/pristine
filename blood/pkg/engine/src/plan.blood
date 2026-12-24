@@ -1,0 +1,87 @@
+namespace pristine.engine
+
+pub const FACT_MASK_ALL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub struct WorkerConfig {
+    pub jobs: u64
+    pub in_process: bool
+}
+
+pub fn WorkerConfig.new(jobs: u64, in_process: bool) -> WorkerConfig {
+    let clamped = if jobs < 1 { 1 } else { jobs }
+    WorkerConfig {
+        jobs: clamped,
+        in_process: in_process,
+    }
+}
+
+pub struct ExecutionResult {
+    pub report: pristine.model.Report
+    pub outcomes: Map<str, pristine.model.Outcome>
+    pub edges: Vec<pristine.model.DependencyEdge>
+}
+
+pub fn default_jobs() -> u64 needs { std.tasks.Tasks } {
+    let cpus = std.tasks.Tasks.width()
+    let half = cpus / 2
+    if half < 1 { 1 } else { half }
+}
+
+pub fn is_selected(check_id: str, only: Vec<str>) -> bool {
+    if only.is_empty() {
+        return true
+    }
+    for i in 0..only.len() {
+        if pristine.model.matches_selector(check_id, only[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn needs_repository_graph(only: Vec<str>) -> bool {
+    let checks = pristine.checks.selected_path_checks(only)
+    for i in 0..checks.len() {
+        if (checks[i].facts & pristine.model.FACT_GRAPH) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fact_has(mask: u64, flag: u64) -> bool {
+    (mask & flag) != 0
+}
+
+pub fn fact_mask_for_selectors(only: Vec<str>, need_edges: bool) -> u64 {
+    if only.is_empty() {
+        return FACT_MASK_ALL
+    }
+    let checks = pristine.checks.selected_path_checks(only)
+    let mask: u64 = 0
+    for i in 0..checks.len() {
+        mask = mask | checks[i].facts
+    }
+    if need_edges || fact_has(mask, pristine.model.FACT_GRAPH) {
+        mask = mask | pristine.model.FACT_IMPORTS
+    }
+    mask
+}
+
+pub fn fact_mask_from_facts(facts: u64, need_edges: bool) -> u64 {
+    let mask = facts
+    if need_edges || fact_has(mask, pristine.model.FACT_GRAPH) {
+        mask = mask | pristine.model.FACT_IMPORTS
+    }
+    mask
+}
+
+pub fn is_graph_check_id(check_id: str) -> bool {
+    let checks = pristine.checks.discovered_path_checks()
+    for i in 0..checks.len() {
+        if checks[i].entry.check_id == check_id {
+            return (checks[i].facts & pristine.model.FACT_GRAPH) != 0
+        }
+    }
+    false
+}

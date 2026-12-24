@@ -1,0 +1,8 @@
+Package {
+    name: "pristine_audit"
+    version: "0.26.0"
+    src: "src"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

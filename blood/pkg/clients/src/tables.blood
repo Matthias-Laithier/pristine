@@ -1,0 +1,147 @@
+/// Client lookup tables tying together imports, DI recognition, and package matching.
+namespace pristine.clients
+
+pub const SCRIPT_LANGUAGES: [str; 3] = ["javascript", "typescript", "tsx"]
+
+/// Language family selector for a `ClientTable`.
+@derive(Copy, Eq)
+pub enum ClientKind {
+    Python
+    Script
+}
+
+/// Detected client library usage at a 1-based source line.
+@derive(Eq)
+pub struct ClientImport {
+    pub line: u64
+    pub client: str
+}
+
+/// Per-language client package lookup configuration.
+pub struct ClientTable {
+    pub packages: Set<str>
+    pub model_packages: Set<str>
+    pub separator: u8
+    pub kind: ClientKind
+}
+
+priv fn read_table_imports(
+    table: ClientTable,
+    parsed: pristine.syntax.ParsedFile,
+    packages: Set<str>,
+) -> Vec<(str, u64)> {
+    match table.kind {
+        .Python => python_import_targets(parsed, .Some(packages.clone())),
+        .Script => script_import_modules(parsed, .Some(packages.clone())),
+    }
+}
+
+priv fn read_table_injected(
+    table: ClientTable,
+    parsed: pristine.syntax.ParsedFile,
+) -> Vec<(str, u64)> {
+    match table.kind {
+        .Python => python_injected_clients(parsed),
+        .Script => script_injected_clients(parsed),
+    }
+}
+
+/// Resolves `module` to an exact match or longest separator-delimited prefix in `packages`.
+pub fn ClientTable.package_of(
+    table: ClientTable,
+    module: str,
+    packages: Set<str>,
+) -> Option<str> {
+    if packages.contains(module) {
+        return .Some(module.clone())
+    }
+    for i in 0..module.len() {
+        if module.byte(i) == table.separator {
+            let prefix = module[0..i].clone()
+            if packages.contains(prefix) {
+                return .Some(move prefix)
+            }
+        }
+    }
+    .None
+}
+
+/// Maps `(module, line)` entries to `ClientImport` values matching `packages`.
+pub fn ClientTable.matches(
+    table: ClientTable,
+    modules: Vec<(str, u64)>,
+    packages: Set<str>,
+) -> Vec<ClientImport> {
+    let out: Vec<ClientImport> = []
+    for i in 0..modules.len() {
+        let (module, line) = modules[i]
+        if ClientTable.package_of(table, module, packages) is .Some(client) {
+            out.push(ClientImport {
+                line: line,
+                client: move client,
+            })
+        }
+    }
+    out
+}
+
+/// All recognized client usages (direct imports + DI) in `parsed`.
+pub fn ClientTable.clients(
+    table: ClientTable,
+    parsed: pristine.syntax.ParsedFile,
+) -> Vec<ClientImport> {
+    let modules = read_table_imports(table, parsed, table.packages)
+    let injected = read_table_injected(table, parsed)
+    for i in 0..injected.len() {
+        modules.push(injected[i].clone())
+    }
+    ClientTable.matches(table, modules, table.packages)
+}
+
+/// All recognized model client imports in `parsed`.
+pub fn ClientTable.model_clients(
+    table: ClientTable,
+    parsed: pristine.syntax.ParsedFile,
+) -> Vec<ClientImport> {
+    let modules = read_table_imports(table, parsed, table.model_packages)
+    ClientTable.matches(table, modules, table.model_packages)
+}
+
+/// Returns the `ClientTable` for `language`, or `None` if unsupported.
+pub fn client_table(language: str) -> Option<ClientTable> {
+    if language == "python" {
+        return .Some(ClientTable {
+            packages: python_client_set(),
+            model_packages: python_model_client_set(),
+            separator: '.',
+            kind: .Python,
+        })
+    }
+    if pristine.syntax.contains_str(SCRIPT_LANGUAGES, language) {
+        return .Some(ClientTable {
+            packages: script_client_set(),
+            model_packages: script_model_client_set(),
+            separator: '/',
+            kind: .Script,
+        })
+    }
+    .None
+}
+
+/// Sorted, deduplicated, comma-separated client library names.
+pub fn library_names(clients: [ClientImport]) -> str {
+    let names: Vec<str> = Vec.with_capacity(clients.len())
+    for i in 0..clients.len() {
+        names.push(clients[i].client.clone())
+    }
+    if names.len() > 1 {
+        names.sort()
+    }
+    let unique: Vec<str> = []
+    for i in 0..names.len() {
+        if unique.len() == 0 || unique[unique.len() - 1] != names[i] {
+            unique.push(names[i].clone())
+        }
+    }
+    std.text.join(unique, ", ")
+}

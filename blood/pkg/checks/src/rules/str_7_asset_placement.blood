@@ -1,0 +1,224 @@
+namespace pristine.checks.rules.str_7_asset_placement
+
+priv const CHECK_ID: str = "STR-7"
+priv const TITLE: str = "Asset Placement"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Images, icons, fonts, audio, and video outside an assets/ folder, or loose at the root of assets/. Framework locations (public/, static/, Android res/, *.xcassets, Next.js app icons), documentation, test fixtures, and dot folders such as .github/ are exempt."
+priv const MOVE_HINT: str = "move it into the component's assets/ folder, under a type or feature subfolder"
+priv const ASSET_SUFFIXES: [str; 16] = [
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".wav", ".mp4", ".webm",
+]
+priv const DOCUMENTATION_SUFFIXES: [str; 4] = [".md", ".mdx", ".rst", ".adoc"]
+priv const EXEMPT_FOLDER_NAMES: [str; 13] = [
+    "public", "static", "_static", "res", "resources", "wwwroot",
+    "fastlane", "src-tauri", "docs", "doc", "documentation", "screenshots", "dist",
+]
+priv const FRAMEWORK_FOLDER_SUFFIXES: [str; 3] = [".xcassets", ".lproj", ".bundle"]
+priv const NEXT_ICON_STEMS: [str; 5] = [
+    "favicon", "icon", "apple-icon", "opengraph-image", "twitter-image",
+]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        [],
+        0,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn lower_folders(path: str) -> Vec<str> {
+    let parts = pristine.checks.core.parent_parts(path)
+    let out: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        out.push(ascii_lower(parts[i]))
+    }
+    out
+}
+
+priv fn asset_extension(path: str) -> str {
+    let (_, ext) = pristine.imports.splitext(path)
+    ascii_lower(ext)
+}
+
+priv fn is_exempt_folder(name: str) -> bool {
+    if name == "build" || str_in(EXEMPT_FOLDER_NAMES, name) {
+        return true
+    }
+    if pristine.files.is_vendored_dir_name(name) || name.starts_with(".") {
+        return true
+    }
+    for i in 0..FRAMEWORK_FOLDER_SUFFIXES.len() {
+        if name.ends_with(FRAMEWORK_FOLDER_SUFFIXES[i]) {
+            return true
+        }
+    }
+    if pristine.files.holds_test_material(name) {
+        return true
+    }
+    name.ends_with("snapshots") || name.ends_with("goldens")
+}
+
+priv fn is_next_icon_stem(stem: str) -> bool {
+    for i in 0..NEXT_ICON_STEMS.len() {
+        let base = NEXT_ICON_STEMS[i]
+        if stem.starts_with(base) {
+            let ok = true
+            for j in base.len()..stem.len() {
+                let b = stem.byte(j)
+                if b < '0' || b > '9' {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_next_app_icon(folders: [str], stem: str) -> bool {
+    let in_app = false
+    for i in 0..folders.len() {
+        if folders[i] == "app" {
+            in_app = true
+            break
+        }
+    }
+    in_app && is_next_icon_stem(stem)
+}
+
+priv fn has_assets_folder(folders: [str]) -> bool {
+    for i in 0..folders.len() {
+        let f = folders[i]
+        if f == "assets" || f == "_assets" || f.ends_with(".assets") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn asset_finding(path: str, documented: Set<str>) -> Option<pristine.model.Finding> {
+    if documented.contains(pristine.checks.core.directory_of(path)) {
+        return .None
+    }
+    let folders = lower_folders(path)
+    for i in 0..folders.len() {
+        if is_exempt_folder(folders[i]) {
+            return .None
+        }
+    }
+    let (stem, _) = pristine.imports.splitext(pristine.checks.core.base_name(path))
+    if is_next_app_icon(folders.view_of(), stem) {
+        return .None
+    }
+    if !has_assets_folder(folders.view_of()) {
+        return .Some(pristine.model.Finding.code(
+            path,
+            1,
+            CHECK_ID,
+            .Error,
+            "static asset sits outside an assets/ folder; ${MOVE_HINT}, or out of the repository if it is generated",
+        ))
+    }
+    if folders.len() > 0 {
+        let last = folders[folders.len() - 1]
+        if last == "assets" || last == "_assets" {
+            return .Some(pristine.model.Finding.code(
+                path,
+                1,
+                CHECK_ID,
+                .Warning,
+                "loose file at the root of assets/; ${MOVE_HINT}",
+            ))
+        }
+    }
+    .None
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let documented: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        let path = ctx.files[i]
+        if str_in(DOCUMENTATION_SUFFIXES, asset_extension(path)) {
+            documented.insert(pristine.checks.core.directory_of(path))
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..ctx.files.len() {
+        let path = ctx.files[i]
+        if str_in(ASSET_SUFFIXES, asset_extension(path)) {
+            if asset_finding(path, documented) is .Some(f) {
+                out.push(f)
+            }
+        }
+    }
+    out
+}
+
+priv fn make_ctx(move paths: Vec<str>) -> pristine.checks.PathCheckContext {
+    pristine.checks.PathCheckContext {
+        files: move paths,
+        outcomes: Map.new(),
+        graph_files: .None,
+    }
+}
+
+test "str_7_reports_assets_outside_or_loose_in_assets" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let found = run_path(make_ctx(move [
+            "frontend/src/components/acme_logo.png",
+            "frontend/Inter-Regular.ttf",
+            "frontend/assets/images/acme_logo.png",
+            "frontend/assets/acme_logo.png",
+        ]))
+        assert found.len() == 3
+        assert found[0].severity == .Error
+        assert found[1].severity == .Error
+        assert found[2].severity == .Warning
+        assert found[2].path == "frontend/assets/acme_logo.png"
+    }
+}
+
+test "str_7_exempts_framework_tests_docs_and_next_icons" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let found = run_path(make_ctx(move [
+            "frontend/public/favicon.ico",
+            "frontend/static/acme_logo.svg",
+            "android/app/src/main/res/mipmap-hdpi/ic_launcher.png",
+            "ios/Billing/Assets.xcassets/AppIcon.appiconset/icon.png",
+            "frontend/src/app/favicon.ico",
+            "backend/tests/fixtures/scanned_invoice.png",
+            "docs/images/architecture.png",
+            "billing/README.md",
+            "billing/invoice_flow.png",
+        ]))
+        assert found.len() == 0
+    }
+}

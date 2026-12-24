@@ -1,0 +1,317 @@
+/// Rust file-level `use` tree extraction, module tracking, and scoped binding lookup.
+namespace pristine.syntax
+
+/// Scoped `use` container metadata for Rust name resolution.
+@derive(Copy, Eq)
+pub struct RustUseScope {
+    pub start: u64
+    pub end: u64
+    pub node_id: u32
+    pub is_module: bool
+}
+
+/// Extracted Rust semantics for a `ParsedFile`.
+pub struct RustFileSemantics {
+    pub root_id: u32
+    pub has_mod_item: bool
+    pub has_use_as_clause: bool
+    pub has_drop: bool
+    pub has_root_uses: bool
+    pub root_uses: Map<str, str>
+    pub other_uses: Map<u32, Map<str, str>>
+    pub tests_mod_ranges: Vec<(u64, u64)>
+    pub use_scopes: Vec<RustUseScope>
+}
+
+priv fn may_have_use_or_mod(text: str) -> bool {
+    text.contains("use") || text.contains("mod")
+}
+
+priv fn strip_leading_raw_prefix(s: str) -> str {
+    if s.starts_with("r#") {
+        s[2..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_leading_colons(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ':' {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn join_rust_segments(segs: [str]) -> str {
+    if segs.len() == 0 {
+        return ""
+    }
+    let out = segs[0].clone()
+    for i in 1..segs.len() {
+        out.push("::")
+        out.push(segs[i])
+    }
+    out
+}
+
+priv fn push_rust_path_segments(f: ParsedFile, id: u32, mut segs: Vec<str>) {
+    if ParsedFile.kind_of(f, id) == "scoped_identifier" {
+        if ParsedFile.child_by_field(f, id, "path") is .Some(p) {
+            push_rust_path_segments(f, p, mut segs)
+        }
+        if ParsedFile.child_by_field(f, id, "name") is .Some(n) {
+            push_rust_path_segments(f, n, mut segs)
+        }
+        return
+    }
+    let seg = strip_leading_colons(strip_leading_raw_prefix(ParsedFile.text_of(f, id)))
+    if !seg.is_empty() && (segs.len() == 0 || seg != "self") {
+        segs.push(seg)
+    }
+}
+
+priv fn collect_rust_use_node(f: ParsedFile, id: u32, mut prefix: Vec<str>, mut out: Map<str, str>) {
+    let base = prefix.len()
+    let kind = ParsedFile.kind_of(f, id)
+    if kind == "use_list" {
+        let kids = ParsedFile.named_children(f, id)
+        for i in 0..kids.len() {
+            collect_rust_use_node(f, kids[i], mut prefix, mut out)
+        }
+    } else if kind == "scoped_use_list" {
+        if ParsedFile.child_by_field(f, id, "path") is .Some(p) {
+            push_rust_path_segments(f, p, mut prefix)
+        }
+        if ParsedFile.child_by_field(f, id, "list") is .Some(list) {
+            collect_rust_use_node(f, list, mut prefix, mut out)
+        }
+    } else if kind == "use_as_clause" {
+        if ParsedFile.child_by_field(f, id, "path") is .Some(path) {
+            if ParsedFile.child_by_field(f, id, "alias") is .Some(alias) {
+                let alias_name = strip_leading_raw_prefix(ParsedFile.text_of(f, alias))
+                if alias_name != "_" && !alias_name.is_empty() {
+                    if ParsedFile.kind_of(f, path) != "self" {
+                        push_rust_path_segments(f, path, mut prefix)
+                    }
+                    if prefix.len() > 0 {
+                        out.insert(move alias_name, join_rust_segments(prefix.view_of()))
+                    }
+                }
+            }
+        }
+    } else if kind == "self" {
+        if prefix.len() > 0 {
+            let last = prefix[prefix.len() - 1].clone()
+            out.insert(move last, join_rust_segments(prefix.view_of()))
+        }
+    } else if kind != "use_wildcard" {
+        push_rust_path_segments(f, id, mut prefix)
+        if prefix.len() > 0 {
+            let last = prefix[prefix.len() - 1].clone()
+            out.insert(move last, join_rust_segments(prefix.view_of()))
+        }
+    }
+    while prefix.len() > base {
+        let _ = prefix.pop() catch { NotFound { .. } => break }
+    }
+}
+
+/// Collects local-name -> full-path bindings from a Rust `use_declaration` node.
+pub fn collect_rust_use_declaration(f: ParsedFile, id: u32, mut bindings: Map<str, str>) {
+    if is_in_rust_test_scope(f, id) {
+        return
+    }
+    let .Some(arg) = ParsedFile.child_by_field(f, id, "argument") else {
+        return
+    }
+    let prefix: Vec<str> = []
+    collect_rust_use_node(f, arg, mut prefix, mut bindings)
+}
+
+/// Whether `id` is a Rust `source_file` or a `mod` item's `declaration_list`.
+pub fn is_rust_module_container(f: ParsedFile, id: u32) -> bool {
+    let k = ParsedFile.kind_of(f, id)
+    if k == "source_file" {
+        return true
+    }
+    if k == "declaration_list" {
+        if ParsedFile.parent_of(f, id) is .Some(p) {
+            return ParsedFile.kind_of(f, p) == "mod_item"
+        }
+    }
+    false
+}
+
+/// Builds `RustFileSemantics` for a parsed Rust file.
+pub fn RustFileSemantics.build(f: ParsedFile) -> RustFileSemantics {
+    let has_err = ParsedFile.has_error(f)
+    let sem = RustFileSemantics {
+        root_id: 0,
+        has_mod_item: has_err,
+        has_use_as_clause: has_err,
+        has_drop: f.text.contains("drop"),
+        has_root_uses: false,
+        root_uses: Map.new(),
+        other_uses: Map.new(),
+        tests_mod_ranges: [],
+        use_scopes: [],
+    }
+    if has_err || !may_have_use_or_mod(f.text) {
+        return sem
+    }
+    let check_tests = f.text.contains("tests")
+    let check_as = f.text.contains("as")
+
+    // Track `use_declaration` and `mod_item` nodes in preorder.
+    let scope_recorded: Set<u32> = Set.new()
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => NONE_NODE }
+        if cur == NONE_NODE {
+            continue
+        }
+        let cn = f.nodes[cur.to_u64()]
+        if !SyntaxNode.is_named(cn) {
+            continue
+        }
+        let kind = ParsedFile.kind_of(f, cur)
+        let is_root = cur == 0
+        if kind == "use_declaration" {
+            if !is_in_rust_test_scope(f, cur) {
+                let parent_opt = ParsedFile.parent_of(f, cur)
+                if parent_opt is .Some(parent_id) {
+                    if parent_id == 0 {
+                        collect_rust_use_declaration(f, cur, mut sem.root_uses)
+                        sem.has_root_uses = true
+                    } else {
+                        let pk = ParsedFile.kind_of(f, parent_id)
+                        let is_mod = is_rust_module_container(f, parent_id)
+                        if pk == "block" || is_mod {
+                            let existing = sem.other_uses.lookup(parent_id) ?? Map.new()
+                            collect_rust_use_declaration(f, cur, mut existing)
+                            sem.other_uses.insert(parent_id, move existing)
+                            if !scope_recorded.contains(parent_id) {
+                                scope_recorded.insert(parent_id)
+                                let pn = f.nodes[parent_id.to_u64()]
+                                sem.use_scopes.push(RustUseScope {
+                                    start: pn.start_byte.to_u64(),
+                                    end: pn.end_byte.to_u64(),
+                                    node_id: parent_id,
+                                    is_module: is_mod,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if check_as && !sem.has_use_as_clause {
+                let kids = ParsedFile.named_children(f, cur)
+                let i = kids.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(kids[i])
+                }
+            }
+            continue
+        }
+        if kind == "use_as_clause" {
+            sem.has_use_as_clause = true
+            continue
+        }
+        if kind == "mod_item" {
+            sem.has_mod_item = true
+            if check_tests {
+                if ParsedFile.child_by_field(f, cur, "name") is .Some(name_node) {
+                    if ParsedFile.text_of(f, name_node) == "tests" {
+                        sem.tests_mod_ranges.push((cn.start_byte.to_u64(), cn.end_byte.to_u64()))
+                    }
+                }
+            }
+        } else if kind == "declaration_list" && is_rust_module_container(f, cur) {
+            if !scope_recorded.contains(cur) {
+                scope_recorded.insert(cur)
+                sem.use_scopes.push(RustUseScope {
+                    start: cn.start_byte.to_u64(),
+                    end: cn.end_byte.to_u64(),
+                    node_id: cur,
+                    is_module: true,
+                })
+            }
+        } else if !is_root {
+            if ParsedFile.parent_of(f, cur) is .Some(parent_id) {
+                if parent_id == 0 && !may_have_use_or_mod(ParsedFile.text_of(f, cur)) {
+                    continue
+                }
+            }
+        }
+        let kids = ParsedFile.named_children(f, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    sem.use_scopes.sort_by { a, b =>
+        if a.start != b.start {
+            if a.start < b.start { .Less } else { .Greater }
+        } else if a.end != b.end {
+            if a.end > b.end { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    sem
+}
+
+/// Whether `id` is inside a Rust test attribute/macro scope or a `mod tests` block.
+pub fn RustFileSemantics.in_test_scope(sem: RustFileSemantics, f: ParsedFile, id: u32) -> bool {
+    if is_in_rust_test_scope(f, id) {
+        return true
+    }
+    let n = f.nodes[id.to_u64()]
+    let start = n.start_byte.to_u64()
+    let end = n.end_byte.to_u64()
+    for i in 0..sem.tests_mod_ranges.len() {
+        let (mod_start, mod_end) = sem.tests_mod_ranges[i]
+        if mod_start <= start && end <= mod_end {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `head` to a `use` binding visible at `id`.
+pub fn RustFileSemantics.lookup_use(sem: RustFileSemantics, f: ParsedFile, id: u32, head: str) -> Option<str> {
+    if (!sem.has_root_uses && sem.other_uses.len() == 0) || id == sem.root_id {
+        return .None
+    }
+    if sem.use_scopes.len() == 0 {
+        return sem.root_uses.lookup(head)
+    }
+    let n = f.nodes[id.to_u64()]
+    let start = n.start_byte.to_u64()
+    let end = n.end_byte.to_u64()
+    let i = sem.use_scopes.len()
+    while i > 0 {
+        i -= 1
+        let scope = sem.use_scopes[i]
+        if scope.start > start || end > scope.end || scope.node_id == id {
+            continue
+        }
+        let found: Option<str> = if scope.node_id == sem.root_id {
+            sem.root_uses.lookup(head)
+        } else if sem.other_uses.lookup(scope.node_id) is .Some(m) {
+            m.lookup(head)
+        } else {
+            .None
+        }
+        if scope.is_module {
+            return found
+        }
+        if found.is_some() {
+            return found
+        }
+    }
+    sem.root_uses.lookup(head)
+}

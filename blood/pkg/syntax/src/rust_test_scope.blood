@@ -1,0 +1,1041 @@
+/// Rust test-scope detection: lexical scanner, cfg(test) 3-valued evaluator, attributes, and scope ranges.
+namespace pristine.syntax
+
+priv const MAX_CFG_DEPTH: u64 = 32
+
+priv const RUST_TEST_MACRO_NAMES: [str; 2] = ["proptest", "quickcheck"]
+
+priv const RUST_TEST_ATTRIBUTE_NAMES: [str; 9] = [
+    "test",
+    "async_test",
+    "traced_test",
+    "wasm_bindgen_test",
+    "rstest",
+    "test_case",
+    "test_matrix",
+    "proptest",
+    "quickcheck",
+]
+
+priv const RUST_INNER_ATTR_CONTAINERS: [str; 3] = ["source_file", "declaration_list", "block"]
+
+priv const RUST_COMMENT_KINDS: [str; 3] = ["line_comment", "block_comment", "doc_comment"]
+
+/// Token produced by the lightweight Rust attribute/test lexer.
+@derive(Copy, Eq)
+pub enum RustTokenKind {
+    Hash
+    Bang
+    LBracket
+    RBracket
+    LParen
+    RParen
+    LBrace
+    RBrace
+    Semicolon
+    Comma
+    Eq
+    ColonColon
+    Ident
+    Literal
+    Other
+}
+
+/// Token with byte slice range into the lexer source text.
+@derive(Copy, Eq)
+pub struct RustToken {
+    pub kind: RustTokenKind
+    pub start: u64
+    pub end: u64
+}
+
+/// Lightweight Rust lexical scanner matching `src/syntax/rust_test_scope/lexer.rs`.
+@derive(Copy)
+pub struct RustLexer {
+    pub pos: u64
+}
+
+priv fn rs_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn rs_is_alnum(b: u8) -> bool {
+    rs_is_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn rs_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn rs_starts_at(src: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > src.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if src.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rs_skip_quoted_string(src: str, start: u64) -> u64 {
+    let pos = start + 1
+    while pos < src.len() {
+        let b = src.byte(pos)
+        if b == '\\' {
+            pos = if pos + 2 < src.len() { pos + 2 } else { src.len() }
+            continue
+        }
+        pos += 1
+        if b == '"' {
+            break
+        }
+    }
+    pos
+}
+
+priv fn rs_raw_string_header(src: str, pos: u64) -> Option<(u64, u64)> {
+    let prefix: u64 = if rs_starts_at(src, pos, "br") || rs_starts_at(src, pos, "cr") {
+        2
+    } else if pos < src.len() && src.byte(pos) == 'r' {
+        1
+    } else {
+        return .None
+    }
+    let idx = pos + prefix
+    let hashes: u64 = 0
+    while idx + hashes < src.len() && src.byte(idx + hashes) == '#' {
+        hashes += 1
+    }
+    if idx + hashes < src.len() && src.byte(idx + hashes) == '"' {
+        .Some((prefix + hashes + 1, hashes))
+    } else {
+        .None
+    }
+}
+
+priv fn rs_skip_raw_string(src: str, start: u64, hashes: u64) -> u64 {
+    let pos = start
+    while pos < src.len() {
+        if src.byte(pos) == '"' && pos + 1 + hashes <= src.len() {
+            let ok = for j in 0..hashes {
+                if src.byte(pos + 1 + j) != '#' {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return pos + 1 + hashes
+            }
+        }
+        pos += 1
+    }
+    pos
+}
+
+priv fn rs_skip_char_literal(src: str, start: u64) -> Option<u64> {
+    let prefix: u64 = if rs_starts_at(src, start, "b'") {
+        2
+    } else if start < src.len() && src.byte(start) == '\'' {
+        1
+    } else {
+        return .None
+    }
+    let tail = start + prefix
+    if tail >= src.len() {
+        return .None
+    }
+    if src.byte(tail) == '\\' {
+        let pos = tail + 2
+        while pos < src.len() {
+            let b = src.byte(pos)
+            pos += 1
+            if b == '\'' {
+                return .Some(pos - start)
+            }
+        }
+        if prefix == 2 {
+            return .Some(src.len() - start)
+        }
+        return .None
+    }
+    let decoded = std.text.decode_char(src, tail)
+    let after = tail + decoded.len
+    if after < src.len() && src.byte(after) == '\'' {
+        .Some(after + 1 - start)
+    } else {
+        .None
+    }
+}
+
+priv fn rs_skip_block_comment(src: str, start: u64) -> u64 {
+    let pos = start + 2
+    let depth: u64 = 1
+    while depth > 0 && pos < src.len() {
+        if rs_starts_at(src, pos, "/*") {
+            depth += 1
+            pos += 2
+        } else if rs_starts_at(src, pos, "*/") {
+            depth -= 1
+            pos += 2
+        } else {
+            let decoded = std.text.decode_char(src, pos)
+            let step = decoded.len
+            pos += if step > 0 { step } else { 1 }
+        }
+    }
+    pos
+}
+
+priv fn rs_skip_trivia(src: str, start: u64) -> u64 {
+    let pos = start
+    loop {
+        let before = pos
+        while pos < src.len() && rs_is_ws(src.byte(pos)) {
+            pos += 1
+        }
+        if rs_starts_at(src, pos, "//") {
+            while pos < src.len() && src.byte(pos) != '\n' {
+                pos += 1
+            }
+            if pos < src.len() {
+                pos += 1
+            }
+        } else if rs_starts_at(src, pos, "/*") {
+            pos = rs_skip_block_comment(src, pos)
+        }
+        if pos == before {
+            return pos
+        }
+    }
+}
+
+priv fn rs_token_text(src: str, tok: RustToken) -> str {
+    if tok.start <= tok.end && tok.end <= src.len() && src.is_char_boundary(tok.start) && src.is_char_boundary(tok.end) {
+        src[tok.start..tok.end].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn rs_read_ident(src: str, start: u64) -> (RustToken, u64) {
+    let pos = start
+    while pos < src.len() && (rs_is_alnum(src.byte(pos)) || src.byte(pos) == '_') {
+        pos += 1
+    }
+    (RustToken { kind: .Ident, start: start, end: pos }, pos)
+}
+
+/// Reads the next Rust token from `src` starting at `lex.pos`.
+pub fn RustLexer.next_token(mut lex: RustLexer, src: str) -> Option<RustToken> {
+    let pos = rs_skip_trivia(src, lex.pos)
+    if pos >= src.len() {
+        lex.pos = pos
+        return .None
+    }
+    let b = src.byte(pos)
+    if b == ':' && rs_starts_at(src, pos, "::") {
+        lex.pos = pos + 2
+        return .Some(RustToken { kind: .ColonColon, start: pos, end: pos + 2 })
+    }
+    let punct: Option<RustTokenKind> = if b == '#' {
+        .Some(RustTokenKind.Hash)
+    } else if b == '!' {
+        .Some(RustTokenKind.Bang)
+    } else if b == '[' {
+        .Some(RustTokenKind.LBracket)
+    } else if b == ']' {
+        .Some(RustTokenKind.RBracket)
+    } else if b == '(' {
+        .Some(RustTokenKind.LParen)
+    } else if b == ')' {
+        .Some(RustTokenKind.RParen)
+    } else if b == '{' {
+        .Some(RustTokenKind.LBrace)
+    } else if b == '}' {
+        .Some(RustTokenKind.RBrace)
+    } else if b == ';' {
+        .Some(RustTokenKind.Semicolon)
+    } else if b == ',' {
+        .Some(RustTokenKind.Comma)
+    } else if b == '=' {
+        .Some(RustTokenKind.Eq)
+    } else {
+        .None
+    }
+    if punct is .Some(k) {
+        lex.pos = pos + 1
+        return .Some(RustToken { kind: k, start: pos, end: pos + 1 })
+    }
+    if b == '"' {
+        let end = rs_skip_quoted_string(src, pos)
+        lex.pos = end
+        return .Some(RustToken { kind: .Literal, start: pos, end: end })
+    }
+    if rs_starts_at(src, pos, "b\"") || rs_starts_at(src, pos, "c\"") {
+        let end = rs_skip_quoted_string(src, pos + 1)
+        lex.pos = end
+        return .Some(RustToken { kind: .Literal, start: pos, end: end })
+    }
+    if rs_raw_string_header(src, pos) is .Some((prefix_len, hashes)) {
+        let end = rs_skip_raw_string(src, pos + prefix_len, hashes)
+        lex.pos = end
+        return .Some(RustToken { kind: .Literal, start: pos, end: end })
+    }
+    if rs_skip_char_literal(src, pos) is .Some(len) {
+        lex.pos = pos + len
+        return .Some(RustToken { kind: .Literal, start: pos, end: pos + len })
+    }
+    if rs_starts_at(src, pos, "r#") && pos + 2 < src.len() {
+        let nb = src.byte(pos + 2)
+        if rs_is_alpha(nb) || nb == '_' {
+            let (tok, next_pos) = rs_read_ident(src, pos + 2)
+            lex.pos = next_pos
+            return .Some(tok)
+        }
+    }
+    if rs_is_alpha(b) || b == '_' {
+        let (tok, next_pos) = rs_read_ident(src, pos)
+        lex.pos = next_pos
+        return .Some(tok)
+    }
+    let decoded = std.text.decode_char(src, pos)
+    let step = decoded.len
+    let end = pos + if step > 0 { step } else { 1 }
+    lex.pos = end
+    .Some(RustToken { kind: .Other, start: pos, end: end })
+}
+
+/// Peeks the next Rust token without advancing `lex`.
+pub fn RustLexer.peek_token(lex: RustLexer, src: str) -> Option<RustToken> {
+    let clone = RustLexer { pos: lex.pos }
+    RustLexer.next_token(mut clone, src)
+}
+
+@derive(Copy, Eq)
+priv enum Tri {
+    True
+    False
+    Unknown
+}
+
+priv fn tri_invert(t: Tri) -> Tri {
+    match t {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+priv fn tri_and(a: Tri, b: Tri) -> Tri {
+    if a == .False || b == .False {
+        .False
+    } else if a == .True && b == .True {
+        .True
+    } else {
+        .Unknown
+    }
+}
+
+priv fn tri_or(a: Tri, b: Tri) -> Tri {
+    if a == .True || b == .True {
+        .True
+    } else if a == .False && b == .False {
+        .False
+    } else {
+        .Unknown
+    }
+}
+
+@derive(Copy, Eq)
+priv struct CfgTruth {
+    when_prod: Tri
+    when_test: Tri
+}
+
+priv const CFG_TEST: CfgTruth = CfgTruth { when_prod: .False, when_test: .True }
+priv const CFG_OTHER: CfgTruth = CfgTruth { when_prod: .Unknown, when_test: .Unknown }
+priv const CFG_TRUE: CfgTruth = CfgTruth { when_prod: .True, when_test: .True }
+priv const CFG_FALSE: CfgTruth = CfgTruth { when_prod: .False, when_test: .False }
+
+priv fn cfg_invert(c: CfgTruth) -> CfgTruth {
+    CfgTruth { when_prod: tri_invert(c.when_prod), when_test: tri_invert(c.when_test) }
+}
+
+priv fn cfg_and(a: CfgTruth, b: CfgTruth) -> CfgTruth {
+    CfgTruth { when_prod: tri_and(a.when_prod, b.when_prod), when_test: tri_and(a.when_test, b.when_test) }
+}
+
+priv fn cfg_or(a: CfgTruth, b: CfgTruth) -> CfgTruth {
+    CfgTruth { when_prod: tri_or(a.when_prod, b.when_prod), when_test: tri_or(a.when_test, b.when_test) }
+}
+
+priv fn cfg_is_test_only(c: CfgTruth) -> bool {
+    c.when_prod == .False && c.when_test != .False
+}
+
+priv struct ParsedAttr {
+    is_inner: bool
+    first: str
+    last: str
+    segments: u64
+}
+
+priv fn parse_rust_path(mut lex: RustLexer, src: str) -> Option<(str, str, u64)> {
+    if RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind == .ColonColon {
+            RustLexer.next_token(mut lex, src)
+        }
+    }
+    let .Some(first_tok) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if first_tok.kind != .Ident {
+        return .None
+    }
+    let first = rs_token_text(src, first_tok)
+    let last = first.clone()
+    let segments: u64 = 1
+    while RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind != .ColonColon {
+            break
+        }
+        RustLexer.next_token(mut lex, src)
+        let .Some(seg_tok) = RustLexer.next_token(mut lex, src) else {
+            return .None
+        }
+        if seg_tok.kind != .Ident {
+            return .None
+        }
+        last = rs_token_text(src, seg_tok)
+        segments += 1
+    }
+    .Some((first, last, segments))
+}
+
+priv fn skip_balanced_parens(mut lex: RustLexer, src: str) -> bool {
+    let .Some(open) = RustLexer.next_token(mut lex, src) else {
+        return false
+    }
+    if open.kind != .LParen {
+        return false
+    }
+    let depth: u64 = 1
+    while depth > 0 {
+        let .Some(tok) = RustLexer.next_token(mut lex, src) else {
+            return false
+        }
+        if tok.kind == .LParen {
+            depth += 1
+        } else if tok.kind == .RParen {
+            depth -= 1
+        }
+    }
+    true
+}
+
+priv fn skip_cfg_value(mut lex: RustLexer, src: str) -> bool {
+    let .Some(eq) = RustLexer.next_token(mut lex, src) else {
+        return false
+    }
+    if eq.kind != .Eq {
+        return false
+    }
+    let .Some(val) = RustLexer.next_token(mut lex, src) else {
+        return false
+    }
+    val.kind == .Literal || val.kind == .Ident
+}
+
+priv fn parse_cfg_predicate(mut lex: RustLexer, src: str, depth: u64) -> Option<CfgTruth> {
+    if depth >= MAX_CFG_DEPTH {
+        return .None
+    }
+    let .Some((name, _, segments)) = parse_rust_path(mut lex, src) else {
+        return .None
+    }
+    let peek = RustLexer.peek_token(lex, src)
+    if peek is .Some(p) {
+        if p.kind == .LParen {
+            if segments == 1 && name == "all" {
+                return parse_cfg_list(mut lex, src, depth + 1, true)
+            }
+            if segments == 1 && name == "any" {
+                return parse_cfg_list(mut lex, src, depth + 1, false)
+            }
+            if segments == 1 && name == "not" {
+                return parse_cfg_not(mut lex, src, depth + 1)
+            }
+            return if skip_balanced_parens(mut lex, src) { .Some(CFG_OTHER) } else { .None }
+        }
+        if p.kind == .Eq {
+            return if skip_cfg_value(mut lex, src) { .Some(CFG_OTHER) } else { .None }
+        }
+    }
+    if segments == 1 {
+        if name == "test" {
+            .Some(CFG_TEST)
+        } else if name == "true" {
+            .Some(CFG_TRUE)
+        } else if name == "false" {
+            .Some(CFG_FALSE)
+        } else {
+            .Some(CFG_OTHER)
+        }
+    } else {
+        .Some(CFG_OTHER)
+    }
+}
+
+priv fn parse_cfg_list(mut lex: RustLexer, src: str, depth: u64, is_all: bool) -> Option<CfgTruth> {
+    let .Some(open) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if open.kind != .LParen {
+        return .None
+    }
+    let acc = if is_all { CFG_TRUE } else { CFG_FALSE }
+    while RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind == .RParen {
+            break
+        }
+        let .Some(item) = parse_cfg_predicate(mut lex, src, depth) else {
+            return .None
+        }
+        acc = if is_all { cfg_and(acc, item) } else { cfg_or(acc, item) }
+        if RustLexer.peek_token(lex, src) is .Some(cp) {
+            if cp.kind == .Comma {
+                RustLexer.next_token(mut lex, src)
+                continue
+            }
+        }
+        break
+    }
+    let .Some(close) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if close.kind == .RParen {
+        .Some(acc)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_cfg_not(mut lex: RustLexer, src: str, depth: u64) -> Option<CfgTruth> {
+    let .Some(open) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if open.kind != .LParen {
+        return .None
+    }
+    let .Some(inner) = parse_cfg_predicate(mut lex, src, depth) else {
+        return .None
+    }
+    if RustLexer.peek_token(lex, src) is .Some(cp) {
+        if cp.kind == .Comma {
+            RustLexer.next_token(mut lex, src)
+        }
+    }
+    let .Some(close) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if close.kind == .RParen {
+        .Some(cfg_invert(inner))
+    } else {
+        .None
+    }
+}
+
+priv fn eval_cfg_attribute_body(mut lex: RustLexer, src: str) -> Option<bool> {
+    let .Some(open) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if open.kind != .LParen {
+        return .None
+    }
+    let .Some(truth) = parse_cfg_predicate(mut lex, src, 0) else {
+        return .None
+    }
+    if RustLexer.peek_token(lex, src) is .Some(cp) {
+        if cp.kind == .Comma {
+            RustLexer.next_token(mut lex, src)
+        }
+    }
+    let .Some(rp) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    let .Some(rb) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if rp.kind != .RParen || rb.kind != .RBracket {
+        return .None
+    }
+    .Some(cfg_is_test_only(truth))
+}
+
+priv fn header_after_hash(mut lex: RustLexer, src: str) -> Option<ParsedAttr> {
+    let is_inner: bool = false
+    if RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind == .Bang {
+            is_inner = true
+            RustLexer.next_token(mut lex, src)
+        }
+    }
+    let .Some(lb) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if lb.kind != .LBracket {
+        return .None
+    }
+    let .Some((first, last, segments)) = parse_rust_path(mut lex, src) else {
+        return .None
+    }
+    .Some(ParsedAttr {
+        is_inner: is_inner,
+        first: first,
+        last: last,
+        segments: segments,
+    })
+}
+
+priv fn parse_attr_header(mut lex: RustLexer, src: str) -> Option<ParsedAttr> {
+    let .Some(h) = RustLexer.next_token(mut lex, src) else {
+        return .None
+    }
+    if h.kind != .Hash {
+        return .None
+    }
+    header_after_hash(mut lex, src)
+}
+
+priv fn is_cfg_path(attr: ParsedAttr) -> bool {
+    (attr.segments == 1 && attr.last == "cfg")
+        || (attr.segments == 2 && (attr.first == "core" || attr.first == "std") && attr.last == "cfg")
+}
+
+priv fn may_mention_test(text: str) -> bool {
+    text.contains("test") || text.contains("quickcheck")
+}
+
+priv fn is_test_fn_attr(header: ParsedAttr, lex: RustLexer, src: str) -> bool {
+    if header.is_inner || !contains_str(RUST_TEST_ATTRIBUTE_NAMES, header.last) {
+        return false
+    }
+    let .Some(p) = RustLexer.peek_token(lex, src) else {
+        return false
+    }
+    p.kind == .RBracket || p.kind == .LParen
+}
+
+/// Whether `text` is a `#[cfg(...)]` or `#![cfg(...)]` attribute that evaluates to test-only.
+pub fn is_rust_cfg_test_attribute(text: str) -> bool {
+    if !text.contains("cfg") || !text.contains("test") {
+        return false
+    }
+    let lex = RustLexer { pos: 0 }
+    let .Some(header) = parse_attr_header(mut lex, text) else {
+        return false
+    }
+    if !is_cfg_path(header) {
+        return false
+    }
+    let matched = eval_cfg_attribute_body(mut lex, text) ?? false
+    matched && RustLexer.next_token(mut lex, text).is_none()
+}
+
+/// Whether `text` is a test-function attribute such as `#[test]`, `#[tokio::test]`, `#[rstest]`.
+pub fn is_rust_test_fn_attribute(text: str) -> bool {
+    if !may_mention_test(text) {
+        return false
+    }
+    let lex = RustLexer { pos: 0 }
+    let .Some(header) = parse_attr_header(mut lex, text) else {
+        return false
+    }
+    is_test_fn_attr(header, lex, text)
+}
+
+/// Whether `text` is either a test-only `cfg` attribute or a test-function attribute.
+pub fn is_rust_test_attribute(text: str) -> bool {
+    if !may_mention_test(text) {
+        return false
+    }
+    let lex = RustLexer { pos: 0 }
+    let .Some(header) = parse_attr_header(mut lex, text) else {
+        return false
+    }
+    if is_cfg_path(header) {
+        let matched = eval_cfg_attribute_body(mut lex, text) ?? false
+        return matched && RustLexer.next_token(mut lex, text).is_none()
+    }
+    is_test_fn_attr(header, lex, text)
+}
+
+priv fn rs_is_open_delim(k: RustTokenKind) -> bool {
+    k == .LParen || k == .LBracket || k == .LBrace
+}
+
+priv fn rs_is_close_delim(k: RustTokenKind) -> bool {
+    k == .RParen || k == .RBracket || k == .RBrace
+}
+
+priv fn rs_skip_delimited(mut lex: RustLexer, src: str) {
+    let depth: u64 = 1
+    while depth > 0 {
+        let .Some(tok) = RustLexer.next_token(mut lex, src) else {
+            return
+        }
+        if rs_is_open_delim(tok.kind) {
+            depth += 1
+        } else if rs_is_close_delim(tok.kind) {
+            depth -= 1
+        }
+    }
+}
+
+priv fn rs_skip_leading_outer_attrs(mut lex: RustLexer, src: str) {
+    while RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind != .Hash {
+            break
+        }
+        let probe = RustLexer { pos: lex.pos }
+        RustLexer.next_token(mut probe, src)
+        let .Some(lb) = RustLexer.peek_token(probe, src) else {
+            return
+        }
+        if lb.kind != .LBracket {
+            return
+        }
+        RustLexer.next_token(mut probe, src)
+        rs_skip_delimited(mut probe, src)
+        lex.pos = probe.pos
+    }
+}
+
+priv fn rs_skip_visibility(mut lex: RustLexer, src: str) {
+    let .Some(p) = RustLexer.peek_token(lex, src) else {
+        return
+    }
+    if p.kind != .Ident || rs_token_text(src, p) != "pub" {
+        return
+    }
+    RustLexer.next_token(mut lex, src)
+    if RustLexer.peek_token(lex, src) is .Some(lp) {
+        if lp.kind == .LParen {
+            RustLexer.next_token(mut lex, src)
+            rs_skip_delimited(mut lex, src)
+        }
+    }
+}
+
+priv fn rs_is_fn_after_qualifiers(pos_in: u64, src: str) -> bool {
+    let lex = RustLexer { pos: pos_in }
+    while RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind != .Ident {
+            return false
+        }
+        let word = rs_token_text(src, p)
+        if word == "fn" {
+            return true
+        }
+        if word == "default" || word == "const" || word == "async" || word == "unsafe" {
+            RustLexer.next_token(mut lex, src)
+            continue
+        }
+        if word == "extern" {
+            RustLexer.next_token(mut lex, src)
+            if RustLexer.peek_token(lex, src) is .Some(lit) {
+                if lit.kind == .Literal {
+                    RustLexer.next_token(mut lex, src)
+                }
+            }
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn rs_is_non_test_cfg_target(pos_in: u64, src: str) -> bool {
+    let lex = RustLexer { pos: pos_in }
+    rs_skip_leading_outer_attrs(mut lex, src)
+    rs_skip_visibility(mut lex, src)
+    let .Some(p) = RustLexer.peek_token(lex, src) else {
+        return false
+    }
+    if p.kind != .Ident {
+        return false
+    }
+    let word = rs_token_text(src, p)
+    if word == "use" || word == "static" || word == "type" {
+        true
+    } else if word == "const" {
+        !rs_is_fn_after_qualifiers(lex.pos, src)
+    } else if word == "mod" {
+        RustLexer.next_token(mut lex, src)
+        let .Some(name_tok) = RustLexer.next_token(mut lex, src) else {
+            return false
+        }
+        let .Some(semi) = RustLexer.next_token(mut lex, src) else {
+            return false
+        }
+        name_tok.kind == .Ident && rs_token_text(src, name_tok) != "tests" && semi.kind == .Semicolon
+    } else {
+        false
+    }
+}
+
+priv fn rs_is_followed_by_fn(pos_in: u64, src: str) -> bool {
+    let lex = RustLexer { pos: pos_in }
+    rs_skip_leading_outer_attrs(mut lex, src)
+    rs_skip_visibility(mut lex, src)
+    rs_is_fn_after_qualifiers(lex.pos, src)
+}
+
+priv fn rs_handle_inline_ident(first: str, mut lex: RustLexer, src: str) -> bool {
+    let last = first.clone()
+    let segments: u64 = 1
+    while RustLexer.peek_token(lex, src) is .Some(p) {
+        if p.kind != .ColonColon {
+            break
+        }
+        RustLexer.next_token(mut lex, src)
+        let .Some(seg) = RustLexer.next_token(mut lex, src) else {
+            return false
+        }
+        if seg.kind != .Ident {
+            return false
+        }
+        last = rs_token_text(src, seg)
+        segments += 1
+    }
+    let .Some(bp) = RustLexer.peek_token(lex, src) else {
+        return false
+    }
+    if bp.kind != .Bang {
+        return false
+    }
+    RustLexer.next_token(mut lex, src)
+    if segments == 1 && first == "macro_rules" {
+        if RustLexer.peek_token(lex, src) is .Some(name_tok) {
+            if name_tok.kind == .Ident {
+                RustLexer.next_token(mut lex, src)
+            }
+        }
+        if RustLexer.peek_token(lex, src) is .Some(open) {
+            if rs_is_open_delim(open.kind) {
+                RustLexer.next_token(mut lex, src)
+                rs_skip_delimited(mut lex, src)
+            }
+        }
+        return false
+    }
+    if last == "quote" || last == "quote_spanned" || last == "parse_quote" || last == "parse_quote_spanned" {
+        if RustLexer.peek_token(lex, src) is .Some(open) {
+            if rs_is_open_delim(open.kind) {
+                RustLexer.next_token(mut lex, src)
+                rs_skip_delimited(mut lex, src)
+            }
+        }
+        return false
+    }
+    if !contains_str(RUST_TEST_MACRO_NAMES, last) {
+        return false
+    }
+    if RustLexer.peek_token(lex, src) is .Some(open) {
+        rs_is_open_delim(open.kind)
+    } else {
+        false
+    }
+}
+
+/// Fast lexical check for whether Rust source text contains inline tests.
+pub fn has_rust_inline_tests(source: str) -> bool {
+    if !may_mention_test(source) {
+        return false
+    }
+    let lex = RustLexer { pos: 0 }
+    while RustLexer.next_token(mut lex, source) is .Some(tok) {
+        if tok.kind == .Hash {
+            let probe = RustLexer { pos: lex.pos }
+            let .Some(header) = header_after_hash(mut probe, source) else {
+                continue
+            }
+            if is_cfg_path(header) {
+                let matched = eval_cfg_attribute_body(mut probe, source) == .Some(true)
+                lex.pos = probe.pos
+                if matched && (header.is_inner || !rs_is_non_test_cfg_target(lex.pos, source)) {
+                    return true
+                }
+            } else {
+                let fn_attr = is_test_fn_attr(header, probe, source)
+                rs_skip_delimited(mut probe, source)
+                lex.pos = probe.pos
+                if fn_attr && rs_is_followed_by_fn(lex.pos, source) {
+                    return true
+                }
+            }
+        } else if tok.kind == .Ident {
+            if rs_handle_inline_ident(rs_token_text(source, tok), mut lex, source) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rs_item_attr_matches(item_kind: str, text: str) -> bool {
+    if item_kind == "function_item" {
+        is_rust_test_attribute(text)
+    } else {
+        is_rust_cfg_test_attribute(text)
+    }
+}
+
+priv fn rs_is_test_macro_invocation(f: ParsedFile, id: u32) -> bool {
+    if ParsedFile.kind_of(f, id) != "macro_invocation" {
+        return false
+    }
+    let .Some(macro_node) = ParsedFile.child_by_field(f, id, "macro") else {
+        return false
+    }
+    let name = ParsedFile.text_of(f, macro_node).trim()
+    let last_start: u64 = 0
+    for i in 0..name.len() {
+        if i + 1 < name.len() && name.byte(i) == ':' && name.byte(i + 1) == ':' {
+            last_start = i + 2
+        }
+    }
+    let last = name[last_start..name.len()].trim()
+    contains_str(RUST_TEST_MACRO_NAMES, last)
+}
+
+priv fn rs_has_inner_test_attribute(f: ParsedFile, container: u32) -> bool {
+    let child = f.nodes[container.to_u64()].first_child
+    while child != NONE_NODE {
+        let cn = f.nodes[child.to_u64()]
+        if SyntaxNode.is_named(cn) {
+            let ck = ParsedFile.kind_of(f, child)
+            if ck == "inner_attribute_item" {
+                if is_rust_cfg_test_attribute(ParsedFile.text_of(f, child)) {
+                    return true
+                }
+            } else if !contains_str(RUST_COMMENT_KINDS, ck) {
+                return false
+            }
+        }
+        child = cn.next_sibling
+    }
+    false
+}
+
+priv fn rs_attributes_group_has_test(f: ParsedFile, item_kind: str, group: u32) -> bool {
+    let child = f.nodes[group.to_u64()].first_child
+    while child != NONE_NODE {
+        let cn = f.nodes[child.to_u64()]
+        if SyntaxNode.is_named(cn) {
+            if rs_item_attr_matches(item_kind, ParsedFile.text_of(f, child)) {
+                return true
+            }
+        }
+        child = cn.next_sibling
+    }
+    false
+}
+
+priv fn rs_has_child_test_attribute(f: ParsedFile, item: u32) -> bool {
+    let item_kind = ParsedFile.kind_of(f, item)
+    let child = f.nodes[item.to_u64()].first_child
+    while child != NONE_NODE {
+        let cn = f.nodes[child.to_u64()]
+        if SyntaxNode.is_named(cn) {
+            let ck = ParsedFile.kind_of(f, child)
+            if ck == "attribute_item" {
+                if rs_item_attr_matches(item_kind, ParsedFile.text_of(f, child)) {
+                    return true
+                }
+            } else if ck == "attributes" {
+                if rs_attributes_group_has_test(f, item_kind, child) {
+                    return true
+                }
+            } else if !contains_str(RUST_COMMENT_KINDS, ck) {
+                return false
+            }
+        }
+        child = cn.next_sibling
+    }
+    false
+}
+
+priv fn rs_has_preceding_test_attribute(f: ParsedFile, item: u32) -> bool {
+    let item_kind = ParsedFile.kind_of(f, item)
+    let sib = ParsedFile.prev_named_sibling(f, item)
+    while sib is .Some(cur) {
+        let ck = ParsedFile.kind_of(f, cur)
+        if ck == "attribute_item" && rs_item_attr_matches(item_kind, ParsedFile.text_of(f, cur)) {
+            return true
+        }
+        if ck != "attribute_item" && !contains_str(RUST_COMMENT_KINDS, ck) {
+            return false
+        }
+        sib = ParsedFile.prev_named_sibling(f, cur)
+    }
+    false
+}
+
+priv fn rs_node_marks_test_scope(f: ParsedFile, item: u32) -> bool {
+    let kind = ParsedFile.kind_of(f, item)
+    let own_attr = if contains_str(RUST_INNER_ATTR_CONTAINERS, kind) {
+        rs_has_inner_test_attribute(f, item)
+    } else {
+        rs_has_child_test_attribute(f, item)
+    }
+    own_attr || (kind != "source_file" && (rs_has_preceding_test_attribute(f, item) || rs_is_test_macro_invocation(f, item)))
+}
+
+/// Byte ranges `(start_byte, end_byte, node_id)` of all Rust test scopes in `f`.
+pub fn rust_test_scope_ranges(f: ParsedFile) -> Vec<(u64, u64, u32)> {
+    let ranges: Vec<(u64, u64, u32)> = []
+    if !may_mention_test(f.text) {
+        return ranges
+    }
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => NONE_NODE }
+        if cur == NONE_NODE {
+            continue
+        }
+        if rs_node_marks_test_scope(f, cur) {
+            let n = f.nodes[cur.to_u64()]
+            ranges.push((n.start_byte.to_u64(), n.end_byte.to_u64(), cur))
+            continue
+        }
+        let kids = ParsedFile.named_children(f, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    ranges
+}
+
+/// Whether `id` resides inside a Rust test file, `#[cfg(test)]` scope, `#[test]` fn, or test macro.
+pub fn is_in_rust_test_scope(f: ParsedFile, id: u32) -> bool {
+    if f.is_test {
+        return true
+    }
+    if f.language != .Rust {
+        return false
+    }
+    let cur: Option<u32> = .Some(id)
+    while cur is .Some(nid) {
+        if rs_node_marks_test_scope(f, nid) {
+            return true
+        }
+        cur = ParsedFile.parent_of(f, nid)
+    }
+    false
+}

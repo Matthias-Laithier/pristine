@@ -1,0 +1,206 @@
+namespace pristine.checks.rules.str_12_feature_cohesion
+
+priv const CHECK_ID: str = "STR-12"
+priv const TITLE: str = "Mixed Features in Directory"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Non-exempt directories holding two or more disconnected multi-file import clusters (excluding pure barrel re-export files), proving separate features live flat in the same folder. Warning for 2 groups, error for 3 or more."
+priv const MIN_CLUSTER_SIZE: u64 = 2
+priv const MIN_CLUSTERS: u64 = 2
+priv const ERROR_CLUSTERS: u64 = 3
+priv const SCRIPT_INDEX_NAMES: [str; 8] = [
+    "index.js", "index.jsx", "index.mjs", "index.cjs",
+    "index.ts", "index.tsx", "index.mts", "index.cts",
+]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_barrel_path(path: str) -> bool {
+    let name = pristine.checks.core.base_name(path)
+    name == "__init__.py" || str_in(SCRIPT_INDEX_NAMES, name)
+}
+
+priv fn add_undirected(mut neighbors: Map<str, Set<str>>, a: str, b: str) {
+    let na = neighbors.lookup(a) ?? Set.new()
+    na.insert(b.clone())
+    neighbors.insert(a.clone(), move na)
+    let nb = neighbors.lookup(b) ?? Set.new()
+    nb.insert(a.clone())
+    neighbors.insert(b.clone(), move nb)
+}
+
+priv fn group_names(cluster: [str]) -> str {
+    let names: Vec<str> = Vec.with_capacity(cluster.len())
+    for i in 0..cluster.len() {
+        names.push(pristine.checks.core.base_name(cluster[i]))
+    }
+    "(${std.text.join(names, ", ")})"
+}
+
+priv fn checked_outcomes_map(
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> Map<str, pristine.model.CheckedOutcome> {
+    let out: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    let keys = outcomes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if outcomes.lookup(k) is .Some(.Checked { checked }) {
+            out.insert(k.clone(), move checked)
+        }
+    }
+    out
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let source_list: Vec<pristine.imports.SourceFile> = []
+    let checked: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        checked.insert(p.clone())
+        source_list.push(pristine.imports.SourceFile.lazy(p))
+    }
+    let checked_map = checked_outcomes_map(ctx.outcomes)
+    let graph = pristine.imports.repository_import_graph(source_list.view_of(), checked_map)
+    if graph.edges.len() == 0 {
+        return []
+    }
+    let by_dir: Map<str, Vec<str>> = Map.new()
+    let skeys = graph.sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        if is_barrel_path(p) {
+            continue
+        }
+        let norm = pristine.checks.core.normalized(p)
+        let name = pristine.checks.core.base_name(norm)
+        if name.ends_with(".d.ts") || name.contains(".stories.") || pristine.checks.core.is_fast_test_name(name) {
+            continue
+        }
+        let dir = pristine.checks.core.directory_of(norm)
+        let list = by_dir.lookup(dir) ?? []
+        list.push(p.clone())
+        by_dir.insert(dir, move list)
+    }
+
+    let dkeys_raw = by_dir.keys_view()
+    let dkeys: Vec<str> = Vec.with_capacity(dkeys_raw.len())
+    for i in 0..dkeys_raw.len() {
+        dkeys.push(dkeys_raw[i].clone())
+    }
+    dkeys.sort()
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..dkeys.len() {
+        let dir = dkeys[i]
+        let .Some(files) = by_dir.lookup(dir) else {
+            continue
+        }
+        if files.len() < MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+            continue
+        }
+        let (_, sample) = pristine.checks.core.directory_status(dir)
+        if !sample {
+            continue
+        }
+        let direct: Set<str> = Set.new()
+        let has_checked = false
+        for j in 0..files.len() {
+            direct.insert(files[j].clone())
+            if checked.contains(files[j]) {
+                has_checked = true
+            }
+        }
+        if !has_checked {
+            continue
+        }
+        let neighbors: Map<str, Set<str>> = Map.new()
+        for e in 0..graph.edges.len() {
+            let edge = graph.edges[e]
+            if edge.source == edge.target || is_barrel_path(edge.source) || is_barrel_path(edge.target) {
+                continue
+            }
+            if direct.contains(edge.source) && direct.contains(edge.target) {
+                add_undirected(mut neighbors, edge.source, edge.target)
+            }
+        }
+        let connected: Set<str> = Set.new()
+        for j in 0..files.len() {
+            if neighbors.contains(files[j]) {
+                connected.insert(files[j].clone())
+            }
+        }
+        if connected.len() < MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+            continue
+        }
+        let raw_clusters = pristine.checks.core.components(connected, neighbors)
+        let clusters: Vec<Vec<str>> = []
+        for c in 0..raw_clusters.len() {
+            let comp = raw_clusters[c].clone()
+            if comp.len() >= MIN_CLUSTER_SIZE {
+                comp.sort()
+                clusters.push(move comp)
+            }
+        }
+        if clusters.len() < MIN_CLUSTERS {
+            continue
+        }
+        let groups: Vec<str> = []
+        for c in 0..clusters.len() {
+            groups.push(group_names(clusters[c].view_of()))
+        }
+        let sev: pristine.model.Severity = if clusters.len() >= ERROR_CLUSTERS { .Error } else { .Warning }
+        let report_path = ""
+        files.sort()
+        for j in 0..files.len() {
+            if checked.contains(files[j]) {
+                report_path = files[j].clone()
+                break
+            }
+        }
+        if !report_path.is_empty() {
+            out.push(pristine.model.Finding.code(
+                report_path,
+                1,
+                CHECK_ID,
+                sev,
+                "directory '${dir}' holds ${clusters.len()} disconnected feature groups ${std.text.join(groups, ", ")}; move each feature into its own subdirectory",
+            ))
+        }
+    }
+    out
+}
+
+test "str_12_spec_matches_contract" {
+    let spec = path_spec()
+    assert spec.entry.check_id == "STR-12"
+    assert spec.facts == pristine.model.FACT_IMPORTS
+}
+
+test "str_12_empty_context_returns_no_findings" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: [],
+            outcomes: Map.new(),
+            graph_files: .None,
+        }
+        assert run_path(ctx).len() == 0
+    }
+}

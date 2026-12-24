@@ -1,0 +1,173 @@
+/// Unit tests for shared boundaries and composition helpers.
+namespace pristine.checks.tests
+
+priv fn parse_src(path: str, lang: pristine.syntax.Language, code: str) -> pristine.syntax.ParsedFile needs { pristine.ts_ffi.TsC } {
+    pristine.syntax.ParsedFile.parse(path, lang, code, false)
+}
+
+test "singleton fact extraction for python, rust, and script" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = parse_src(
+            "app/db.py",
+            .Python,
+            "from sqlalchemy import create_engine\nengine = create_engine('sqlite:///:memory:')\n",
+        )
+        let py_facts = pristine.checks.composition.extract_singleton_facts_from_parsed(py)
+        assert(py_facts.is_some())
+        if py_facts is .Some(pf) {
+            assert(pf.items.len() == 1)
+            assert(pf.items[0].specifier == "sqlalchemy.create_engine")
+            assert(pf.items[0].line == 2)
+        }
+
+        let rs = parse_src(
+            "src/client.rs",
+            .Rust,
+            "fn make() {\n    let _c = reqwest::Client::new();\n}\n",
+        )
+        let rs_facts = pristine.checks.composition.extract_singleton_facts_from_parsed(rs)
+        assert(rs_facts.is_some())
+        if rs_facts is .Some(rf) {
+            assert(rf.items.len() == 1)
+            assert(rf.items[0].specifier == "reqwest::Client")
+            assert(rf.items[0].line == 2)
+        }
+
+        let ts = parse_src(
+            "src/prisma.ts",
+            .TypeScript,
+            "import { PrismaClient } from '@prisma/client'\nconst db = new PrismaClient()\n",
+        )
+        let ts_facts = pristine.checks.composition.extract_singleton_facts_from_parsed(ts)
+        assert(ts_facts.is_some())
+        if ts_facts is .Some(tf) {
+            assert(tf.items.len() == 1)
+            assert(tf.items[0].specifier == "PrismaClient")
+            assert(tf.items[0].line == 2)
+        }
+    }
+}
+
+test "contract string hit extraction and comment stripping" {
+    let ts_code = "// localStorage.getItem('ignored_key')\nlocalStorage.getItem('auth_token')\nfetch('/api/users')\nemit('user.created')\nconst q = { queryKey: ['user_list'] }\n"
+    let hits = pristine.checks.composition.extract_contract_hits("src/api.ts", ts_code)
+    assert(hits.len() == 4)
+    let saw_storage = false
+    let saw_route = false
+    let saw_event = false
+    let saw_query = false
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.kind == "storage" && h.symbol == "auth_token" { saw_storage = true }
+        if h.kind == "route" && h.symbol == "/api/users" { saw_route = true }
+        if h.kind == "event" && h.symbol == "user.created" { saw_event = true }
+        if h.kind == "queryKey" && h.symbol == "user_list" { saw_query = true }
+    }
+    assert(saw_storage)
+    assert(saw_route)
+    assert(saw_event)
+    assert(saw_query)
+
+    let py_code = "# @router.get('/api/ignored')\n@router.get('/api/items')\n"
+    let py_hits = pristine.checks.composition.extract_contract_hits("app/routes.py", py_code)
+    assert(py_hits.len() == 1)
+    assert(py_hits[0].kind == "route")
+    assert(py_hits[0].symbol == "/api/items")
+}
+
+test "rust backend route extraction and duplicate findings" {
+    provide { pristine.ts_ffi.TsC } {
+        let code = "use axum::{Router, routing::get};\nfn app() -> Router {\n    Router::new()\n        .route(\"/users/:id\", get(one))\n        .route(\"/users/:user_id\", get(two))\n}\n"
+        let parsed = parse_src("src/server.rs", .Rust, code)
+        let facts = pristine.checks.composition.extract_rust_backend(parsed)
+        assert(facts.routes.len() == 2)
+        assert(facts.routes[0].path == "/users/{}")
+        assert(facts.routes[0].method == .Some("GET"))
+        assert(facts.routes[1].path == "/users/{}")
+        assert(facts.routes[0].router_key == facts.routes[1].router_key)
+
+        let map: Map<str, pristine.model.RustBackendFacts> = Map.new()
+        map.insert("src/server.rs", facts)
+        let checked: Set<str> = Set.new()
+        checked.insert("src/server.rs")
+        let findings = pristine.checks.composition.rust_route_findings(map, checked)
+        assert(findings.len() == 2)
+        assert(findings[0].check_id == "DEP-14")
+    }
+}
+
+test "jsx support helpers" {
+    provide { pristine.ts_ffi.TsC } {
+        assert(pristine.checks.boundaries.is_hook_name("useState"))
+        assert(!pristine.checks.boundaries.is_hook_name("user"))
+        assert(!pristine.checks.boundaries.is_hook_name("use"))
+
+        let parsed = parse_src(
+            "src/Card.tsx",
+            .Tsx,
+            "export function Card(props: any) {\n  const x = useState(0)\n  return <div className=\"p-2\" {...props} />\n}\n",
+        )
+        assert(pristine.checks.boundaries.has_hook_token(parsed))
+        let ctx = pristine.checks.boundaries.ScriptContext.new(parsed)
+        assert(ctx.has_jsx)
+        assert(ctx.jsx_openings.len() == 1)
+        let el = ctx.jsx_openings[0]
+        assert(pristine.checks.boundaries.tag_name(parsed, el) == "div")
+        assert(pristine.checks.boundaries.has_spread_props(parsed, el))
+        assert(pristine.checks.boundaries.jsx_attr(parsed, el, "className").is_some())
+        assert(pristine.checks.boundaries.jsx_attr(parsed, el, "id").is_none())
+
+        let fns = pristine.syntax.ParsedFile.nodes_of(parsed, "function_declaration")
+        assert(fns.len() == 1)
+        let role = pristine.checks.boundaries.ScriptContext.scope_role(ctx, parsed, fns[0], true)
+        assert(role.component)
+        assert(!role.hook)
+        assert(role.label == .Some("Card"))
+    }
+}
+
+test "class syntax helpers" {
+    provide { pristine.ts_ffi.TsC } {
+        assert(pristine.checks.composition.dunder_name("__init__"))
+        assert(!pristine.checks.composition.dunder_name("run"))
+        assert(pristine.checks.composition.extension_name("UserMixin"))
+        assert(pristine.checks.composition.extension_name("_Internal"))
+        assert(!pristine.checks.composition.extension_name("Service"))
+
+        let parsed = parse_src(
+            "src/service.ts",
+            .TypeScript,
+            "class Service {\n  constructor() {}\n  run() {}\n  static helper() {}\n}\nclass Child extends Service {}\n",
+        )
+        let classes = pristine.checks.composition.module_classes(parsed, pristine.checks.composition.ALL_SCRIPT_CLASSES)
+        assert(classes.len() == 2)
+        assert(classes.lookup("Service").is_some())
+        assert(classes.lookup("Child").is_some())
+        if classes.lookup("Service") is .Some(svc) {
+            if classes.lookup("Child") is .Some(child) {
+                assert(pristine.checks.composition.plain_header(parsed, svc))
+                assert(!pristine.checks.composition.plain_header(parsed, child))
+                assert(pristine.checks.composition.base_name(parsed, svc).is_none())
+                assert(pristine.checks.composition.base_name(parsed, child) == .Some("Service"))
+                let ms = pristine.checks.composition.methods(parsed, svc, false)
+                assert(ms.len() == 1)
+                assert(ms.contains("run"))
+            }
+        }
+    }
+}
+
+test "data_flow and execution helpers" {
+    provide { pristine.ts_ffi.TsC } {
+        let cfg = parse_src("src/config.ts", .TypeScript, "export const x = 1\n")
+        assert(pristine.checks.boundaries.is_settings_file(cfg, true))
+        let vite = parse_src("vite.config.ts", .TypeScript, "export default {}\n")
+        assert(pristine.checks.boundaries.is_settings_file(vite, true))
+        assert(!pristine.checks.boundaries.is_settings_file(vite, false))
+        assert(pristine.checks.boundaries.split_tail("a.b.c") == "c")
+        assert(pristine.checks.boundaries.mentions("userToken", ["token"]))
+        assert(pristine.checks.boundaries.rust_path_tail("std::mem::drop") == "drop")
+        assert(pristine.checks.boundaries.binding_target("os", "path.join") == "os/path/join")
+        assert(pristine.checks.composition.norm_route(["/api/", ":id?foo=1"]) == "/api/{}")
+    }
+}

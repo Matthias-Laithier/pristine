@@ -1,0 +1,547 @@
+/// TEST-6: Skipped and Focused Tests (Python, JS/TS, Rust).
+namespace pristine.checks.rules.test_6_skipped
+
+priv const CHECK_ID: str = "TEST-6"
+priv const PYTHON_XFAIL: str = "pytest.mark.xfail"
+priv const SKIP_FIX: str = "fix the test or remove it instead of skipping it silently"
+priv const XFAIL_FIX: str = "pass strict=True so an unexpected pass fails instead of acting as a silent skip"
+priv const ONLY_FIX: str = "remove focus markers so the rest of the test suite is not skipped"
+priv const PYTHON_MARK_SKIP: [str; 2] = ["pytest.mark.skip", "unittest.skip"]
+priv const PYTHON_SKIP_CALLS: [str; 2] = ["pytest.skip", "self.skipTest"]
+priv const SCRIPT_BASES: [str; 3] = ["test", "it", "describe"]
+priv const BARE_CALLEES: [str; 5] = ["xit", "xtest", "xdescribe", "fit", "fdescribe"]
+priv const ALWAYS_SKIPPED: [str; 5] = ["test.todo", "it.todo", "xit", "xtest", "xdescribe"]
+priv const ALWAYS_FOCUSED: [str; 2] = ["fit", "fdescribe"]
+priv const SCRIPT_TOKENS: [str; 9] = ["skip", "runIf", "todo", "xit", "xtest", "xdescribe", "only", "fit", "fdescribe"]
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_once_dot(s: str) -> Option<(str, str)> {
+    let dot = s.find(".") catch { NotFound { .. } => return .None }
+    .Some((s[0..dot].clone(), s[(dot + 1)..s.len()].clone()))
+}
+
+priv fn last_segment(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn err_finding(parsed: pristine.syntax.ParsedFile, node: u32, message: str) -> pristine.model.Finding {
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Error, message)
+}
+
+priv fn unwrap_parens_opt(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<u32> {
+    let cur = node
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) != "parenthesized_expression" {
+            return .Some(nid)
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, nid)
+        if kids.len() != 1 {
+            return .Some(nid)
+        }
+        cur = .Some(kids[0])
+    }
+    cur
+}
+
+// --- Rust ---
+
+priv fn run_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let has_test = parsed.is_test || parsed.text.contains("test") || parsed.text.contains("quickcheck")
+    if !has_test || !parsed.text.contains("ignore") || !parsed.text.contains("#") {
+        return []
+    }
+    let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..funcs.len() {
+        let fn_node = funcs[i]
+        if !pristine.checks.testing.is_test_function(parsed, fn_node) {
+            continue
+        }
+        let attrs = pristine.checks.testing.attributes(parsed, fn_node)
+        for j in 0..attrs.len() {
+            if pristine.checks.testing.attribute_name(parsed, attrs[j]) == "ignore" {
+                let text = pristine.syntax.ParsedFile.text_of(parsed, attrs[j])
+                out.push(err_finding(parsed, attrs[j], "skipped test '${text}'; ${SKIP_FIX}"))
+                break
+            }
+        }
+    }
+    out
+}
+
+// --- Python ---
+
+priv fn py_const_bool(parsed: pristine.syntax.ParsedFile, node: Option<u32>, expected: bool) -> bool {
+    let .Some(nid) = unwrap_parens_opt(parsed, node) else {
+        return false
+    }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+    if k == (if expected { "true" } else { "false" }) {
+        return true
+    }
+    if k != "comparison_operator" {
+        return false
+    }
+    let named = pristine.syntax.ParsedFile.named_children(parsed, nid)
+    if named.len() != 2 {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.children(parsed, nid)
+    let op: Option<str> = .None
+    for i in 0..kids.len() {
+        let cid = kids[i]
+        if !pristine.syntax.SyntaxNode.is_named(pristine.syntax.ParsedFile.node(parsed, cid)) {
+            if op.is_some() {
+                return false
+            }
+            op = .Some(pristine.syntax.ParsedFile.kind_of(parsed, cid))
+        }
+    }
+    let wanted = if expected { "==" } else { "!=" }
+    op == .Some(wanted)
+        && pristine.syntax.ParsedFile.text_of(parsed, named[0])
+            == pristine.syntax.ParsedFile.text_of(parsed, named[1])
+}
+
+priv fn py_keyword_bool(parsed: pristine.syntax.ParsedFile, args: Option<u32>, kw_name: str, expected: bool) -> bool {
+    let .Some(a) = args else {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, a)
+    for i in 0..kids.len() {
+        let arg = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, arg) != "keyword_argument" {
+            continue
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, arg, "name") is .Some(n) {
+            if pristine.syntax.ParsedFile.text_of(parsed, n) == kw_name {
+                if py_const_bool(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, arg, "value"), expected) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn py_mark_skip_name(parsed: pristine.syntax.ParsedFile, node: u32, bindings: Map<str, str>) -> Option<str> {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "call" {
+        let raw = pristine.syntax.callee_of(parsed, node)
+        let name = pristine.syntax.python_qualified_callee(raw, bindings) ?? raw
+        let args = pristine.syntax.ParsedFile.child_by_field(parsed, node, "arguments")
+        let first: Option<u32> = match args {
+            .Some(a) => pristine.syntax.ParsedFile.first_named_child(parsed, a),
+            .None => .None,
+        }
+        let marked = if name == "pytest.mark.skip" || name == "unittest.skip" {
+            true
+        } else if name == PYTHON_XFAIL {
+            !py_keyword_bool(parsed, args, "strict", true)
+        } else if name == "pytest.mark.skipif" || name == "unittest.skipIf" {
+            py_const_bool(parsed, first, true) || py_keyword_bool(parsed, args, "condition", true)
+        } else if name == "unittest.skipUnless" {
+            py_const_bool(parsed, first, false) || py_keyword_bool(parsed, args, "condition", false)
+        } else {
+            false
+        }
+        return if marked { .Some(name) } else { .None }
+    }
+    if k != "attribute" && k != "identifier" {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.parent_of(parsed, node) is .Some(parent) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if pk == "attribute" {
+            return .None
+        }
+        if pk == "call" && pristine.syntax.ParsedFile.child_by_field(parsed, parent, "function") == .Some(node) {
+            return .None
+        }
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let name = pristine.syntax.python_qualified_callee(raw, bindings) ?? raw
+    if str_in(PYTHON_MARK_SKIP, name) || name == PYTHON_XFAIL {
+        .Some(name)
+    } else {
+        .None
+    }
+}
+
+priv fn py_mark_error(parsed: pristine.syntax.ParsedFile, node: u32, name: str, module_level: bool) -> pristine.model.Finding {
+    let prefix = if module_level { "module-level " } else { "" }
+    let msg = if name == PYTHON_XFAIL {
+        "${prefix}non-strict '${name}'; ${XFAIL_FIX}"
+    } else if module_level {
+        "module-level pytestmark '${name}'; ${SKIP_FIX}"
+    } else {
+        "unconditional @${name}; ${SKIP_FIX}"
+    }
+    err_finding(parsed, node, msg)
+}
+
+priv fn py_is_skip_call(callee: str, bindings: Map<str, str>) -> bool {
+    if str_in(PYTHON_SKIP_CALLS, callee) {
+        return true
+    }
+    match pristine.syntax.python_qualified_callee(callee, bindings) {
+        .Some(q) => str_in(PYTHON_SKIP_CALLS, q),
+        .None => false,
+    }
+}
+
+priv fn py_skip_call_in_stmt(parsed: pristine.syntax.ParsedFile, stmt: u32, bindings: Map<str, str>) -> Option<(u32, str)> {
+    let target = if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "expression_statement" {
+        pristine.syntax.ParsedFile.first_named_child(parsed, stmt) ?? stmt
+    } else {
+        stmt
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, target) != "call" {
+        return .None
+    }
+    let callee = pristine.syntax.callee_of(parsed, target)
+    if py_is_skip_call(callee, bindings) {
+        .Some((target, callee))
+    } else {
+        .None
+    }
+}
+
+priv fn py_is_fixture_fn(parsed: pristine.syntax.ParsedFile, fn_node: u32, bindings: Map<str, str>) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, fn_node) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "decorated_definition" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+    for i in 0..kids.len() {
+        let dec = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, dec) != "decorator" {
+            continue
+        }
+        let .Some(expr) = pristine.syntax.ParsedFile.first_named_child(parsed, dec) else {
+            continue
+        }
+        let raw = if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call" {
+            pristine.syntax.callee_of(parsed, expr)
+        } else {
+            pristine.syntax.ParsedFile.text_of(parsed, expr)
+        }
+        let resolved = pristine.syntax.python_qualified_callee(raw, bindings) ?? raw
+        if resolved == "pytest.fixture" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test || (!parsed.text.contains("skip") && !parsed.text.contains("xfail")) {
+        return []
+    }
+    if !pristine.syntax.is_python_test_module(parsed) {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let dec_out: Vec<pristine.model.Finding> = []
+    let pm_out: Vec<pristine.model.Finding> = []
+    let body_out: Vec<pristine.model.Finding> = []
+
+    if parsed.text.contains("@") {
+        let decs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorator")
+        for i in 0..decs.len() {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, decs[i]) is .Some(expr) {
+                if py_mark_skip_name(parsed, expr, bindings) is .Some(name) {
+                    dec_out.push(py_mark_error(parsed, decs[i], name, false))
+                }
+            }
+        }
+    }
+
+    if parsed.text.contains("pytestmark") {
+        let assigns = pristine.syntax.ParsedFile.nodes_of(parsed, "assignment")
+        for i in 0..assigns.len() {
+            let a = assigns[i]
+            let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "left") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.text_of(parsed, left) != "pytestmark" {
+                continue
+            }
+            let .Some(right) = pristine.syntax.ParsedFile.child_by_field(parsed, a, "right") else {
+                continue
+            }
+            let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, right)
+            for j in 0..sub.len() {
+                if py_mark_skip_name(parsed, sub[j], bindings) is .Some(name) {
+                    pm_out.push(py_mark_error(parsed, sub[j], name, true))
+                }
+            }
+        }
+    }
+
+    let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_definition")
+    for i in 0..funcs.len() {
+        let fn_node = funcs[i]
+        if !pristine.syntax.is_python_test_definition(parsed, fn_node) && !py_is_fixture_fn(parsed, fn_node, bindings) {
+            continue
+        }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "body") else {
+            continue
+        }
+        let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+        for j in 0..stmts.len() {
+            let stmt = stmts[j]
+            if py_skip_call_in_stmt(parsed, stmt, bindings) is .Some((tgt, callee)) {
+                body_out.push(err_finding(parsed, tgt, "unconditional '${callee}()'; ${SKIP_FIX}"))
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "if_statement"
+                && py_const_bool(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "condition"), true)
+            {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "consequence") is .Some(cons) {
+                    let inner_stmts = pristine.syntax.ParsedFile.named_children(parsed, cons)
+                    for k in 0..inner_stmts.len() {
+                        if py_skip_call_in_stmt(parsed, inner_stmts[k], bindings) is .Some((tgt, callee)) {
+                            body_out.push(err_finding(parsed, tgt, "unconditional '${callee}()'; ${SKIP_FIX}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..dec_out.len() { out.push(dec_out[i].clone()) }
+    for i in 0..pm_out.len() { out.push(pm_out[i].clone()) }
+    for i in 0..body_out.len() { out.push(body_out[i].clone()) }
+    out
+}
+
+// --- Script ---
+
+priv fn script_const_bool(parsed: pristine.syntax.ParsedFile, node: Option<u32>, expected: bool) -> bool {
+    let .Some(nid) = unwrap_parens_opt(parsed, node) else {
+        return false
+    }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+    if k == (if expected { "true" } else { "false" }) {
+        return true
+    }
+    if k != "binary_expression" {
+        return false
+    }
+    let op = match pristine.syntax.ParsedFile.child_by_field(parsed, nid, "operator") {
+        .Some(o) => pristine.syntax.ParsedFile.text_of(parsed, o),
+        .None => "",
+    }
+    let left = match pristine.syntax.ParsedFile.child_by_field(parsed, nid, "left") {
+        .Some(l) => pristine.syntax.ParsedFile.text_of(parsed, l),
+        .None => "",
+    }
+    let right = match pristine.syntax.ParsedFile.child_by_field(parsed, nid, "right") {
+        .Some(r) => pristine.syntax.ParsedFile.text_of(parsed, r),
+        .None => "",
+    }
+    if expected {
+        (op == "===" || op == "==") && left == right
+    } else {
+        (op == "!==" || op == "!=") && left == right
+    }
+}
+
+priv fn script_member_variant(name: str, member: str, tagged: bool) -> bool {
+    let .Some((base, rest_raw)) = split_once_dot(name) else {
+        return false
+    }
+    if !str_in(SCRIPT_BASES, base) {
+        return false
+    }
+    let rest = if rest_raw.starts_with("concurrent.") {
+        rest_raw[11..rest_raw.len()].clone()
+    } else {
+        rest_raw
+    }
+    if rest.ends_with(".each") {
+        tagged && rest[0..(rest.len() - 5)] == member
+    } else {
+        rest == member
+    }
+}
+
+priv fn script_is_skipped(name: str) -> bool {
+    str_in(ALWAYS_SKIPPED, name) || script_member_variant(name, "skip", true)
+}
+
+priv fn script_is_focused(name: str) -> bool {
+    str_in(ALWAYS_FOCUSED, name) || script_member_variant(name, "only", true)
+}
+
+priv fn script_has_token(text: str) -> bool {
+    for i in 0..SCRIPT_TOKENS.len() {
+        if text.contains(SCRIPT_TOKENS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn script_root_id(parsed: pristine.syntax.ParsedFile, func: u32) -> Option<u32> {
+    let obj = pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")
+    while obj is .Some(cur) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, cur) != "member_expression" {
+            break
+        }
+        obj = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "object")
+    }
+    match obj {
+        .Some(o) => {
+            if pristine.syntax.ParsedFile.kind_of(parsed, o) == "identifier" {
+                .Some(o)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn script_is_branched(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(nid) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+        if k == "if_statement" || k == "ternary_expression" || k == "switch_statement" {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    false
+}
+
+priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test
+        || !script_has_token(parsed.text)
+        || !pristine.checks.testing.has_script_test_suffix(parsed.path)
+    {
+        return []
+    }
+    let resolution = pristine.checks.testing.ScriptResolution.new(parsed)
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+        let candidate = if fk == "identifier" {
+            str_in(BARE_CALLEES, pristine.syntax.ParsedFile.text_of(parsed, func))
+        } else if fk == "member_expression" {
+            let prop = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "property") {
+                .Some(p) => pristine.syntax.ParsedFile.text_of(parsed, p),
+                .None => "",
+            }
+            let valid_member = prop == "skip" || prop == "skipIf" || prop == "runIf" || prop == "only" || prop == "todo"
+                || (prop == "each" && match pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") {
+                    .Some(o) => match pristine.syntax.ParsedFile.child_by_field(parsed, o, "property") {
+                        .Some(op) => {
+                            let ot = pristine.syntax.ParsedFile.text_of(parsed, op)
+                            ot == "skip" || ot == "only"
+                        }
+                        .None => false,
+                    },
+                    .None => false,
+                })
+            if !valid_member {
+                false
+            } else {
+                script_root_id(parsed, func).is_some()
+            }
+        } else {
+            false
+        }
+        if !candidate {
+            continue
+        }
+        let q = pristine.checks.testing.ScriptResolution.qualified(mut resolution, parsed, call)
+        let name = if q.starts_with("vitest.") {
+            q[7..q.len()].clone()
+        } else if q.starts_with("@jest/globals.") {
+            q[14..q.len()].clone()
+        } else {
+            q
+        }
+        if script_is_focused(name) {
+            out.push(err_finding(parsed, call, "focused test '${name}(...)'; ${ONLY_FIX}"))
+            continue
+        }
+        if script_is_branched(parsed, call) {
+            continue
+        }
+        let first: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") {
+            .Some(a) => pristine.syntax.ParsedFile.first_named_child(parsed, a),
+            .None => .None,
+        }
+        let skip = script_is_skipped(name)
+            || (script_member_variant(name, "skipIf", false) && script_const_bool(parsed, first, true))
+            || (script_member_variant(name, "runIf", false) && script_const_bool(parsed, first, false))
+        if skip {
+            out.push(err_finding(parsed, call, "skipped test '${name}(...)'; ${SKIP_FIX}"))
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => run_rust(parsed),
+        .Python => run_python(parsed),
+        .JavaScript => run_script(parsed),
+        .TypeScript => run_script(parsed),
+        .Tsx => run_script(parsed),
+        .Blood => [],
+    }
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        "Skipped and Focused Tests",
+        "check",
+        "Unconditionally skipped tests (Python @pytest.mark.skip, @pytest.mark.skipif(True/1==1, ...), @unittest.skipUnless(False, ...), non-strict @pytest.mark.xfail, pytestmark skip/xfail, @unittest.skip, pytest.skip/self.skipTest including inside 'if True:'; JS/TS *.skip, *.skip.each, *.skipIf(true/1===1), *.runIf(false), *.todo, xit, xtest, xdescribe; Rust #[ignore] on #[test]/#[tokio::test]/#[async_std::test]/#[rstest] functions) and focused JS/TS tests (*.only, fit, fdescribe).",
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+test "test_6 flags rust #[ignore] on #[test]" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\n#[ignore]\nfn skipped() {\n    assert_eq!(1, 1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Error)
+        assert(found[0].line == 2)
+    }
+}
+
+test "test_6 flags script .only and .skip" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "it.only('focus', () => {});\ntest.skip('later', () => {});\n"
+        let parsed = pristine.syntax.ParsedFile.parse("app.test.ts", .TypeScript, src, true)
+        let found = run(parsed)
+        assert(found.len() == 2)
+        assert(found[0].message.contains("focused"))
+        assert(found[1].message.contains("skipped"))
+    }
+}

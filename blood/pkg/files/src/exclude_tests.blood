@@ -1,0 +1,34 @@
+namespace pristine.files
+
+test "exclude matcher handles exact, descendant, wildcards, and classes" {
+    let empty = exclude_matcher(["", "///"])
+    assert(empty.is_empty())
+    assert(!empty.is_match("src/main.rs"))
+
+    let m = exclude_matcher(["vendor/", "dist/**/*.js", "src/gen_*.blood", "tests/file[0-9].rs"])
+    assert(!m.is_empty())
+    assert(m.is_match("vendor"))
+    assert(m.is_match("vendor/a/b.rs"))
+    assert(!m.is_match("vendor2/a.rs"))
+
+    assert(m.is_match("dist/app.js"))
+    assert(m.is_match("dist/sub/dir/app.js"))
+    assert(!m.is_match("dist/sub/app.ts"))
+
+    assert(m.is_match("src/gen_types.blood"))
+    assert(!m.is_match("src/sub/gen_types.blood"))
+
+    assert(m.is_match("tests/file3.rs"))
+    assert(!m.is_match("tests/filea.rs"))
+    assert(is_excluded("vendor/lib.c", ["vendor"]))
+}
+
+test "glob_match supports negated classes and question marks" {
+    assert(glob_match("src/a.rs", "src/?.rs"))
+    assert(!glob_match("src/ab.rs", "src/?.rs"))
+    assert(glob_match("src/b.rs", "src/[!a].rs"))
+    assert(!glob_match("src/a.rs", "src/[!a].rs"))
+    assert(glob_match("src/[a.rs", "src/[a.rs"))
+    assert(glob_match("src/a/b/c.rs", "**/c.rs"))
+    assert(glob_match("c.rs", "**/c.rs"))
+}

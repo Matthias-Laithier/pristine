@@ -1,0 +1,92 @@
+namespace pristine.model
+
+test "build_report preserves order and unsupported invariant" {
+    let entries: Vec<OutcomeEntry> = [
+        OutcomeEntry {
+            path: "b.rs",
+            outcome: Outcome.checked(CheckedOutcome.new([
+                Finding.code("b.rs", 9, "STR-2", .Warning, "late"),
+                Finding.code("b.rs", 1, "STR-1", .Error, "early"),
+                Finding.code("b.rs", 1, "STR-1", .Error, "tie"),
+            ])),
+        },
+        OutcomeEntry {
+            path: "a.rs",
+            outcome: Outcome.checked(CheckedOutcome.new([])),
+        },
+        OutcomeEntry {
+            path: "c.bin",
+            outcome: .Unsupported { reason: "binary" },
+        },
+        OutcomeEntry {
+            path: "d.rs",
+            outcome: .Skipped { reason: "generated" },
+        },
+    ]
+    let path_findings: Vec<Finding> = [
+        Finding.code("b.rs", 1, "STR-1", .Error, "path"),
+    ]
+    let rep = build_report(entries, path_findings, ["m.rs"])
+    assert(rep.checked_files == 2)
+    assert(rep.unchecked.len() == 1)
+    assert(rep.unsupported.len() == 1)
+    assert(rep.unchecked_failures() == 0)
+    assert(!rep.verification_failed())
+    assert(rep.findings.len() == 4)
+    assert(rep.findings[0].line == 1)
+    assert(rep.findings[3].message == "late")
+
+    let totals = rep.totals()
+    assert(totals.errors == 3)
+    assert(totals.warnings == 1)
+    assert(totals.verification_failures == 0)
+    assert(totals.by_check.len() == 2)
+    assert(totals.by_check[0].check_id == "STR-1")
+    assert(totals.by_check[0].count == 3)
+}
+
+test "report unchecked and verification findings fail verification" {
+    let entries: Vec<OutcomeEntry> = [
+        OutcomeEntry {
+            path: "u.rs",
+            outcome: .Unchecked { reason: "timeout" },
+        },
+        OutcomeEntry {
+            path: "x.bin",
+            outcome: .Unsupported { reason: "binary" },
+        },
+        OutcomeEntry {
+            path: "v.rs",
+            outcome: Outcome.checked(CheckedOutcome.new([
+                Finding.verification("v.rs", 2, "SAFE-1", .Error, "gap"),
+            ])),
+        },
+    ]
+    let rep = build_report(entries, [], [])
+    assert(rep.unchecked.len() == 2)
+    assert(rep.unsupported.len() == 1)
+    assert(rep.unchecked_failures() == 1)
+    assert(rep.verification_failures() == 2)
+    assert(rep.verification_failed())
+}
+
+test "ordered_checks follows group then numeric order" {
+    let counts: Map<str, u64> = Map.new()
+    counts.insert("PROJ-2", 1)
+    counts.insert("STR-10", 5)
+    counts.insert("STR-2", 2)
+    counts.insert("SAFE-1", 1)
+    counts.insert("DEP-3", 1)
+    counts.insert("TEST-1", 1)
+    counts.insert("CUSTOM-1", 1)
+
+    let ordered = ordered_checks(counts)
+    assert(ordered.len() == 7)
+    assert(ordered[0].check_id == "STR-2")
+    assert(ordered[1].check_id == "STR-10")
+    assert(ordered[2].check_id == "DEP-3")
+    assert(ordered[3].check_id == "SAFE-1")
+    assert(ordered[4].check_id == "TEST-1")
+    assert(ordered[5].check_id == "PROJ-2")
+    assert(ordered[6].check_id == "CUSTOM-1")
+}

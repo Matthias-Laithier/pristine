@@ -1,0 +1,303 @@
+namespace pristine.app
+
+pub const CONTRACT_FILENAME: str = "pristine.toml"
+priv const MIN_ISOLATED_SUBDIRS: u64 = 2
+priv const MIN_LAYER_PATH: u64 = 2
+
+pub struct InferredContract {
+    pub exclude: Vec<str>,
+    pub service_dirs: Vec<str>,
+    pub layers: Vec<str>,
+    pub isolated: Vec<str>,
+}
+
+priv fn common_layer_names() -> Vec<str> {
+    [
+        "api", "routes", "routers", "web", "cli", "services",
+        "application", "domain", "core", "models", "db", "infra", "storage",
+    ]
+}
+
+priv fn is_service_dir_name(name: str) -> bool {
+    match name {
+        "services" => true,
+        "adapters" => true,
+        "clients" => true,
+        "integrations" => true,
+        _ => false,
+    }
+}
+
+priv fn layer_rank(name: str) -> u64 {
+    let names = common_layer_names()
+    for i in 0..names.len() {
+        if names[i] == name {
+            return i
+        }
+    }
+    names.len()
+}
+
+priv fn layer_name_for_path(path: str) -> Option<str> {
+    let parent = arch_posix_parent(path)
+    let parts = arch_posix_parts(parent)
+    let names = common_layer_names()
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let part = parts[i]
+        for j in 0..names.len() {
+            if names[j] == part {
+                return .Some(names[j].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_service_dirs(dir: str, mut found: Set<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind is .Dir && arch_is_inspected_dir(e.name) {
+            if is_service_dir_name(e.name) {
+                found.insert(e.name.clone())
+            }
+            collect_service_dirs(std.path.join(dir, e.name), mut found)
+        }
+    }
+}
+
+pub fn detect_service_dirs(target: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Set<str> = Set.new()
+    collect_service_dirs(target, mut found)
+    let raw = found.items_view()
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        out.push(raw[i].clone())
+    }
+    out.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    out
+}
+
+priv fn visible_subdir_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let count: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind is .Dir && arch_is_inspected_dir(e.name) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn detect_isolated(target: str) -> Vec<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["src/features", "features", "src/modules", "modules"]
+    let out: Vec<str> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if visible_subdir_count(std.path.join(target, c)) >= MIN_ISOLATED_SUBDIRS {
+            out.push("$c/*")
+        }
+    }
+    out
+}
+
+pub fn detect_excludes(target: str) -> Vec<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["generated", "dist", "build"]
+    let out: Vec<str> = []
+    for i in 0..candidates.len() {
+        let name = candidates[i]
+        if pristine.files.is_dir(std.path.join(target, name)) {
+            out.push("$name/**")
+        }
+    }
+    out
+}
+
+priv fn longer_then_ranked(a: Vec<str>, b: Vec<str>) -> Ordering {
+    let lc = pristine.model.cmp_u64(b.len(), a.len())
+    if lc != .Equal { return lc }
+    if a.is_empty() || b.is_empty() { return .Equal }
+    pristine.model.cmp_u64(layer_rank(a[0]), layer_rank(b[0]))
+}
+
+priv fn best_layer_from(
+    node: str,
+    dag: Map<str, Vec<str>>,
+    mut memo: Map<str, Vec<str>>,
+) -> Vec<str> {
+    if memo.lookup(node) is .Some(cached) {
+        return cached
+    }
+    let children = dag.lookup(node) ?? []
+    let best_tail: Vec<str> = []
+    let has_tail = false
+    for i in 0..children.len() {
+        let cand = best_layer_from(children[i], dag, mut memo)
+        if !has_tail || longer_then_ranked(cand, best_tail) == .Less {
+            best_tail = cand
+            has_tail = true
+        }
+    }
+    let path: Vec<str> = [node.clone()]
+    for i in 0..best_tail.len() {
+        path.push(best_tail[i].clone())
+    }
+    memo.insert(node.clone(), path.clone())
+    path
+}
+
+pub fn infer_layers(prod_edges: Vec<ArchEdge>) -> Vec<str> {
+    let raw: Map<str, Set<str>> = Map.new()
+    for i in 0..prod_edges.len() {
+        let e = prod_edges[i]
+        let .Some(sl) = layer_name_for_path(e.source) else { continue }
+        let .Some(tl) = layer_name_for_path(e.target) else { continue }
+        if sl != tl {
+            let s = raw.lookup(sl) ?? Set.new()
+            s.insert(tl.clone())
+            raw.insert(sl, s)
+            if !raw.contains(tl) {
+                raw.insert(tl, Set.new())
+            }
+        }
+    }
+    let raw_keys = raw.keys_view()
+    if raw_keys.is_empty() {
+        return []
+    }
+    let dir_edges: Vec<DirEdges> = []
+    for i in 0..raw_keys.len() {
+        let k = raw_keys[i].clone()
+        let set = raw.lookup(k) ?? Set.new()
+        let items = set.items_view()
+        let list: Vec<str> = []
+        for j in 0..items.len() {
+            list.push(items[j].clone())
+        }
+        list.sort_by { a, b => pristine.model.cmp_str(a, b) }
+        dir_edges.push(DirEdges { dir: k, targets: list })
+    }
+    let cycles = arch_cyclic_components(dir_edges)
+    let cyclic: Set<str> = Set.new()
+    for i in 0..cycles.len() {
+        for j in 0..cycles[i].len() {
+            cyclic.insert(cycles[i][j].clone())
+        }
+    }
+    let dag: Map<str, Vec<str>> = Map.new()
+    let nodes: Vec<str> = []
+    for i in 0..dir_edges.len() {
+        let d = dir_edges[i].dir
+        nodes.push(d.clone())
+        let filtered: Vec<str> = []
+        for j in 0..dir_edges[i].targets.len() {
+            let t = dir_edges[i].targets[j]
+            if !cyclic.contains(t) {
+                filtered.push(t.clone())
+            }
+        }
+        dag.insert(d.clone(), filtered)
+    }
+    nodes.sort_by { a, b => pristine.model.cmp_u64(layer_rank(a), layer_rank(b)) }
+    let memo: Map<str, Vec<str>> = Map.new()
+    let best: Vec<str> = []
+    let has_best = false
+    for i in 0..nodes.len() {
+        let cand = best_layer_from(nodes[i], dag, mut memo)
+        if !has_best || longer_then_ranked(cand, best) == .Less {
+            best = cand
+            has_best = true
+        }
+    }
+    if best.len() >= MIN_LAYER_PATH { best } else { [] }
+}
+
+priv fn render_toml_entry(key: str, values: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for i in 0..values.len() {
+        quoted.push(json_ascii_string(values[i]))
+    }
+    "$key = [${std.text.join(quoted, ", ")}]"
+}
+
+pub fn render_contract_toml(inferred: InferredContract) -> str {
+    let lines: Vec<str> = []
+    if !inferred.exclude.is_empty() {
+        lines.push(render_toml_entry("exclude", inferred.exclude))
+    }
+    if !inferred.service_dirs.is_empty() {
+        lines.push(render_toml_entry("service_dirs", inferred.service_dirs))
+    }
+    if !inferred.layers.is_empty() {
+        lines.push(render_toml_entry("layers", inferred.layers))
+    }
+    if !inferred.isolated.is_empty() {
+        lines.push(render_toml_entry("isolated", inferred.isolated))
+    }
+    if lines.is_empty() {
+        lines = [
+            "exclude = []",
+            "service_dirs = []",
+            "layers = []",
+            "isolated = []",
+        ]
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn write_contract(destination: str, rendered: str, force: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if !force {
+        if pristine.files.path_exists(destination) || pristine.files.is_symlink(destination) {
+            return .Err("${arch_display_path(destination)} already exists; pass --force to overwrite")
+        }
+        let bytes = std.bytes.of_str(rendered)
+        std.sys.Fs.write_atomic(destination, bytes.view_of()) catch {
+            std.sys.IoError { .. } => return .Err("could not write ${arch_display_path(destination)}"),
+        }
+        return .Ok(())
+    }
+    if pristine.files.is_symlink(destination) {
+        return .Err("refusing to overwrite symlink: ${arch_display_path(destination)}")
+    }
+    let bytes = std.bytes.of_str(rendered)
+    std.sys.Fs.write_atomic(destination, bytes.view_of()) catch {
+        std.sys.IoError { .. } => return .Err("could not write ${arch_display_path(destination)}"),
+    }
+    .Ok(())
+}
+
+pub fn run_init(args: InitArgs) -> CliOutput needs { std.sys.Fs, std.sys.Process, pristine.ts_ffi.TsC } {
+    if !pristine.files.is_dir(args.path) {
+        return CliOutput.stderr(EXIT_USAGE, "pristine: not a directory: ${arch_display_path(args.path)}\n")
+    }
+    let excludes = detect_excludes(args.path)
+    let disc = pristine.files.expand_paths([args.path.clone()], excludes)
+    let scoped = if disc.files.is_empty() {
+        ScopedGraph { prod_files: [], test_files: [], prod_edges: [] }
+    } else {
+        let graph = load_live_import_graph(disc.files)
+        build_scoped_graph(args.path, excludes, graph, disc.files)
+    }
+    let inferred = InferredContract {
+        exclude: excludes,
+        service_dirs: detect_service_dirs(args.path),
+        layers: infer_layers(scoped.prod_edges),
+        isolated: detect_isolated(args.path),
+    }
+    let rendered = render_contract_toml(inferred)
+    if !args.write {
+        return CliOutput.stdout(EXIT_CLEAN, rendered)
+    }
+    let destination = std.path.join(args.path, CONTRACT_FILENAME)
+    match write_contract(destination, rendered, args.force) {
+        .Ok(()) => CliOutput.stdout(EXIT_CLEAN, "wrote ${arch_display_path(destination)}\n"),
+        .Err(msg) => CliOutput.stderr(EXIT_USAGE, "pristine: $msg\n"),
+    }
+}

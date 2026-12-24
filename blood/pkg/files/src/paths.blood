@@ -1,0 +1,363 @@
+namespace pristine.files
+
+@derive(Eq, Show, Copy)
+pub struct FileStat {
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+}
+
+pub fn FileStat.from_stat(st: std.sys.Stat) -> FileStat {
+    let is_dir = st.kind is .Dir
+    let is_file = st.kind is .File
+    let is_symlink = st.kind is .Symlink
+    FileStat {
+        size: st.len,
+        dev: st.dev,
+        ino: st.inode,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+        is_dir,
+        is_file,
+        is_symlink,
+    }
+}
+
+pub fn lstat_path(path: str) -> Option<FileStat> needs { std.sys.Fs } {
+    try {
+        .Some(FileStat.from_stat(std.sys.Fs.stat(path)?))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn stat_path(path: str) -> Option<FileStat> needs { std.sys.Fs } {
+    try {
+        let os_p = std.path.OsPath.from_str(path)
+        .Some(FileStat.from_stat(std.sys.Fs.stat_follow_os(os_p)?))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_path(path) {
+        .Some(st) => st.is_file,
+        .None => false,
+    }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_path(path) {
+        .Some(st) => st.is_dir,
+        .None => false,
+    }
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    match lstat_path(path) {
+        .Some(st) => st.is_symlink,
+        .None => false,
+    }
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    stat_path(path).is_some()
+}
+
+pub fn current_dir() -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => ".",
+    }
+}
+
+pub fn realpath(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() {
+        return current_dir()
+    }
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => normpath(path),
+    }
+}
+
+pub fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_start_slashes(s: str) -> str {
+    let start: u64 = 0
+    let n = s.len()
+    while start < n && s.byte(start) == '/' {
+        start += 1
+    }
+    s[start..n].clone()
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn rsplit_once(path: str, sep: u8) -> Option<(str, str)> {
+    let .Some(idx) = rfind_byte(path, sep) else {
+        return .None
+    }
+    .Some((path[0..idx].clone(), path[(idx + 1)..path.len()].clone()))
+}
+
+pub fn rpartition(path: str, sep: u8) -> (str, str, str) {
+    let .Some(idx) = rfind_byte(path, sep) else {
+        return ("", "", path.clone())
+    }
+    (
+        path[0..idx].clone(),
+        path[idx..(idx + 1)].clone(),
+        path[(idx + 1)..path.len()].clone(),
+    )
+}
+
+priv fn all_slashes(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) != '/' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn dirname(path: str) -> str {
+    let .Some(idx) = rfind_byte(path, '/') else {
+        return ""
+    }
+    let head = path[0..(idx + 1)].clone()
+    if head.is_empty() || all_slashes(head) {
+        return head
+    }
+    trim_end_slashes(head)
+}
+
+pub fn basename(path: str) -> str {
+    match rsplit_once(path, '/') {
+        .Some((_, name)) => name,
+        .None => path.clone(),
+    }
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if name.starts_with("/") || dir.is_empty() {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+priv fn pure_root(path: str) -> (str, str) {
+    if path.starts_with("//") && !path.starts_with("///") {
+        ("//", path[2..path.len()].clone())
+    } else if path.starts_with("/") {
+        ("/", trim_start_slashes(path))
+    } else {
+        ("", path.clone())
+    }
+}
+
+pub fn pure_posix_parts(path: str) -> Vec<str> {
+    let (root, rest) = pure_root(path)
+    let parts: Vec<str> = []
+    if !root.is_empty() {
+        parts.push(root)
+    }
+    let raw = rest.split("/")
+    for i in 0..raw.len() {
+        let p = raw[i]
+        if !p.is_empty() && p != "." {
+            parts.push(p.clone())
+        }
+    }
+    parts
+}
+
+pub fn pure_path_string(path: str) -> str {
+    let parts = pure_posix_parts(path)
+    if parts.is_empty() {
+        return "."
+    }
+    let first = parts[0]
+    if first == "/" || first == "//" {
+        let rest: Vec<str> = []
+        for i in 1..parts.len() {
+            rest.push(parts[i].clone())
+        }
+        return "${first}${std.text.join(rest, "/")}"
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn push_component(mut components: Vec<str>, component: str, absolute: bool) {
+    if component.is_empty() || component == "." {
+        return
+    }
+    if component != ".."
+        || (!absolute && components.is_empty())
+        || (!components.is_empty() && components[components.len() - 1] == "..")
+    {
+        components.push(component.clone())
+    } else if !components.is_empty() {
+        let _popped: Option<str> = try { .Some(components.pop()?) } catch { NotFound => .None }
+    }
+}
+
+pub fn normpath(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    let (root, _rest) = pure_root(path)
+    let slashes = root.len()
+    let components: Vec<str> = []
+    let raw = path.split("/")
+    for i in 0..raw.len() {
+        push_component(mut components, raw[i], slashes > 0)
+    }
+    let prefix = if slashes == 2 {
+        "//"
+    } else if slashes == 1 {
+        "/"
+    } else {
+        ""
+    }
+    let joined = std.text.join(components, "/")
+    if prefix.is_empty() && joined.is_empty() {
+        return "."
+    }
+    "${prefix}${joined}"
+}
+
+pub fn abspath(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") {
+        return normpath(path)
+    }
+    normpath(join_path(current_dir(), path))
+}
+
+pub fn python_name(path: str) -> str {
+    let parts = pure_posix_parts(path)
+    if parts.is_empty() {
+        return ""
+    }
+    let last = parts[parts.len() - 1]
+    if last == "/" || last == "//" {
+        ""
+    } else {
+        last.clone()
+    }
+}
+
+priv fn trim_start_dots(s: str) -> str {
+    let start: u64 = 0
+    let n = s.len()
+    while start < n && s.byte(start) == '.' {
+        start += 1
+    }
+    s[start..n].clone()
+}
+
+pub fn python_suffix(name: str) -> str {
+    let stripped = trim_start_dots(name)
+    match rfind_byte(stripped, '.') {
+        .Some(idx) => stripped[idx..stripped.len()].clone(),
+        .None => "",
+    }
+}
+
+pub fn extension(path: str) -> str {
+    python_suffix(python_name(path))
+}
+
+// Splits `path` into `(root, ext)` matching Python `os.path.splitext`.
+pub fn splitext(path: str) -> (str, str) {
+    let sep_idx = match rfind_byte(path, '/') {
+        .Some(i) => i + 1,
+        .None => 0,
+    }
+    let .Some(dot_idx) = rfind_byte(path, '.') else {
+        return (path.clone(), "")
+    }
+    if dot_idx < sep_idx {
+        return (path.clone(), "")
+    }
+    let filename_idx = sep_idx
+    while filename_idx < dot_idx {
+        if path.byte(filename_idx) != '.' {
+            return (path[0..dot_idx].clone(), path[dot_idx..path.len()].clone())
+        }
+        filename_idx += 1
+    }
+    (path.clone(), "")
+}
+
+pub fn relative_to(resolved: str, current: str) -> str {
+    if resolved == current {
+        return "."
+    }
+    let prefix = "${trim_end_slashes(current)}/"
+    if resolved.starts_with(prefix) {
+        resolved[prefix.len()..resolved.len()].clone()
+    } else {
+        resolved.clone()
+    }
+}
+
+priv fn parts_ancestor(first: str, second: str) -> bool {
+    let a = pure_posix_parts(first)
+    let b = pure_posix_parts(second)
+    if a.len() >= b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trimmed_ancestor(first: str, second: str) -> bool {
+    let a = if first == "/" { "/" } else { trim_end_slashes(first) }
+    let b = if second == "/" { "/" } else { trim_end_slashes(second) }
+    if a.is_empty() || a == "." {
+        return !b.is_empty() && b != "."
+    }
+    if a == "/" {
+        return b.len() > 1 && b.starts_with("/")
+    }
+    b.len() > a.len() && b.starts_with(a) && b.byte(a.len()) == '/'
+}
+
+pub fn is_ancestor(first: str, second: str) -> bool {
+    if first.contains("//") || second.contains("//") || first.starts_with("./") || second.starts_with("./") {
+        return parts_ancestor(first, second)
+    }
+    trimmed_ancestor(first, second)
+}

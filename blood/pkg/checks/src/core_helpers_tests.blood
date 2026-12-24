@@ -1,0 +1,153 @@
+/// Unit tests for shared core and testing helpers.
+namespace pristine.checks.core
+
+test "placement path and directory status helpers" {
+    assert(dir_of("src/foo/bar.rs") == "src/foo")
+    assert(dir_of("bar.rs") == "")
+    assert(dir_of("/bar.rs") == "/")
+    assert(directory_of("bar.rs") == ".")
+    assert(base_name("src/foo/bar.rs") == "bar.rs")
+    assert(base_name("bar.rs") == "bar.rs")
+    assert(normalized("./src//foo/") == "src/foo")
+    assert(normalized("") == ".")
+    assert(is_test_name("conftest.py"))
+    assert(is_test_name("foo_tests.blood"))
+    assert(is_fast_test_name("orders.spec.ts"))
+    assert(is_test_directory("src/tests/unit"))
+    assert(!is_test_directory("src/engine"))
+    assert(directory_status("src/engine") == (true, true))
+    assert(directory_status("src/examples") == (true, false))
+    assert(directory_status("src/tests") == (false, false))
+    assert(directory_status("node_modules/pkg") == (false, false))
+}
+
+test "cohesion components, compact clusters, and disjoint groups" {
+    let public: Set<str> = Set.new()
+    public.insert("a1")
+    public.insert("a2")
+    public.insert("b1")
+    public.insert("b2")
+
+    let graph: Map<str, Set<str>> = Map.new()
+    let t1: Set<str> = Set.new()
+    t1.insert("a2")
+    link_all(mut graph, "a1", t1)
+    let t2: Set<str> = Set.new()
+    t2.insert("b2")
+    link_all(mut graph, "b1", t2)
+
+    assert(compact_clusters(public, graph) == "a1,a2|b1,b2")
+
+    let g1: Set<str> = Set.new()
+    g1.insert("a")
+    let g2: Set<str> = Set.new()
+    g2.insert("b")
+    let g3: Set<str> = Set.new()
+    g3.insert("a")
+    g3.insert("b")
+    assert(disjoint_group_count([g1, g2, g3]) == 1)
+}
+
+test "script cohesion clusters detect disconnected exports" {
+    let src = "export const a1 = 1\nexport const a2 = () => a1\nexport const b1 = 2\nexport const b2 = () => b1\n"
+    assert(script_clusters(src, 4) == "a1,a2|b1,b2")
+
+    let templated = "const PREFIX = 'p'\nexport const a1 = () => `$${PREFIX}:1`\nexport const a2 = () => a1()\nexport const b1 = () => `$${PREFIX}:2`\nexport const b2 = () => b1()\n"
+    assert(script_clusters(templated, 4) == "")
+}
+
+test "clone record encoding, grouping, witness, and sha256" {
+    let h = sha256_hex(std.bytes.of_str("hello").view_of())
+    assert(h == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+
+    let r1 = encode_record(10, "s1", "e1", "alpha", ["x", "y"])
+    let r2 = encode_record(20, "s1", "e2", "beta", ["a", "b"])
+    let dec = decode_records("src/mod.blood", [r1, r2])
+    assert(dec.len() == 2)
+    let groups = group_structural_clones(dec)
+    assert(groups.len() == 1)
+    assert(groups[0].len() == 2)
+    let counterparts = distinct_counterparts(groups[0][0], groups[0].view_of())
+    assert(counterparts.len() == 1)
+    assert(counterparts[0].name == "beta")
+    assert(format_witness(["x", "y"], ["a", "b"]) == " (renamed: x->a, y->b)")
+}
+
+test "blood clone, structural, duplicate type, and test block helpers" {
+    let src = """
+namespace demo
+
+pub struct OrderRecord {
+    pub id: u64
+    pub user_id: u64
+    pub total: u64
+}
+
+pub fn alpha(x: u64) -> u64 {
+    let a = x + 1
+    let b = a + 2
+    let c = b + 3
+    let d = c + 4
+    let e = d + 5
+    if e > 10 {
+        e
+    } else {
+        0
+    }
+}
+
+pub fn beta(y: u64) -> u64 {
+    let p = y + 1
+    let q = p + 2
+    let r = q + 3
+    let s = r + 4
+    let t = s + 5
+    if t > 10 {
+        t
+    } else {
+        0
+    }
+}
+
+test "sample test" {
+    assert(true)
+}
+"""
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/demo.blood", src, false)
+
+    let types = extract_type_records(parsed)
+    assert(types.len() == 1)
+    assert(types[0].name == "OrderRecord")
+    assert(types[0].fields.len() == 3)
+
+    let clones = extract_clone_blocks(parsed)
+    assert(clones.len() == 2)
+
+    let structs = extract_structural_blocks(parsed)
+    assert(structs.len() == 2)
+    let decoded = decode_records(parsed.path, structs.view_of())
+    let groups = group_structural_clones(decoded)
+    assert(groups.len() == 1)
+
+    let tests = pristine.checks.testing.blood_test_blocks(parsed)
+    assert(tests.len() == 1)
+}
+
+test "testing helper byte range merging and script suffix check" {
+    let merged = pristine.checks.testing.merge_byte_ranges([(10, 20), (5, 12), (30, 40)])
+    assert(merged.len() == 2)
+    assert(merged[0] == (5, 20))
+    assert(merged[1] == (30, 40))
+    assert(pristine.checks.testing.has_script_test_suffix("tests/orders.test.ts"))
+    assert(pristine.checks.testing.has_script_test_suffix("orders.spec.jsx"))
+    assert(!pristine.checks.testing.has_script_test_suffix("orders.ts"))
+}
+
+test "isolated feature matching under repo contract" {
+    let c = pristine.model.Contract.default()
+    c.isolated = ["packages/*"]
+    let hit = isolated_feature("packages/auth/login.rs", .Some(c.clone()))
+    assert(hit == .Some("packages/auth"))
+    let miss = isolated_feature("src/main.rs", .Some(c))
+    assert(miss.is_none())
+}

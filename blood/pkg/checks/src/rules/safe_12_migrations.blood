@@ -1,0 +1,321 @@
+/// Changes to Merged Migrations (`SAFE-12`).
+namespace pristine.checks.rules.safe_12_migrations
+
+priv const CHECK_ID: str = "SAFE-12"
+priv const TITLE: str = "Changes to Merged Migrations"
+priv const SUMMARY: str = "Migration files (Alembic versions/, Django and SQL numbered migrations/, Prisma migration.sql, Diesel timestamped up.sql/down.sql, and SeaORM numbered .rs migrations) that exist on the origin default branch and whose content differs from it in the working tree or on the current branch; whitespace-only edits and unknown git state are not reported."
+priv const MESSAGE: str = "migration already merged on the default branch was edited; environments that ran it keep the old schema. Restore it and ship the change as a new migration"
+priv const MIGRATIONS_FOLDER: str = "migrations"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    let langs: Vec<str> = ["python", "sql", "rust"]
+    pristine.checks.PathCheckSpec {
+        entry: pristine.model.CheckEntry {
+            check_id: CHECK_ID,
+            title: TITLE,
+            checked_by: "check",
+            scope: .Path,
+            summary: SUMMARY,
+            languages: langs,
+        },
+        facts: 0,
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_numbered_migration(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() && is_digit(name.byte(i)) {
+        i += 1
+    }
+    if i == 0 || i >= name.len() {
+        return false
+    }
+    let sep = name.byte(i)
+    if name.ends_with(".py") && sep == '_' {
+        let stem = name[(i + 1)..(name.len() - 3)].clone()
+        if stem.is_empty() {
+            return false
+        }
+        for j in 0..stem.len() {
+            if !is_word_byte(stem.byte(j)) {
+                return false
+            }
+        }
+        return true
+    }
+    if name.ends_with(".sql") && (sep == '_' || sep == '.' || sep == '-') {
+        return true
+    }
+    false
+}
+
+priv fn is_prisma_folder(folder: str) -> bool {
+    let i: u64 = 0
+    while i < folder.len() && is_digit(folder.byte(i)) {
+        i += 1
+    }
+    i > 0 && i + 1 < folder.len() && folder.byte(i) == '_'
+}
+
+priv fn is_diesel_folder(folder: str) -> bool {
+    let n = folder.len()
+    if n > 15 && folder.byte(14) == '_' && all_digits(folder[0..14]) {
+        return true
+    }
+    if n > 18
+        && all_digits(folder[0..4])
+        && folder.byte(4) == '-'
+        && all_digits(folder[5..7])
+        && folder.byte(7) == '-'
+        && all_digits(folder[8..10])
+        && folder.byte(10) == '-'
+        && all_digits(folder[11..17])
+    {
+        if folder.byte(17) == '_' {
+            return true
+        }
+        if folder.byte(17) == '-' {
+            let j: u64 = 18
+            while j < n && is_digit(folder.byte(j)) {
+                j += 1
+            }
+            return j > 18 && j + 1 < n && folder.byte(j) == '_'
+        }
+    }
+    false
+}
+
+priv fn is_seaorm_migration(name: str) -> bool {
+    if !name.ends_with(".rs") || name.len() < 21 {
+        return false
+    }
+    if name.byte(0) != 'm' || !all_digits(name[1..9]) || name.byte(9) != '_' || !all_digits(name[10..16]) || name.byte(16) != '_' {
+        return false
+    }
+    let rest = name[17..(name.len() - 3)].clone()
+    if rest.is_empty() {
+        return false
+    }
+    for i in 0..rest.len() {
+        if !is_word_byte(rest.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_git_pathspec(path: str) -> bool {
+    if path.starts_with(":") {
+        return true
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '*' || b == '?' || b == '[' || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parent_basename(path: str) -> Option<str> {
+    let parent = pristine.files.dirname(path)
+    if parent.is_empty() {
+        return .None
+    }
+    .Some(pristine.files.basename(parent))
+}
+
+priv fn in_migrations_subfolder(parent: str, match_folder: (str) -> bool) -> bool {
+    if parent.is_empty() {
+        return false
+    }
+    let folder = pristine.files.basename(parent)
+    if !match_folder(folder) {
+        return false
+    }
+    match parent_basename(parent) {
+        .Some(grand) => grand == MIGRATIONS_FOLDER,
+        .None => false,
+    }
+}
+
+priv fn is_rust_migration(name: str, parent: str, parts: [str]) -> bool {
+    let diesel = (name == "up.sql" || name == "down.sql") && in_migrations_subfolder(parent, is_diesel_folder)
+    let n = parts.len()
+    let seaorm_dir = (n >= 3 && (parts[n - 3] == "migration" || parts[n - 3] == "migrations") && parts[n - 2] == "src")
+        || (n >= 2 && (parts[n - 2] == "migration" || parts[n - 2] == "migrations"))
+    let seaorm = is_seaorm_migration(name) && seaorm_dir
+    diesel || seaorm
+}
+
+priv fn is_migration(path: str) -> bool {
+    if pristine.files.is_test_path(path) || pristine.files.is_vendored(path) {
+        return false
+    }
+    let name = pristine.files.python_name(path)
+    let parts = pristine.files.pure_posix_parts(path)
+    let parent = pristine.files.dirname(path)
+    let n = parts.len()
+    let alembic = pristine.files.python_suffix(name) == ".py"
+        && name != "__init__.py"
+        && n >= 3
+        && (parts[n - 3] == "alembic" || parts[n - 3] == "migrations")
+        && parts[n - 2] == "versions"
+    let numbered = !parent.is_empty()
+        && pristine.files.basename(parent) == MIGRATIONS_FOLDER
+        && is_numbered_migration(name)
+    let prisma = name == "migration.sql" && in_migrations_subfolder(parent, is_prisma_folder)
+    alembic || numbered || prisma || is_rust_migration(name, parent, parts.view_of())
+}
+
+priv fn migration_paths(paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if (path.ends_with(".py") || path.ends_with(".sql") || path.ends_with(".rs"))
+            && (path.contains("migration") || path.contains("versions"))
+            && is_migration(path)
+        {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+priv fn relative_to_root(location: str, root: str) -> str {
+    let clean_root = pristine.files.trim_end_slashes(root)
+    if location == clean_root {
+        return "."
+    }
+    if location.starts_with(clean_root) && location.len() > clean_root.len() && location.byte(clean_root.len()) == '/' {
+        return location[(clean_root.len() + 1)..location.len()].clone()
+    }
+    pristine.files.relative_to(location, clean_root)
+}
+
+priv fn edited_paths(root: str, paths: [str]) -> Set<str> needs { std.sys.Fs, std.sys.Process } {
+    let has_pathspec = false
+    for i in 0..paths.len() {
+        if is_git_pathspec(paths[i]) {
+            has_pathspec = true
+            break
+        }
+    }
+    let targets: Vec<str> = []
+    if has_pathspec {
+        for i in 0..paths.len() {
+            targets.push(paths[i].clone())
+        }
+    } else {
+        let seen_dirs: Set<str> = Set.new()
+        for i in 0..paths.len() {
+            let d = pristine.files.dirname(paths[i])
+            let key = if d.is_empty() { "." } else { d }
+            if seen_dirs.insert(key.clone()) {
+                targets.push(key)
+            }
+        }
+        targets.sort()
+    }
+    match pristine.files.edited_since_default_branch(root, targets) {
+        .Some(edited) => edited,
+        .None => Set.new(),
+    }
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let migrations = migration_paths(ctx.files.view_of())
+    if migrations.len() == 0 {
+        return []
+    }
+    let cwd = pristine.files.current_dir()
+    let by_root: Map<str, Vec<(str, str)>> = Map.new()
+    let root_cache: Map<str, Option<str>> = Map.new()
+    for i in 0..migrations.len() {
+        let path = migrations[i]
+        let joined = pristine.files.join_path(cwd, path)
+        let location = pristine.files.realpath(joined)
+        let parent = pristine.files.dirname(location)
+        let root_opt = match root_cache.lookup(parent) {
+            .Some(cached) => cached,
+            .None => {
+                let found = pristine.files.git_repo_root(parent)
+                root_cache.insert(parent.clone(), found.clone())
+                found
+            }
+        }
+        if root_opt is .Some(root) {
+            let rel = relative_to_root(location, root)
+            let list = match by_root.lookup(root) {
+                .Some(existing) => existing,
+                .None => [],
+            }
+            list.push((path.clone(), rel))
+            by_root.insert(root.clone(), move list)
+        }
+    }
+    let reported: Set<str> = Set.new()
+    let roots = by_root.keys_view()
+    for i in 0..roots.len() {
+        let root = roots[i]
+        let .Some(names) = by_root.lookup(root) else {
+            continue
+        }
+        let relatives: Vec<str> = []
+        for j in 0..names.len() {
+            let (_, rel) = names[j]
+            relatives.push(rel.clone())
+        }
+        let edited = edited_paths(root, relatives.view_of())
+        for j in 0..names.len() {
+            let (orig, rel) = names[j]
+            if edited.contains(rel) {
+                reported.insert(orig.clone())
+            }
+        }
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..migrations.len() {
+        let path = migrations[i]
+        if reported.contains(path) && seen.insert(path.clone()) {
+            findings.push(pristine.model.Finding.code(path, 1, CHECK_ID, .Error, MESSAGE))
+        }
+    }
+    findings
+}
+
+test "safe_12 recognizes supported migration layouts and skips non-migrations" {
+    assert(is_migration("alembic/versions/0001_init.py"))
+    assert(!is_migration("alembic/versions/__init__.py"))
+    assert(is_migration("app/migrations/0002_add_users.py"))
+    assert(is_migration("db/migrations/001_schema.sql"))
+    assert(is_migration("prisma/migrations/20240101_init/migration.sql"))
+    assert(is_migration("migrations/2024-01-01-120000_init/up.sql"))
+    assert(is_migration("migration/src/m20240101_000001_create_users.rs"))
+    assert(!is_migration("tests/migrations/0001_init.py"))
+    assert(!is_migration("src/migrations/helper.rs"))
+    assert(path_spec().entry.check_id == "SAFE-12")
+}

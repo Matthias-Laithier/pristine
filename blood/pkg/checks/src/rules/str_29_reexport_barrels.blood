@@ -1,0 +1,239 @@
+/// Re-Export Barrel Modules (`STR-29`).
+namespace pristine.checks.rules.str_29_reexport_barrels
+
+priv const CHECK_ID: str = "STR-29"
+priv const TITLE: str = "Re-Export Barrel Modules"
+priv const SUMMARY: str = "Named Python .py modules whose only executable statements are imports (including a from-import), and Rust non-facade modules whose only items are use declarations with unrestricted local pub use (crate::/self::/super::). Python __init__.py (STR-20)/.pyi, Rust lib.rs/mod.rs/main.rs/prelude, restricted pub(...)/external/#[cfg]/#[doc(hidden)] facades, tests, and migrations are exempt."
+priv const BARREL_MESSAGE: str = "Pure Python re-export module is banned; remove the barrel and import directly from the owning modules"
+priv const RUST_BARREL_MESSAGE: str = "Pure Rust re-export module outside a facade (lib.rs/mod.rs/prelude.rs) is redundant; remove the barrel and import directly from the owning modules"
+
+priv const FACADE_FILES: [str; 4] = ["lib.rs", "mod.rs", "main.rs", "prelude.rs"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PY_AND_RUST,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            break
+        }
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn is_comment_kind(kind: str) -> bool {
+    kind == "comment" || kind == "line_comment" || kind == "block_comment" || kind == "doc_comment"
+}
+
+priv fn is_comment_or_attr(kind: str) -> bool {
+    is_comment_kind(kind) || kind == "attribute_item" || kind == "inner_attribute_item"
+}
+
+priv fn is_exempt_rust_facade(parsed: pristine.syntax.ParsedFile) -> bool {
+    if pristine.files.is_non_production_rust_or_test_support_target(parsed.path) {
+        return true
+    }
+    let name = pristine.checks.core.base_name(parsed.path)
+    if str_in(FACADE_FILES, name) {
+        return true
+    }
+    let parts = pristine.files.pure_posix_parts(parsed.path)
+    for i in 0..parts.len() {
+        if parts[i] == "prelude" || parts[i] == "tests" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_cfg_or_doc_hidden_attr(text: str) -> bool {
+    let compact = pristine.syntax.compact_str(text)
+    let inner = if compact.starts_with("#![") && compact.ends_with("]") {
+        compact[3..(compact.len() - 1)].clone()
+    } else if compact.starts_with("#[") && compact.ends_with("]") {
+        compact[2..(compact.len() - 1)].clone()
+    } else {
+        return false
+    }
+    inner.starts_with("cfg(") || inner == "doc(hidden)"
+}
+
+priv fn root_has_exempt_inner_attr(parsed: pristine.syntax.ParsedFile) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "inner_attribute_item" {
+            if is_cfg_or_doc_hidden_attr(pristine.syntax.ParsedFile.text_of(parsed, kids[i])) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_exempt_item_attr(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, item)
+    while sib is .Some(prev) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, prev)
+        if kind == "attribute_item" && is_cfg_or_doc_hidden_attr(pristine.syntax.ParsedFile.text_of(parsed, prev)) {
+            return true
+        }
+        if kind != "attribute_item" && !is_comment_kind(kind) {
+            break
+        }
+        sib = pristine.syntax.ParsedFile.prev_named_sibling(parsed, prev)
+    }
+    false
+}
+
+priv fn is_local_use_path(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let .Some(arg) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "argument") else {
+        return false
+    }
+    let text = trim_start_ws(pristine.syntax.ParsedFile.text_of(parsed, arg))
+    text.starts_with("crate::") || text.starts_with("self::") || text.starts_with("super::")
+}
+
+priv fn visibility_text(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "visibility_modifier" {
+            return .Some(pristine.syntax.ParsedFile.text_of(parsed, kids[i]).trim())
+        }
+    }
+    .None
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test
+        || pristine.checks.core.migration_exempt(parsed)
+        || is_exempt_rust_facade(parsed)
+        || !parsed.text.contains("pub")
+        || !parsed.text.contains("use")
+        || root_has_exempt_inner_attr(parsed)
+    {
+        return []
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    let items: Vec<u32> = []
+    for i in 0..kids.len() {
+        let kid = kids[i]
+        let kk = pristine.syntax.ParsedFile.kind_of(parsed, kid)
+        if !is_comment_or_attr(kk) {
+            if kk != "use_declaration" || has_exempt_item_attr(parsed, kid) {
+                return []
+            }
+            items.push(kid)
+        }
+    }
+    if items.len() == 0 {
+        return []
+    }
+    let first: Option<u32> = .None
+    for i in 0..items.len() {
+        let item = items[i]
+        let .Some(vis) = visibility_text(parsed, item) else {
+            continue
+        }
+        if vis != "pub" || !is_local_use_path(parsed, item) {
+            return []
+        }
+        if first.is_none() {
+            first = .Some(item)
+        }
+    }
+    let .Some(hit) = first else {
+        return []
+    }
+    if pristine.syntax.is_in_rust_test_scope(parsed, hit) {
+        return []
+    }
+    [pristine.checks.core.finding_at(parsed, hit, CHECK_ID, .Error, RUST_BARREL_MESSAGE)]
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("from")
+        || !parsed.text.contains("import")
+        || pristine.checks.core.is_python_init(parsed)
+        || parsed.path.ends_with(".pyi")
+        || parsed.is_test
+        || pristine.checks.core.migration_exempt(parsed)
+    {
+        return []
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    let stmts: Vec<u32> = []
+    for i in 0..kids.len() {
+        let node = kids[i]
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, pristine.checks.core.unwrap_expression(parsed, node))
+        if k != "comment" && k != "pass_statement" {
+            stmts.push(node)
+        }
+    }
+    if stmts.len() == 0 {
+        return []
+    }
+    let start: u64 = if pristine.checks.core.is_docstring_statement(parsed, stmts[0]) { 1 } else { 0 }
+    if start >= stmts.len() {
+        return []
+    }
+    let first: Option<u32> = .None
+    for i in start..stmts.len() {
+        let stmt = pristine.checks.core.unwrap_expression(parsed, stmts[i])
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+        if sk != "import_statement" && sk != "import_from_statement" && sk != "future_import_statement" {
+            return []
+        }
+        if first.is_none() && sk == "import_from_statement" && !pristine.checks.core.is_future_import(parsed, stmt) {
+            first = .Some(stmt)
+        }
+    }
+    let .Some(hit) = first else {
+        return []
+    }
+    [pristine.checks.core.finding_at(parsed, hit, CHECK_ID, .Error, BARREL_MESSAGE)]
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        _ => []
+    }
+}
+
+test "str_29 flags pure re-export barrels in python and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/barrel.py", .Python, "from .a import Foo\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-29")
+
+        let rs = pristine.syntax.ParsedFile.parse("src/orders/reexports.rs", .Rust, "pub use crate::orders::model::Order;\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-29")
+
+        let facade = pristine.syntax.ParsedFile.parse("src/orders/mod.rs", .Rust, "pub use crate::orders::model::Order;\n", false)
+        assert(run(facade).len() == 0)
+    }
+}

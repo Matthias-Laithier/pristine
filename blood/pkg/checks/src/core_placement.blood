@@ -1,0 +1,1258 @@
+/// Placement path helpers, directory classification, and module cohesion extraction.
+namespace pristine.checks.core
+
+priv const MIN_CLUSTER_SIZE: u64 = 2
+priv const MIN_PUBLIC_COHESION: u64 = 4
+
+priv const PLACED_FOLDERS: [str; 9] = [
+    "gen", "codegen", "dist", "build", "out", "esm", "cjs", "alembic", "migrate",
+]
+
+priv const SAMPLE_FOLDERS: [str; 8] = [
+    "template", "templates", "example", "examples", "stories", "storybook", "docs", "doc",
+]
+
+priv const RUST_EXEMPT_NAMES: [str; 8] = [
+    "mod.rs", "lib.rs", "main.rs", "consts.rs", "constants.rs", "types.rs", "models.rs", "paths.rs",
+]
+
+priv const SCRIPT_INDEX_NAMES: [str; 8] = [
+    "index.js", "index.jsx", "index.mjs", "index.cjs",
+    "index.ts", "index.tsx", "index.mts", "index.cts",
+]
+
+priv const SCRIPT_SUFFIXES: [str; 8] = [
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+]
+
+priv const RUST_COMMENT_KINDS: [str; 3] = ["line_comment", "block_comment", "doc_comment"]
+
+priv const RUST_NAMED_ITEM_KINDS: [str; 7] = [
+    "function_item", "struct_item", "enum_item", "trait_item",
+    "const_item", "static_item", "type_item",
+]
+
+priv const RUST_VALUE_ITEM_KINDS: [str; 3] = ["const_item", "static_item", "type_item"]
+
+priv const RUST_SKIPPED_REF_KINDS: [str; 8] = [
+    "line_comment", "block_comment", "doc_comment",
+    "string_literal", "raw_string_literal", "char_literal",
+    "integer_literal", "float_literal",
+]
+
+priv const BLOOD_NAMED_ITEM_KINDS: [str; 7] = [
+    "function_item", "struct_item", "enum_item", "trait_item",
+    "const_item", "type_item", "service_item",
+]
+
+priv const BLOOD_VALUE_ITEM_KINDS: [str; 2] = ["const_item", "type_item"]
+
+priv const BLOOD_SKIPPED_REF_KINDS: [str; 6] = [
+    "line_comment", "doc_comment",
+    "string_literal", "interpolated_string", "char_literal", "number_literal",
+]
+
+priv fn placement_str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn placement_ascii_lower(s: str) -> str {
+    let has_upper = for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn has_any_suffix(path: str, suffixes: [str]) -> bool {
+    for i in 0..suffixes.len() {
+        if path.ends_with(suffixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parent directory prefix of `path` (empty if no `/`, `"/"` if root).
+pub fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Parent directory of `path`, returning `"."` when `path` has no directory prefix.
+pub fn directory_of(path: str) -> str {
+    let directory = dir_of(path)
+    if directory.is_empty() { "." } else { directory }
+}
+
+/// Final path segment after the last `/`.
+pub fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[(i + 1)..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+/// Whether `node` is not the `attribute` field of a Python attribute access.
+pub fn is_plain_identifier(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+        return true
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "attribute" {
+        return true
+    }
+    pristine.syntax.ParsedFile.child_by_field(parsed, parent, "attribute") != .Some(node)
+}
+
+/// Non-empty, non-`.` directory components of `path`.
+pub fn parent_parts(path: str) -> Vec<str> {
+    let raw = dir_of(path).split("/")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let part = raw[i]
+        if !part.is_empty() && part != "." {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Normalizes redundant slashes and `.` segments in `path`.
+pub fn normalized(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    let weird = path.contains("//")
+        || path.contains("/./")
+        || path.starts_with("./")
+        || path.ends_with("/")
+        || path.ends_with("/.")
+    if weird {
+        pristine.files.pure_path_string(path)
+    } else {
+        path.clone()
+    }
+}
+
+/// Whether `name` is `conftest.py` or matches a test file name pattern.
+pub fn is_test_name(name: str) -> bool {
+    name == pristine.files.PYTEST_CONFTEST || pristine.files.is_test_file_name(name)
+}
+
+/// Fast-path test filename check matching `common.rs::is_fast_test_name`.
+pub fn is_fast_test_name(name: str) -> bool {
+    name == pristine.files.PYTEST_CONFTEST
+        || ((name.contains("test") || name.contains(".spec.")) && pristine.files.is_test_file_name(name))
+}
+
+/// Whether any directory segment in `directory` holds test material.
+pub fn is_test_directory(directory: str) -> bool {
+    let parts = directory.split("/")
+    for i in 0..parts.len() {
+        if pristine.files.holds_test_material(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Joins `path` onto `base` unless `path` is already absolute.
+pub fn disk_path(base: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else {
+        pristine.files.join_path(base, path)
+    }
+}
+
+/// Alias for `disk_path` returning a string path.
+pub fn absolute_path(base: str, path: str) -> str {
+    disk_path(base, path)
+}
+
+/// Returns the elements of `names` sorted in lexicographic order.
+pub fn sorted_names(names: Set<str>) -> Vec<str> {
+    let items = names.items_view()
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn part_status(part: str) -> Option<bool> {
+    let low = placement_ascii_lower(part)
+    if low.starts_with(".")
+        || low.ends_with("generated")
+        || low.contains("migration")
+        || placement_str_in(PLACED_FOLDERS, low)
+    {
+        return .None
+    }
+    .Some(!placement_str_in(SAMPLE_FOLDERS, low))
+}
+
+/// Returns `(checkable, is_non_sample)` for a relative directory path.
+pub fn directory_status(directory: str) -> (bool, bool) {
+    if directory.is_empty() || directory == "." {
+        return (true, true)
+    }
+    let norm = if directory.contains("//") || directory.contains("/./") {
+        pristine.files.pure_path_string(directory)
+    } else {
+        directory.clone()
+    }
+    let parts = norm.split("/")
+    let sample = true
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() {
+            continue
+        }
+        if pristine.files.is_vendored_dir_name(part) || pristine.files.holds_test_material(part) {
+            return (false, false)
+        }
+        let .Some(part_sample) = part_status(part) else {
+            return (false, false)
+        }
+        sample = sample && part_sample
+    }
+    (true, sample)
+}
+
+priv fn link_edge(mut neighbors: Map<str, Set<str>>, from: str, to: str) {
+    let adj = neighbors.lookup(from) ?? Set.new()
+    adj.insert(to.clone())
+    neighbors.insert(from.clone(), move adj)
+}
+
+/// Adds undirected edges between `node` and every member of `targets`.
+pub fn link_all(mut neighbors: Map<str, Set<str>>, node: str, targets: Set<str>) {
+    let items = targets.items_view()
+    for i in 0..items.len() {
+        let target = items[i]
+        link_edge(mut neighbors, node, target)
+        link_edge(mut neighbors, target, node)
+    }
+}
+
+priv fn walk_component(start: str, direct: Set<str>, neighbors: Map<str, Set<str>>) -> Vec<str> {
+    let visited: Set<str> = Set.new()
+    visited.insert(start.clone())
+    let pending: Vec<str> = [start.clone()]
+    let component: Vec<str> = []
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => break }
+        if direct.contains(node) {
+            component.push(node.clone())
+        }
+        if neighbors.lookup(node) is .Some(adj) {
+            let items = adj.items_view()
+            for i in 0..items.len() {
+                let cand = items[i]
+                if visited.insert(cand.clone()) {
+                    pending.push(cand.clone())
+                }
+            }
+        }
+    }
+    component
+}
+
+/// Returns connected components restricted to nodes in `direct`, starting from sorted order.
+pub fn components(direct: Set<str>, neighbors: Map<str, Set<str>>) -> Vec<Vec<str>> {
+    let ordered = sorted_names(direct)
+    let seen: Set<str> = Set.new()
+    let clusters: Vec<Vec<str>> = []
+    for i in 0..ordered.len() {
+        let item = ordered[i]
+        if seen.contains(item) {
+            continue
+        }
+        let component = walk_component(item, direct, neighbors)
+        for j in 0..component.len() {
+            seen.insert(component[j].clone())
+        }
+        clusters.push(move component)
+    }
+    clusters
+}
+
+/// Returns connected components of `direct` as a vector of sets.
+pub fn connected_clusters(direct: Set<str>, neighbors: Map<str, Set<str>>) -> Vec<Set<str>> {
+    let comps = components(direct, neighbors)
+    let out: Vec<Set<str>> = Vec.with_capacity(comps.len())
+    for i in 0..comps.len() {
+        let s: Set<str> = Set.new()
+        let comp = comps[i]
+        for j in 0..comp.len() {
+            s.insert(comp[j].clone())
+        }
+        out.push(move s)
+    }
+    out
+}
+
+/// Formats disconnected public symbol clusters as `"a1,a2|b1,b2"`, or `""` if dominant.
+pub fn compact_clusters(public: Set<str>, neighbors: Map<str, Set<str>>) -> str {
+    let clusters = connected_clusters(public, neighbors)
+    let limit = if public.len() > MIN_CLUSTER_SIZE { public.len() - MIN_CLUSTER_SIZE } else { 0 }
+    for i in 0..clusters.len() {
+        if clusters[i].len() > limit {
+            return ""
+        }
+    }
+    let parts: Vec<str> = Vec.with_capacity(clusters.len())
+    for i in 0..clusters.len() {
+        let names = sorted_names(clusters[i])
+        parts.push(std.text.join(names, ","))
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn sets_disjoint(a: Set<str>, b: Set<str>) -> bool {
+    let items = b.items_view()
+    for i in 0..items.len() {
+        if a.contains(items[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn merge_group(merged: Vec<Set<str>>, group: Set<str>) -> Vec<Set<str>> {
+    let combined = group.clone()
+    let retained: Vec<Set<str>> = []
+    for i in 0..merged.len() {
+        let other = merged[i]
+        if sets_disjoint(combined, other) {
+            retained.push(other.clone())
+        } else {
+            let items = other.items_view()
+            for j in 0..items.len() {
+                combined.insert(items[j].clone())
+            }
+        }
+    }
+    retained.push(move combined)
+    retained
+}
+
+/// Counts disjoint merged groups across `groups`.
+pub fn disjoint_group_count(groups: Vec<Set<str>>) -> u64 {
+    let merged: Vec<Set<str>> = []
+    for i in 0..groups.len() {
+        merged = merge_group(merged, groups[i])
+    }
+    merged.len()
+}
+
+// --- Script cohesion (comments/strings stripped, declaration-based union-find) ---
+
+@derive(Copy)
+priv struct ScriptFailLimits {
+    sq: u64
+    dq: u64
+    bt: u64
+    bc: u64
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn script_utf8_len(first: u8) -> u64 {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn script_step_escape(src: str, idx: u64) -> Option<(u64, u64)> {
+    let next = idx + 1
+    if next >= src.len() {
+        return .None
+    }
+    let escaped = src.byte(next)
+    if escaped == '\n' {
+        .Some((next + 1, 1))
+    } else {
+        .Some((next + script_utf8_len(escaped), 0))
+    }
+}
+
+priv fn script_scan_quoted(src: str, start: u64, quote: u8, mut fail_limit: u64) -> Option<(u64, u64)> {
+    if start < fail_limit {
+        return .None
+    }
+    let idx = start + 1
+    let newlines: u64 = 0
+    while idx < src.len() {
+        let b = src.byte(idx)
+        if b == '\\' {
+            let .Some((next, nl)) = script_step_escape(src, idx) else {
+                fail_limit = src.len()
+                return .None
+            }
+            newlines += nl
+            idx = next
+        } else if b == '\n' {
+            fail_limit = idx
+            return .None
+        } else if b == quote {
+            return .Some((idx + 1, newlines))
+        } else {
+            idx += 1
+        }
+    }
+    fail_limit = src.len()
+    .None
+}
+
+priv fn script_scan_template(src: str, start: u64, mut fail_limit: u64) -> Option<u64> {
+    if start < fail_limit {
+        return .None
+    }
+    let idx = start + 1
+    while idx < src.len() {
+        let b = src.byte(idx)
+        if b == '\\' {
+            let .Some((next, _)) = script_step_escape(src, idx) else {
+                fail_limit = src.len()
+                return .None
+            }
+            idx = next
+        } else if b == '`' {
+            return .Some(idx + 1)
+        } else {
+            idx += 1
+        }
+    }
+    fail_limit = src.len()
+    .None
+}
+
+priv fn script_scan_block_comment(src: str, start: u64, mut fail_limit: u64) -> Option<(u64, u64)> {
+    if start < fail_limit {
+        return .None
+    }
+    let idx = start + 2
+    let newlines: u64 = 0
+    while idx + 1 < src.len() {
+        if src.byte(idx) == '*' && src.byte(idx + 1) == '/' {
+            return .Some((idx + 2, newlines))
+        }
+        if src.byte(idx) == '\n' {
+            newlines += 1
+        }
+        idx += 1
+    }
+    fail_limit = src.len()
+    .None
+}
+
+priv fn push_stripped_template(src: str, start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let depth: u64 = 0
+    let idx = start + 1
+    let limit = if end > 0 { end - 1 } else { 0 }
+    while idx < limit {
+        let b = src.byte(idx)
+        if depth == 0 && idx + 1 < limit && b == '$' && src.byte(idx + 1) == '{' {
+            depth = 1
+            out.push_byte(' ')
+            idx += 2
+            continue
+        }
+        if depth == 0 && b == '\\' {
+            idx += 2
+            continue
+        }
+        if depth > 0 {
+            if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                depth -= 1
+            }
+        }
+        if depth > 0 || b == '\n' {
+            out.push_byte(b)
+        } else {
+            out.push_byte(' ')
+        }
+        idx += 1
+    }
+}
+
+priv fn clean_script_source(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let limits = ScriptFailLimits { sq: 0, dq: 0, bt: 0, bc: 0 }
+    let idx: u64 = 0
+    while idx < text.len() {
+        let b = text.byte(idx)
+        if b == '/' && idx + 1 < text.len() && text.byte(idx + 1) == '/' {
+            idx += 2
+            while idx < text.len() && text.byte(idx) != '\n' {
+                idx += 1
+            }
+            continue
+        }
+        if b == '/' && idx + 1 < text.len() && text.byte(idx + 1) == '*' {
+            if script_scan_block_comment(text, idx, mut limits.bc) is .Some((end, nl)) {
+                for _ in 0..nl {
+                    out.push_byte('\n')
+                }
+                idx = end
+                continue
+            }
+        }
+        if b == '\'' {
+            if script_scan_quoted(text, idx, '\'', mut limits.sq) is .Some((end, nl)) {
+                for _ in 0..nl {
+                    out.push_byte('\n')
+                }
+                idx = end
+                continue
+            }
+        }
+        if b == '"' {
+            if script_scan_quoted(text, idx, '"', mut limits.dq) is .Some((end, nl)) {
+                for _ in 0..nl {
+                    out.push_byte('\n')
+                }
+                idx = end
+                continue
+            }
+        }
+        if b == '`' {
+            if script_scan_template(text, idx, mut limits.bt) is .Some(end) {
+                push_stripped_template(text, idx, end, mut out)
+                idx = end
+                continue
+            }
+        }
+        out.push_byte(b)
+        idx += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn skip_hws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn match_word_at(s: str, pos: u64, word: str) -> Option<u64> {
+    if pos + word.len() > s.len() {
+        return .None
+    }
+    for i in 0..word.len() {
+        if s.byte(pos + i) != word.byte(i) {
+            return .None
+        }
+    }
+    let after = pos + word.len()
+    if after < s.len() && (s.byte(after) == ' ' || s.byte(after) == '\t') {
+        .Some(skip_hws(s, after))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_script_decl_line(line: str, line_start: u64) -> Option<(u64, bool, str)> {
+    let pos: u64 = 0
+    let exported = false
+    if match_word_at(line, pos, "export") is .Some(after_exp) {
+        exported = true
+        pos = after_exp
+        if match_word_at(line, pos, "default") is .Some(after_def) {
+            pos = after_def
+        }
+    }
+    if match_word_at(line, pos, "declare") is .Some(after_dec) {
+        pos = after_dec
+    }
+    if match_word_at(line, pos, "async") is .Some(after_async) {
+        pos = after_async
+    }
+    let kw_end: Option<u64> = .None
+    if line[pos..line.len()].starts_with("function*") {
+        let after = pos + 9
+        if after < line.len() && (line.byte(after) == ' ' || line.byte(after) == '\t') {
+            kw_end = .Some(skip_hws(line, after))
+        }
+    }
+    let kws: [str; 8] = ["function", "const", "let", "var", "class", "interface", "type", "enum"]
+    if kw_end.is_none() {
+        for i in 0..kws.len() {
+            if match_word_at(line, pos, kws[i]) is .Some(after_kw) {
+                kw_end = .Some(after_kw)
+                break
+            }
+        }
+    }
+    let .Some(name_start) = kw_end else {
+        return .None
+    }
+    if name_start >= line.len() {
+        return .None
+    }
+    let first = line.byte(name_start)
+    if !is_ascii_ident_start(first) && first < 0x80 {
+        return .None
+    }
+    let name_end = name_start
+    while name_end < line.len() {
+        let b = line.byte(name_end)
+        if b < 0x80 && !is_ascii_word(b) {
+            break
+        }
+        name_end += 1
+    }
+    if name_end == name_start {
+        return .None
+    }
+    .Some((line_start, exported, line[name_start..name_end].clone()))
+}
+
+priv fn collect_script_decls(cleaned: str) -> Vec<(u64, bool, str)> {
+    let out: Vec<(u64, bool, str)> = []
+    let pos: u64 = 0
+    while pos <= cleaned.len() {
+        let end = pos
+        while end < cleaned.len() && cleaned.byte(end) != '\n' {
+            end += 1
+        }
+        let line = cleaned[pos..end]
+        if parse_script_decl_line(line, pos) is .Some(decl) {
+            out.push(move decl)
+        }
+        if end >= cleaned.len() {
+            break
+        }
+        pos = end + 1
+    }
+    out
+}
+
+priv struct UnionFind {
+    parents: Vec<u64>
+    public_counts: Vec<u64>
+}
+
+priv fn UnionFind.new(len: u64, public_flags: [bool]) -> UnionFind {
+    let parents: Vec<u64> = Vec.with_capacity(len)
+    let counts: Vec<u64> = Vec.with_capacity(len)
+    for i in 0..len {
+        parents.push(i)
+        counts.push(if public_flags[i] { 1 } else { 0 })
+    }
+    UnionFind { parents: move parents, public_counts: move counts }
+}
+
+priv fn UnionFind.root(mut uf: UnionFind, node: u64) -> u64 {
+    let r = node
+    while uf.parents[r] != r {
+        r = uf.parents[r]
+    }
+    let cur = node
+    while uf.parents[cur] != cur {
+        let next = uf.parents[cur]
+        uf.parents[cur] = r
+        cur = next
+    }
+    r
+}
+
+priv fn UnionFind.link(mut uf: UnionFind, first: u64, second: u64) -> u64 {
+    let a = UnionFind.root(mut uf, first)
+    let b = UnionFind.root(mut uf, second)
+    if a == b {
+        return uf.public_counts[a]
+    }
+    uf.parents[b] = a
+    uf.public_counts[a] += uf.public_counts[b]
+    uf.public_counts[b] = 0
+    uf.public_counts[a]
+}
+
+priv fn is_unicode_word_byte(b: u8) -> bool {
+    b >= 0x80 || is_ascii_word(b)
+}
+
+priv fn scan_script_refs(
+    slice: str,
+    owner: u64,
+    declared: Map<str, u64>,
+    mut uf: UnionFind,
+    limit: u64,
+) -> bool {
+    let i: u64 = 0
+    while i < slice.len() {
+        let b = slice.byte(i)
+        if !is_unicode_word_byte(b) {
+            i += 1
+            continue
+        }
+        let start = i
+        i += 1
+        while i < slice.len() && is_unicode_word_byte(slice.byte(i)) {
+            i += 1
+        }
+        let first = slice.byte(start)
+        if first >= '0' && first <= '9' {
+            continue
+        }
+        let token = slice[start..i]
+        if declared.lookup(token) is .Some(target) {
+            if target != owner && UnionFind.link(mut uf, owner, target) > limit {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn format_uf_clusters(public_names: Vec<(str, u64)>, mut uf: UnionFind, limit: u64) -> str {
+    let groups: Map<u64, Vec<str>> = Map.new()
+    for i in 0..public_names.len() {
+        let (name, id) = public_names[i]
+        let root = UnionFind.root(mut uf, id)
+        let bucket = groups.lookup(root) ?? []
+        bucket.push(name.clone())
+        groups.insert(root, move bucket)
+    }
+    let keys = groups.keys_view()
+    let clusters: Vec<Vec<str>> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        if groups.lookup(keys[i]) is .Some(bucket) {
+            if bucket.len() > limit {
+                return ""
+            }
+            bucket.sort()
+            clusters.push(move bucket)
+        }
+    }
+    clusters.sort_by { a, b =>
+        if a[0] < b[0] { .Less } else if a[0] > b[0] { .Greater } else { .Equal }
+    }
+    let out: Vec<str> = Vec.with_capacity(clusters.len())
+    for i in 0..clusters.len() {
+        out.push(std.text.join(clusters[i], ","))
+    }
+    std.text.join(out, "|")
+}
+
+/// Computes disconnected exported-symbol cohesion clusters for JS/TS source text.
+pub fn script_clusters(text: str, min_public: u64) -> str {
+    let export_count = text.split("export").len() - 1
+    if export_count < min_public {
+        return ""
+    }
+    let cleaned = clean_script_source(text)
+    let decls = collect_script_decls(cleaned)
+    let declared: Map<str, u64> = Map.new()
+    let public_flags: Vec<bool> = []
+    let public_names: Vec<(str, u64)> = []
+    for i in 0..decls.len() {
+        let (_, exported, name) = decls[i]
+        let id = match declared.lookup(name) {
+            .Some(existing) => existing,
+            .None => {
+                let next = public_flags.len()
+                public_flags.push(false)
+                declared.insert(name.clone(), next)
+                next
+            },
+        }
+        if exported && !public_flags[id] {
+            public_flags[id] = true
+            public_names.push((name.clone(), id))
+        }
+    }
+    if public_names.len() < min_public {
+        return ""
+    }
+    let limit = if public_names.len() > MIN_CLUSTER_SIZE { public_names.len() - MIN_CLUSTER_SIZE } else { 0 }
+    let uf = UnionFind.new(public_flags.len(), public_flags.view_of())
+    for i in 0..decls.len() {
+        let (start, _, name) = decls[i]
+        let end = if i + 1 < decls.len() {
+            let (next_start, _, _) = decls[i + 1]
+            next_start
+        } else {
+            cleaned.len()
+        }
+        if declared.lookup(name) is .Some(owner) {
+            let slice = cleaned[start..end]
+            if scan_script_refs(slice, owner, declared, mut uf, limit) {
+                return ""
+            }
+        }
+    }
+    format_uf_clusters(public_names, mut uf, limit)
+}
+
+// --- Tree-based cohesion extraction for Python, Rust, and Blood ---
+
+priv fn python_decl_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, name_node) == "identifier" {
+        .Some(pristine.syntax.ParsedFile.text_of(parsed, name_node))
+    } else {
+        .None
+    }
+}
+
+priv fn python_assigned_names(parsed: pristine.syntax.ParsedFile, stmt: u32) -> Vec<str> {
+    let node = stmt
+    while pristine.syntax.ParsedFile.kind_of(parsed, node) == "decorated_definition" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "definition") else {
+            break
+        }
+        node = inner
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "expression_statement" {
+        let out: Vec<str> = []
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            let sub = python_assigned_names(parsed, kids[i])
+            for j in 0..sub.len() {
+                out.push(sub[j].clone())
+            }
+        }
+        return out
+    }
+    if kind == "function_definition" || kind == "class_definition" {
+        return match python_decl_name(parsed, node) {
+            .Some(n) => [n],
+            .None => [],
+        }
+    }
+    if kind == "assignment" {
+        let annotated = pristine.syntax.ParsedFile.child_by_field(parsed, node, "type").is_some()
+        let out: Vec<str> = []
+        let cur: Option<u32> = .Some(node)
+        while cur is .Some(assign) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, assign, "left") is .Some(left) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, left) == "identifier" {
+                    out.push(pristine.syntax.ParsedFile.text_of(parsed, left))
+                }
+            }
+            if annotated {
+                break
+            }
+            cur = match pristine.syntax.ParsedFile.child_by_field(parsed, assign, "right") {
+                .Some(right) => if pristine.syntax.ParsedFile.kind_of(parsed, right) == "assignment" { .Some(right) } else { .None },
+                .None => .None,
+            }
+        }
+        return out
+    }
+    if kind == "type_alias_statement" {
+        let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") else {
+            return []
+        }
+        let target = if pristine.syntax.ParsedFile.kind_of(parsed, left) == "type" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, left)
+            if kids.len() != 1 {
+                return []
+            }
+            kids[0]
+        } else {
+            left
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, target) == "identifier" {
+            return [pristine.syntax.ParsedFile.text_of(parsed, target)]
+        }
+    }
+    []
+}
+
+priv fn python_cohesion_clusters(parsed: pristine.syntax.ParsedFile) -> str {
+    if pristine.syntax.ParsedFile.has_error(parsed) {
+        return ""
+    }
+    let stmts = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    let public_set: Set<str> = Set.new()
+    for i in 0..stmts.len() {
+        let s = stmts[i]
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, s)
+        if sk == "function_definition" || sk == "class_definition" {
+            if python_decl_name(parsed, s) is .Some(name) {
+                if !name.starts_with("_") {
+                    public_set.insert(name)
+                }
+            }
+        }
+    }
+    if public_set.len() < MIN_PUBLIC_COHESION {
+        return ""
+    }
+    let decls: Vec<(u32, Vec<str>)> = []
+    let declared: Set<str> = Set.new()
+    for i in 0..stmts.len() {
+        let names = python_assigned_names(parsed, stmts[i])
+        if names.len() > 0 {
+            for j in 0..names.len() {
+                declared.insert(names[j].clone())
+            }
+            decls.push((stmts[i], move names))
+        }
+    }
+    let neighbors: Map<str, Set<str>> = Map.new()
+    let ident_kinds: [str; 1] = ["identifier"]
+    for i in 0..decls.len() {
+        let (stmt, names) = decls[i]
+        let refs = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, stmt, ident_kinds)
+        let ref_names: Set<str> = Set.new()
+        for r in 0..refs.len() {
+            let rid = refs[r]
+            if is_plain_identifier(parsed, rid) {
+                let rname = pristine.syntax.ParsedFile.text_of(parsed, rid)
+                if declared.contains(rname) {
+                    ref_names.insert(rname)
+                }
+            }
+        }
+        for n in 0..names.len() {
+            let owner = names[n]
+            let targets: Set<str> = Set.new()
+            let ritems = ref_names.items_view()
+            for j in 0..ritems.len() {
+                if ritems[j] != owner {
+                    targets.insert(ritems[j].clone())
+                }
+            }
+            link_all(mut neighbors, owner, targets)
+        }
+    }
+    compact_clusters(public_set, neighbors)
+}
+
+priv fn strip_raw_prefix(name: str) -> str {
+    if name.starts_with("r#") {
+        name[2..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn is_rust_exempt_path(path: str) -> bool {
+    if !path.ends_with(".rs") {
+        return false
+    }
+    let name = base_name(path)
+    placement_str_in(RUST_EXEMPT_NAMES, name)
+        || pristine.files.is_rust_test_support_target(path)
+        || is_test_directory(dir_of(path))
+        || is_test_name(name)
+}
+
+priv fn collect_item_refs(
+    parsed: pristine.syntax.ParsedFile,
+    root: u32,
+    declared: Set<str>,
+    skipped_kinds: [str],
+    mut out: Set<str>,
+) {
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if placement_str_in(skipped_kinds, kind) {
+            continue
+        }
+        if kind == "identifier" || kind == "type_identifier" {
+            let name = strip_raw_prefix(pristine.syntax.ParsedFile.text_of(parsed, cur))
+            if declared.contains(name) {
+                out.insert(name)
+            }
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+}
+
+priv fn rust_is_public_item(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, item)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "visibility_modifier" {
+            let v = pristine.syntax.ParsedFile.compact_text(parsed, kids[i])
+            return v == "pub" || v == "pub(crate)" || v == "pub(super)"
+        }
+    }
+    false
+}
+
+priv fn rust_cohesion_clusters(parsed: pristine.syntax.ParsedFile) -> str {
+    if pristine.syntax.ParsedFile.has_error(parsed) {
+        return ""
+    }
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    let raw_items = pristine.syntax.ParsedFile.named_children(parsed, root)
+    let active: Vec<(u32, Vec<u32>)> = []
+    let attrs: Vec<u32> = []
+    let is_test = false
+    for i in 0..raw_items.len() {
+        let child = raw_items[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if ck == "inner_attribute_item" {
+            if pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, child)) {
+                return ""
+            }
+            is_test = is_test || pristine.syntax.is_rust_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, child))
+            attrs.push(child)
+            continue
+        }
+        if ck == "attribute_item" {
+            is_test = is_test || pristine.syntax.is_rust_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, child))
+            attrs.push(child)
+            continue
+        }
+        if placement_str_in(RUST_COMMENT_KINDS, ck) {
+            continue
+        }
+        if !is_test {
+            active.push((child, move attrs))
+            attrs = []
+        } else {
+            attrs.clear()
+        }
+        is_test = false
+    }
+    let has_use = false
+    let only_barrel = true
+    let has_value = false
+    let only_values_or_barrel = true
+    let supported = true
+    for i in 0..active.len() {
+        let (node, _) = active[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        let is_barrel = nk == "use_declaration"
+            || (nk == "mod_item" && pristine.syntax.ParsedFile.child_by_field(parsed, node, "body").is_none())
+        if nk == "use_declaration" {
+            has_use = true
+        }
+        if !is_barrel {
+            only_barrel = false
+        }
+        let is_val = placement_str_in(RUST_VALUE_ITEM_KINDS, nk)
+        if is_val {
+            has_value = true
+        }
+        if !is_val && !is_barrel {
+            only_values_or_barrel = false
+        }
+        if !placement_str_in(RUST_NAMED_ITEM_KINDS, nk) && nk != "impl_item" && !is_barrel {
+            supported = false
+        }
+    }
+    if (has_use && only_barrel) || (has_value && only_values_or_barrel) || !supported {
+        return ""
+    }
+    let declared: Set<str> = Set.new()
+    let public_set: Set<str> = Set.new()
+    let decl_items: Vec<(u32, Vec<u32>, Option<str>)> = []
+    for i in 0..active.len() {
+        let (node, item_attrs) = active[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        if nk == "impl_item" {
+            decl_items.push((node, item_attrs.clone(), .None))
+        } else if placement_str_in(RUST_NAMED_ITEM_KINDS, nk) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") is .Some(nn) {
+                let name = strip_raw_prefix(pristine.syntax.ParsedFile.text_of(parsed, nn))
+                if !name.is_empty() {
+                    declared.insert(name.clone())
+                    if rust_is_public_item(parsed, node) {
+                        public_set.insert(name.clone())
+                    }
+                    decl_items.push((node, item_attrs.clone(), .Some(move name)))
+                }
+            }
+        }
+    }
+    if public_set.len() < MIN_PUBLIC_COHESION {
+        return ""
+    }
+    let neighbors: Map<str, Set<str>> = Map.new()
+    for i in 0..decl_items.len() {
+        let (node, item_attrs, name_opt) = decl_items[i]
+        let found: Set<str> = Set.new()
+        collect_item_refs(parsed, node, declared, RUST_SKIPPED_REF_KINDS, mut found)
+        for a in 0..item_attrs.len() {
+            collect_item_refs(parsed, item_attrs[a], declared, RUST_SKIPPED_REF_KINDS, mut found)
+        }
+        let fitems = found.items_view()
+        let hub_opt: Option<str> = match name_opt {
+            .Some(n) => .Some(n.clone()),
+            .None => if fitems.len() > 0 { .Some(fitems[0].clone()) } else { .None },
+        }
+        if hub_opt is .Some(hub) {
+            let targets: Set<str> = Set.new()
+            for j in 0..fitems.len() {
+                if fitems[j] != hub {
+                    targets.insert(fitems[j].clone())
+                }
+            }
+            link_all(mut neighbors, hub, targets)
+        }
+    }
+    compact_clusters(public_set, neighbors)
+}
+
+priv fn blood_is_public_item(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let text = pristine.syntax.ParsedFile.text_of(parsed, item)
+    text.starts_with("pub ")
+}
+
+priv fn blood_cohesion_clusters(parsed: pristine.syntax.ParsedFile) -> str {
+    if pristine.syntax.ParsedFile.has_error(parsed) {
+        return ""
+    }
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    let raw_items = pristine.syntax.ParsedFile.named_children(parsed, root)
+    let declared: Set<str> = Set.new()
+    let public_set: Set<str> = Set.new()
+    let decl_items: Vec<(u32, Option<str>)> = []
+    let has_value = false
+    let only_values = true
+    for i in 0..raw_items.len() {
+        let node = raw_items[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        if nk == "namespace_decl" || nk == "line_comment" || nk == "doc_comment" || nk == "attribute" {
+            continue
+        }
+        if nk == "test_item" || nk == "prop_item" {
+            continue
+        }
+        if placement_str_in(BLOOD_VALUE_ITEM_KINDS, nk) {
+            has_value = true
+        } else {
+            only_values = false
+        }
+        if nk == "impl_item" {
+            decl_items.push((node, .None))
+        } else if placement_str_in(BLOOD_NAMED_ITEM_KINDS, nk) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") is .Some(nn) {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, nn)
+                if !name.is_empty() {
+                    declared.insert(name.clone())
+                    if blood_is_public_item(parsed, node) {
+                        public_set.insert(name.clone())
+                    }
+                    decl_items.push((node, .Some(move name)))
+                }
+            }
+        }
+    }
+    if has_value && only_values {
+        return ""
+    }
+    if public_set.len() < MIN_PUBLIC_COHESION {
+        return ""
+    }
+    let neighbors: Map<str, Set<str>> = Map.new()
+    for i in 0..decl_items.len() {
+        let (node, name_opt) = decl_items[i]
+        let found: Set<str> = Set.new()
+        collect_item_refs(parsed, node, declared, BLOOD_SKIPPED_REF_KINDS, mut found)
+        let fitems = found.items_view()
+        let hub_opt: Option<str> = match name_opt {
+            .Some(n) => .Some(n.clone()),
+            .None => if fitems.len() > 0 { .Some(fitems[0].clone()) } else { .None },
+        }
+        if hub_opt is .Some(hub) {
+            let targets: Set<str> = Set.new()
+            for j in 0..fitems.len() {
+                if fitems[j] != hub {
+                    targets.insert(fitems[j].clone())
+                }
+            }
+            link_all(mut neighbors, hub, targets)
+        }
+    }
+    compact_clusters(public_set, neighbors)
+}
+
+priv fn cohesion_excluded(path: str) -> bool {
+    let name = base_name(path)
+    placement_str_in(SCRIPT_INDEX_NAMES, name)
+        || is_test_directory(dir_of(path))
+        || is_test_name(name)
+        || is_rust_exempt_path(path)
+}
+
+/// Extracts module cohesion cluster facts for Python, JS/TS, Rust, and Blood files.
+pub fn extract_cohesion_facts(parsed: pristine.syntax.ParsedFile) -> pristine.model.CohesionFacts {
+    if cohesion_excluded(parsed.path) || parsed.is_test {
+        return pristine.model.CohesionFacts { path: parsed.path.clone(), cluster: "" }
+    }
+    let cluster = match parsed.language {
+        .Python => if parsed.path.ends_with("__init__.py") { "" } else { python_cohesion_clusters(parsed) },
+        .Rust => rust_cohesion_clusters(parsed),
+        .Blood => blood_cohesion_clusters(parsed),
+        .JavaScript | .TypeScript | .Tsx => {
+            if parsed.path.ends_with(".d.ts") || !has_any_suffix(parsed.path, SCRIPT_SUFFIXES) {
+                ""
+            } else {
+                script_clusters(parsed.text, MIN_PUBLIC_COHESION)
+            }
+        },
+    }
+    pristine.model.CohesionFacts {
+        path: parsed.path.clone(),
+        cluster: move cluster,
+    }
+}

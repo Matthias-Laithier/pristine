@@ -1,0 +1,384 @@
+/// JavaScript/TypeScript import extraction and lexical scope resolution for test semantics.
+namespace pristine.syntax
+
+pub const SCRIPT_TEST_GLOBALS: [str; 16] = [
+    "test",
+    "it",
+    "expect",
+    "vi",
+    "jest",
+    "describe",
+    "beforeEach",
+    "beforeAll",
+    "Math",
+    "setTimeout",
+    "Date",
+    "fit",
+    "fdescribe",
+    "xit",
+    "xtest",
+    "xdescribe",
+]
+
+pub const SCRIPT_TEST_SCOPES: [str; 12] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "statement_block",
+    "catch_clause",
+    "for_statement",
+    "for_in_statement",
+    "program",
+]
+
+priv const SCRIPT_BINDING_KINDS: [str; 9] = [
+    "import_statement",
+    "variable_declarator",
+    "function_declaration",
+    "class_declaration",
+    "required_parameter",
+    "optional_parameter",
+    "arrow_function",
+    "assignment_expression",
+    "augmented_assignment_expression",
+]
+
+priv const SCRIPT_VAR_KINDS: [str; 2] = ["variable_declarator", "for_in_statement"]
+
+priv const SCRIPT_LOCAL_BOUNDARIES: [str; 7] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "class_declaration",
+    "abstract_class_declaration",
+    "class",
+]
+
+priv const SCRIPT_PATTERN_CONTAINERS: [str; 4] = [
+    "object_pattern",
+    "array_pattern",
+    "rest_pattern",
+    "formal_parameters",
+]
+
+priv const SCRIPT_BOUND_IDENTIFIERS: [str; 3] = [
+    "identifier",
+    "shorthand_property_identifier_pattern",
+    "type_identifier",
+]
+
+priv fn trim_js_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == '"' || b == '\'' || b == '`' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == '"' || b == '\'' || b == '`' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+/// Extracts local-name -> target-module-or-member mappings from a JS/TS `import_statement`.
+pub fn script_imported_names(f: ParsedFile, statement: u32) -> Map<str, str> {
+    let members: Map<str, str> = Map.new()
+    let module = if ParsedFile.child_by_field(f, statement, "source") is .Some(src) {
+        if ParsedFile.kind_of(f, src) == "string" {
+            trim_js_quotes(ParsedFile.text_of(f, src))
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    let stmt_kids = ParsedFile.named_children(f, statement)
+    let clause_opt: Option<u32> = .None
+    for i in 0..stmt_kids.len() {
+        if ParsedFile.kind_of(f, stmt_kids[i]) == "import_clause" {
+            clause_opt = .Some(stmt_kids[i])
+            break
+        }
+    }
+    let .Some(clause) = clause_opt else {
+        return members
+    }
+    let bindings = ParsedFile.named_children(f, clause)
+    for i in 0..bindings.len() {
+        let binding = bindings[i]
+        let bk = ParsedFile.kind_of(f, binding)
+        if bk == "named_imports" {
+            let specs = ParsedFile.named_children(f, binding)
+            for j in 0..specs.len() {
+                let spec = specs[j]
+                let name = if ParsedFile.child_by_field(f, spec, "name") is .Some(n) {
+                    ParsedFile.text_of(f, n)
+                } else {
+                    ""
+                }
+                let local = if ParsedFile.child_by_field(f, spec, "alias") is .Some(a) {
+                    ParsedFile.text_of(f, a)
+                } else {
+                    name.clone()
+                }
+                if !members.contains(local) {
+                    let target = module.clone()
+                    target.push(".")
+                    target.push(name)
+                    members.insert(move local, move target)
+                }
+            }
+        } else if bk == "namespace_import" {
+            let nk = ParsedFile.named_children(f, binding)
+            let local = if nk.len() > 0 { ParsedFile.text_of(f, nk[0]) } else { "" }
+            if !members.contains(local) {
+                members.insert(move local, module.clone())
+            }
+        } else {
+            let local = ParsedFile.text_of(f, binding)
+            if !members.contains(local) {
+                members.insert(move local, module.clone())
+            }
+        }
+    }
+    members
+}
+
+priv fn script_binding_field(kind: str) -> Option<str> {
+    if kind == "pair_pattern" {
+        .Some("value")
+    } else if kind == "assignment_pattern" || kind == "object_assignment_pattern" {
+        .Some("left")
+    } else if kind == "required_parameter" || kind == "optional_parameter" {
+        .Some("pattern")
+    } else {
+        .None
+    }
+}
+
+priv fn collect_script_bound_names(f: ParsedFile, cur: u32, mut names: Set<str>) {
+    let kind = ParsedFile.kind_of(f, cur)
+    if contains_str(SCRIPT_BOUND_IDENTIFIERS, kind) {
+        names.insert(ParsedFile.text_of(f, cur))
+        return
+    }
+    if script_binding_field(kind) is .Some(field) {
+        if ParsedFile.child_by_field(f, cur, field) is .Some(child) {
+            collect_script_bound_names(f, child, mut names)
+        }
+        return
+    }
+    if !contains_str(SCRIPT_PATTERN_CONTAINERS, kind) {
+        return
+    }
+    let kids = ParsedFile.named_children(f, cur)
+    for i in 0..kids.len() {
+        collect_script_bound_names(f, kids[i], mut names)
+    }
+}
+
+priv fn script_bound_by(f: ParsedFile, id: u32) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let kind = ParsedFile.kind_of(f, id)
+    if kind == "assignment_expression" || kind == "augmented_assignment_expression" {
+        if ParsedFile.child_by_field(f, id, "left") is .Some(left) {
+            if ParsedFile.kind_of(f, left) == "identifier" {
+                names.insert(ParsedFile.text_of(f, left))
+            }
+        }
+    } else if kind == "for_in_statement" {
+        if ParsedFile.child_by_field(f, id, "kind") is .Some(kw) {
+            let kt = ParsedFile.text_of(f, kw)
+            if kt == "let" || kt == "const" {
+                if ParsedFile.child_by_field(f, id, "left") is .Some(left) {
+                    collect_script_bound_names(f, left, mut names)
+                }
+            }
+        }
+    } else if kind == "variable_declarator" || kind == "function_declaration" || kind == "class_declaration" {
+        if ParsedFile.child_by_field(f, id, "name") is .Some(n) {
+            collect_script_bound_names(f, n, mut names)
+        }
+    } else if kind == "required_parameter" || kind == "optional_parameter" {
+        if ParsedFile.child_by_field(f, id, "pattern") is .Some(p) {
+            collect_script_bound_names(f, p, mut names)
+        }
+    } else if kind == "arrow_function" || kind == "catch_clause" {
+        if ParsedFile.child_by_field(f, id, "parameter") is .Some(p) {
+            collect_script_bound_names(f, p, mut names)
+        }
+    }
+    names
+}
+
+priv fn script_function_var_names(f: ParsedFile, id: u32) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let kind = ParsedFile.kind_of(f, id)
+    if kind == "for_in_statement" {
+        if ParsedFile.child_by_field(f, id, "kind") is .Some(kw) {
+            if ParsedFile.text_of(f, kw) == "var" {
+                if ParsedFile.child_by_field(f, id, "left") is .Some(left) {
+                    collect_script_bound_names(f, left, mut names)
+                }
+            }
+        }
+    } else if kind == "variable_declarator" {
+        if ParsedFile.parent_of(f, id) is .Some(p) {
+            if ParsedFile.kind_of(f, p) == "variable_declaration" {
+                if ParsedFile.child_by_field(f, id, "name") is .Some(n) {
+                    collect_script_bound_names(f, n, mut names)
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn is_script_relevant(imports: Map<str, str>, name: str) -> bool {
+    contains_str(SCRIPT_TEST_GLOBALS, name) || imports.contains(name)
+}
+
+priv fn record_script_shadows(
+    imports: Map<str, str>,
+    names: Set<str>,
+    mut bindings: Map<str, Option<str>>,
+) {
+    let items = names.items_view()
+    for i in 0..items.len() {
+        let name = items[i]
+        if is_script_relevant(imports, name) {
+            bindings.insert(name.clone(), .None)
+        }
+    }
+}
+
+priv fn compute_script_scope_bindings(
+    f: ParsedFile,
+    scope: u32,
+    imports: Map<str, str>,
+) -> Map<str, Option<str>> {
+    let bindings: Map<str, Option<str>> = Map.new()
+    let owned = own_nodes_in_scope(f, scope, SCRIPT_TEST_SCOPES, .Some(SCRIPT_BINDING_KINDS))
+    for i in 0..owned.len() {
+        let node = owned[i]
+        if ParsedFile.kind_of(f, node) == "import_statement" {
+            let imps = script_imported_names(f, node)
+            let keys = imps.keys_view()
+            for j in 0..keys.len() {
+                let k = keys[j]
+                if !bindings.contains(k) {
+                    if imps.lookup(k) is .Some(v) {
+                        bindings.insert(k.clone(), .Some(v))
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..owned.len() {
+        let node = owned[i]
+        if ParsedFile.kind_of(f, node) != "import_statement" {
+            record_script_shadows(imports, script_bound_by(f, node), mut bindings)
+        }
+    }
+    record_script_shadows(imports, script_bound_by(f, scope), mut bindings)
+    let sk = ParsedFile.kind_of(f, scope)
+    if contains_str(FUNCTION_KINDS, sk) || sk == "program" {
+        let vars = own_nodes_in_scope(f, scope, SCRIPT_LOCAL_BOUNDARIES, .Some(SCRIPT_VAR_KINDS))
+        for i in 0..vars.len() {
+            record_script_shadows(imports, script_function_var_names(f, vars[i]), mut bindings)
+        }
+    }
+    bindings
+}
+
+/// Extracted JS/TS import bindings for test-semantics resolution.
+pub struct ScriptTestSemantics {
+    pub imports: Map<str, str>
+}
+
+/// Builds `ScriptTestSemantics` for a parsed JS/TS file.
+pub fn ScriptTestSemantics.build(f: ParsedFile) -> ScriptTestSemantics {
+    let imports: Map<str, str> = Map.new()
+    if ParsedFile.has_kind(f, "import_statement") {
+        let stmts = ParsedFile.nodes_of(f, "import_statement")
+        for i in 0..stmts.len() {
+            let found = script_imported_names(f, stmts[i])
+            let keys = found.keys_view()
+            for j in 0..keys.len() {
+                let k = keys[j]
+                if found.lookup(k) is .Some(v) {
+                    imports.insert(k.clone(), move v)
+                }
+            }
+        }
+    }
+    ScriptTestSemantics { imports: imports }
+}
+
+/// Whether `name` is a known test global or imported identifier.
+pub fn ScriptTestSemantics.is_relevant(sem: ScriptTestSemantics, name: str) -> bool {
+    is_script_relevant(sem.imports, name)
+}
+
+/// Resolves `name` at node `at`, respecting local shadowing inside JS/TS scopes.
+pub fn ScriptTestSemantics.resolve(
+    sem: ScriptTestSemantics,
+    f: ParsedFile,
+    name: str,
+    at: u32,
+) -> Option<str> {
+    if !is_script_relevant(sem.imports, name) {
+        return .None
+    }
+    let cur = ParsedFile.parent_of(f, at)
+    while cur is .Some(scope) {
+        if contains_str(SCRIPT_TEST_SCOPES, ParsedFile.kind_of(f, scope)) {
+            let bindings = compute_script_scope_bindings(f, scope, sem.imports)
+            if bindings.lookup(name) is .Some(found) {
+                return found
+            }
+        }
+        cur = ParsedFile.parent_of(f, scope)
+    }
+    if contains_str(SCRIPT_TEST_GLOBALS, name) {
+        .Some(name.clone())
+    } else {
+        .None
+    }
+}
+
+/// Resolves the callee of `call` against imports and lexical shadowing.
+pub fn ScriptTestSemantics.qualified(sem: ScriptTestSemantics, f: ParsedFile, call: u32) -> str {
+    let callee = callee_of(f, call)
+    let dot = callee.find(".") catch { NotFound { .. } => callee.len() }
+    let (head, tail) = if dot < callee.len() {
+        (callee[0..dot].clone(), callee[(dot + 1)..callee.len()].clone())
+    } else {
+        (callee.clone(), "")
+    }
+    let .Some(binding) = ScriptTestSemantics.resolve(sem, f, head, call) else {
+        return ""
+    }
+    if tail.is_empty() {
+        binding
+    } else {
+        let out = binding.clone()
+        out.push(".")
+        out.push(tail)
+        out
+    }
+}

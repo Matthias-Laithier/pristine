@@ -1,0 +1,268 @@
+namespace pristine.checks.rules.str_5_global_placement
+
+priv const CHECK_ID: str = "STR-5"
+priv const TITLE: str = "Global Placement"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Module-level variables and constants below the first function or class. Values beside their dependencies, dunder metadata and Python type aliases are allowed. Rust checks top-level const and static items below functions or type definitions, excluding test-only declarations."
+priv const MESSAGE_PREFIX: str = "global '"
+priv const MESSAGE_SUFFIX: str = "' sits below a function or class; move it to the top of the file, right after the imports"
+priv const RUST_MESSAGE_PREFIX: str = "constant '"
+priv const RUST_MESSAGE_SUFFIX: str = "' sits below a function or type; move it to the top of the file, after the imports"
+priv const RUST_START_KINDS: [str; 5] = ["function_item", "struct_item", "enum_item", "trait_item", "impl_item"]
+priv const SCRIPT_START_KINDS: [str; 3] = ["function_declaration", "generator_function_declaration", "class_declaration"]
+priv const PYTHON_START_KINDS: [str; 2] = ["function_definition", "class_definition"]
+priv const IMPORT_CALL_PREFIXES: [str; 3] = ["require(", "import(", "await import("]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_special_name(name: str) -> bool {
+    if name == "_" {
+        return true
+    }
+    if !name.starts_with("__") {
+        return false
+    }
+    for i in 2..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_rust_or_blood_const(parsed: pristine.syntax.ParsedFile, kind: str) -> bool {
+    if parsed.language == .Blood {
+        kind == "const_item"
+    } else {
+        kind == "const_item" || kind == "static_item"
+    }
+}
+
+priv fn rust_or_blood_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("const") && !parsed.text.contains("static") {
+        return []
+    }
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    let items = pristine.syntax.ParsedFile.named_children(parsed, root)
+    let started = false
+    let pending_test = false
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, item)
+        if kind == "attribute_item" {
+            if pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, item)) {
+                pending_test = true
+            }
+            continue
+        }
+        if kind == "inner_attribute_item" {
+            if pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, item)) {
+                return []
+            }
+            continue
+        }
+        if kind == "line_comment" || kind == "block_comment" || kind == "doc_comment" || kind == "attribute" {
+            continue
+        }
+        let test_item = pending_test
+        pending_test = false
+        if !is_rust_or_blood_const(parsed, kind) {
+            if str_in(RUST_START_KINDS, kind) {
+                started = true
+            }
+            continue
+        }
+        if started && !test_item {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, item, "name") is .Some(name_node) {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+                let line = pristine.syntax.ParsedFile.line_of(parsed, item)
+                let message = "${RUST_MESSAGE_PREFIX}${name}${RUST_MESSAGE_SUFFIX}"
+                out.push(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Warning, message))
+            }
+        }
+    }
+    out
+}
+
+priv fn value_of(parsed: pristine.syntax.ParsedFile, binding: u32) -> Option<u32> {
+    let val: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, binding, "value") {
+        .Some(v) => .Some(v)
+        .None => pristine.syntax.ParsedFile.child_by_field(parsed, binding, "right")
+    }
+    let .Some(v) = val else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, v) == "expression_list" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, v)
+        if kids.len() == 1 {
+            return .Some(kids[0])
+        }
+    }
+    .Some(v)
+}
+
+priv fn is_function_valued(parsed: pristine.syntax.ParsedFile, val: Option<u32>) -> bool {
+    let .Some(v) = val else {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, v)
+    if str_in(pristine.syntax.ANONYMOUS_FUNCTION_KINDS, kind) {
+        return true
+    }
+    if str_in(pristine.syntax.CALL_KINDS, kind) {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, v, "arguments") is .Some(args) {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+            for i in 0..kids.len() {
+                if str_in(pristine.syntax.ANONYMOUS_FUNCTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn bound_names(parsed: pristine.syntax.ParsedFile, binding: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let fields: [str; 3] = ["name", "left", "alias"]
+    for i in 0..fields.len() {
+        let kids = pristine.syntax.ParsedFile.children_by_field(parsed, binding, fields[i])
+        for j in 0..kids.len() {
+            let target = kids[j]
+            let tk = pristine.syntax.ParsedFile.kind_of(parsed, target)
+            if tk == "identifier" {
+                out.push(pristine.syntax.ParsedFile.text_of(parsed, target))
+            } else if tk == "attribute" || tk == "subscript" || tk == "member_expression" || tk == "subscript_expression" {
+                return []
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn is_exempt_binding(parsed: pristine.syntax.ParsedFile, binding: u32, names: [str]) -> bool {
+    let all_special = true
+    for i in 0..names.len() {
+        if !is_special_name(names[i]) {
+            all_special = false
+            break
+        }
+    }
+    if all_special {
+        return true
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, binding, "type") is .Some(tn) {
+        if pristine.syntax.ParsedFile.text_of(parsed, tn).ends_with("TypeAlias") {
+            return true
+        }
+    }
+    if value_of(parsed, binding) is .Some(val) {
+        let text = pristine.syntax.ParsedFile.text_of(parsed, val)
+        for i in 0..IMPORT_CALL_PREFIXES.len() {
+            if text.starts_with(IMPORT_CALL_PREFIXES[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_stmt_bindings(parsed: pristine.syntax.ParsedFile, stmt: u32, is_py: bool) -> Vec<u32> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+    if is_py {
+        if kind == "assignment" { [stmt] } else { [] }
+    } else if kind == "variable_declarator" {
+        [stmt]
+    } else if kind == "lexical_declaration" || kind == "variable_declaration" {
+        let out: Vec<u32> = []
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "variable_declarator" {
+                out.push(kids[i])
+            }
+        }
+        out
+    } else {
+        []
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language == .Rust || parsed.language == .Blood {
+        return rust_or_blood_findings(parsed)
+    }
+    let is_py = parsed.language == .Python
+    if is_py && !parsed.text.contains("=") {
+        return []
+    }
+    let stmts = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    let started = false
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+        let is_start = if is_py {
+            str_in(PYTHON_START_KINDS, kind)
+        } else {
+            str_in(SCRIPT_START_KINDS, kind)
+        }
+        if is_start {
+            started = true
+        }
+        let bindings = collect_stmt_bindings(parsed, stmt, is_py)
+        for j in 0..bindings.len() {
+            let b = bindings[j]
+            let is_def = is_function_valued(parsed, value_of(parsed, b))
+            let names = bound_names(parsed, b)
+            if started && !is_def && names.len() > 0 && !is_exempt_binding(parsed, b, names.view_of()) {
+                let line = pristine.syntax.ParsedFile.line_of(parsed, b)
+                let joined = std.text.join(names, ", ")
+                let message = "${MESSAGE_PREFIX}${joined}${MESSAGE_SUFFIX}"
+                out.push(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Warning, message))
+            }
+            if is_def {
+                started = true
+            }
+        }
+    }
+    out
+}
+
+test "str_5_blood_const_above_fn_passes" {
+    let src = "const LIMIT: u64 = 8\nfn run() -> u64 { LIMIT }\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_5_flags_blood_const_below_fn_and_struct" {
+    let src = "fn run() -> u64 { LIMIT }\nconst LIMIT: u64 = 8\nstruct Item { x: u64 }\nconst OTHER: u64 = 1\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/globals.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 2
+    assert found[0].check_id == "STR-5"
+    assert found[0].severity == .Warning
+    assert found[0].message.contains("constant 'LIMIT'")
+    assert found[1].message.contains("constant 'OTHER'")
+}

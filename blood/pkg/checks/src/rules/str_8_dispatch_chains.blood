@@ -1,0 +1,500 @@
+namespace pristine.checks.rules.str_8_dispatch_chains
+
+priv const CHECK_ID: str = "STR-8"
+priv const TITLE: str = "Value Dispatch"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Dispatch on 3+ constants: if/else-if chain (error), JS/TS switch (warning). In Rust, use match for value dispatch."
+priv const CASE_MINIMUM: u64 = 3
+priv const SUBJECT_PREVIEW_LENGTH: u64 = 40
+priv const CHAIN_FIX: str = "replace it with a dict literal mapping each value to its handler, owned by this module, raising on unknown values"
+priv const RUST_CHAIN_FIX: str = "replace it with a match expression with one arm per value and a wildcard arm for unknown values"
+priv const SWITCH_FIX: str = "prefer a dict literal mapping each value to its handler, owned by this module, raising on unknown values"
+priv const EQUALITY_OPS: [str; 3] = ["==", "===", "is"]
+priv const DISJUNCTION_OPS: [str; 2] = ["||", "or"]
+priv const COMPARISON_KINDS: [str; 2] = ["binary_expression", "comparison_operator"]
+priv const DISJUNCTION_KINDS: [str; 2] = ["binary_expression", "boolean_operator"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn operands(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    let out: Vec<u32> = []
+    for i in 0..kids.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if !str_in(pristine.syntax.COMMENT_KINDS, ck) {
+            out.push(kids[i])
+        }
+    }
+    out
+}
+
+priv fn ungrouped(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "parenthesized_expression" {
+        let inner = operands(parsed, cur)
+        if inner.len() != 1 {
+            break
+        }
+        cur = inner[0]
+    }
+    cur
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b) || b == '_'
+}
+
+priv fn is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_constant_number(s: str) -> bool {
+    let i: u64 = 0
+    if i < s.len() && s.byte(i) == '-' {
+        i += 1
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1
+        }
+    }
+    if i >= s.len() || !is_digit(s.byte(i)) {
+        return false
+    }
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_ident_char(b) && b != '.' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_constant_quoted(s: str) -> bool {
+    if s.len() < 2 {
+        return false
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first != last || (first != '"' && first != '\'' && first != '`') {
+        return false
+    }
+    let i: u64 = 1
+    while i < s.len() - 1 {
+        let b = s.byte(i)
+        if b == '$' {
+            return false
+        }
+        if first != '`' && b == '\\' {
+            i += 2
+            continue
+        }
+        if b == first {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_constant_enum_or_upper(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let parts = s.split(".")
+    let last = parts[parts.len() - 1]
+    if last.is_empty() {
+        return false
+    }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() {
+            return false
+        }
+        for j in 0..p.len() {
+            if !is_ident_char(p.byte(j)) {
+                return false
+            }
+        }
+    }
+    // Check ALL_CAPS constant
+    let all_caps = last.len() >= 2 && is_upper(last.byte(0))
+    if all_caps {
+        for j in 1..last.len() {
+            let b = last.byte(j)
+            if !is_upper(b) && !is_digit(b) && b != '_' {
+                all_caps = false
+                break
+            }
+        }
+        if all_caps {
+            return true
+        }
+    }
+    // Check EnumType.Variant
+    if parts.len() >= 2 {
+        let prev = parts[parts.len() - 2]
+        if prev.len() > 0 && is_upper(prev.byte(0)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_constant_text(raw: str, lang: pristine.syntax.Language) -> bool {
+    let s = raw.trim()
+    if is_constant_number(s) || is_constant_quoted(s) || is_constant_enum_or_upper(s) {
+        return true
+    }
+    if (lang == .Rust || lang == .Blood) && s.contains("::") {
+        let dotted = s.replace("::", ".")
+        return is_constant_enum_or_upper(dotted)
+    }
+    if lang == .Blood && s.starts_with(".") && s.len() > 1 {
+        let rest = s[1..s.len()]
+        return is_upper(rest.byte(0))
+    }
+    false
+}
+
+priv fn is_constant(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let target = ungrouped(parsed, node)
+    let text = pristine.syntax.ParsedFile.text_of(parsed, target)
+    is_constant_text(text, parsed.language)
+}
+
+priv fn is_operation(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    kinds: [str],
+    ops: [str],
+) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if !str_in(kinds, kind) {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.children(parsed, node)
+    let saw_op = false
+    for i in 0..kids.len() {
+        let cid = kids[i]
+        let cn = pristine.syntax.ParsedFile.node(parsed, cid)
+        if !pristine.syntax.SyntaxNode.is_named(cn) {
+            let ck = pristine.syntax.ParsedFile.kind_of(parsed, cid)
+            let op_text = if ck == "token" {
+                pristine.syntax.ParsedFile.text_of(parsed, cid)
+            } else {
+                ck
+            }
+            if str_in(ops, op_text) {
+                saw_op = true
+            } else if op_text != "(" && op_text != ")" {
+                return false
+            }
+        }
+    }
+    saw_op
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_ws = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            in_ws = true
+        } else {
+            if in_ws && out.len() > 0 {
+                out.push_byte(' ')
+            }
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    out.to_str() ?? s.trim()
+}
+
+priv fn branch_subject(parsed: pristine.syntax.ParsedFile, condition: u32) -> Option<str> {
+    let node = ungrouped(parsed, condition)
+    if is_operation(parsed, node, DISJUNCTION_KINDS, DISJUNCTION_OPS) {
+        let sides = operands(parsed, node)
+        if sides.len() == 0 {
+            return .None
+        }
+        let first = branch_subject(parsed, sides[0])
+        let .Some(subj) = first else {
+            return .None
+        }
+        for i in 1..sides.len() {
+            if branch_subject(parsed, sides[i]) != .Some(subj.clone()) {
+                return .None
+            }
+        }
+        return .Some(subj)
+    }
+    if !is_operation(parsed, node, COMPARISON_KINDS, EQUALITY_OPS) {
+        return .None
+    }
+    let sides = operands(parsed, node)
+    if sides.len() != 2 {
+        return .None
+    }
+    let first_const = is_constant(parsed, sides[0])
+    let second_const = is_constant(parsed, sides[1])
+    if first_const == second_const {
+        return .None
+    }
+    let subj_node = if first_const { sides[1] } else { sides[0] }
+    let subj = collapse_ws(pristine.syntax.ParsedFile.text_of(parsed, subj_node))
+    if subj.starts_with("typeof ") {
+        .None
+    } else {
+        .Some(subj)
+    }
+}
+
+priv fn record_subject(mut counts: Vec<(str, u64)>, subj: str) {
+    for i in 0..counts.len() {
+        let (seen, c) = counts[i]
+        if seen == subj {
+            counts[i] = (seen.clone(), c + 1)
+            return
+        }
+    }
+    counts.push((subj.clone(), 1))
+}
+
+priv fn blood_branch_subject(parsed: pristine.syntax.ParsedFile, branch: u32) -> Option<str> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, branch)
+    if kids.len() < 2 {
+        return .None
+    }
+    let left = kids[0]
+    let bin = kids[1]
+    if pristine.syntax.ParsedFile.kind_of(parsed, bin) != "binary_expression" {
+        return .None
+    }
+    let bkids = pristine.syntax.ParsedFile.children(parsed, bin)
+    if bkids.len() < 2 {
+        return .None
+    }
+    let op_text = pristine.syntax.ParsedFile.text_of(parsed, bkids[0]).trim()
+    if !str_in(EQUALITY_OPS, op_text) {
+        return .None
+    }
+    let right = bkids[bkids.len() - 1]
+    let left_const = is_constant(parsed, left)
+    let right_const = is_constant(parsed, right)
+    if left_const == right_const {
+        return .None
+    }
+    let subj_node = if left_const { right } else { left }
+    .Some(collapse_ws(pristine.syntax.ParsedFile.text_of(parsed, subj_node)))
+}
+
+priv fn chain_finding(
+    parsed: pristine.syntax.ParsedFile,
+    head: u32,
+    branches: [u32],
+) -> Option<pristine.model.Finding> {
+    let counts: Vec<(str, u64)> = []
+    for i in 0..branches.len() {
+        let subj_opt: Option<str> = if parsed.language == .Blood {
+            blood_branch_subject(parsed, branches[i])
+        } else {
+            match pristine.syntax.ParsedFile.child_by_field(parsed, branches[i], "condition") {
+                .Some(cond) => branch_subject(parsed, cond)
+                .None => .None
+            }
+        }
+        if subj_opt is .Some(subj) {
+            record_subject(mut counts, subj)
+        }
+    }
+    if counts.len() == 0 {
+        return .None
+    }
+    let best_subj = ""
+    let best_count: u64 = 0
+    let i = counts.len()
+    while i > 0 {
+        i -= 1
+        let (s, c) = counts[i]
+        if c > best_count {
+            best_subj = s.clone()
+            best_count = c
+        }
+    }
+    if best_count < CASE_MINIMUM {
+        return .None
+    }
+    let preview = if best_subj.len() <= SUBJECT_PREVIEW_LENGTH {
+        best_subj
+    } else {
+        let end = best_subj.floor_char_boundary(SUBJECT_PREVIEW_LENGTH)
+        best_subj[0..end].clone()
+    }
+    let fix = if parsed.language == .Rust || parsed.language == .Blood {
+        RUST_CHAIN_FIX
+    } else {
+        CHAIN_FIX
+    }
+    let line = pristine.syntax.ParsedFile.line_of(parsed, head)
+    let message = "if/else-if chain compares '${preview}' to ${best_count} constants; ${fix}"
+    .Some(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Error, message))
+}
+
+priv fn else_if_of(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let .Some(alt) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "alternative") else {
+        return .None
+    }
+    if str_in(pristine.syntax.IF_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, alt)) {
+        return .Some(alt)
+    }
+    let inner = operands(parsed, alt)
+    if inner.len() == 1 && str_in(pristine.syntax.IF_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, inner[0])) {
+        .Some(inner[0])
+    } else {
+        .None
+    }
+}
+
+priv fn switch_finding(parsed: pristine.syntax.ParsedFile, sw: u32) -> Option<pristine.model.Finding> {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, sw, "body") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let count: u64 = 0
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, c) == "switch_case" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, c, "value") is .Some(v) {
+                if operands(parsed, c).len() > 1 && is_constant(parsed, v) {
+                    count += 1
+                }
+            }
+        }
+    }
+    if count < CASE_MINIMUM {
+        return .None
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, sw)
+    let line = pristine.syntax.ParsedFile.line_of(parsed, sw)
+    let message = "${kind} dispatches on ${count} constant cases; ${SWITCH_FIX}"
+    .Some(pristine.model.Finding.code(parsed.path, line, CHECK_ID, .Warning, message))
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let is_py = parsed.language == .Python
+    let is_script = parsed.language == .JavaScript || parsed.language == .TypeScript || parsed.language == .Tsx
+    let check_ifs = match parsed.language {
+        .Rust => pristine.syntax.ParsedFile.has_kind(parsed, "if_expression")
+        .Blood => pristine.syntax.ParsedFile.has_kind(parsed, "if_expression")
+        .Python => pristine.syntax.ParsedFile.has_kind(parsed, "elif_clause")
+        .JavaScript | .TypeScript | .Tsx => pristine.syntax.ParsedFile.has_kind(parsed, "else_clause")
+    }
+    let check_switches = is_script && pristine.syntax.ParsedFile.has_kind(parsed, "switch_statement")
+    if !check_ifs && !check_switches {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if check_ifs {
+        let if_kind = if is_py || is_script { "if_statement" } else { "if_expression" }
+        let if_nodes = pristine.syntax.ParsedFile.nodes_of(parsed, if_kind)
+        if is_py {
+            for i in 0..if_nodes.len() {
+                let head = if_nodes[i]
+                let alts = pristine.syntax.ParsedFile.children_by_field(parsed, head, "alternative")
+                let branches: Vec<u32> = [head]
+                for j in 0..alts.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, alts[j]) == "elif_clause" {
+                        branches.push(alts[j])
+                    }
+                }
+                if branches.len() >= CASE_MINIMUM {
+                    if chain_finding(parsed, head, branches.view_of()) is .Some(f) {
+                        out.push(f)
+                    }
+                }
+            }
+        } else if if_nodes.len() >= CASE_MINIMUM {
+            let next_if: Map<u32, u32> = Map.new()
+            let else_ifs: Set<u32> = Set.new()
+            for i in 0..if_nodes.len() {
+                let n = if_nodes[i]
+                if else_if_of(parsed, n) is .Some(alt) {
+                    let s = pristine.syntax.ParsedFile.node(parsed, n).start_byte
+                    let alt_s = pristine.syntax.ParsedFile.node(parsed, alt).start_byte
+                    next_if.insert(s, alt)
+                    else_ifs.insert(alt_s)
+                }
+            }
+            for i in 0..if_nodes.len() {
+                let head = if_nodes[i]
+                let hs = pristine.syntax.ParsedFile.node(parsed, head).start_byte
+                if else_ifs.contains(hs) {
+                    continue
+                }
+                let branches: Vec<u32> = []
+                let cur: Option<u32> = .Some(head)
+                while cur is .Some(b) {
+                    branches.push(b)
+                    let bs = pristine.syntax.ParsedFile.node(parsed, b).start_byte
+                    cur = next_if.lookup(bs)
+                }
+                if branches.len() >= CASE_MINIMUM {
+                    if chain_finding(parsed, head, branches.view_of()) is .Some(f) {
+                        out.push(f)
+                    }
+                }
+            }
+        }
+    }
+    if check_switches {
+        let switches = pristine.syntax.ParsedFile.nodes_of(parsed, "switch_statement")
+        for i in 0..switches.len() {
+            if switch_finding(parsed, switches[i]) is .Some(f) {
+                out.push(f)
+            }
+        }
+    }
+    out
+}
+
+test "str_8_short_blood_chain_passes" {
+    let src = "fn label(code: u8) -> u8 {\n    if code == 1 { 10 } else if code == 2 { 20 } else { 0 }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_8_flags_blood_if_else_chain_on_3_constants" {
+    let src = "fn label(code: u8) -> u8 {\n    if code == 1 { 10 } else if code == 2 { 20 } else if code == 3 { 30 } else { 0 }\n}\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/dispatch.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 1
+    assert found[0].check_id == "STR-8"
+    assert found[0].severity == .Error
+    assert found[0].message.contains("compares 'code' to 3 constants")
+    assert found[0].message.contains("replace it with a match expression")
+}

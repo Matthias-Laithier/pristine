@@ -1,0 +1,713 @@
+namespace pristine.syntax.blood_lang
+
+pub fn Parser.parse_block(mut p: Parser) {
+    p.parse_block_with_field(BF_NONE)
+}
+
+pub fn Parser.parse_block_with_field(mut p: Parser, field_id: u16) {
+    let n = p.open_node(BK_BLOCK, field_id, FLAG_NAMED)
+    if !p.expect(.LBrace) {
+        p.close_node(n)
+        return
+    }
+    p.flush_comments()
+    while !p.is_eof() && !p.at(.RBrace) {
+        let before = p.pos
+        p.parse_statement()
+        if p.at(.Semicolon) { p.bump() }
+        p.flush_comments()
+        if p.pos == before && !p.is_eof() && !p.at(.RBrace) {
+            p.emit_error(true)
+        }
+    }
+    p.expect(.RBrace)
+    p.close_node(n)
+}
+
+pub fn Parser.parse_statement(mut p: Parser) {
+    p.flush_comments()
+    if p.is_eof() || p.at(.RBrace) { return }
+    if p.at_kw("let") {
+        let n = p.open_node(BK_LET_STATEMENT, BF_NONE, FLAG_NAMED)
+        p.bump()
+        p.flush_comments()
+        if p.at_kw("assert") { p.bump() }
+        p.parse_pattern(BF_PATTERN)
+        p.flush_comments()
+        if p.at(.Colon) {
+            p.bump()
+            p.parse_type_annotation(BF_TYPE)
+        }
+        p.flush_comments()
+        if p.at(.Eq) {
+            p.bump()
+            p.parse_expr(true)
+        }
+        p.flush_comments()
+        if p.at_kw("else") {
+            let e = p.open_node(BK_ELSE_CLAUSE, BF_ALTERNATIVE, FLAG_NAMED)
+            p.bump()
+            if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) } else { p.parse_expr(true) }
+            p.close_node(e)
+        }
+        p.close_node(n)
+    } else if p.at_kw("defer") {
+        let n = p.open_node(BK_DEFER_STATEMENT, BF_NONE, FLAG_NAMED)
+        p.bump()
+        p.parse_expr(true)
+        p.close_node(n)
+    } else if p.at_kw("errdefer") {
+        let n = p.open_node(BK_ERRDEFER_STATEMENT, BF_NONE, FLAG_NAMED)
+        p.bump()
+        p.parse_expr(true)
+        p.close_node(n)
+    } else if p.at_kw("const") {
+        p.parse_const_item()
+    } else {
+        let s = p.open_node(BK_EXPRESSION_STATEMENT, BF_NONE, FLAG_NAMED)
+        p.parse_expr(true)
+        p.close_node(s)
+    }
+}
+
+priv fn Parser.parse_pattern(mut p: Parser, field_id: u16) {
+    let n = p.open_node(BK_PATTERN, field_id, FLAG_NAMED)
+    p.parse_pattern_atom()
+    while p.at(.Pipe) && !p.tok().newline_before {
+        p.bump()
+        p.parse_pattern_atom()
+    }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_pattern_atom(mut p: Parser) {
+    p.flush_comments()
+    if p.at_kw("mut") || p.at_kw("move") { p.bump() }
+    if p.at(.DotDot) || p.at(.DotDotDot) {
+        p.bump()
+        return
+    }
+    if p.at(.Minus) {
+        p.bump()
+    }
+    let k = p.tok().kind
+    if k == .Number || k == .String || k == .RawString || k == .ByteString || k == .CString || k == .Char {
+        let _ = p.bump()
+    } else if k == .LParen {
+        p.skip_balanced(.LParen, .RParen)
+    } else if k == .LBracket {
+        p.skip_balanced(.LBracket, .RBracket)
+    } else if k == .Dot {
+        let _ = p.bump()
+        if p.at(.Ident) { let _ = p.bump() }
+        if p.at(.LParen) { p.skip_balanced(.LParen, .RParen) }
+        else if p.at(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
+    } else if k == .Ident {
+        let _ = p.bump()
+        while p.at(.Dot) && p.tok_at(1).kind == .Ident {
+            let _ = p.bump()
+            let _ = p.bump()
+        }
+        if p.at(.LParen) { p.skip_balanced(.LParen, .RParen) }
+        else if p.at(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
+    }
+}
+
+priv fn is_assign_op(k: TokKind) -> bool {
+    k == .Eq || k == .PlusEq || k == .MinusEq || k == .StarEq || k == .SlashEq ||
+    k == .PercentEq || k == .PipeEq || k == .AmpEq || k == .CaretEq || k == .ShlEq || k == .ShrEq
+}
+
+priv fn binary_prec(k: TokKind) -> u64 {
+    if k == .DoubleQuestion { 1 }
+    else if k == .PipePipe { 2 }
+    else if k == .AmpAmp { 3 }
+    else if k == .DotDot || k == .DotDotEq { 5 }
+    else if k == .EqEq || k == .BangEq { 6 }
+    else if k == .Lt || k == .LtEq || k == .Gt || k == .GtEq { 7 }
+    else if k == .Pipe { 8 }
+    else if k == .Caret { 9 }
+    else if k == .Amp { 10 }
+    else if k == .Shl || k == .Shr { 11 }
+    else if k == .Plus || k == .Minus { 12 }
+    else if k == .Star || k == .Slash || k == .Percent { 13 }
+    else { 0 }
+}
+
+pub fn Parser.parse_expr(mut p: Parser, allow_struct_lit: bool) {
+    p.parse_assign_expr(allow_struct_lit)
+}
+
+priv fn Parser.parse_assign_expr(mut p: Parser, allow_struct_lit: bool) {
+    let start_idx = p.nodes.len().to_u32()
+    p.parse_binary_expr(1, allow_struct_lit)
+    p.flush_comments()
+    if is_assign_op(p.tok().kind) {
+        let a = p.open_node(BK_ASSIGNMENT_EXPRESSION, BF_NONE, FLAG_NAMED)
+        let _ = start_idx
+        p.bump_token(BF_NONE)
+        p.parse_assign_expr(allow_struct_lit)
+        p.close_node(a)
+    }
+}
+
+priv fn Parser.parse_binary_expr(mut p: Parser, min_prec: u64, allow_struct_lit: bool) {
+    p.parse_unary_expr(allow_struct_lit)
+    while !p.is_eof() {
+        p.flush_comments()
+        let t = p.tok()
+        if t.newline_before && (t.kind == .Minus || t.kind == .Pipe || t.kind == .Amp || t.kind == .Star) {
+            break
+        }
+        if p.at_kw("is") && min_prec <= 4 {
+            let n = p.open_node(BK_IS_EXPRESSION, BF_NONE, FLAG_NAMED)
+            p.bump()
+            p.parse_pattern(BF_PATTERN)
+            p.close_node(n)
+            continue
+        }
+        let prec = binary_prec(t.kind)
+        if prec == 0 || prec < min_prec { break }
+        let kind_id = if t.kind == .DotDot || t.kind == .DotDotEq { BK_RANGE_EXPRESSION } else { BK_BINARY_EXPRESSION }
+        let b = p.open_node(kind_id, BF_NONE, FLAG_NAMED)
+        p.bump_token(BF_NONE)
+        let next_prec = if t.kind == .DoubleQuestion { prec } else { prec + 1 }
+        p.parse_binary_expr(next_prec, allow_struct_lit)
+        p.close_node(b)
+    }
+}
+
+priv fn Parser.parse_unary_expr(mut p: Parser, allow_struct_lit: bool) {
+    p.flush_comments()
+    let k = p.tok().kind
+    if k == .Bang || k == .Minus || k == .Tilde || k == .Star || k == .Amp || p.at_kw("mut") || p.at_kw("move") || p.at_kw("view") {
+        let u = p.open_node(BK_UNARY_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump_token(BF_NONE)
+        p.parse_unary_expr(allow_struct_lit)
+        p.close_node(u)
+    } else if k == .DotDot || k == .DotDotEq {
+        let r = p.open_node(BK_RANGE_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump_token(BF_NONE)
+        if !p.is_eof() && !p.at(.RBracket) && !p.at(.RParen) && !p.at(.Comma) && !p.at(.RBrace) {
+            p.parse_binary_expr(6, allow_struct_lit)
+        }
+        p.close_node(r)
+    } else {
+        p.parse_postfix_expr(allow_struct_lit)
+    }
+}
+
+priv fn Parser.brace_is_closure(p: Parser) -> bool {
+    if !p.at(.LBrace) { return false }
+    let i: u64 = 1
+    let depth: u64 = 0
+    while p.pos + i < p.tokens.len() {
+        let k = p.tokens[p.pos + i].kind
+        if k == .LBrace || k == .LParen || k == .LBracket { depth += 1 }
+        else if k == .RBrace || k == .RParen || k == .RBracket {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if k == .FatArrow && depth == 0 {
+            return true
+        } else if k == .Semicolon && depth == 0 {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Parser.parse_call_args(mut p: Parser) {
+    let a = p.open_node(BK_ARGUMENTS, BF_ARGUMENTS, FLAG_NAMED)
+    p.bump()
+    p.flush_comments()
+    while !p.is_eof() && !p.at(.RParen) {
+        if p.at(.Ident) && p.tok_at(1).kind == .Colon {
+            p.bump_ident(BF_NAME)
+            p.bump()
+        }
+        p.parse_expr(true)
+        p.flush_comments()
+        if p.at(.Comma) {
+            p.bump()
+            p.flush_comments()
+        } else {
+            break
+        }
+    }
+    p.expect(.RParen)
+    p.close_node(a)
+}
+
+priv fn Parser.parse_postfix_expr(mut p: Parser, allow_struct_lit: bool) {
+    p.parse_primary_expr(allow_struct_lit)
+    while !p.is_eof() {
+        p.flush_comments()
+        let t = p.tok()
+        if t.kind == .LParen && !t.newline_before {
+            let c = p.open_node(BK_CALL_EXPRESSION, BF_NONE, FLAG_NAMED)
+            p.parse_call_args()
+            p.close_node(c)
+        } else if t.kind == .Dot {
+            p.bump()
+            p.flush_comments()
+            if p.at(.Ident) || p.at(.Number) {
+                let is_call = p.tok_at(1).kind == .LParen || (p.tok_at(1).kind == .LBrace && allow_struct_lit && !p.tok_at(1).newline_before && p.brace_is_closure_at(1)) || (p.tok_at(1).kind == .Lt && p.lookahead_generic_call(1))
+                if is_call {
+                    let dc = p.open_node(BK_DOT_CALL_EXPRESSION, BF_NONE, FLAG_NAMED)
+                    p.bump_ident(BF_NAME)
+                    if p.at(.Lt) { p.parse_type_params() }
+                    if p.at(.LParen) && !p.tok().newline_before { p.parse_call_args() }
+                    p.close_node(dc)
+                } else {
+                    let f = p.open_node(BK_FIELD_EXPRESSION, BF_NONE, FLAG_NAMED)
+                    p.bump_ident(BF_NAME)
+                    p.close_node(f)
+                }
+            } else {
+                p.emit_error(false)
+            }
+        } else if t.kind == .LBracket && !t.newline_before {
+            let idx = p.open_node(BK_INDEX_EXPRESSION, BF_NONE, FLAG_NAMED)
+            p.bump()
+            if !p.at(.RBracket) {
+                p.parse_expr(true)
+            }
+            p.expect(.RBracket)
+            p.close_node(idx)
+        } else if t.kind == .Question {
+            p.bump_token(BF_NONE)
+        } else if p.at_kw("catch") {
+            let cc = p.open_node(BK_CATCH_CLAUSE, BF_NONE, FLAG_NAMED)
+            p.bump()
+            p.flush_comments()
+            if p.at(.LBrace) {
+                p.parse_catch_body()
+            } else {
+                p.parse_expr(allow_struct_lit)
+            }
+            p.close_node(cc)
+        } else if t.kind == .LBrace && !t.newline_before && allow_struct_lit && p.brace_is_closure() {
+            p.parse_closure_expr()
+        } else if t.kind == .LBrace && !t.newline_before && allow_struct_lit && p.prev_was_call_or_ident() && !p.tok_at(0).newline_before {
+            if p.lookahead_is_struct_lit() {
+                let sl = p.open_node(BK_STRUCT_EXPRESSION, BF_NONE, FLAG_NAMED)
+                p.parse_struct_lit_body()
+                p.close_node(sl)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.prev_was_call_or_ident(p: Parser) -> bool {
+    if p.nodes.len() == 0 { return false }
+    let k = p.nodes[p.nodes.len() - 1].kind_id
+    k == BK_IDENTIFIER || k == BK_QUALIFIED_PATH || k == BK_FIELD_EXPRESSION
+}
+
+priv fn Parser.brace_is_closure_at(p: Parser, offset: u64) -> bool {
+    let i: u64 = offset + 1
+    let depth: u64 = 0
+    while p.pos + i < p.tokens.len() {
+        let k = p.tokens[p.pos + i].kind
+        if k == .LBrace || k == .LParen || k == .LBracket { depth += 1 }
+        else if k == .RBrace || k == .RParen || k == .RBracket {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if k == .FatArrow && depth == 0 {
+            return true
+        } else if k == .Semicolon && depth == 0 {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Parser.lookahead_generic_call(p: Parser, start_off: u64) -> bool {
+    let i: u64 = start_off + 1
+    let depth: u64 = 1
+    while p.pos + i < p.tokens.len() && depth > 0 {
+        let k = p.tokens[p.pos + i].kind
+        if k == .Lt { depth += 1 }
+        else if k == .Gt { depth -= 1 }
+        else if k == .Shr {
+            if depth >= 2 { depth -= 2 } else { depth = 0 }
+        }
+        else if k == .Semicolon || k == .LBrace || k == .RBrace || k == .Eq { return false }
+        i += 1
+    }
+    if depth != 0 || p.pos + i >= p.tokens.len() { return false }
+    let after = p.tokens[p.pos + i].kind
+    after == .LParen || (after == .LBrace && !p.tokens[p.pos + i].newline_before)
+}
+
+priv fn Parser.lookahead_is_struct_lit(p: Parser) -> bool {
+    if !p.at(.LBrace) { return false }
+    let k1 = p.tok_at(1).kind
+    if k1 == .RBrace || k1 == .DotDot { return true }
+    if k1 == .Ident {
+        let k2 = p.tok_at(2).kind
+        return k2 == .Colon || k2 == .Comma || k2 == .RBrace
+    }
+    false
+}
+
+priv fn Parser.parse_struct_lit_body(mut p: Parser) {
+    p.bump()
+    p.flush_comments()
+    while !p.is_eof() && !p.at(.RBrace) {
+        if p.at(.DotDot) {
+            p.bump()
+            p.parse_expr(true)
+        } else if p.at(.Ident) && p.tok_at(1).kind == .Colon {
+            p.bump_ident(BF_NAME)
+            p.bump()
+            p.parse_expr(true)
+        } else {
+            p.parse_expr(true)
+        }
+        p.flush_comments()
+        if p.at(.Comma) {
+            p.bump()
+            p.flush_comments()
+        }
+    }
+    let _ = p.expect(.RBrace)
+}
+
+priv fn Parser.parse_closure_expr(mut p: Parser) {
+    let n = p.open_node(BK_CLOSURE_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.flush_comments()
+    while !p.is_eof() && !p.at(.FatArrow) && !p.at(.RBrace) {
+        p.bump()
+        p.flush_comments()
+    }
+    if p.at(.FatArrow) { p.bump() }
+    p.flush_comments()
+    while !p.is_eof() && !p.at(.RBrace) {
+        let before = p.pos
+        p.parse_statement()
+        if p.at(.Semicolon) { p.bump() }
+        p.flush_comments()
+        if p.pos == before && !p.is_eof() && !p.at(.RBrace) {
+            p.emit_error(true)
+        }
+    }
+    p.expect(.RBrace)
+    p.close_node(n)
+}
+
+priv fn Parser.parse_match_arms(mut p: Parser, arm_kind: u16) {
+    if !p.expect(.LBrace) { return }
+    p.flush_comments()
+    while !p.is_eof() && !p.at(.RBrace) {
+        let arm = p.open_node(arm_kind, BF_NONE, FLAG_NAMED)
+        p.parse_pattern(BF_PATTERN)
+        p.flush_comments()
+        if p.at_kw("if") {
+            p.bump()
+            p.parse_expr(false)
+        }
+        p.flush_comments()
+        p.expect(.FatArrow)
+        p.flush_comments()
+        if p.at(.LBrace) {
+            p.parse_block_with_field(BF_BODY)
+        } else {
+            p.parse_expr(true)
+        }
+        p.close_node(arm)
+        p.flush_comments()
+        if p.at(.Comma) { p.bump() }
+        p.flush_comments()
+    }
+    let _ = p.expect(.RBrace)
+}
+
+priv fn Parser.parse_catch_body(mut p: Parser) {
+    p.parse_match_arms(BK_CATCH_ARM)
+}
+
+priv fn Parser.parse_primary_expr(mut p: Parser, allow_struct_lit: bool) {
+    p.flush_comments()
+    let t = p.tok()
+    if t.kind == .String || t.kind == .RawString || t.kind == .ByteString || t.kind == .CString {
+        let _ = p.bump()
+        let _ = p.emit_leaf(BK_STRING_LITERAL, BF_NONE, FLAG_NAMED, t)
+    } else if t.kind == .InterpString {
+        let _ = p.bump()
+        let _ = p.emit_leaf(BK_INTERPOLATED_STRING, BF_NONE, FLAG_NAMED, t)
+    } else if t.kind == .Number {
+        let _ = p.bump()
+        let _ = p.emit_leaf(BK_NUMBER_LITERAL, BF_NONE, FLAG_NAMED, t)
+    } else if t.kind == .Char {
+        let _ = p.bump()
+        let _ = p.emit_leaf(BK_CHAR_LITERAL, BF_NONE, FLAG_NAMED, t)
+    } else if p.at_kw("true") || p.at_kw("false") {
+        let _ = p.bump()
+        let _ = p.emit_leaf(BK_BOOL_LITERAL, BF_NONE, FLAG_NAMED, t)
+    } else if t.kind == .Question {
+        let h = p.open_node(BK_TYPED_HOLE, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if p.at(.Number) || p.at(.Ident) { p.bump() }
+        p.close_node(h)
+    } else if t.kind == .Dollar {
+        let h = p.open_node(BK_TYPED_HOLE, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if p.at(.Ident) || p.at(.Number) { p.bump() }
+        p.close_node(h)
+    } else if t.kind == .At {
+        let a = p.open_node(BK_ATTRIBUTE, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if p.at(.Ident) { p.parse_qualified_path(BF_NAME) }
+        if p.at(.LParen) { p.parse_call_args() }
+        p.close_node(a)
+    } else if t.kind == .Dot {
+        p.bump()
+        p.flush_comments()
+        if p.at(.LBrace) {
+            let sl = p.open_node(BK_STRUCT_EXPRESSION, BF_NONE, FLAG_NAMED)
+            p.parse_struct_lit_body()
+            p.close_node(sl)
+        } else if p.at(.Ident) {
+            let _ = p.bump_ident(BF_NONE)
+        }
+    } else if t.kind == .LBrace {
+        if p.brace_is_closure() {
+            p.parse_closure_expr()
+        } else {
+            p.parse_block()
+        }
+    } else if t.kind == .Pipe || t.kind == .PipePipe {
+        let cl = p.open_node(BK_CLOSURE_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if t.kind == .Pipe {
+            while !p.is_eof() && !p.at(.Pipe) { p.bump() }
+            p.expect(.Pipe)
+        }
+        p.parse_expr(allow_struct_lit)
+        p.close_node(cl)
+    } else if t.kind == .LParen {
+        if p.tok_at(1).kind == .RParen {
+            let u = p.open_node(BK_UNIT_LITERAL, BF_NONE, FLAG_NAMED)
+            p.bump()
+            p.bump()
+            p.close_node(u)
+        } else {
+            let tp = p.open_node(BK_TUPLE_EXPRESSION, BF_NONE, FLAG_NAMED)
+            p.bump()
+            p.flush_comments()
+            while !p.is_eof() && !p.at(.RParen) {
+                p.parse_expr(true)
+                p.flush_comments()
+                if p.at(.Comma) { p.bump(); p.flush_comments() } else { break }
+            }
+            p.expect(.RParen)
+            p.close_node(tp)
+        }
+    } else if t.kind == .LBracket {
+        let ar = p.open_node(BK_ARRAY_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        p.flush_comments()
+        while !p.is_eof() && !p.at(.RBracket) {
+            if p.at_kw("for") {
+                p.bump()
+                p.parse_pattern(BF_PATTERN)
+                if p.at_kw("in") { p.bump() }
+                p.parse_expr(true)
+                if p.at_kw("if") { p.bump(); p.parse_expr(true) }
+            } else {
+                p.parse_expr(true)
+            }
+            p.flush_comments()
+            if p.at(.Comma) || p.at(.Semicolon) {
+                p.bump()
+                p.flush_comments()
+            } else if !p.at_kw("for") {
+                break
+            }
+        }
+        p.expect(.RBracket)
+        p.close_node(ar)
+    } else if p.at_kw("if") {
+        p.parse_if_expr()
+    } else if p.at_kw("while") {
+        p.parse_while_expr()
+    } else if p.at_kw("for") {
+        p.parse_for_expr()
+    } else if p.at_kw("loop") {
+        p.parse_loop_expr()
+    } else if p.at_kw("match") {
+        p.parse_match_expr()
+    } else if p.at_kw("try") {
+        p.parse_try_expr()
+    } else if p.at_kw("provide") {
+        p.parse_provide_expr()
+    } else if p.at_kw("scope") {
+        let n = p.open_node(BK_SCOPE_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if p.at(.LParen) { p.skip_balanced(.LParen, .RParen) }
+        if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) } else { p.parse_expr(true) }
+        p.close_node(n)
+    } else if p.at_kw("fork") {
+        let n = p.open_node(BK_FORK_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) } else { p.parse_expr(true) }
+        p.close_node(n)
+    } else if p.at_kw("return") {
+        let n = p.open_node(BK_RETURN_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if !p.is_eof() && !p.at(.RBrace) && !p.at(.Comma) && !p.at(.Semicolon) && !p.tok().newline_before {
+            p.parse_expr(allow_struct_lit)
+        }
+        p.close_node(n)
+    } else if p.at_kw("break") {
+        let n = p.open_node(BK_BREAK_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if !p.is_eof() && !p.at(.RBrace) && !p.at(.Comma) && !p.at(.Semicolon) && !p.tok().newline_before {
+            p.parse_expr(allow_struct_lit)
+        }
+        p.close_node(n)
+    } else if p.at_kw("continue") {
+        let n = p.open_node(BK_CONTINUE_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if p.at(.LParen) && !p.tok().newline_before {
+            p.parse_call_args()
+        }
+        p.close_node(n)
+    } else if p.at_kw("fail") {
+        let n = p.open_node(BK_FAIL_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        if !p.is_eof() && !p.at(.RBrace) && !p.at(.Comma) && !p.at(.Semicolon) {
+            p.parse_expr(allow_struct_lit)
+        }
+        p.close_node(n)
+    } else if p.at_kw("assert") {
+        let n = p.open_node(BK_ASSERT_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump()
+        p.parse_expr(allow_struct_lit)
+        if p.at(.Comma) {
+            p.bump()
+            p.parse_expr(allow_struct_lit)
+        }
+        p.close_node(n)
+    } else if t.kind == .Ident {
+        let id = p.bump()
+        p.emit_leaf(BK_IDENTIFIER, BF_NONE, FLAG_NAMED, id)
+        if p.at(.Lt) && p.lookahead_generic_call(0) {
+            p.parse_type_params()
+        }
+    } else {
+        p.emit_error(true)
+    }
+}
+
+priv fn Parser.parse_if_expr(mut p: Parser) {
+    let n = p.open_node(BK_IF_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.parse_expr(false)
+    p.flush_comments()
+    if p.at(.LBrace) {
+        p.parse_block_with_field(BF_CONSEQUENCE)
+    }
+    p.flush_comments()
+    if p.at_kw("else") {
+        let el = p.open_node(BK_ELSE_CLAUSE, BF_ALTERNATIVE, FLAG_NAMED)
+        p.bump()
+        p.flush_comments()
+        if p.at_kw("if") {
+            p.parse_if_expr()
+        } else if p.at(.LBrace) {
+            p.parse_block_with_field(BF_BODY)
+        }
+        p.close_node(el)
+    }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_while_expr(mut p: Parser) {
+    let n = p.open_node(BK_WHILE_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.parse_expr(false)
+    p.flush_comments()
+    if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_for_expr(mut p: Parser) {
+    let n = p.open_node(BK_FOR_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.parse_pattern(BF_PATTERN)
+    p.flush_comments()
+    if p.at_kw("in") { p.bump() }
+    p.parse_expr(false)
+    p.flush_comments()
+    if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) }
+    p.flush_comments()
+    if p.at_kw("else") {
+        let el = p.open_node(BK_ELSE_CLAUSE, BF_ALTERNATIVE, FLAG_NAMED)
+        p.bump()
+        if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) }
+        p.close_node(el)
+    }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_loop_expr(mut p: Parser) {
+    let n = p.open_node(BK_LOOP_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.flush_comments()
+    if p.at(.LParen) { p.parse_parameters() }
+    p.flush_comments()
+    if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_match_expr(mut p: Parser) {
+    let n = p.open_node(BK_MATCH_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.parse_expr(false)
+    p.flush_comments()
+    if p.at(.LBrace) { p.parse_match_arms(BK_MATCH_ARM) }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_try_expr(mut p: Parser) {
+    let n = p.open_node(BK_TRY_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.flush_comments()
+    if p.at(.LBrace) {
+        p.parse_block_with_field(BF_BODY)
+    } else {
+        p.parse_expr(true)
+    }
+    p.flush_comments()
+    if p.at_kw("catch") {
+        let cc = p.open_node(BK_CATCH_CLAUSE, BF_ALTERNATIVE, FLAG_NAMED)
+        p.bump()
+        p.flush_comments()
+        if p.at(.LBrace) {
+            p.parse_catch_body()
+        } else {
+            p.parse_expr(true)
+        }
+        p.close_node(cc)
+    }
+    p.close_node(n)
+}
+
+priv fn Parser.parse_provide_expr(mut p: Parser) {
+    let n = p.open_node(BK_PROVIDE_EXPRESSION, BF_NONE, FLAG_NAMED)
+    p.bump()
+    p.flush_comments()
+    if p.at(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
+    p.flush_comments()
+    if p.at(.LBrace) { p.parse_block_with_field(BF_BODY) }
+    p.close_node(n)
+}

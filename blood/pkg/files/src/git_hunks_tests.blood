@@ -1,0 +1,29 @@
+namespace pristine.files
+
+test "parse_unified_hunks extracts 1-based added and modified lines" {
+    let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\n@@ -10,2 +11,0 @@\n-gone1\n-gone2\ndiff --git a/src/b.rs b/src/b.rs\n--- /dev/null\n+++ \"b/src/caf\\303\\251.rs\"\n@@ -0,0 +1,3 @@\n+line1\n+line2\n+line3\n"
+    let hunks = parse_unified_hunks("/repo", patch)
+    let .Some(a_lines) = hunks.lookup("/repo/src/a.rs") else {
+        assert(false)
+        return
+    }
+    assert(a_lines.len() == 2)
+    assert(a_lines.contains(1))
+    assert(a_lines.contains(2))
+    assert(!a_lines.contains(11))
+
+    let .Some(b_lines) = hunks.lookup("/repo/src/café.rs") else {
+        assert(false)
+        return
+    }
+    assert(b_lines.len() == 3)
+    assert(b_lines.contains(1))
+    assert(b_lines.contains(2))
+    assert(b_lines.contains(3))
+}
+
+test "unescape_git_path decodes escapes and octal bytes" {
+    assert(unescape_git_path("a\\tb\\nc") == "a\tb\nc")
+    assert(unescape_git_path("dir/caf\\303\\251.rs") == "dir/café.rs")
+    assert(unescape_git_path("a\\\\b\\\"c") == "a\\b\"c")
+}

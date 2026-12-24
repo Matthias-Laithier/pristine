@@ -1,0 +1,91 @@
+namespace pristine.model
+
+test "glob matches exact descendants and wildcards" {
+    assert(matches_glob("src/api/user.py", "src/api"))
+    assert(matches_glob("src/api/v2/user.py", "src/api/**"))
+    assert(!matches_glob("src/api/v2/user.py", "src/api/*.py"))
+    assert(matches_glob("src/api/user.py", "src/api/*.py"))
+    assert(matches_glob("a/b/c.rs", "**/*.rs"))
+    assert(matches_glob("file1.ts", "file?.ts"))
+    assert(!matches_glob("file/1.ts", "file?.ts"))
+    assert(matches_glob("file_a.ts", "file_[a-z].ts"))
+    assert(!matches_glob("file_1.ts", "file_[a-z].ts"))
+    assert(matches_glob("file_1.ts", "file_[!a-z].ts"))
+    assert(!matches_glob("src/a.rs", ""))
+    assert(matches_glob("src/a.rs", "./src/a.rs"))
+}
+
+test "cwd_exclude_patterns_at adjusts subdirs and siblings" {
+    let pats: Vec<str> = ["vendor/**", "sub/gen/**"]
+    let sub = cwd_exclude_patterns_at(pats, .Some("/repo"), "/repo/sub")
+    assert(sub.len() == 3)
+    assert(sub[2] == "gen/**")
+
+    let sib = cwd_exclude_patterns_at(pats, .Some("/repo"), "/other")
+    assert(sib.len() == 2)
+    assert(sib[0] == "/repo/vendor/**")
+}
+
+test "parse_contract_text valid and rules" {
+    let raw = """
+exclude = ["target/**", "  dist  "]
+layers = ["domain", "app"]
+isolated = ["shared"]
+
+[[boundaries]]
+from = "domain/**"
+forbid = ["infra/**"]
+reason = "keep domain pure"
+
+[[forbidden_imports]]
+module = "requests"
+reason = "use client"
+allow_in = ["src/http/**"]
+
+[[ownership]]
+only_in = ["src/db/**"]
+imports = ["sqlx"]
+reason = "db boundary"
+"""
+    let c = parse_contract_text(raw, "pristine.toml", .Some("/repo")) catch {
+        e => {
+            assert(false)
+            return
+        },
+    }
+    assert(c.has_architecture_rules())
+    assert(c.exclude.len() == 2)
+    assert(c.exclude[1] == "dist")
+    assert(c.boundaries.len() == 1)
+    assert(c.boundaries[0].source == "domain/**")
+    assert(c.forbidden_imports.len() == 1)
+    assert(c.ownership.len() == 1)
+}
+
+test "parse_contract_text rejects unknown key" {
+    let bad = "bogus = true\n"
+    let failed = false
+    let _ = parse_contract_text(bad, "pristine.toml", .None) catch {
+        e => {
+            failed = e.message.contains("unknown key in pristine contract: bogus")
+            Contract.default()
+        },
+    }
+    assert(failed)
+}
+
+test "parse_contract_text rejects empty boundary forbid" {
+    let bad = """
+[[boundaries]]
+from = "a/**"
+forbid = []
+"""
+    let failed = false
+    let _ = parse_contract_text(bad, "pristine.toml", .None) catch {
+        e => {
+            failed = e.message.contains("boundaries[0].forbid must list at least one glob pattern")
+            Contract.default()
+        },
+    }
+    assert(failed)
+}

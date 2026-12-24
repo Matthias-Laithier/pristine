@@ -1,0 +1,1002 @@
+namespace pristine.imports
+
+pub const WILDCARD: str = "*"
+pub const MAX_NAMESPACE_DEPTH: u64 = 3
+pub const PYTHON_SUFFIX: str = ".py"
+pub const PARENT_DIRECTORY: str = ".."
+
+pub struct PythonModule {
+    pub path: str
+    pub name: str
+    pub root: str
+    pub directory: str
+}
+
+pub fn PythonModule.new(path: str, name: str, root: str) -> PythonModule {
+    let (dir, _) = split(path)
+    PythonModule {
+        path: path.clone(),
+        name: name.clone(),
+        root: root.clone(),
+        directory: dir,
+    }
+}
+
+pub fn py_import_bare(line: u64, level: u64, module: str) -> pristine.model.PythonImportRecord {
+    pristine.model.PythonImportRecord {
+        line: line,
+        level: level,
+        module: module.clone(),
+        names: [],
+    }
+}
+
+pub fn fold_identifiers(text: str) -> str {
+    let has_compat = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 0xEF || b == 0xE3 {
+            has_compat = true
+            break
+        }
+    }
+    if !has_compat {
+        return text.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    for ch in text.chars() {
+        if ch >= 0xFF01 && ch <= 0xFF5E {
+            buf.push_byte((ch - 0xFEE0).to_u8())
+        } else if ch == 0x3000 {
+            buf.push_byte(' ')
+        } else if ch < 0x80 {
+            buf.push_byte(ch.to_u8())
+        } else if ch < 0x800 {
+            buf.push_byte((0xC0 | (ch >> 6)).to_u8())
+            buf.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        } else if ch < 0x10000 {
+            buf.push_byte((0xE0 | (ch >> 12)).to_u8())
+            buf.push_byte((0x80 | ((ch >> 6) & 0x3F)).to_u8())
+            buf.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        } else {
+            buf.push_byte((0xF0 | (ch >> 18)).to_u8())
+            buf.push_byte((0x80 | ((ch >> 12) & 0x3F)).to_u8())
+            buf.push_byte((0x80 | ((ch >> 6) & 0x3F)).to_u8())
+            buf.push_byte((0x80 | (ch & 0x3F)).to_u8())
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn classify_import_gate(text: str) -> u8 {
+    let folded = fold_identifiers(text)
+    let gate: u8 = 0
+    let start: u64 = 0
+    let n = folded.len()
+    while start < n {
+        let idx = folded.find_from("import", start) catch { std.NotFound { .. } => break }
+        gate = 1
+        let after = idx + 6
+        let is_mod = after + 7 <= n && folded[after..(after + 7)] == "_module"
+        let is_dunder = idx >= 2 && after + 2 <= n && folded[(idx - 2)..idx] == "__" && folded[after..(after + 2)] == "__"
+        if is_mod || is_dunder {
+            return 2
+        }
+        start = after
+    }
+    gate
+}
+
+pub fn may_have_imports(text: str) -> bool {
+    classify_import_gate(text) != 0
+}
+
+pub fn may_import_dynamically(text: str) -> bool {
+    classify_import_gate(text) == 2
+}
+
+priv fn is_py_ident_byte(b: u8) -> bool {
+    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 0x80
+}
+
+priv fn split_relative_module(raw: str) -> (u64, str) {
+    let level: u64 = 0
+    while level < raw.len() && raw.byte(level) == '.' {
+        level += 1
+    }
+    (level, raw[level..raw.len()].clone())
+}
+
+priv fn py_import_alias_name(f: pristine.syntax.ParsedFile, node: u32) -> str {
+    if pristine.syntax.ParsedFile.kind_of(f, node) == "aliased_import" {
+        match pristine.syntax.ParsedFile.child_by_field(f, node, "name") {
+            .Some(n) => pristine.syntax.ParsedFile.text_of(f, n),
+            .None => "",
+        }
+    } else {
+        pristine.syntax.ParsedFile.text_of(f, node)
+    }
+}
+
+priv fn extract_py_from_import(f: pristine.syntax.ParsedFile, node: u32) -> pristine.model.PythonImportRecord {
+    let module_node = pristine.syntax.ParsedFile.child_by_field(f, node, "module_name")
+    let (level, mod_raw): (u64, str) = match module_node {
+        .Some(mn) => split_relative_module(pristine.syntax.ParsedFile.text_of(f, mn)),
+        .None => (0, ""),
+    }
+    let module = fold_identifiers(mod_raw)
+    let names: Vec<str> = []
+    let kids = pristine.syntax.ParsedFile.named_children(f, node)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(f, child)
+        if kind != "dotted_name" && kind != "aliased_import" {
+            continue
+        }
+        let is_mod = match module_node {
+            .Some(mn) => mn == child,
+            .None => false,
+        }
+        if is_mod {
+            continue
+        }
+        names.push(fold_identifiers(py_import_alias_name(f, child)))
+    }
+    let line = pristine.syntax.ParsedFile.node(f, node).start_row.to_u64() + 1
+    pristine.model.PythonImportRecord {
+        line: line,
+        level: level,
+        module: module,
+        names: move names,
+    }
+}
+
+priv fn extract_py_future_import(f: pristine.syntax.ParsedFile, node: u32) -> pristine.model.PythonImportRecord {
+    let rec = extract_py_from_import(f, node)
+    pristine.model.PythonImportRecord {
+        line: rec.line,
+        level: 0,
+        module: "__future__",
+        names: move rec.names,
+    }
+}
+
+priv fn push_plain_py_imports(f: pristine.syntax.ParsedFile, node: u32, mut out: Vec<pristine.model.PythonImportRecord>) {
+    let line = pristine.syntax.ParsedFile.node(f, node).start_row.to_u64() + 1
+    let kids = pristine.syntax.ParsedFile.named_children(f, node)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(f, child)
+        if kind == "dotted_name" || kind == "aliased_import" {
+            let name = fold_identifiers(py_import_alias_name(f, child))
+            out.push(py_import_bare(line, 0, name))
+        }
+    }
+}
+
+priv fn py_dynamic_import(f: pristine.syntax.ParsedFile, node: u32) -> Option<pristine.model.PythonImportRecord> {
+    if pristine.syntax.ParsedFile.kind_of(f, node) != "call" {
+        return .None
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(f, node, "function") else {
+        return .None
+    }
+    let fk = pristine.syntax.ParsedFile.kind_of(f, func)
+    let name = if fk == "attribute" {
+        match pristine.syntax.ParsedFile.child_by_field(f, func, "attribute") {
+            .Some(attr) => fold_identifiers(pristine.syntax.ParsedFile.text_of(f, attr)),
+            .None => return .None,
+        }
+    } else if fk == "identifier" {
+        fold_identifiers(pristine.syntax.ParsedFile.text_of(f, func))
+    } else {
+        return .None
+    }
+    if name != "import_module" && name != "__import__" {
+        return .None
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(f, node, "arguments") else {
+        return .None
+    }
+    let arg_kids = pristine.syntax.ParsedFile.named_children(f, args)
+    let first_pos: Option<u32> = .None
+    for i in 0..arg_kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(f, arg_kids[i]) != "keyword_argument" {
+            first_pos = .Some(arg_kids[i])
+            break
+        }
+    }
+    let .Some(arg) = first_pos else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(f, arg) != "string" {
+        return .None
+    }
+    let akids = pristine.syntax.ParsedFile.named_children(f, arg)
+    for i in 0..akids.len() {
+        if pristine.syntax.ParsedFile.kind_of(f, akids[i]) == "interpolation" {
+            return .None
+        }
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(f, arg)
+    let .Some(mod_name) = pristine.syntax.python_string_value(raw) else {
+        return .None
+    }
+    if mod_name.is_empty() || mod_name.starts_with(".") {
+        return .None
+    }
+    let line = pristine.syntax.ParsedFile.node(f, node).start_row.to_u64() + 1
+    .Some(py_import_bare(line, 0, mod_name))
+}
+
+priv fn record_py_statement(f: pristine.syntax.ParsedFile, node: u32, mut out: Vec<pristine.model.PythonImportRecord>) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(f, node)
+    if kind == "import_statement" {
+        push_plain_py_imports(f, node, mut out)
+        return true
+    }
+    if kind == "import_from_statement" {
+        out.push(extract_py_from_import(f, node))
+        return true
+    }
+    if kind == "future_import_statement" {
+        out.push(extract_py_future_import(f, node))
+        return true
+    }
+    false
+}
+
+priv fn push_py_named_children(f: pristine.syntax.ParsedFile, node: u32, mut stack: Vec<u32>) {
+    let kids = pristine.syntax.ParsedFile.named_children(f, node)
+    for i in 0..kids.len() {
+        stack.push(kids[i])
+    }
+}
+
+priv fn push_py_block_field(f: pristine.syntax.ParsedFile, node: u32, field: str, mut stack: Vec<u32>) {
+    if pristine.syntax.ParsedFile.child_by_field(f, node, field) is .Some(blk) {
+        push_py_named_children(f, blk, mut stack)
+    }
+}
+
+priv fn push_py_nested(f: pristine.syntax.ParsedFile, node: u32, mut stack: Vec<u32>) {
+    let kind = pristine.syntax.ParsedFile.kind_of(f, node)
+    if kind == "decorated_definition" {
+        if pristine.syntax.ParsedFile.child_by_field(f, node, "definition") is .Some(defn) {
+            stack.push(defn)
+        }
+    } else if kind == "function_definition" || kind == "class_definition" || kind == "with_statement" || kind == "match_statement" {
+        push_py_block_field(f, node, "body", mut stack)
+    } else if kind == "case_clause" {
+        push_py_block_field(f, node, "consequence", mut stack)
+    } else if kind == "except_clause" {
+        let kids = pristine.syntax.ParsedFile.named_children(f, node)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(f, kids[i]) == "block" {
+                push_py_named_children(f, kids[i], mut stack)
+                break
+            }
+        }
+    } else if kind == "if_statement" || kind == "elif_clause" {
+        push_py_block_field(f, node, "consequence", mut stack)
+        if pristine.syntax.ParsedFile.child_by_field(f, node, "alternative") is .Some(alt) {
+            if pristine.syntax.ParsedFile.kind_of(f, alt) == "else_clause" {
+                push_py_block_field(f, alt, "body", mut stack)
+            } else {
+                stack.push(alt)
+            }
+        }
+    } else if kind == "for_statement" || kind == "while_statement" {
+        push_py_block_field(f, node, "body", mut stack)
+        if pristine.syntax.ParsedFile.child_by_field(f, node, "alternative") is .Some(alt) {
+            if pristine.syntax.ParsedFile.kind_of(f, alt) == "else_clause" {
+                push_py_block_field(f, alt, "body", mut stack)
+            } else {
+                stack.push(alt)
+            }
+        }
+    } else if kind == "try_statement" {
+        push_py_block_field(f, node, "body", mut stack)
+        let kids = pristine.syntax.ParsedFile.named_children(f, node)
+        for i in 0..kids.len() {
+            let ck = pristine.syntax.ParsedFile.kind_of(f, kids[i])
+            if ck == "except_clause" {
+                stack.push(kids[i])
+            } else if ck == "else_clause" {
+                push_py_block_field(f, kids[i], "body", mut stack)
+            } else if ck == "finally_clause" {
+                let fkids = pristine.syntax.ParsedFile.named_children(f, kids[i])
+                for j in 0..fkids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(f, fkids[j]) == "block" {
+                        push_py_named_children(f, fkids[j], mut stack)
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_python_imports(f: pristine.syntax.ParsedFile) -> Vec<pristine.model.PythonImportRecord> {
+    let gate = classify_import_gate(f.text)
+    if gate == 0 {
+        return []
+    }
+    let out: Vec<pristine.model.PythonImportRecord> = []
+    let root = pristine.syntax.ParsedFile.root(f)
+    if gate == 2 {
+        let queue: Vec<u32> = [root]
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            if record_py_statement(f, cur, mut out) {
+                continue
+            }
+            if py_dynamic_import(f, cur) is .Some(dyn_imp) {
+                out.push(dyn_imp)
+            }
+            push_py_named_children(f, cur, mut queue)
+        }
+        return out
+    }
+    let stack: Vec<u32> = []
+    push_py_named_children(f, root, mut stack)
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        if !record_py_statement(f, cur, mut out) {
+            push_py_nested(f, cur, mut stack)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn python_imports(text: str) -> Vec<pristine.model.PythonImportRecord> needs { pristine.ts_ffi.TsC } {
+    if !may_have_imports(text) {
+        return []
+    }
+    let parsed = pristine.syntax.ParsedFile.parse("<python>", .Python, text, false)
+    extract_python_imports(parsed)
+}
+
+priv fn strip_py_line_comment(s: str) -> str {
+    if !s.contains("#") {
+        return s.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '#' {
+            while i < n && s.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn listed_names(listing: str) -> Vec<str> {
+    let cleaned = strip_py_line_comment(listing)
+    let buf = std.bytes.Bytes.with_capacity(cleaned.len())
+    for i in 0..cleaned.len() {
+        let b = cleaned.byte(i)
+        if b == '(' || b == ')' || b == ',' || b == '\\' {
+            buf.push_byte(',')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let norm = buf.to_str() catch { std.Malformed { .. } => cleaned }
+    let parts = norm.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let entry = parts[i].trim()
+        if entry.is_empty() {
+            continue
+        }
+        let words = entry.split(" ")
+        let first = words[0].trim()
+        if !first.is_empty() && first != WILDCARD {
+            out.push(first)
+        }
+    }
+    out
+}
+
+priv fn read_py_ident_or_dots(s: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < s.len() && (is_py_ident_byte(s.byte(i)) || s.byte(i) == '.') {
+        i += 1
+    }
+    (s[start..i].clone(), i)
+}
+
+priv fn skip_py_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_py_continued(s: str, pos: u64) -> (str, u64) {
+    let i = pos
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ';' {
+            break
+        }
+        if b == '\\' && i + 1 < n && s.byte(i + 1) == '\n' {
+            i += 2
+            continue
+        }
+        if b == '\n' {
+            break
+        }
+        i += 1
+    }
+    (s[pos..i].clone(), i)
+}
+
+pub fn candidate_imports(text: str) -> Vec<pristine.model.PythonImportRecord> {
+    if !may_have_imports(text) {
+        return []
+    }
+    let folded = fold_identifiers(text)
+    let out: Vec<pristine.model.PythonImportRecord> = []
+    let line: u64 = 1
+    let i: u64 = 0
+    let n = folded.len()
+    while i < n {
+        let b = folded.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        if i > 0 && is_py_ident_byte(folded.byte(i - 1)) {
+            i += 1
+            continue
+        }
+        if i + 5 <= n && folded[i..(i + 4)] == "from" && (folded.byte(i + 4) == ' ' || folded.byte(i + 4) == '\t') {
+            let p1 = skip_py_ws(folded, i + 4)
+            let (raw_mod, p2) = read_py_ident_or_dots(folded, p1)
+            let p3 = skip_py_ws(folded, p2)
+            if p3 + 7 <= n && folded[p3..(p3 + 6)] == "import" && (folded.byte(p3 + 6) == ' ' || folded.byte(p3 + 6) == '\t' || folded.byte(p3 + 6) == '(') {
+                let p4 = skip_py_ws(folded, p3 + 6)
+                let (level, dotted) = split_relative_module(raw_mod)
+                let (listing, next_pos) = if p4 < n && folded.byte(p4) == '(' {
+                    let close = folded.find_from(")", p4 + 1) catch { std.NotFound { .. } => n }
+                    let end = if close < n { close + 1 } else { n }
+                    (folded[(p4 + 1)..close].clone(), end)
+                } else {
+                    scan_py_continued(folded, p4)
+                }
+                let names = listed_names(listing)
+                out.push(pristine.model.PythonImportRecord {
+                    line: line,
+                    level: level,
+                    module: dotted,
+                    names: move names,
+                })
+                i = next_pos
+                continue
+            }
+        }
+        if i + 7 <= n && folded[i..(i + 6)] == "import" && (folded.byte(i + 6) == ' ' || folded.byte(i + 6) == '\t') {
+            let p1 = skip_py_ws(folded, i + 6)
+            let (listing, next_pos) = scan_py_continued(folded, p1)
+            let names = listed_names(listing)
+            for j in 0..names.len() {
+                out.push(py_import_bare(line, 0, names[j]))
+            }
+            i = next_pos
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn join_loc(base: str, relative: str) -> str {
+    if relative.is_empty() {
+        return base.clone()
+    }
+    if relative.contains("//") {
+        return normpath(join(base, relative))
+    }
+    if base == "." {
+        relative.clone()
+    } else if base == "/" {
+        "/${relative}"
+    } else {
+        "${base}/${relative}"
+    }
+}
+
+priv fn insert_prefix_chain(mut prefixes: Set<str>, module: str) {
+    let cur = module.clone()
+    while !cur.is_empty() && !prefixes.contains(cur) {
+        prefixes.insert(cur.clone())
+        match pristine.files.rsplit_once(cur, '.') {
+            .Some((parent, _)) => { cur = parent },
+            .None => { cur = "" },
+        }
+    }
+}
+
+pub fn dotted_prefixes(imports: [pristine.model.PythonImportRecord]) -> Set<str> {
+    let prefixes: Set<str> = Set.new()
+    for i in 0..imports.len() {
+        let stmt = imports[i]
+        if stmt.level != 0 || stmt.module.is_empty() {
+            continue
+        }
+        for j in 0..stmt.names.len() {
+            prefixes.insert("${stmt.module}.${stmt.names[j]}")
+        }
+        insert_prefix_chain(mut prefixes, stmt.module)
+    }
+    prefixes
+}
+
+pub fn package_chain(path: str, package_dirs: Set<str>) -> (str, Vec<str>) {
+    let (directory, base) = split(path)
+    let parts: Vec<str> = []
+    if base != PACKAGE_INIT {
+        let stem_len = if base.len() >= PYTHON_SUFFIX.len() { base.len() - PYTHON_SUFFIX.len() } else { 0 }
+        parts.push(base[0..stem_len].clone())
+    }
+    let dir = directory.clone()
+    while !dir.is_empty() && package_dirs.contains(dir) {
+        let (parent, name) = split(dir)
+        dir = parent
+        parts.push(name)
+    }
+    let rev: Vec<str> = Vec.with_capacity(parts.len())
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        rev.push(parts[i].clone())
+    }
+    (dir, rev)
+}
+
+pub fn enclosing_namespace(root: str, top_level: str, imported_prefixes: Set<str>) -> (str, str) {
+    let best_root = root.clone()
+    let directory = root.clone()
+    let prefix = ""
+    let ns_out = ""
+    for _ in 0..MAX_NAMESPACE_DEPTH {
+        let (parent, name) = split(directory)
+        if name.is_empty() {
+            break
+        }
+        prefix = "${name}.${prefix}"
+        directory = parent
+        if imported_prefixes.contains("${prefix}${top_level}") {
+            best_root = directory.clone()
+            ns_out = prefix.clone()
+        }
+    }
+    (best_root, ns_out)
+}
+
+pub fn python_module(path: str, package_dirs: Set<str>, imported_prefixes: Set<str>) -> Option<PythonModule> {
+    let (root, parts) = package_chain(path, package_dirs)
+    if parts.is_empty() {
+        return .None
+    }
+    let top_level = parts[0].clone()
+    let (eff_root, ns_prefix) = enclosing_namespace(root, top_level, imported_prefixes)
+    let name = "${ns_prefix}${top_level}"
+    for i in 1..parts.len() {
+        name.push(".")
+        name.push(parts[i])
+    }
+    .Some(PythonModule.new(path, name, eff_root))
+}
+
+pub fn module_loc(m: PythonModule) -> str {
+    if m.path.ends_with("/__init__.py") || m.path == PACKAGE_INIT {
+        normpath(m.directory)
+    } else {
+        let end = if m.path.len() >= PYTHON_SUFFIX.len() { m.path.len() - PYTHON_SUFFIX.len() } else { 0 }
+        m.path[0..end].clone()
+    }
+}
+
+pub fn shared_depth(first: str, second: str) -> u64 {
+    let a = first.split("/")
+    let b = second.split("/")
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let count: u64 = 0
+    for i in 0..n {
+        if a[i] == b[i] {
+            count += 1
+        } else {
+            break
+        }
+    }
+    count
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn sibling_source_roots(root: str) -> Set<str> {
+    let leading = if root.starts_with("/") { "/" } else { "" }
+    let raw = root.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw.len() {
+        if !raw[i].is_empty() && raw[i] != "." {
+            parts.push(raw[i].clone())
+        }
+    }
+    let idx_opt: Option<u64> = .None
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let low = ascii_lower_str(parts[i])
+        if low == "tests" || low == "test" {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let out: Set<str> = Set.new()
+    let .Some(idx) = idx_opt else {
+        return out
+    }
+    let head = parts.slice(0, idx)
+    let prefix = "${leading}${std.text.join(head, "/")}"
+    out.insert(join(prefix, "src"))
+    out.insert(prefix)
+    out
+}
+
+pub struct ModuleIndex {
+    pub by_name: Map<str, Vec<PythonModule>>
+    pub by_location: Map<str, str>
+    pub parent_modules: Set<str>
+    pub location_parents: Set<str>
+}
+
+priv fn push_module_entry(mut by_name: Map<str, Vec<PythonModule>>, m: PythonModule) {
+    let list: Vec<PythonModule> = match by_name.get_view(m.name) {
+        .Some(existing) => {
+            let v: Vec<PythonModule> = Vec.with_capacity(existing.len() + 1)
+            for i in 0..existing.len() {
+                v.push(existing[i].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    list.push(m.clone())
+    by_name.insert(m.name.clone(), move list)
+}
+
+pub fn ModuleIndex.new(modules: [PythonModule]) -> ModuleIndex {
+    let by_name: Map<str, Vec<PythonModule>> = Map.new()
+    let by_location: Map<str, str> = Map.new()
+    for i in 0..modules.len() {
+        let m = modules[i]
+        push_module_entry(mut by_name, m)
+        if m.name.starts_with("src.") {
+            let stripped = m.name[4..m.name.len()].clone()
+            let alias = PythonModule.new(m.path, stripped, join(m.root, "src"))
+            push_module_entry(mut by_name, alias)
+        }
+        by_location.insert(module_loc(m), m.path.clone())
+    }
+    let parent_modules: Set<str> = Set.new()
+    let name_keys = by_name.keys_view()
+    for i in 0..name_keys.len() {
+        if pristine.files.rsplit_once(name_keys[i], '.') is .Some((parent, _)) {
+            parent_modules.insert(parent)
+        }
+    }
+    let location_parents: Set<str> = Set.new()
+    let loc_keys = by_location.keys_view()
+    for i in 0..loc_keys.len() {
+        match pristine.files.rsplit_once(loc_keys[i], '/') {
+            .Some((parent, _)) => { location_parents.insert(parent) },
+            .None => { location_parents.insert(".") },
+        }
+    }
+    ModuleIndex {
+        by_name: move by_name,
+        by_location: move by_location,
+        parent_modules: move parent_modules,
+        location_parents: move location_parents,
+    }
+}
+
+priv fn py_relative_base(directory: str, level: u64) -> str {
+    if level <= 1 {
+        return normpath(directory)
+    }
+    let parents: Vec<str> = []
+    for _ in 0..(level - 1) {
+        parents.push(PARENT_DIRECTORY.clone())
+    }
+    normpath(join(directory, std.text.join(parents, "/")))
+}
+
+pub fn ModuleIndex.absolute(idx: ModuleIndex, importer: PythonModule, name: str) -> Option<str> {
+    let .Some(candidates) = idx.by_name.get_view(name) else {
+        return .None
+    }
+    if candidates.len() == 1 && (candidates[0].root == importer.root || name.contains(".")) {
+        return .Some(candidates[0].path.clone())
+    }
+    let alt_root: Option<str> = if importer.name.starts_with("src.") {
+        .Some(join(importer.root, "src"))
+    } else {
+        .None
+    }
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        let match_alt = match alt_root {
+            .Some(ar) => ar == c.root,
+            .None => false,
+        }
+        if c.root == importer.root || match_alt {
+            return .Some(c.path.clone())
+        }
+    }
+    let sibling_roots = sibling_source_roots(importer.root)
+    if sibling_roots.len() > 0 {
+        let hit: Option<str> = .None
+        let count: u64 = 0
+        for i in 0..candidates.len() {
+            if sibling_roots.contains(candidates[i].root) {
+                hit = .Some(candidates[i].path.clone())
+                count += 1
+            }
+        }
+        if count == 1 {
+            return hit
+        }
+    }
+    if !name.contains(".") {
+        return .None
+    }
+    let best_depth: u64 = 0
+    let best_path = ""
+    let tie = false
+    for i in 0..candidates.len() {
+        let d = shared_depth(importer.path, candidates[i].path)
+        if i == 0 || d > best_depth {
+            best_depth = d
+            best_path = candidates[i].path.clone()
+            tie = false
+        } else if d == best_depth {
+            tie = true
+        }
+    }
+    if candidates.len() > 0 && !tie {
+        .Some(best_path)
+    } else {
+        .None
+    }
+}
+
+pub fn ModuleIndex.relative(idx: ModuleIndex, importer: PythonModule, level: u64, name: str) -> Option<str> {
+    let base = py_relative_base(importer.directory, level)
+    let location = join_loc(base, name.replace(".", "/"))
+    idx.by_location.lookup(location)
+}
+
+pub fn ModuleIndex.resolve(idx: ModuleIndex, importer: PythonModule, level: u64, name: str) -> Option<str> {
+    if level == 0 {
+        ModuleIndex.absolute(idx, importer, name)
+    } else {
+        ModuleIndex.relative(idx, importer, level, name)
+    }
+}
+
+pub fn ModuleIndex.targets(idx: ModuleIndex, importer: PythonModule, stmt: pristine.model.PythonImportRecord) -> Vec<str> {
+    if stmt.names.is_empty() {
+        return match ModuleIndex.resolve(idx, importer, stmt.level, stmt.module) {
+            .Some(t) => [t],
+            .None => [],
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    if stmt.level == 0 {
+        let fallback = ModuleIndex.absolute(idx, importer, stmt.module)
+        if !stmt.module.is_empty() && !idx.parent_modules.contains(stmt.module) {
+            return match fallback {
+                .Some(t) => [t],
+                .None => [],
+            }
+        }
+        for i in 0..stmt.names.len() {
+            let sub = if stmt.module.is_empty() {
+                stmt.names[i].clone()
+            } else {
+                "${stmt.module}.${stmt.names[i]}"
+            }
+            let hit: Option<str> = match ModuleIndex.absolute(idx, importer, sub) {
+                .Some(t) => .Some(t),
+                .None => fallback.clone(),
+            }
+            if hit is .Some(t) {
+                if seen.insert(t.clone()) {
+                    out.push(t)
+                }
+            }
+        }
+        return out
+    }
+    let base = py_relative_base(importer.directory, stmt.level)
+    let mod_loc = join_loc(base, stmt.module.replace(".", "/"))
+    let fallback = idx.by_location.lookup(mod_loc)
+    if !idx.location_parents.contains(mod_loc) {
+        return match fallback {
+            .Some(t) => [t],
+            .None => [],
+        }
+    }
+    for i in 0..stmt.names.len() {
+        let rel = stmt.names[i].replace(".", "/")
+        let hit: Option<str> = match idx.by_location.lookup(join_loc(mod_loc, rel)) {
+            .Some(t) => .Some(t),
+            .None => fallback.clone(),
+        }
+        if hit is .Some(t) {
+            if seen.insert(t.clone()) {
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+pub fn python_modules(paths: [str], candidates: [pristine.model.PythonImportRecord]) -> Vec<PythonModule> {
+    let package_dirs: Set<str> = Set.new()
+    for i in 0..paths.len() {
+        if paths[i] == PACKAGE_INIT || paths[i].ends_with("/__init__.py") {
+            package_dirs.insert(dirname(paths[i]))
+        }
+    }
+    let prefixes = dotted_prefixes(candidates)
+    let out: Vec<PythonModule> = []
+    for i in 0..paths.len() {
+        if python_module(paths[i], package_dirs, prefixes) is .Some(m) {
+            out.push(m)
+        }
+    }
+    out
+}
+
+pub fn module_edges(
+    idx: ModuleIndex,
+    modules: [PythonModule],
+    imports: Map<str, Vec<pristine.model.PythonImportRecord>>,
+) -> Vec<ImportEdge> {
+    let edges: Vec<ImportEdge> = []
+    for i in 0..modules.len() {
+        let m = modules[i]
+        let .Some(stmts) = imports.get_view(m.path) else {
+            continue
+        }
+        for j in 0..stmts.len() {
+            let stmt = stmts[j]
+            let simple = stmt.level == 0
+                && (stmt.names.is_empty()
+                    || (!stmt.module.is_empty() && !idx.parent_modules.contains(stmt.module)))
+            if simple {
+                if ModuleIndex.absolute(idx, m, stmt.module) is .Some(target) {
+                    edges.push(ImportEdge.new(m.path, target, stmt.line))
+                }
+                continue
+            }
+            let targets = ModuleIndex.targets(idx, m, stmt)
+            for k in 0..targets.len() {
+                edges.push(ImportEdge.new(m.path, targets[k], stmt.line))
+            }
+        }
+    }
+    edges
+}
+
+pub fn resolve_python_imports(
+    paths: [str],
+    imports_by_path: Map<str, Vec<pristine.model.PythonImportRecord>>,
+) -> Vec<ImportEdge> {
+    let all_stmts: Vec<pristine.model.PythonImportRecord> = []
+    for i in 0..paths.len() {
+        if imports_by_path.get_view(paths[i]) is .Some(stmts) {
+            for j in 0..stmts.len() {
+                all_stmts.push(stmts[j].clone())
+            }
+        }
+    }
+    let modules = python_modules(paths, all_stmts.view_of())
+    let idx = ModuleIndex.new(modules.view_of())
+    module_edges(idx, modules.view_of(), imports_by_path)
+}
+
+pub fn read_all_python_edges(
+    files: [SourceFile],
+    pre_parsed: Option<Map<str, Vec<pristine.model.PythonImportRecord>>>,
+) -> Vec<ImportEdge> needs { pristine.ts_ffi.TsC } {
+    let parsed: Map<str, Vec<pristine.model.PythonImportRecord>> = Map.new()
+    let paths: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let f = files[i]
+        let stmts = match pre_parsed {
+            .Some(pp) => match pp.lookup(f.path) {
+                .Some(s) => s,
+                .None => python_imports(f.content),
+            },
+            .None => python_imports(f.content),
+        }
+        paths.push(f.path.clone())
+        parsed.insert(f.path.clone(), move stmts)
+    }
+    resolve_python_imports(paths.view_of(), parsed)
+}
+
+pub fn read_python_edges(files: [SourceFile]) -> Vec<ImportEdge> needs { pristine.ts_ffi.TsC } {
+    let candidates: Map<str, Vec<pristine.model.PythonImportRecord>> = Map.new()
+    let paths: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let f = files[i]
+        paths.push(f.path.clone())
+        candidates.insert(f.path.clone(), candidate_imports(f.content))
+    }
+    let possible = resolve_python_imports(paths.view_of(), candidates)
+    let comps = cyclic_components(dependency_graph(possible.view_of()))
+    if comps.is_empty() {
+        return []
+    }
+    let suspects: Set<str> = Set.new()
+    for i in 0..comps.len() {
+        let items = comps[i].items_view()
+        for j in 0..items.len() {
+            suspects.insert(items[j].clone())
+        }
+    }
+    let exact: Map<str, Vec<pristine.model.PythonImportRecord>> = Map.new()
+    for i in 0..files.len() {
+        let f = files[i]
+        if suspects.contains(f.path) {
+            exact.insert(f.path.clone(), python_imports(f.content))
+        }
+    }
+    resolve_python_imports(paths.view_of(), exact)
+}
+
+pub fn python_external_imports(text: str) -> Vec<(str, u64)> needs { pristine.ts_ffi.TsC } {
+    let imps = python_imports(text)
+    let out: Vec<(str, u64)> = []
+    for i in 0..imps.len() {
+        if imps[i].level == 0 && !imps[i].module.is_empty() {
+            out.push((imps[i].module.clone(), imps[i].line))
+        }
+    }
+    out
+}

@@ -1,0 +1,271 @@
+namespace pristine.imports
+
+pub struct ImportCycle {
+    pub path: Vec<str>
+    pub component_size: u64
+}
+
+pub fn dependency_graph(edges: [ImportEdge]) -> Map<str, Vec<str>> {
+    let targets: Map<str, Set<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.target == e.source {
+            continue
+        }
+        let set: Set<str> = match targets.get_view(e.source) {
+            .Some(existing) => {
+                let s: Set<str> = Set.new()
+                let items = existing.items_view()
+                for j in 0..items.len() {
+                    s.insert(items[j].clone())
+                }
+                s
+            },
+            .None => Set.new(),
+        }
+        set.insert(e.target.clone())
+        targets.insert(e.source.clone(), move set)
+    }
+    let out: Map<str, Vec<str>> = Map.new()
+    let keys = targets.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let list: Vec<str> = []
+        if targets.get_view(k) is .Some(set) {
+            let items = set.items_view()
+            for j in 0..items.len() {
+                list.push(items[j].clone())
+            }
+        }
+        list.sort_by { a, b => compare_str(a, b) }
+        out.insert(k.clone(), move list)
+    }
+    out
+}
+
+priv struct SccFrame {
+    node: str
+    index: u64
+}
+
+priv struct SccState {
+    graph: Map<str, Vec<str>>
+    discovery: Map<str, u64>
+    lowlink: Map<str, u64>
+    open_nodes: Vec<str>
+    open_set: Set<str>
+    pending: Vec<SccFrame>
+    components: Vec<Vec<str>>
+    next_order: u64
+}
+
+priv fn scc_new(graph: Map<str, Vec<str>>) -> SccState {
+    SccState {
+        graph: graph.clone(),
+        discovery: Map.new(),
+        lowlink: Map.new(),
+        open_nodes: [],
+        open_set: Set.new(),
+        pending: [],
+        components: [],
+        next_order: 0,
+    }
+}
+
+priv fn scc_enter(mut st: SccState, node: str) {
+    let order = st.next_order
+    st.next_order = order + 1
+    st.discovery.insert(node.clone(), order)
+    st.lowlink.insert(node.clone(), order)
+    st.open_nodes.push(node.clone())
+    st.open_set.insert(node.clone())
+    st.pending.push(SccFrame { node: node.clone(), index: 0 })
+}
+
+priv fn scc_pop_component(mut st: SccState, node: str) {
+    let comp: Vec<str> = []
+    while st.open_nodes.len() > 0 {
+        let popped = st.open_nodes.pop() catch { std.NotFound { .. } => break }
+        let _ = st.open_set.remove(popped)
+        comp.push(popped.clone())
+        if popped == node {
+            st.components.push(move comp)
+            return
+        }
+    }
+}
+
+priv fn scc_leave(mut st: SccState, node: str) {
+    let _ = st.pending.pop() catch { std.NotFound { .. } => return }
+    if st.pending.len() > 0 {
+        let parent_node = st.pending[st.pending.len() - 1].node.clone()
+        let low = st.lowlink.lookup(node) ?? 0
+        let p_low = st.lowlink.lookup(parent_node) ?? low
+        if low < p_low {
+            st.lowlink.insert(parent_node, low)
+        }
+    }
+    let node_low = st.lowlink.lookup(node) ?? 0
+    let node_disc = st.discovery.lookup(node) ?? 0
+    if node_low == node_disc {
+        scc_pop_component(mut st, node)
+    }
+}
+
+priv fn scc_explore(mut st: SccState, start: str) {
+    scc_enter(mut st, start)
+    while st.pending.len() > 0 {
+        let top_idx = st.pending.len() - 1
+        let node = st.pending[top_idx].node.clone()
+        let cursor = st.pending[top_idx].index
+        let succ_len: u64 = match st.graph.get_view(node) {
+            .Some(list) => list.len(),
+            .None => 0,
+        }
+        if cursor >= succ_len {
+            scc_leave(mut st, node)
+            continue
+        }
+        let successor = match st.graph.get_view(node) {
+            .Some(list) => list[cursor].clone(),
+            .None => "",
+        }
+        st.pending[top_idx].index = cursor + 1
+        if !st.discovery.contains(successor) {
+            scc_enter(mut st, successor)
+        } else if st.open_set.contains(successor) {
+            let order = st.discovery.lookup(successor) ?? 0
+            let cur_low = st.lowlink.lookup(node) ?? order
+            if order < cur_low {
+                st.lowlink.insert(node, order)
+            }
+        }
+    }
+}
+
+pub fn find_sccs(graph: Map<str, Vec<str>>) -> Vec<Vec<str>> {
+    let nodes: Vec<str> = []
+    let keys = graph.keys_view()
+    for i in 0..keys.len() {
+        nodes.push(keys[i].clone())
+    }
+    nodes.sort_by { a, b => compare_str(a, b) }
+    let st = scc_new(graph)
+    for i in 0..nodes.len() {
+        if !st.discovery.contains(nodes[i]) {
+            scc_explore(mut st, nodes[i])
+        }
+    }
+    st.components
+}
+
+pub fn cyclic_components(graph: Map<str, Vec<str>>) -> Vec<Set<str>> {
+    let sccs = find_sccs(graph)
+    let out: Vec<Set<str>> = []
+    for i in 0..sccs.len() {
+        if sccs[i].len() > 1 {
+            let s: Set<str> = Set.new()
+            for j in 0..sccs[i].len() {
+                s.insert(sccs[i][j].clone())
+            }
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn reconstruct_cycle_path(parents: Map<str, str>, node: str, start: str) -> Vec<str> {
+    let rev: Vec<str> = [node.clone()]
+    let cur = node.clone()
+    while cur != start {
+        let .Some(p) = parents.lookup(cur) else {
+            return []
+        }
+        rev.push(p.clone())
+        cur = p
+    }
+    let path: Vec<str> = Vec.with_capacity(rev.len() + 1)
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        path.push(rev[i].clone())
+    }
+    path.push(start.clone())
+    path
+}
+
+pub fn shortest_cycle(graph: Map<str, Vec<str>>, members: Set<str>, start: str) -> Vec<str> {
+    let parents: Map<str, str> = Map.new()
+    let queue: Vec<str> = [start.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let node = queue[head].clone()
+        head += 1
+        let has_return = false
+        let fresh: Vec<str> = []
+        if graph.get_view(node) is .Some(succs) {
+            for i in 0..succs.len() {
+                let s = succs[i]
+                if s == start {
+                    has_return = true
+                    break
+                }
+                if members.contains(s) && !parents.contains(s) && s != start {
+                    fresh.push(s.clone())
+                }
+            }
+        }
+        if has_return {
+            return reconstruct_cycle_path(parents, node, start)
+        }
+        for i in 0..fresh.len() {
+            let s = fresh[i].clone()
+            if !parents.contains(s) {
+                parents.insert(s.clone(), node.clone())
+                queue.push(move s)
+            }
+        }
+    }
+    []
+}
+
+pub fn import_cycles(graph: Map<str, Vec<str>>, checked: Set<str>) -> Vec<ImportCycle> {
+    let comps = cyclic_components(graph)
+    let out: Vec<ImportCycle> = []
+    for i in 0..comps.len() {
+        let comp = comps[i]
+        let items = comp.items_view()
+        let start_opt: Option<str> = .None
+        for j in 0..items.len() {
+            let m = items[j]
+            if checked.contains(m) {
+                match start_opt {
+                    .None => { start_opt = .Some(m.clone()) },
+                    .Some(best) => {
+                        if compare_str(m, best) == .Less {
+                            start_opt = .Some(m.clone())
+                        }
+                    },
+                }
+            }
+        }
+        if start_opt is .Some(start) {
+            let path = shortest_cycle(graph, comp, start)
+            out.push(ImportCycle {
+                path: move path,
+                component_size: comp.len(),
+            })
+        }
+    }
+    out
+}
+
+pub fn find_cycles(edges: [ImportEdge]) -> Vec<ImportCycle> {
+    let graph = dependency_graph(edges)
+    let checked: Set<str> = Set.new()
+    for i in 0..edges.len() {
+        checked.insert(edges[i].source.clone())
+        checked.insert(edges[i].target.clone())
+    }
+    import_cycles(graph, checked)
+}

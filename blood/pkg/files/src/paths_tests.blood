@@ -1,0 +1,49 @@
+namespace pristine.files
+
+test "path ops normalize, split, join, and check ancestry" {
+    assert(normpath("") == ".")
+    assert(normpath("a/b/../c/./d") == "a/c/d")
+    assert(normpath("/a/b/../c") == "/a/c")
+    assert(normpath("/../a") == "/a")
+    assert(normpath("../a/b") == "../a/b")
+    assert(normpath("///a//b") == "/a/b")
+    assert(normpath("//a/b") == "//a/b")
+
+    assert(dirname("a/b/c.rs") == "a/b")
+    assert(dirname("/a") == "/")
+    assert(dirname("a.rs") == "")
+    assert(basename("a/b/c.rs") == "c.rs")
+    assert(basename("c.rs") == "c.rs")
+
+    assert(join_path("a/b", "c.rs") == "a/b/c.rs")
+    assert(join_path("a/b/", "c.rs") == "a/b/c.rs")
+    assert(join_path("a/b", "/abs/c.rs") == "/abs/c.rs")
+    assert(join_path("", "c.rs") == "c.rs")
+
+    assert(python_name("/a/b/file.blood") == "file.blood")
+    assert(python_name("/") == "")
+    assert(python_suffix("file.tar.gz") == ".gz")
+    assert(python_suffix(".gitignore") == "")
+    assert(extension("src/main.blood") == ".blood")
+
+    let (r1, e1) = splitext("src/main.blood")
+    assert(r1 == "src/main")
+    assert(e1 == ".blood")
+    let (r2, e2) = splitext("src/.gitignore")
+    assert(r2 == "src/.gitignore")
+    assert(e2 == "")
+    let (r3, e3) = splitext("dir.v1/file")
+    assert(r3 == "dir.v1/file")
+    assert(e3 == "")
+
+    assert(relative_to("/repo/src/main.rs", "/repo") == "src/main.rs")
+    assert(relative_to("/repo", "/repo") == ".")
+    assert(relative_to("/other/a.rs", "/repo") == "/other/a.rs")
+
+    assert(is_ancestor("/repo", "/repo/src/a.rs"))
+    assert(!is_ancestor("/repo", "/repo2/src/a.rs"))
+    assert(!is_ancestor("/repo", "/repo"))
+    assert(is_ancestor("/", "/a"))
+    assert(is_ancestor(".", "a/b"))
+    assert(is_ancestor("./src", "src/main.rs"))
+}

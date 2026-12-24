@@ -1,0 +1,736 @@
+namespace pristine.imports
+
+pub const TSCONFIG_NAMES: [str; 3] = ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"]
+pub const CONFIG_DIR_MARKER: str = r"${configDir}"
+
+pub struct TsPathRule {
+    pub pattern: str
+    pub base_dir: str
+    pub targets: Vec<str>
+    pub has_wildcard: bool
+    pub prefix: str
+    pub suffix: str
+}
+
+pub fn TsPathRule.new(pattern: str, base_dir: str, targets: Vec<str>) -> TsPathRule {
+    let star_idx = pattern.find("*") catch { std.NotFound { .. } => pattern.len() }
+    if star_idx < pattern.len() {
+        TsPathRule {
+            pattern: pattern.clone(),
+            base_dir: base_dir.clone(),
+            targets: targets.clone(),
+            has_wildcard: true,
+            prefix: pattern[0..star_idx].clone(),
+            suffix: pattern[(star_idx + 1)..pattern.len()].clone(),
+        }
+    } else {
+        TsPathRule {
+            pattern: pattern.clone(),
+            base_dir: base_dir.clone(),
+            targets: targets.clone(),
+            has_wildcard: false,
+            prefix: pattern.clone(),
+            suffix: "",
+        }
+    }
+}
+
+pub struct TsPathConfig {
+    pub base_dirs: Vec<str>
+    pub rules: Vec<TsPathRule>
+}
+
+pub fn TsPathConfig.empty() -> TsPathConfig {
+    TsPathConfig { base_dirs: [], rules: [] }
+}
+
+pub fn norm_path(base_dir: str, relative: str) -> str {
+    normpath(join(base_dir, relative))
+}
+
+priv fn rule_targets(specifier: str, rule: TsPathRule) -> Vec<str> {
+    if !rule.has_wildcard {
+        if specifier != rule.prefix {
+            return []
+        }
+        let out: Vec<str> = []
+        for i in 0..rule.targets.len() {
+            out.push(norm_path(rule.base_dir, rule.targets[i]))
+        }
+        return out
+    }
+    if !specifier.starts_with(rule.prefix) {
+        return []
+    }
+    if !rule.suffix.is_empty() && !specifier.ends_with(rule.suffix) {
+        return []
+    }
+    if specifier.len() < rule.prefix.len() + rule.suffix.len() {
+        return []
+    }
+    let end = specifier.len() - rule.suffix.len()
+    let matched = specifier[rule.prefix.len()..end].clone()
+    let out: Vec<str> = []
+    for i in 0..rule.targets.len() {
+        let t = rule.targets[i]
+        let star = t.find("*") catch { std.NotFound { .. } => t.len() }
+        let expanded = if star < t.len() {
+            "${t[0..star]}${matched}${t[(star + 1)..t.len()]}"
+        } else {
+            t.clone()
+        }
+        out.push(norm_path(rule.base_dir, expanded))
+    }
+    out
+}
+
+priv fn relative_to_cwd_prefix(resolved: str, cwd: str, prefix: str) -> str {
+    if resolved == cwd {
+        "."
+    } else if resolved.starts_with(prefix) {
+        resolved[prefix.len()..resolved.len()].clone()
+    } else {
+        resolved.clone()
+    }
+}
+
+pub fn alias_targets(specifier: str, config: TsPathConfig, current: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let cwd = match current {
+        .Some(c) => c.clone(),
+        .None => cwd_realpath(),
+    }
+    let prefix = "${pristine.files.trim_end_slashes(cwd)}/"
+    let targets: Vec<str> = []
+    for i in 0..config.rules.len() {
+        let hits = rule_targets(specifier, config.rules[i])
+        for j in 0..hits.len() {
+            targets.push(relative_to_cwd_prefix(hits[j], cwd, prefix))
+        }
+    }
+    for i in 0..config.base_dirs.len() {
+        let resolved = norm_path(config.base_dirs[i], specifier)
+        targets.push(relative_to_cwd_prefix(resolved, cwd, prefix))
+    }
+    targets
+}
+
+pub fn alias_targets_at(specifier: str, config: TsPathConfig, cwd: str) -> Vec<str> {
+    let prefix = "${pristine.files.trim_end_slashes(cwd)}/"
+    let targets: Vec<str> = []
+    for i in 0..config.rules.len() {
+        let hits = rule_targets(specifier, config.rules[i])
+        for j in 0..hits.len() {
+            targets.push(relative_to_cwd_prefix(hits[j], cwd, prefix))
+        }
+    }
+    for i in 0..config.base_dirs.len() {
+        let resolved = norm_path(config.base_dirs[i], specifier)
+        targets.push(relative_to_cwd_prefix(resolved, cwd, prefix))
+    }
+    targets
+}
+
+// JSONC preprocessing: strips line/block comments and trailing commas outside strings.
+pub fn strip_jsonc(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' {
+            buf.push_byte(b)
+            i += 1
+            while i < n {
+                let sb = text.byte(i)
+                buf.push_byte(sb)
+                i += 1
+                if sb == '\\' && i < n {
+                    buf.push_byte(text.byte(i))
+                    i += 1
+                } else if sb == '"' {
+                    break
+                }
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                if text.byte(i) == '\n' {
+                    buf.push_byte('\n')
+                }
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    let no_comments = buf.to_str() catch { std.Malformed { .. } => text.clone() }
+    // Strip trailing commas before '}' or ']'
+    let out = std.bytes.Bytes.with_capacity(no_comments.len())
+    let m = no_comments.len()
+    let j: u64 = 0
+    while j < m {
+        let b = no_comments.byte(j)
+        if b == '"' {
+            out.push_byte(b)
+            j += 1
+            while j < m {
+                let sb = no_comments.byte(j)
+                out.push_byte(sb)
+                j += 1
+                if sb == '\\' && j < m {
+                    out.push_byte(no_comments.byte(j))
+                    j += 1
+                } else if sb == '"' {
+                    break
+                }
+            }
+            continue
+        }
+        if b == ',' {
+            let k = j + 1
+            while k < m && (no_comments.byte(k) == ' ' || no_comments.byte(k) == '\t' || no_comments.byte(k) == '\r' || no_comments.byte(k) == '\n') {
+                k += 1
+            }
+            if k < m && (no_comments.byte(k) == '}' || no_comments.byte(k) == ']') {
+                j += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        j += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => no_comments }
+}
+
+priv struct JsonCursor {
+    text: str
+    pos: u64
+}
+
+priv fn jc_skip_ws(mut c: JsonCursor) {
+    let n = c.text.len()
+    while c.pos < n {
+        let b = c.text.byte(c.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            c.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jc_read_string(mut c: JsonCursor) -> Option<str> {
+    jc_skip_ws(mut c)
+    let n = c.text.len()
+    if c.pos >= n || c.text.byte(c.pos) != '"' {
+        return .None
+    }
+    c.pos += 1
+    let buf = std.bytes.Bytes.new()
+    while c.pos < n {
+        let b = c.text.byte(c.pos)
+        c.pos += 1
+        if b == '"' {
+            let s = buf.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some(s)
+        }
+        if b == '\\' && c.pos < n {
+            let esc = c.text.byte(c.pos)
+            c.pos += 1
+            if esc == 'n' {
+                buf.push_byte('\n')
+            } else if esc == 'r' {
+                buf.push_byte('\r')
+            } else if esc == 't' {
+                buf.push_byte('\t')
+            } else {
+                buf.push_byte(esc)
+            }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    .None
+}
+
+priv fn jc_skip_value(mut c: JsonCursor) {
+    jc_skip_ws(mut c)
+    let n = c.text.len()
+    if c.pos >= n {
+        return
+    }
+    let b = c.text.byte(c.pos)
+    if b == '"' {
+        let _ = jc_read_string(mut c)
+    } else if b == '{' || b == '[' {
+        let close = if b == '{' { '}' } else { ']' }
+        let depth: u64 = 1
+        c.pos += 1
+        while c.pos < n && depth > 0 {
+            let cb = c.text.byte(c.pos)
+            if cb == '"' {
+                let _ = jc_read_string(mut c)
+                continue
+            }
+            if cb == b {
+                depth += 1
+            } else if cb == close {
+                depth -= 1
+            }
+            c.pos += 1
+        }
+    } else {
+        while c.pos < n {
+            let cb = c.text.byte(c.pos)
+            if cb == ',' || cb == '}' || cb == ']' || cb == ' ' || cb == '\t' || cb == '\r' || cb == '\n' {
+                break
+            }
+            c.pos += 1
+        }
+    }
+}
+
+priv fn jc_read_string_array(mut c: JsonCursor) -> Vec<str> {
+    let out: Vec<str> = []
+    jc_skip_ws(mut c)
+    let n = c.text.len()
+    if c.pos >= n || c.text.byte(c.pos) != '[' {
+        jc_skip_value(mut c)
+        return out
+    }
+    c.pos += 1
+    while c.pos < n {
+        jc_skip_ws(mut c)
+        if c.pos >= n || c.text.byte(c.pos) == ']' {
+            if c.pos < n { c.pos += 1 }
+            break
+        }
+        if jc_read_string(mut c) is .Some(s) {
+            out.push(s)
+        } else {
+            jc_skip_value(mut c)
+        }
+        jc_skip_ws(mut c)
+        if c.pos < n && c.text.byte(c.pos) == ',' {
+            c.pos += 1
+        }
+    }
+    out
+}
+
+priv fn jc_read_paths_map(mut c: JsonCursor) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    jc_skip_ws(mut c)
+    let n = c.text.len()
+    if c.pos >= n || c.text.byte(c.pos) != '{' {
+        jc_skip_value(mut c)
+        return out
+    }
+    c.pos += 1
+    while c.pos < n {
+        jc_skip_ws(mut c)
+        if c.pos >= n || c.text.byte(c.pos) == '}' {
+            if c.pos < n { c.pos += 1 }
+            break
+        }
+        let .Some(pattern) = jc_read_string(mut c) else {
+            break
+        }
+        jc_skip_ws(mut c)
+        if c.pos < n && c.text.byte(c.pos) == ':' {
+            c.pos += 1
+        }
+        let items = jc_read_string_array(mut c)
+        if items.len() > 0 {
+            out.insert(move pattern, move items)
+        }
+        jc_skip_ws(mut c)
+        if c.pos < n && c.text.byte(c.pos) == ',' {
+            c.pos += 1
+        }
+    }
+    out
+}
+
+pub struct RawTsConfig {
+    pub extends_list: Vec<str>
+    pub base_url: Option<str>
+    pub paths: Map<str, Vec<str>>
+    pub has_paths: bool
+    pub references: Vec<str>
+}
+
+priv fn jc_read_references(mut c: JsonCursor) -> Vec<str> {
+    let out: Vec<str> = []
+    jc_skip_ws(mut c)
+    let n = c.text.len()
+    if c.pos >= n || c.text.byte(c.pos) != '[' {
+        jc_skip_value(mut c)
+        return out
+    }
+    c.pos += 1
+    while c.pos < n {
+        jc_skip_ws(mut c)
+        if c.pos >= n || c.text.byte(c.pos) == ']' {
+            if c.pos < n { c.pos += 1 }
+            break
+        }
+        if c.text.byte(c.pos) == '{' {
+            c.pos += 1
+            while c.pos < n {
+                jc_skip_ws(mut c)
+                if c.pos >= n || c.text.byte(c.pos) == '}' {
+                    if c.pos < n { c.pos += 1 }
+                    break
+                }
+                let .Some(k) = jc_read_string(mut c) else { break }
+                jc_skip_ws(mut c)
+                if c.pos < n && c.text.byte(c.pos) == ':' { c.pos += 1 }
+                if k == "path" {
+                    if jc_read_string(mut c) is .Some(p) {
+                        out.push(p)
+                    }
+                } else {
+                    jc_skip_value(mut c)
+                }
+                jc_skip_ws(mut c)
+                if c.pos < n && c.text.byte(c.pos) == ',' { c.pos += 1 }
+            }
+        } else {
+            jc_skip_value(mut c)
+        }
+        jc_skip_ws(mut c)
+        if c.pos < n && c.text.byte(c.pos) == ',' { c.pos += 1 }
+    }
+    out
+}
+
+pub fn parse_raw_tsconfig(text: str) -> Option<RawTsConfig> {
+    let clean = strip_jsonc(text)
+    let c = JsonCursor { text: clean, pos: 0 }
+    jc_skip_ws(mut c)
+    let n = c.text.len()
+    if c.pos >= n || c.text.byte(c.pos) != '{' {
+        return .None
+    }
+    c.pos += 1
+    let extends_list: Vec<str> = []
+    let base_url: Option<str> = .None
+    let paths: Map<str, Vec<str>> = Map.new()
+    let has_paths = false
+    let references: Vec<str> = []
+    while c.pos < n {
+        jc_skip_ws(mut c)
+        if c.pos >= n || c.text.byte(c.pos) == '}' {
+            break
+        }
+        let .Some(key) = jc_read_string(mut c) else {
+            return .None
+        }
+        jc_skip_ws(mut c)
+        if c.pos < n && c.text.byte(c.pos) == ':' {
+            c.pos += 1
+        }
+        if key == "extends" {
+            jc_skip_ws(mut c)
+            if c.pos < n && c.text.byte(c.pos) == '[' {
+                let arr = jc_read_string_array(mut c)
+                for i in 0..arr.len() {
+                    extends_list.push(arr[i].clone())
+                }
+            } else if jc_read_string(mut c) is .Some(s) {
+                extends_list.push(s)
+            } else {
+                jc_skip_value(mut c)
+            }
+        } else if key == "compilerOptions" {
+            jc_skip_ws(mut c)
+            if c.pos < n && c.text.byte(c.pos) == '{' {
+                c.pos += 1
+                while c.pos < n {
+                    jc_skip_ws(mut c)
+                    if c.pos >= n || c.text.byte(c.pos) == '}' {
+                        if c.pos < n { c.pos += 1 }
+                        break
+                    }
+                    let .Some(ck) = jc_read_string(mut c) else { break }
+                    jc_skip_ws(mut c)
+                    if c.pos < n && c.text.byte(c.pos) == ':' { c.pos += 1 }
+                    if ck == "baseUrl" {
+                        if jc_read_string(mut c) is .Some(bu) {
+                            if !bu.trim().is_empty() {
+                                base_url = .Some(bu)
+                            }
+                        } else {
+                            jc_skip_value(mut c)
+                        }
+                    } else if ck == "paths" {
+                        has_paths = true
+                        paths = jc_read_paths_map(mut c)
+                    } else {
+                        jc_skip_value(mut c)
+                    }
+                    jc_skip_ws(mut c)
+                    if c.pos < n && c.text.byte(c.pos) == ',' { c.pos += 1 }
+                }
+            } else {
+                jc_skip_value(mut c)
+            }
+        } else if key == "references" {
+            let refs = jc_read_references(mut c)
+            for i in 0..refs.len() {
+                references.push(refs[i].clone())
+            }
+        } else {
+            jc_skip_value(mut c)
+        }
+        jc_skip_ws(mut c)
+        if c.pos < n && c.text.byte(c.pos) == ',' {
+            c.pos += 1
+        }
+    }
+    .Some(RawTsConfig {
+        extends_list: move extends_list,
+        base_url: move base_url,
+        paths: move paths,
+        has_paths: has_paths,
+        references: move references,
+    })
+}
+
+priv fn rule_priority_compare(a: TsPathRule, b: TsPathRule) -> Ordering {
+    if !a.has_wildcard && b.has_wildcard {
+        return .Less
+    }
+    if a.has_wildcard && !b.has_wildcard {
+        return .Greater
+    }
+    if !a.has_wildcard {
+        return .Equal
+    }
+    if a.prefix.len() > b.prefix.len() {
+        .Less
+    } else if a.prefix.len() < b.prefix.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn merge_ts_configs(configs: [TsPathConfig]) -> Option<TsPathConfig> {
+    let base_dirs: Vec<str> = []
+    let seen_bases: Set<str> = Set.new()
+    let rules: Vec<TsPathRule> = []
+    let seen_patterns: Set<str> = Set.new()
+    for i in 0..configs.len() {
+        let cfg = configs[i]
+        for j in 0..cfg.base_dirs.len() {
+            if seen_bases.insert(cfg.base_dirs[j].clone()) {
+                base_dirs.push(cfg.base_dirs[j].clone())
+            }
+        }
+        for j in 0..cfg.rules.len() {
+            let r = cfg.rules[j]
+            let key = "${r.pattern}\0${r.base_dir}"
+            if seen_patterns.insert(key) {
+                rules.push(r.clone())
+            }
+        }
+    }
+    rules.sort_by { a, b => rule_priority_compare(a, b) }
+    if base_dirs.is_empty() && rules.is_empty() {
+        .None
+    } else {
+        .Some(TsPathConfig { base_dirs: move base_dirs, rules: move rules })
+    }
+}
+
+priv fn resolve_extends_file(parent_dir: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    if !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with("/") {
+        return .None
+    }
+    let candidate = if spec.starts_with("/") { normpath(spec) } else { norm_path(parent_dir, spec) }
+    if pristine.files.is_file(candidate) {
+        return .Some(candidate)
+    }
+    if !candidate.ends_with(".json") {
+        let with_json = "${candidate}.json"
+        if pristine.files.is_file(with_json) {
+            return .Some(with_json)
+        }
+    }
+    let index_json = join(candidate, "tsconfig.json")
+    if pristine.files.is_file(index_json) {
+        return .Some(index_json)
+    }
+    .None
+}
+
+priv fn load_tsconfig_single(
+    config_path: str,
+    owner_dir: Option<str>,
+    seen: Set<str>,
+) -> (Option<str>, Option<TsPathConfig>) needs { std.sys.Fs } {
+    let resolved = realpath(config_path)
+    if seen.contains(resolved) || !pristine.files.is_file(resolved) {
+        return (.None, .None)
+    }
+    let .Some(text) = read_source_text(resolved) else {
+        return (.None, .None)
+    }
+    let .Some(raw) = parse_raw_tsconfig(text) else {
+        return (.None, .None)
+    }
+    let next_seen: Set<str> = Set.new()
+    let seen_items = seen.items_view()
+    for i in 0..seen_items.len() {
+        next_seen.insert(seen_items[i].clone())
+    }
+    next_seen.insert(resolved.clone())
+    let config_dir = dirname(resolved)
+    if config_dir.is_empty() {
+        config_dir = "/"
+    }
+    let active_owner = match owner_dir {
+        .Some(o) => o.clone(),
+        .None => config_dir.clone(),
+    }
+    let inherited_base: Option<str> = .None
+    let inherited_configs: Vec<TsPathConfig> = []
+    for i in 0..raw.extends_list.len() {
+        if resolve_extends_file(config_dir, raw.extends_list[i]) is .Some(parent_path) {
+            let (pbase, pcfg) = load_tsconfig_single(parent_path, .Some(active_owner.clone()), next_seen)
+            if pbase.is_some() {
+                inherited_base = pbase
+            }
+            if pcfg is .Some(c) {
+                inherited_configs.push(c)
+            }
+        }
+    }
+    let effective_base: Option<str> = match raw.base_url {
+        .Some(bu) => .Some(norm_path(config_dir, bu.replace(CONFIG_DIR_MARKER, active_owner))),
+        .None => inherited_base,
+    }
+    let rule_base = match effective_base {
+        .Some(eb) => eb.clone(),
+        .None => config_dir.clone(),
+    }
+    let own_rules: Vec<TsPathRule> = []
+    let pkeys = raw.paths.keys_view()
+    for i in 0..pkeys.len() {
+        let pat = pkeys[i]
+        if raw.paths.get_view(pat) is .Some(items) {
+            let clean: Vec<str> = []
+            for j in 0..items.len() {
+                clean.push(items[j].replace(CONFIG_DIR_MARKER, active_owner))
+            }
+            if clean.len() > 0 {
+                own_rules.push(TsPathRule.new(pat, rule_base, clean))
+            }
+        }
+    }
+    let parts: Vec<TsPathConfig> = []
+    let own_bases: Vec<str> = match effective_base {
+        .Some(eb) => [eb.clone()],
+        .None => [],
+    }
+    if own_rules.len() > 0 || own_bases.len() > 0 {
+        parts.push(TsPathConfig { base_dirs: move own_bases, rules: move own_rules })
+    }
+    let idx = inherited_configs.len()
+    while idx > 0 {
+        idx -= 1
+        let ic = inherited_configs[idx]
+        if raw.has_paths {
+            parts.push(TsPathConfig { base_dirs: ic.base_dirs.clone(), rules: [] })
+        } else {
+            parts.push(ic.clone())
+        }
+    }
+    for i in 0..raw.references.len() {
+        if resolve_extends_file(config_dir, raw.references[i]) is .Some(ref_path) {
+            let (_, rcfg) = load_tsconfig_single(ref_path, .None, next_seen)
+            if rcfg is .Some(c) {
+                parts.push(c)
+            }
+        }
+    }
+    (effective_base, merge_ts_configs(parts.view_of()))
+}
+
+pub fn dir_ts_config(directory: str) -> Option<TsPathConfig> needs { std.sys.Fs } {
+    let found: Vec<TsPathConfig> = []
+    for i in 0..TSCONFIG_NAMES.len() {
+        let candidate = join(directory, TSCONFIG_NAMES[i])
+        if pristine.files.is_file(candidate) {
+            let (_, cfg) = load_tsconfig_single(candidate, .None, Set.new())
+            if cfg is .Some(c) {
+                found.push(c)
+            }
+        }
+    }
+    merge_ts_configs(found.view_of())
+}
+
+pub struct TsConfigLookup {
+    pub cache: Map<str, Option<TsPathConfig>>
+}
+
+pub fn TsConfigLookup.new() -> TsConfigLookup {
+    TsConfigLookup { cache: Map.new() }
+}
+
+pub fn TsConfigLookup.find(mut lookup: TsConfigLookup, directory: str, base_dir: Option<str>) -> Option<TsPathConfig> needs { std.sys.Fs } {
+    let start = if directory.is_empty() || directory == "." {
+        match base_dir {
+            .Some(b) => b.clone(),
+            .None => cwd_realpath(),
+        }
+    } else if directory.starts_with("/") {
+        normpath(directory)
+    } else {
+        let root = match base_dir {
+            .Some(b) => b.clone(),
+            .None => cwd_realpath(),
+        }
+        norm_path(root, directory)
+    }
+    let visited: Vec<str> = []
+    let candidate = start
+    let found: Option<TsPathConfig> = .None
+    while true {
+        if lookup.cache.lookup(candidate) is .Some(cached) {
+            found = cached
+            break
+        }
+        visited.push(candidate.clone())
+        if dir_ts_config(candidate) is .Some(cfg) {
+            found = .Some(cfg)
+            break
+        }
+        if pristine.files.path_exists(join(candidate, ".git")) {
+            break
+        }
+        let parent = dirname(candidate)
+        if parent == candidate || parent.is_empty() {
+            break
+        }
+        candidate = parent
+    }
+    for i in 0..visited.len() {
+        lookup.cache.insert(visited[i].clone(), found.clone())
+    }
+    found
+}

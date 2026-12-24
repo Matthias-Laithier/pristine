@@ -1,0 +1,226 @@
+/// Python client import target extraction.
+namespace pristine.clients
+
+pub const TYPE_CHECKING_CONDITIONS: [str; 2] = ["TYPE_CHECKING", "typing.TYPE_CHECKING"]
+pub const PLAIN_IMPORT_KIND: str = "import_statement"
+pub const FROM_IMPORT_KIND: str = "import_from_statement"
+pub const IF_KIND: str = "if_statement"
+pub const RAISE_KIND: str = "raise_statement"
+
+/// Splits `s` at the first `.` returning `(head, rest)`.
+priv fn split_first_dot_str(s: str) -> str {
+    let dot = s.find(".") catch { NotFound { .. } => s.len() }
+    s[0..dot].clone()
+}
+
+/// Whether `node` sits inside an `if TYPE_CHECKING:` or `if typing.TYPE_CHECKING:` block.
+pub fn is_type_checking_only(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let list = ancestors(parsed, node)
+    for i in 0..list.len() {
+        let ancestor = list[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, ancestor) != IF_KIND {
+            continue
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, ancestor, "condition") is .Some(cond) {
+            if pristine.syntax.contains_str(TYPE_CHECKING_CONDITIONS, node_text(parsed, cond)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Maps attribute owner expressions to the set of accessed attribute names.
+pub fn attribute_uses(parsed: pristine.syntax.ParsedFile) -> Map<str, Set<str>> {
+    let uses: Map<str, Set<str>> = Map.new()
+    let kinds: [str; 1] = ["attribute"]
+    let nodes = typed_nodes(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let .Some(owner) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "object") else {
+            continue
+        }
+        let attr = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") {
+            .Some(attr_node) => node_text(parsed, attr_node),
+            .None => "",
+        }
+        let owner_key = node_text(parsed, owner)
+        if uses.lookup(owner_key) is .Some(existing) {
+            existing.insert(move attr)
+            uses.insert(move owner_key, move existing)
+        } else {
+            let set: Set<str> = Set.new()
+            set.insert(move attr)
+            uses.insert(move owner_key, move set)
+        }
+    }
+    uses
+}
+
+/// Dotted prefix set of all non-raised call callees in a Python file.
+pub fn called_references(parsed: pristine.syntax.ParsedFile) -> Set<str> {
+    let refs: Set<str> = Set.new()
+    let kinds: [str; 1] = ["call"]
+    let calls = typed_nodes(parsed, kinds)
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let raised = match pristine.syntax.ParsedFile.parent_of(parsed, call) {
+            .Some(parent) => pristine.syntax.ParsedFile.kind_of(parsed, parent) == RAISE_KIND,
+            .None => false,
+        }
+        if raised {
+            continue
+        }
+        let callee = compact_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+        let head = callee.split("(")[0].clone()
+        let prefixes = dotted_prefixes(head)
+        let items = prefixes.items_view()
+        for j in 0..items.len() {
+            refs.insert(items[j].clone())
+        }
+    }
+    refs
+}
+
+/// Resolved called attribute targets from a Python `import ...` statement.
+pub fn plain_import_targets(
+    parsed: pristine.syntax.ParsedFile,
+    statement: u32,
+    uses: Map<str, Set<str>>,
+    called: Set<str>,
+) -> Vec<str> {
+    let targets: Vec<str> = []
+    let names = field_children(parsed, statement, "name")
+    for i in 0..names.len() {
+        let name = names[i]
+        let module = imported_name(parsed, name)
+        let bound = bound_name(parsed, name)
+        let .Some(attrs) = uses.lookup(bound) else {
+            continue
+        }
+        let items = attrs.items_view()
+        for j in 0..items.len() {
+            let attr = items[j]
+            if called.contains(qualified(bound, attr)) {
+                targets.push(qualified(module, attr))
+            }
+        }
+    }
+    targets
+}
+
+/// Resolved called targets from a Python `from ... import ...` statement.
+pub fn from_import_targets(
+    parsed: pristine.syntax.ParsedFile,
+    statement: u32,
+    called: Set<str>,
+) -> Vec<str> {
+    let module = match pristine.syntax.ParsedFile.child_by_field(parsed, statement, "module_name") {
+        .Some(mod_node) => node_text(parsed, mod_node),
+        .None => "",
+    }
+    let targets: Vec<str> = []
+    let names = field_children(parsed, statement, "name")
+    for i in 0..names.len() {
+        let name = names[i]
+        if called.contains(bound_name(parsed, name)) {
+            targets.push(qualified(module, imported_name(parsed, name)))
+        }
+    }
+    targets
+}
+
+priv fn statement_heads(parsed: pristine.syntax.ParsedFile, statement: u32) -> Vec<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, statement) == FROM_IMPORT_KIND {
+        let .Some(mod_node) = pristine.syntax.ParsedFile.child_by_field(parsed, statement, "module_name") else {
+            return []
+        }
+        let module = node_text(parsed, mod_node)
+        if module.is_empty() {
+            return []
+        }
+        return [split_first_dot_str(module)]
+    }
+    let out: Vec<str> = []
+    let names = field_children(parsed, statement, "name")
+    for i in 0..names.len() {
+        let module = imported_name(parsed, names[i])
+        if !module.is_empty() {
+            out.push(split_first_dot_str(module))
+        }
+    }
+    out
+}
+
+priv fn package_heads(packages: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = packages.items_view()
+    for i in 0..items.len() {
+        out.insert(split_first_dot_str(items[i]))
+    }
+    out
+}
+
+priv fn statement_matches(parsed: pristine.syntax.ParsedFile, statement: u32, heads: Set<str>) -> bool {
+    let list = statement_heads(parsed, statement)
+    for i in 0..list.len() {
+        if heads.contains(list[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts `(target, 1-based line)` pairs for called Python client imports.
+pub fn python_import_targets(
+    parsed: pristine.syntax.ParsedFile,
+    packages: Option<Set<str>>,
+) -> Vec<(str, u64)> {
+    let heads: Option<Set<str>> = match packages {
+        .Some(pkgs) => .Some(package_heads(pkgs)),
+        .None => .None,
+    }
+    let kinds: [str; 2] = [PLAIN_IMPORT_KIND, FROM_IMPORT_KIND]
+    let all_stmts = typed_nodes(parsed, kinds)
+    let statements: Vec<u32> = []
+    let has_plain = false
+    for i in 0..all_stmts.len() {
+        let stmt = all_stmts[i]
+        if is_type_checking_only(parsed, stmt) {
+            continue
+        }
+        let ok = match heads {
+            .Some(h) => statement_matches(parsed, stmt, h),
+            .None => true,
+        }
+        if ok {
+            if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == PLAIN_IMPORT_KIND {
+                has_plain = true
+            }
+            statements.push(stmt)
+        }
+    }
+    if statements.len() == 0 {
+        return []
+    }
+    let called = called_references(parsed)
+    let uses: Map<str, Set<str>> = if has_plain {
+        attribute_uses(parsed)
+    } else {
+        Map.new()
+    }
+    let out: Vec<(str, u64)> = []
+    for i in 0..statements.len() {
+        let stmt = statements[i]
+        let line = pristine.syntax.ParsedFile.line_of(parsed, stmt)
+        let targets = if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == PLAIN_IMPORT_KIND {
+            plain_import_targets(parsed, stmt, uses, called)
+        } else {
+            from_import_targets(parsed, stmt, called)
+        }
+        for j in 0..targets.len() {
+            out.push((targets[j].clone(), line))
+        }
+    }
+    out
+}

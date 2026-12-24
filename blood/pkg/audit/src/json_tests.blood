@@ -1,0 +1,87 @@
+namespace pristine.audit
+
+priv fn try_decode(input: str) -> Result<Vec<JsonField>, DecodeError> {
+    try {
+        .Ok(decode_output(input)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+test "json decodes valid object and types" {
+    let input = r#"{"a": 1, "b": -2.5, "c": true, "d": false, "e": null, "f": [1, "hi"], "g": {"k": "v"}}"#
+    let fields = decode_output(input)?
+    assert(fields.len() == 7)
+    assert(obj_contains(fields, "a"))
+    let .Some(c) = obj_get(fields, "c") else { assert(false) }
+    assert(c.as_bool() is .Some(true))
+    let .Some(d) = obj_get(fields, "d") else { assert(false) }
+    assert(d.as_bool() is .Some(false))
+    let .Some(e) = obj_get(fields, "e") else { assert(false) }
+    assert(e.is_null())
+    let .Some(g) = obj_get(fields, "g") else { assert(false) }
+    let .Some(gf) = g.as_object() else { assert(false) }
+    assert(gf.len() == 1)
+}
+
+test "json rejects non object root" {
+    let res = try_decode("[1, 2, 3]")
+    let .Err(err) = res else { assert(false) }
+    assert(err.message() == "native output is not an object")
+}
+
+test "json rejects duplicate keys" {
+    let res = try_decode(r#"{"a": 1, "a": 2}"#)
+    let .Err(err) = res else { assert(false) }
+    assert(err.message() == DUPLICATE_FIELDS)
+}
+
+test "json rejects nonfinite constants outside strings" {
+    let cases: Vec<str> = [
+        r#"{"a": NaN}"#,
+        r#"{"a": Infinity}"#,
+        r#"{"a": -Infinity}"#,
+        r#"{"a": [NaN]}"#,
+    ]
+    for i in 0..cases.len() {
+        let res = try_decode(cases[i])
+        let .Err(err) = res else { assert(false) }
+        assert(err.message() == NONFINITE_NUMBER)
+    }
+}
+
+test "json allows nonfinite words inside strings" {
+    let input = r#"{"a": "NaN Infinity -Infinity"}"#
+    let fields = decode_output(input)?
+    let .Some(a) = obj_get(fields, "a") else { assert(false) }
+    assert(a.as_str() is .Some("NaN Infinity -Infinity"))
+}
+
+test "json sanitizes unpaired surrogates and keeps pairs" {
+    let unpaired = r#"{"bad": "\ud800", "low": "\udc00"}"#
+    let fields = decode_output(unpaired)?
+    let .Some(bad) = obj_get(fields, "bad") else { assert(false) }
+    assert(bad.as_str() is .Some("\u{0001}"))
+    let .Some(low) = obj_get(fields, "low") else { assert(false) }
+    assert(low.as_str() is .Some("\u{0001}"))
+
+    let paired = r#"{"emoji": "\ud83d\ude00"}"#
+    let fields2 = decode_output(paired)?
+    let .Some(emoji) = obj_get(fields2, "emoji") else { assert(false) }
+    assert(emoji.as_str() is .Some("😀"))
+}
+
+test "json rejects invalid syntax and trailing data" {
+    let bad: Vec<str> = [
+        "",
+        "{",
+        r#"{"a": 1} extra"#,
+        r#"{"a": 01}"#,
+        r#"{"a": 1.}"#,
+        r#"{"a": 1,}"#,
+    ]
+    for i in 0..bad.len() {
+        let res = try_decode(bad[i])
+        assert(res is .Err(.InvalidJson))
+    }
+}

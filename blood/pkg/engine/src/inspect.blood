@@ -1,0 +1,199 @@
+namespace pristine.engine
+
+priv const UNSUPPORTED_REASON: str = "no grammar for this file type"
+priv const GENERATED_REASON: str = "generated file"
+
+pub fn read_error_reason(err: std.sys.IoError) -> str {
+    match err.kind {
+        .Denied => "could not read the file: Permission denied",
+        .NotFound => "could not read the file: No such file or directory",
+        .IsDir => "could not read the file: Is a directory",
+        .NotDir => "could not read the file: Not a directory",
+        .TimedOut => "could not read the file: Timed out",
+        _ => "could not read the file",
+    }
+}
+
+pub fn read_head_bytes(path: str, limit: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => return .Err(read_error_reason(e)),
+    }
+    let buf = std.bytes.Bytes.with_capacity(limit)
+    let read_res: Result<u64, str> = try {
+        .Ok(std.sys.Fs.read_at(fd, 0, limit, mut buf)?)
+    } catch {
+        e => .Err(read_error_reason(e)),
+    }
+    let _close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match read_res {
+        .Ok(_n) => {
+            let view = buf.view_of()
+            let out: Vec<u8> = Vec.with_capacity(view.len)
+            for i in 0..view.len {
+                out.push(view[i])
+            }
+            .Ok(out)
+        },
+        .Err(reason) => .Err(reason),
+    }
+}
+
+priv fn inspect_head(path: str) -> (pristine.model.Outcome, Option<[u8; 32]>) needs { std.sys.Fs } {
+    let head = match read_head_bytes(path, pristine.files.BINARY_SNIFF_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(reason) => return (.Unchecked { reason: reason }, .None),
+    }
+    let digest = std.hash.blake3(head.view_of())
+    let outcome: pristine.model.Outcome = match pristine.files.skip_reason(path, head.view_of()) {
+        .Some(reason) => .Skipped { reason: reason },
+        .None => .Unsupported { reason: UNSUPPORTED_REASON },
+    }
+    (outcome, .Some(digest))
+}
+
+priv fn extract_worker_facts(
+    parsed: pristine.syntax.ParsedFile,
+    fact_mask: u64,
+    mut checked: pristine.model.CheckedOutcome,
+) {
+    let need_imports = fact_has(fact_mask, pristine.model.FACT_IMPORTS)
+    let need_clones = fact_has(fact_mask, pristine.model.FACT_CLONES)
+    let need_structural = fact_has(fact_mask, pristine.model.FACT_STRUCTURAL)
+    let need_cohesion = fact_has(fact_mask, pristine.model.FACT_COHESION)
+    let need_contracts = fact_has(fact_mask, pristine.model.FACT_CONTRACTS)
+    let need_types = fact_has(fact_mask, pristine.model.FACT_TYPES)
+    let need_singletons = fact_has(fact_mask, pristine.model.FACT_SINGLETONS)
+    let need_rust_backend = fact_has(fact_mask, pristine.model.FACT_RUST_BACKEND)
+
+    if !parsed.is_test {
+        if need_types {
+            checked.type_records = .Some(pristine.checks.core.extract_type_records(parsed))
+        }
+        if need_singletons {
+            checked.singleton_facts = pristine.checks.composition.extract_singleton_facts_from_parsed(parsed)
+        }
+        if need_contracts {
+            checked.contract_hits = .Some(pristine.checks.composition.extract_contract_hits(parsed.path, parsed.text))
+        }
+        if need_cohesion {
+            checked.cohesion_facts = .Some(pristine.checks.core.extract_cohesion_facts(parsed))
+        }
+    }
+
+    if need_clones {
+        let blocks = pristine.checks.core.extract_clone_blocks(parsed)
+        match parsed.language {
+            .Python => { checked.py_blocks = blocks },
+            _ => { checked.clone_blocks = blocks },
+        }
+    }
+    if need_structural {
+        checked.structural_blocks = pristine.checks.core.extract_structural_blocks(parsed)
+    }
+
+    match parsed.language {
+        .Python => {
+            if need_imports && pristine.imports.may_have_imports(parsed.text) {
+                checked.py_imports = pristine.imports.extract_python_imports(parsed)
+            }
+        },
+        .TypeScript => {
+            if need_imports || (need_cohesion && !parsed.is_test) {
+                checked.script_specs = pristine.imports.raw_script_specifiers(parsed.text)
+            }
+        },
+        .Tsx => {
+            if need_imports || (need_cohesion && !parsed.is_test) {
+                checked.script_specs = pristine.imports.raw_script_specifiers(parsed.text)
+            }
+        },
+        .JavaScript => {
+            if need_imports || (need_cohesion && !parsed.is_test) {
+                checked.script_specs = pristine.imports.raw_script_specifiers(parsed.text)
+            }
+        },
+        .Rust => {
+            if need_imports {
+                let (imps, is_barrel, dep_facts) = pristine.imports.extract_rust_imports(parsed)
+                checked.rust_imports = imps
+                checked.rust_inline_tests = .Some(dep_facts.has_tests)
+                checked.rust_dep_facts = .Some(dep_facts)
+                if need_cohesion {
+                    checked.rust_pure_barrel = .Some(is_barrel)
+                }
+            }
+            if need_rust_backend {
+                checked.rust_backend = .Some(pristine.checks.composition.extract_rust_backend(parsed))
+            }
+        },
+        .Blood => {
+            if need_imports {
+                checked.blood_facts = .Some(pristine.imports.extract_blood_facts(parsed))
+            }
+        },
+    }
+}
+
+priv fn run_selected_file_checks(
+    parsed: pristine.syntax.ParsedFile,
+    only: Vec<str>,
+) -> Vec<pristine.model.Finding> {
+    let checks = pristine.checks.selected_file_checks(parsed.language, only)
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..checks.len() {
+        let f = checks[i].run
+        let found = f(parsed)
+        for j in 0..found.len() {
+            findings.push(found[j].clone())
+        }
+    }
+    findings
+}
+
+pub fn inspect_file(
+    path: str,
+    only: Vec<str>,
+    fact_mask: u64,
+) -> (pristine.model.Outcome, Option<[u8; 32]>) needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let lang_opt = pristine.syntax.Language.from_path(path)
+    if lang_opt.is_none() || pristine.files.skip_reason_for_path(path).is_some() {
+        return inspect_head(path)
+    }
+    let .Some(language) = lang_opt else {
+        return (.Unsupported { reason: UNSUPPORTED_REASON }, .None)
+    }
+    let content = std.sys.Fs.read(path) catch {
+        e => return (.Unchecked { reason: read_error_reason(e) }, .None),
+    }
+    let digest = std.hash.blake3(content.view_of())
+    if pristine.files.skip_reason(path, content.view_of()) is .Some(reason) {
+        return (.Skipped { reason: reason }, .Some(digest))
+    }
+    let text = std.text.from_utf8_lossy(content.view_of())
+    if pristine.files.is_generated(text) || pristine.files.is_minified(path, text) {
+        return (.Skipped { reason: GENERATED_REASON }, .Some(digest))
+    }
+    let is_test = pristine.files.is_test_path(path)
+    let parsed = pristine.syntax.ParsedFile.parse(path, language, text, is_test)
+    if pristine.syntax.ParsedFile.has_error(parsed) {
+        let lang_name = pristine.syntax.Language.name(language)
+        return (
+            .Unchecked { reason: "could not parse as ${lang_name}: the parser recovered from a syntax error" },
+            .None,
+        )
+    }
+    let findings = run_selected_file_checks(parsed, only)
+    let checked = pristine.model.CheckedOutcome.new(findings)
+    extract_worker_facts(parsed, fact_mask, mut checked)
+    (pristine.model.Outcome.checked(checked), .Some(digest))
+}
+
+pub fn inspect_file_full(path: str) -> pristine.model.Outcome needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let (outcome, _digest) = inspect_file(path, [], FACT_MASK_ALL)
+    outcome
+}

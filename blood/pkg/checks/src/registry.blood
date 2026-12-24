@@ -1,0 +1,183 @@
+namespace pristine.checks
+
+pub fn all_entries() -> Vec<pristine.model.CheckEntry> {
+    let entries: Vec<pristine.model.CheckEntry> = []
+    for fc in discovered_file_checks() {
+        entries.push(fc.entry.clone())
+    }
+    for pc in discovered_path_checks() {
+        entries.push(pc.entry.clone())
+    }
+    for prc in discovered_project_checks() {
+        entries.push(prc.entry.clone())
+    }
+    entries.sort_by { a, b =>
+        let ga = pristine.model.check_group_rank(a.check_id)
+        let gb = pristine.model.check_group_rank(b.check_id)
+        if ga != gb {
+            ga.cmp(gb)
+        } else {
+            let na = pristine.model.check_order_num(a.check_id)
+            let nb = pristine.model.check_order_num(b.check_id)
+            if na != nb { na.cmp(nb) } else { a.check_id.cmp(b.check_id) }
+        }
+    }
+    entries
+}
+
+pub fn select_entries(filters: Vec<str>) -> Result<Vec<pristine.model.CheckEntry>, str> {
+    let all = all_entries()
+    if filters.is_empty() {
+        return .Ok(all)
+    }
+    for f in filters {
+        let matched = false
+        for e in all {
+            if pristine.model.matches_selector(e.check_id, f) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return .Err("unknown check selector: $f")
+        }
+    }
+    let out: Vec<pristine.model.CheckEntry> = []
+    for e in all {
+        let keep = false
+        for f in filters {
+            if pristine.model.matches_selector(e.check_id, f) {
+                keep = true
+                break
+            }
+        }
+        if keep {
+            out.push(e.clone())
+        }
+    }
+    .Ok(out)
+}
+
+pub fn select_entries_for_language(
+    entries: Vec<pristine.model.CheckEntry>,
+    language: str,
+) -> Vec<pristine.model.CheckEntry> {
+    let target = pristine.files.ascii_lower(language)
+    let out: Vec<pristine.model.CheckEntry> = []
+    for e in entries {
+        let ok = false
+        for l in e.languages {
+            if pristine.files.ascii_lower(l) == target {
+                ok = true
+                break
+            }
+        }
+        if ok {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn selected_file_checks(
+    lang: pristine.syntax.Language,
+    only: Vec<str>,
+) -> Vec<FileCheck> {
+    let all = discovered_file_checks()
+    let out: Vec<FileCheck> = []
+    for fc in move all {
+        if !supports_lang(fc.lang_mask, lang) {
+            continue
+        }
+        if only.is_empty() {
+            out.push(move fc)
+        } else {
+            let keep = false
+            for sel in only {
+                if pristine.model.matches_selector(fc.entry.check_id, sel) {
+                    keep = true
+                    break
+                }
+            }
+            if keep {
+                out.push(move fc)
+            }
+        }
+    }
+    out
+}
+
+pub fn selected_path_checks(only: Vec<str>) -> Vec<PathCheckSpec> {
+    let out: Vec<PathCheckSpec> = []
+    for pc in discovered_path_checks() {
+        if only.is_empty() {
+            out.push(pc.clone())
+        } else {
+            let keep = false
+            for sel in only {
+                if pristine.model.matches_selector(pc.entry.check_id, sel) {
+                    keep = true
+                    break
+                }
+            }
+            if keep {
+                out.push(pc.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn selected_project_checks(only: Vec<str>) -> Vec<ProjectCheckSpec> {
+    let out: Vec<ProjectCheckSpec> = []
+    for pc in discovered_project_checks() {
+        if only.is_empty() {
+            out.push(pc.clone())
+        } else {
+            let keep = false
+            for sel in only {
+                if pristine.model.matches_selector(pc.entry.check_id, sel) {
+                    keep = true
+                    break
+                }
+            }
+            if keep {
+                out.push(pc.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn validate_selectors(only: Vec<str>, scope: pristine.model.Scope) -> Result<(), str> {
+    if only.is_empty() {
+        return .Ok(())
+    }
+    let entries = all_entries()
+    for sel in only {
+        let found = false
+        for e in entries {
+            let scope_ok = match scope {
+                .Project => e.scope == .Project
+                .File | .Path => e.scope != .Project
+            }
+            if scope_ok && pristine.model.matches_selector(e.check_id, sel) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return .Err("unknown check selector: $sel")
+        }
+    }
+    .Ok(())
+}
+
+pub fn finding_scope_for(check_id: str) -> pristine.model.Scope {
+    for e in all_entries() {
+        if e.check_id == check_id {
+            return e.scope
+        }
+    }
+    .File
+}

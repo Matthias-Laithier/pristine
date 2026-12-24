@@ -1,0 +1,470 @@
+namespace pristine.app
+
+pub const MAX_OMITTED_OVERVIEWS: u64 = 20
+priv const TOP_UNSUPPORTED_EXTS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum FindingAnchor {
+    Line,
+    File,
+    FileOnFirstLine,
+    FileWithLine,
+    Function,
+    EnclosingFunction,
+}
+
+pub fn finding_anchor(check_id: str) -> FindingAnchor {
+    match check_id {
+        "STR-1" => .File,
+        "STR-7" => .File,
+        "STR-9" => .File,
+        "STR-12" => .File,
+        "SAFE-12" => .File,
+        "PROJ-1" => .File,
+        "PROJ-3" => .FileOnFirstLine,
+        "PROJ-4" => .FileOnFirstLine,
+        "STR-15" => .FileWithLine,
+        "STR-19" => .FileWithLine,
+        "DEP-3" => .FileWithLine,
+        "DEP-6" => .FileWithLine,
+        "DEP-7" => .FileWithLine,
+        "DEP-8" => .FileWithLine,
+        "DEP-9" => .FileWithLine,
+        "DEP-10" => .FileWithLine,
+        "DEP-12" => .FileWithLine,
+        "DEP-13" => .FileWithLine,
+        "DEP-14" => .FileWithLine,
+        "DEP-15" => .FileWithLine,
+        "TEST-9" => .FileWithLine,
+        "STR-2" => .Function,
+        "TEST-7" => .Function,
+        "STR-3" => .EnclosingFunction,
+        _ => .Line,
+    }
+}
+
+pub fn is_file_finding(finding: pristine.model.Finding) -> bool {
+    let anchor = finding_anchor(finding.check_id)
+    let first_line = finding.line == 1 && (finding.kind == .Verification || anchor == .FileOnFirstLine)
+    finding.line == 0 || anchor == .File || first_line
+}
+
+pub struct SnippetCache {
+    lines: Map<str, Option<Vec<str>>>,
+}
+
+pub fn SnippetCache.new() -> SnippetCache {
+    SnippetCache { lines: Map.new() }
+}
+
+priv fn read_snippet_lines(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    .Some(text.lines())
+}
+
+pub fn SnippetCache.for_finding(
+    mut cache: SnippetCache,
+    finding: pristine.model.Finding,
+) -> Option<str> needs { std.sys.Fs } {
+    if is_file_finding(finding) {
+        return .None
+    }
+    if finding.line == 0 {
+        return .None
+    }
+    if !cache.lines.contains(finding.path) {
+        cache.lines.insert(finding.path.clone(), read_snippet_lines(finding.path))
+    }
+    let .Some(file_lines_opt) = cache.lines.get_view(finding.path) else {
+        return .None
+    }
+    let .Some(file_lines) = file_lines_opt else {
+        return .None
+    }
+    let idx = finding.line - 1
+    if idx >= file_lines.len() {
+        return .None
+    }
+    let trimmed = file_lines[idx].trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+pub fn counted(count: u64, noun: str) -> str {
+    if count == 1 {
+        "$count $noun"
+    } else {
+        "$count ${noun}s"
+    }
+}
+
+priv fn location_label(finding: pristine.model.Finding) -> str {
+    if is_file_finding(finding) {
+        "file"
+    } else {
+        "line ${finding.line}"
+    }
+}
+
+priv fn verification_prefix(finding: pristine.model.Finding) -> str {
+    if finding.kind == .Verification {
+        "verify "
+    } else {
+        ""
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn file_name_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[i + 1..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn extension_key(path: str) -> str {
+    let name = file_name_of(path)
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        let b = name.byte(i)
+        if b == '.' {
+            if i == 0 {
+                return name
+            }
+            let ext = ascii_lower(name[i + 1..name.len()].clone())
+            return ".$ext"
+        }
+    }
+    name
+}
+
+priv struct ExtCount {
+    ext: str,
+    count: u64,
+}
+
+priv fn extension_counts(paths: Vec<str>) -> Vec<ExtCount> {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..paths.len() {
+        let key = extension_key(paths[i])
+        let prev = counts.lookup(key) ?? 0
+        counts.insert(key, prev + 1)
+    }
+    let ranked: Vec<ExtCount> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let c = counts.lookup(k) ?? 0
+        ranked.push(ExtCount { ext: k, count: c })
+    }
+    ranked.sort_by { a, b =>
+        let c = pristine.model.cmp_u64(b.count, a.count)
+        if c != .Equal { c } else { pristine.model.cmp_str(a.ext, b.ext) }
+    }
+    if ranked.len() > TOP_UNSUPPORTED_EXTS {
+        ranked.slice(0, TOP_UNSUPPORTED_EXTS)
+    } else {
+        ranked
+    }
+}
+
+priv fn group_paths_by_reason(items: Vec<pristine.model.ReportPath>) -> Vec<(str, Vec<str>)> {
+    let map: Map<str, Vec<str>> = Map.new()
+    for i in 0..items.len() {
+        let r = items[i].reason
+        let list = map.lookup(r) ?? []
+        list.push(items[i].path.clone())
+        map.insert(r.clone(), list)
+    }
+    let keys_raw = map.keys_view()
+    let keys: Vec<str> = []
+    for i in 0..keys_raw.len() {
+        keys.push(keys_raw[i].clone())
+    }
+    keys.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    let out: Vec<(str, Vec<str>)> = []
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = map.lookup(k) ?? []
+        out.push((k, v))
+    }
+    out
+}
+
+pub fn unsupported_lines(unsupported: Vec<pristine.model.ReportPath>) -> Vec<str> {
+    let grouped = group_paths_by_reason(unsupported)
+    let lines: Vec<str> = []
+    for i in 0..grouped.len() {
+        let (reason, paths) = grouped[i]
+        let exts = extension_counts(paths)
+        let parts: Vec<str> = []
+        for j in 0..exts.len() {
+            parts.push("${exts[j].ext} ${exts[j].count}")
+        }
+        let suffix = if parts.is_empty() {
+            ""
+        } else {
+            " (${std.text.join(parts, ", ")})"
+        }
+        lines.push("unsupported: ${counted(paths.len(), "file")}, $reason$suffix")
+    }
+    lines
+}
+
+priv fn is_unsupported_path(unsupported: Vec<pristine.model.ReportPath>, path: str) -> bool {
+    for i in 0..unsupported.len() {
+        if unsupported[i].path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scope_lines(report: pristine.model.Report) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..report.missing.len() {
+        lines.push("missing: ${report.missing[i]}")
+    }
+    for i in 0..report.unchecked.len() {
+        let u = report.unchecked[i]
+        if !is_unsupported_path(report.unsupported, u.path) {
+            lines.push("unchecked: ${u.path} (${u.reason})")
+        }
+    }
+    let unsup = unsupported_lines(report.unsupported)
+    for i in 0..unsup.len() {
+        lines.push(unsup[i].clone())
+    }
+    lines
+}
+
+priv fn skipped_lines(report: pristine.model.Report) -> Vec<str> {
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..report.skipped.len() {
+        let r = report.skipped[i].reason
+        let prev = counts.lookup(r) ?? 0
+        counts.insert(r.clone(), prev + 1)
+    }
+    let keys_raw = counts.keys_view()
+    let keys: Vec<str> = []
+    for i in 0..keys_raw.len() {
+        keys.push(keys_raw[i].clone())
+    }
+    keys.sort_by { a, b => pristine.model.cmp_str(a, b) }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let reason = keys[i]
+        let c = counts.lookup(reason) ?? 0
+        out.push("skipped: ${counted(c, "file")}, $reason")
+    }
+    out
+}
+
+priv fn counts_map_from_ranked(ranked: pristine.model.RankedGroups) -> Map<str, u64> {
+    let map: Map<str, u64> = Map.new()
+    for i in 0..ranked.counts.len() {
+        map.insert(ranked.counts[i].check_id.clone(), ranked.counts[i].count)
+    }
+    map
+}
+
+priv fn ranked_label(triage_order: str) -> str {
+    if triage_order == "topo" {
+        "dependency layer, then fan-in"
+    } else {
+        "distinct code checks, then path"
+    }
+}
+
+priv fn join_check_ids(items: Vec<pristine.model.CheckCount>) -> str {
+    let keys: Vec<str> = []
+    for i in 0..items.len() {
+        keys.push(items[i].check_id.clone())
+    }
+    std.text.join(keys, ", ")
+}
+
+priv fn file_overview(group: pristine.model.FileGroup) -> str {
+    let total = if group.end >= group.start { group.end - group.start } else { 0 }
+    let warnings = if total >= group.errors { total - group.errors } else { 0 }
+    let parts: Vec<str> = []
+    if group.errors > 0 {
+        parts.push(counted(group.errors, "error"))
+    }
+    if warnings > 0 {
+        parts.push(counted(warnings, "warning"))
+    }
+    let out = "${group.path}\n  ${std.text.join(parts, ", ")}"
+    if !group.fix_counts.is_empty() {
+        out.push("; fix ${join_check_ids(group.fix_counts)}")
+    }
+    if !group.verify_counts.is_empty() {
+        out.push("; verify ${join_check_ids(group.verify_counts)}")
+    }
+    out
+}
+
+priv fn summary_lines(report: pristine.model.Report, totals: pristine.model.ReportTotals) -> Vec<str> {
+    let lines: Vec<str> = [
+        "Mechanical checks",
+        "summary: ${counted(totals.errors, "error")}, ${counted(totals.warnings, "warning")}",
+        "files: ${counted(report.checked_files, "checked file")}, ${counted(report.unchecked.len(), "unchecked file")}, ${counted(report.skipped.len(), "skipped file")}, ${counted(report.missing.len(), "missing path")}",
+    ]
+    if !report.findings.is_empty() {
+        let parts: Vec<str> = []
+        for i in 0..totals.by_check.len() {
+            parts.push("${totals.by_check[i].check_id} ${totals.by_check[i].count}")
+        }
+        lines.push("by check: ${std.text.join(parts, ", ")}")
+    }
+    let status = if totals.verification_failures > 0 { "incomplete" } else { "complete" }
+    lines.push("verification: $status, ${totals.verification_failures} failures")
+    lines
+}
+
+priv fn omitted_lines(
+    shown_counts: Map<str, u64>,
+    omitted_overviews: u64,
+    totals: pristine.model.ReportTotals,
+) -> Vec<str> {
+    let omitted: Vec<pristine.model.CheckCount> = []
+    let total: u64 = 0
+    for i in 0..totals.by_check.len() {
+        let entry = totals.by_check[i]
+        let visible = shown_counts.lookup(entry.check_id) ?? 0
+        if entry.count > visible {
+            let diff = entry.count - visible
+            total += diff
+            omitted.push(pristine.model.CheckCount { check_id: entry.check_id.clone(), count: diff })
+        }
+    }
+    if total == 0 {
+        return []
+    }
+    omitted.sort_by { a, b => pristine.model.cmp_str(a.check_id, b.check_id) }
+    let hidden = if omitted_overviews > MAX_OMITTED_OVERVIEWS {
+        omitted_overviews - MAX_OMITTED_OVERVIEWS
+    } else {
+        0
+    }
+    let extra_files = if hidden > 0 {
+        " across ${counted(hidden, "more file")}"
+    } else {
+        ""
+    }
+    let checks: Vec<str> = []
+    for i in 0..omitted.len() {
+        checks.push("${omitted[i].check_id} ${omitted[i].count}")
+    }
+    ["... ${counted(total, "more finding")}$extra_files omitted (${std.text.join(checks, ", ")}); raise --max or remove --max to see them all"]
+}
+
+pub fn render_text_with_order(
+    report: pristine.model.Report,
+    limit: Option<u64>,
+    context: bool,
+    triage_order: str,
+    edges: Option<Vec<pristine.model.DependencyEdge>>,
+) -> str needs { std.sys.Fs } {
+    let order: pristine.model.TriageOrder = if triage_order == "topo" { .Topo } else { .Density }
+    let ranked = pristine.model.ranked_groups(report.findings, edges, order)
+    let warnings = if report.findings.len() >= ranked.errors {
+        report.findings.len() - ranked.errors
+    } else {
+        0
+    }
+    let totals = pristine.model.ReportTotals {
+        errors: ranked.errors,
+        warnings: warnings,
+        verification_failures: report.unchecked_failures() + ranked.verification_findings,
+        by_check: pristine.model.ordered_checks(counts_map_from_ranked(ranked)),
+    }
+
+    let lines: Vec<str> = []
+    if !ranked.groups.is_empty() {
+        lines.push("Findings (ranked by ${ranked_label(triage_order)})")
+        let remaining = match limit {
+            .Some(max) => max,
+            .None => ranked.findings.len(),
+        }
+        let tracking_omitted = remaining < ranked.findings.len()
+        let shown_counts: Map<str, u64> = Map.new()
+        let omitted_overviews: u64 = 0
+        let snippets = SnippetCache.new()
+
+        for g_idx in 0..ranked.groups.len() {
+            let group = ranked.groups[g_idx]
+            if remaining == 0 {
+                omitted_overviews += 1
+                if omitted_overviews <= MAX_OMITTED_OVERVIEWS {
+                    lines.push("")
+                    lines.push(file_overview(group))
+                }
+            } else {
+                lines.push("")
+                lines.push(file_overview(group))
+                let group_len = if group.end >= group.start { group.end - group.start } else { 0 }
+                let take = if group_len < remaining { group_len } else { remaining }
+                remaining -= take
+                for f_idx in 0..take {
+                    let finding = ranked.findings[group.start + f_idx]
+                    lines.push("  - ${location_label(finding)}: ${verification_prefix(finding)}${finding.check_id} ${finding.severity.as_str()}: ${finding.message}")
+                    if context {
+                        if snippets.for_finding(finding) is .Some(snippet) {
+                            lines.push("      | $snippet")
+                        }
+                    }
+                    if tracking_omitted {
+                        let prev = shown_counts.lookup(finding.check_id) ?? 0
+                        shown_counts.insert(finding.check_id.clone(), prev + 1)
+                    }
+                }
+            }
+        }
+        if tracking_omitted {
+            let omit = omitted_lines(shown_counts, omitted_overviews, totals)
+            for i in 0..omit.len() {
+                lines.push(omit[i].clone())
+            }
+        }
+    }
+
+    let scope = scope_lines(report)
+    for i in 0..scope.len() {
+        lines.push(scope[i].clone())
+    }
+    let skipped = skipped_lines(report)
+    for i in 0..skipped.len() {
+        lines.push(skipped[i].clone())
+    }
+    if !lines.is_empty() {
+        lines.push("")
+    }
+    let summary = summary_lines(report, totals)
+    for i in 0..summary.len() {
+        lines.push(summary[i].clone())
+    }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,253 @@
+namespace pristine.checks.rules.str_15_module_gravity
+
+priv const CHECK_ID: str = "STR-15"
+priv const TITLE: str = "Module Ownership and Gravity"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Production modules in shared folders or with zero local directory affinity whose only production importers live in a single distinct foreign feature directory. Tests, pure barrels, service directories, composition roots, and ancestor-descendant relationships are exempt."
+priv const SHARED_FOLDER_NAMES: [str; 7] = ["shared", "common", "core", "lib", "types", "schemas", "hooks"]
+priv const ROOT_DIRS: [str; 5] = [".", "src", "app", "packages", "apps"]
+priv const ENTRYPOINT_DIR_NAMES: [str; 4] = ["cli", "cmd", "bin", "entrypoints"]
+priv const COMPOSITION_ROOTS: [str; 13] = [
+    "main.py", "main.rs", "app.py", "cli.py", "registry.py", "registry.rs",
+    "mod.rs", "lib.rs", "App.tsx", "index.tsx", "__main__.py", "routes.py", "router.ts",
+]
+priv const SCRIPT_INDEX_NAMES: [str; 8] = [
+    "index.js", "index.jsx", "index.mjs", "index.cjs",
+    "index.ts", "index.tsx", "index.mts", "index.cts",
+]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_IMPORTS,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_composition_root(name: str) -> bool {
+    name == "router.tsx" || str_in(COMPOSITION_ROOTS, name)
+}
+
+priv fn is_barrel_name(name: str) -> bool {
+    name == "__init__.py" || str_in(SCRIPT_INDEX_NAMES, name)
+}
+
+priv fn skipped_file(name: str) -> bool {
+    is_composition_root(name) || is_barrel_name(name)
+}
+
+priv fn is_shared_folder(file_dir: str) -> bool {
+    !str_in(ROOT_DIRS, file_dir) && str_in(SHARED_FOLDER_NAMES, ascii_lower(pristine.checks.core.base_name(file_dir)))
+}
+
+priv fn in_services_dir(file_dir: str) -> bool {
+    let parts = file_dir.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == "services" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ancestor(parent: str, child: str) -> bool {
+    if parent == "." || parent.is_empty() {
+        return child != "." && !child.is_empty()
+    }
+    child.starts_with("${parent}/")
+}
+
+priv fn push_adj(mut adj: Map<str, Vec<str>>, key: str, val: str) {
+    let list = adj.lookup(key) ?? []
+    list.push(val.clone())
+    adj.insert(key.clone(), move list)
+}
+
+priv fn production_importers(
+    target: str,
+    incoming: Map<str, Vec<str>>,
+    barrels: Set<str>,
+) -> Vec<str> {
+    let visited: Set<str> = Set.new()
+    visited.insert(target.clone())
+    let pending: Vec<str> = incoming.lookup(target) ?? []
+    let out: Vec<str> = []
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => break }
+        if !visited.insert(cur.clone()) {
+            continue
+        }
+        if barrels.contains(cur) {
+            let next = incoming.lookup(cur) ?? []
+            for i in 0..next.len() {
+                pending.push(next[i].clone())
+            }
+        } else {
+            out.push(move cur)
+        }
+    }
+    out
+}
+
+priv fn single_foreign_consumer(file_dir: str, importers: [str]) -> Option<str> {
+    if importers.len() == 0 {
+        return .None
+    }
+    let consumer_dir = pristine.checks.core.directory_of(importers[0])
+    let blocked = str_in(ROOT_DIRS, consumer_dir)
+        || file_dir == consumer_dir
+        || is_ancestor(file_dir, consumer_dir)
+        || is_ancestor(consumer_dir, file_dir)
+        || str_in(ENTRYPOINT_DIR_NAMES, ascii_lower(pristine.checks.core.base_name(consumer_dir)))
+    if blocked {
+        return .None
+    }
+    for i in 1..importers.len() {
+        if pristine.checks.core.directory_of(importers[i]) != consumer_dir {
+            return .None
+        }
+    }
+    for i in 0..importers.len() {
+        if !is_composition_root(pristine.checks.core.base_name(importers[i])) {
+            return .Some(consumer_dir)
+        }
+    }
+    .None
+}
+
+priv fn has_local_outgoing(path: str, file_dir: str, outgoing: Map<str, Vec<str>>) -> bool {
+    let .Some(targets) = outgoing.lookup(path) else {
+        return false
+    }
+    for i in 0..targets.len() {
+        let td = pristine.checks.core.directory_of(targets[i])
+        if td == file_dir || is_ancestor(file_dir, td) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn checked_outcomes_map(
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> Map<str, pristine.model.CheckedOutcome> {
+    let out: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    let keys = outcomes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if outcomes.lookup(k) is .Some(.Checked { checked }) {
+            out.insert(k.clone(), move checked)
+        }
+    }
+    out
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let source_list: Vec<pristine.imports.SourceFile> = []
+    for i in 0..ctx.files.len() {
+        source_list.push(pristine.imports.SourceFile.lazy(ctx.files[i]))
+    }
+    let checked_map = checked_outcomes_map(ctx.outcomes)
+    let graph = pristine.imports.repository_import_graph(source_list.view_of(), checked_map)
+    if graph.edges.len() == 0 {
+        return []
+    }
+    let test_paths: Set<str> = Set.new()
+    let barrels: Set<str> = Set.new()
+    let skeys = graph.sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        let name = pristine.checks.core.base_name(p)
+        if pristine.checks.core.is_test_name(name) || pristine.checks.core.is_test_directory(pristine.checks.core.directory_of(p)) {
+            test_paths.insert(p.clone())
+        }
+        if is_barrel_name(name) {
+            barrels.insert(p.clone())
+        }
+    }
+    let incoming: Map<str, Vec<str>> = Map.new()
+    let outgoing: Map<str, Vec<str>> = Map.new()
+    for i in 0..graph.edges.len() {
+        let e = graph.edges[i]
+        if e.source == e.target || test_paths.contains(e.source) || test_paths.contains(e.target) {
+            continue
+        }
+        push_adj(mut incoming, e.target, e.source)
+        push_adj(mut outgoing, e.source, e.target)
+    }
+
+    let unique = ctx.files.clone()
+    unique.sort()
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..unique.len() {
+        let path = unique[i]
+        if i > 0 && unique[i - 1] == path {
+            continue
+        }
+        if !graph.sources.contains(path) || test_paths.contains(path) || barrels.contains(path) {
+            continue
+        }
+        if !incoming.contains(path) || skipped_file(pristine.checks.core.base_name(path)) {
+            continue
+        }
+        let file_dir = pristine.checks.core.directory_of(path)
+        if in_services_dir(file_dir) {
+            continue
+        }
+        let importers = production_importers(path, incoming, barrels)
+        let .Some(consumer_dir) = single_foreign_consumer(file_dir, importers.view_of()) else {
+            continue
+        }
+        let shared = is_shared_folder(file_dir)
+        if !shared && has_local_outgoing(path, file_dir, outgoing) {
+            continue
+        }
+        let message = if shared {
+            "module '${path}' in shared folder is only imported by '${consumer_dir}'; move it into '${consumer_dir}' until a second feature needs it"
+        } else {
+            "module '${path}' is never used locally and only imported by '${consumer_dir}'; move it into '${consumer_dir}'"
+        }
+        out.push(pristine.model.Finding.code(path, 1, CHECK_ID, .Warning, message))
+    }
+    out
+}
+
+test "str_15_spec_matches_contract" {
+    let spec = path_spec()
+    assert spec.entry.check_id == "STR-15"
+    assert spec.facts == pristine.model.FACT_IMPORTS
+}
+
+test "str_15_empty_context_returns_no_findings" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: [],
+            outcomes: Map.new(),
+            graph_files: .None,
+        }
+        assert run_path(ctx).len() == 0
+    }
+}

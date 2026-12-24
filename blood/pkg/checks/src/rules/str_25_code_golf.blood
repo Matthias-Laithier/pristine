@@ -1,0 +1,541 @@
+/// Code Golf and Artificial Compression (`STR-25`).
+namespace pristine.checks.rules.str_25_code_golf
+
+priv const CHECK_ID: str = "STR-25"
+priv const TITLE: str = "Code Golf and Artificial Compression"
+priv const SUMMARY: str = "Python and Rust lines over 300 characters (outside Rust multiline/raw strings and #[cfg(test)]) or over 20 elements of one collection literal (Python literals, Rust arrays/vec![]) per line. Multiple statements packed onto one line with ';', inline Python bodies, sole ellipsis function bodies (allowed in .pyi), deeply nested ternaries (depth >= 3 or nested in true/consequent branch), Python private helpers taking 10+ parameters, and synchronous inline IIFEs inside JS/TS function bodies."
+
+priv const MAX_LENGTH: u64 = 300
+priv const MAX_ELEMENTS: u64 = 20
+priv const CHAIN_DEPTH: u64 = 4
+priv const BRANCH_DEPTH: u64 = 3
+priv const MAX_HELPER_PARAMS: u64 = 10
+
+priv const SEMICOLON_MSG: str = "multiple statements packed onto one line with ';'; put each statement on its own line and refactor cleanly instead of compressing code to stay under line limits"
+priv const TERNARY_MSG: str = "nested ternary expression; replace with an explicit if/elif/else or lookup table instead of flattening control flow into code golf"
+priv const IIFE_MSG: str = "synchronous inline IIFE inside a function body; extract a named helper or use clear control flow instead of wrapping blocks to flatten nesting"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_comment_kind(kind: str) -> bool {
+    kind == "comment" || kind == "line_comment" || kind == "block_comment" || kind == "doc_comment"
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let step: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        i += step
+        count += 1
+    }
+    count
+}
+
+priv fn long_line_length(text: str) -> Option<u64> {
+    if text.len() <= MAX_LENGTH {
+        return .None
+    }
+    let len = char_count(text)
+    if len > MAX_LENGTH { .Some(len) } else { .None }
+}
+
+priv fn record_elem_error(mut errors: Map<u64, str>, line: u64, count: u64) {
+    if count > MAX_ELEMENTS && !errors.contains(line) {
+        errors.insert(line, "${count} collection elements on one line (limit ${MAX_ELEMENTS}); split the data")
+    }
+}
+
+priv fn overlaps(start: u64, end: u64, ranges: [(u64, u64)]) -> bool {
+    for i in 0..ranges.len() {
+        let (rs, re) = ranges[i]
+        if start < re && rs < end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unwrap_parent(parsed: pristine.syntax.ParsedFile, node: u32) -> (u32, Option<u32>) {
+    let child = node
+    let parent = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while parent is .Some(pn) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, pn) != "parenthesized_expression" {
+            break
+        }
+        child = pn
+        parent = pristine.syntax.ParsedFile.parent_of(parsed, child)
+    }
+    (child, parent)
+}
+
+priv fn ternary_depth(parsed: pristine.syntax.ParsedFile, node: u32, kind: str) -> u64 {
+    let depth: u64 = 1
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(p) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+        if pk == kind {
+            depth += 1
+        } else if pk != "parenthesized_expression" {
+            break
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, p)
+    }
+    depth
+}
+
+priv fn check_nested_ternary(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    kind: str,
+    is_python: bool,
+    mut reported: Set<u64>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let (child, parent_opt) = unwrap_parent(parsed, node)
+    let .Some(parent) = parent_opt else {
+        return
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != kind {
+        return
+    }
+    let is_branch = if is_python {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+        if kids.len() < 3 { return }
+        kids[2] != child
+    } else {
+        pristine.syntax.ParsedFile.child_by_field(parsed, parent, "consequence") == .Some(child)
+    }
+    let limit = if is_branch { BRANCH_DEPTH } else { CHAIN_DEPTH }
+    let line = pristine.syntax.ParsedFile.line_of(parsed, node)
+    if ternary_depth(parsed, node, kind) >= limit && reported.insert(line) {
+        out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Warning, TERNARY_MSG))
+    }
+}
+
+priv fn collect_same_line(
+    parsed: pristine.syntax.ParsedFile,
+    block: u32,
+    mut reported: Set<u64>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let prev: Option<u64> = .None
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, block)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if is_comment_kind(ck) || ck == "empty_statement" {
+            continue
+        }
+        let cur = pristine.syntax.ParsedFile.line_of(parsed, child)
+        if prev == .Some(cur) && reported.insert(cur) {
+            out.push(pristine.checks.core.finding(parsed, cur, CHECK_ID, .Error, SEMICOLON_MSG))
+        }
+        prev = .Some(cur)
+    }
+}
+
+priv fn has_inline_prefix(text: str, start_byte: u64) -> bool {
+    let limit = if start_byte < text.len() { start_byte } else { text.len() }
+    let idx = limit
+    while idx > 0 {
+        idx -= 1
+        if text.byte(idx) == '\n' {
+            idx += 1
+            break
+        }
+    }
+    for i in idx..limit {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_param_count(parsed: pristine.syntax.ParsedFile, func: u32) -> u64 {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else {
+        return 0
+    }
+    let count: u64 = 0
+    let first_recv = false
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    let param_kinds: [str; 4] = ["identifier", "typed_parameter", "default_parameter", "typed_default_parameter"]
+    for i in 0..kids.len() {
+        let p = kids[i]
+        if !str_in(param_kinds, pristine.syntax.ParsedFile.kind_of(parsed, p)) {
+            continue
+        }
+        if count == 0 {
+            let target = pristine.syntax.ParsedFile.first_named_child(parsed, p) ?? p
+            let t = pristine.syntax.ParsedFile.text_of(parsed, target)
+            first_recv = t == "self" || t == "cls"
+        }
+        count += 1
+    }
+    if first_recv && count > 0 { count - 1 } else { count }
+}
+
+priv fn ordered_map_findings(parsed: pristine.syntax.ParsedFile, errors: Map<u64, str>) -> Vec<pristine.model.Finding> {
+    let keys = errors.keys_view()
+    let lines: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        lines.push(keys[i])
+    }
+    lines.sort()
+    let out: Vec<pristine.model.Finding> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if errors.lookup(ln) is .Some(msg) {
+            out.push(pristine.checks.core.finding(parsed, ln, CHECK_ID, .Error, msg))
+        }
+    }
+    out
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let errors: Map<u64, str> = Map.new()
+    let total = pristine.syntax.ParsedFile.line_count(parsed)
+    for ln in 1..=total {
+        let text = pristine.syntax.ParsedFile.line_str(parsed, ln)
+        if long_line_length(text) is .Some(length) {
+            errors.insert(ln, "Python line has ${length} characters (limit ${MAX_LENGTH}); split it across lines")
+        }
+    }
+    let lit_kinds: [str; 4] = ["list", "tuple", "set", "dictionary"]
+    let lits = pristine.syntax.ParsedFile.nodes_of_any(parsed, lit_kinds)
+    for i in 0..lits.len() {
+        let lit = lits[i]
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, lit)
+        if kids.len() <= MAX_ELEMENTS { continue }
+        let counts: Map<u64, u64> = Map.new()
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "comment" { continue }
+            let ln = pristine.syntax.ParsedFile.line_of(parsed, kids[j])
+            counts.insert(ln, (counts.lookup(ln) ?? 0) + 1)
+        }
+        let ckeys = counts.keys_view()
+        for k in 0..ckeys.len() {
+            let ln = ckeys[k]
+            if counts.lookup(ln) is .Some(cnt) {
+                record_elem_error(mut errors, ln, cnt)
+            }
+        }
+    }
+    let reported_packed: Set<u64> = Set.new()
+    let packed: Vec<pristine.model.Finding> = []
+    let stub_file = parsed.path.ends_with(".pyi")
+    let block_kinds: [str; 2] = ["module", "block"]
+    let blocks = pristine.syntax.ParsedFile.nodes_of_any(parsed, block_kinds)
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, b) == "block" {
+            let handled = false
+            if parsed.text.contains("...") {
+                if pristine.checks.core.sole_statement(parsed, b) is .Some(only) {
+                    if pristine.checks.core.is_ellipsis(parsed, only) {
+                        if pristine.syntax.ParsedFile.parent_of(parsed, b) is .Some(p) {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, p) == "function_definition" && !stub_file {
+                                let ln = pristine.syntax.ParsedFile.line_of(parsed, only)
+                                reported_packed.insert(ln)
+                                packed.push(pristine.checks.core.finding(parsed, ln, CHECK_ID, .Error, "use an indented 'pass' instead of '...' as the sole function body"))
+                                handled = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !handled {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, b)
+                for j in 0..kids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) != "comment" {
+                        let first = kids[j]
+                        let fn_node = pristine.syntax.ParsedFile.node(parsed, first)
+                        if has_inline_prefix(parsed.text, fn_node.start_byte.to_u64()) {
+                            if pristine.syntax.ParsedFile.prev_sibling(parsed, b) is .Some(colon) {
+                                let fl = pristine.syntax.ParsedFile.line_of(parsed, first)
+                                if pristine.syntax.ParsedFile.kind_of(parsed, colon) == ":" && pristine.syntax.ParsedFile.line_of(parsed, colon) == fl {
+                                    reported_packed.insert(fl)
+                                    packed.push(pristine.checks.core.finding(parsed, fl, CHECK_ID, .Error, "start the body on a new line after ':'"))
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if parsed.text.contains(";") {
+            collect_same_line(parsed, b, mut reported_packed, mut packed)
+        }
+    }
+    let reported_tern: Set<u64> = Set.new()
+    let terns: Vec<pristine.model.Finding> = []
+    if parsed.text.contains("if") && parsed.text.contains("else") {
+        let nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "conditional_expression")
+        for i in 0..nodes.len() {
+            check_nested_ternary(parsed, nodes[i], "conditional_expression", true, mut reported_tern, mut terns)
+        }
+    }
+    let helpers: Vec<pristine.model.Finding> = []
+    if parsed.text.contains("def") && parsed.text.contains("_") {
+        let fns = pristine.syntax.ParsedFile.nodes_of(parsed, "function_definition")
+        for i in 0..fns.len() {
+            let f = fns[i]
+            let name = match pristine.syntax.ParsedFile.child_by_field(parsed, f, "name") {
+                .Some(nn) => pristine.syntax.ParsedFile.text_of(parsed, nn)
+                .None => ""
+            }
+            if name.starts_with("_") && !name.starts_with("__") {
+                let count = py_param_count(parsed, f)
+                if count >= MAX_HELPER_PARAMS {
+                    let msg = "private helper '${name}' takes ${count} parameters; group related inputs into a cohesive type instead of mechanically slicing a long function into a parameter-soup wrapper"
+                    helpers.push(pristine.checks.core.finding_at(parsed, f, CHECK_ID, .Warning, msg))
+                }
+            }
+        }
+    }
+    let out = ordered_map_findings(parsed, errors)
+    for i in 0..packed.len() { out.push(packed[i].clone()) }
+    for i in 0..terns.len() { out.push(terns[i].clone()) }
+    for i in 0..helpers.len() { out.push(helpers[i].clone()) }
+    out
+}
+
+priv fn attribute_target(parsed: pristine.syntax.ParsedFile, attr: u32) -> Option<u32> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, attr) == "inner_attribute_item" {
+        return pristine.syntax.ParsedFile.parent_of(parsed, attr)
+    }
+    let sib = pristine.syntax.ParsedFile.next_named_sibling(parsed, attr)
+    while sib is .Some(n) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if k != "attribute_item" && !is_comment_kind(k) {
+            return .Some(n)
+        }
+        sib = pristine.syntax.ParsedFile.next_named_sibling(parsed, n)
+    }
+    .None
+}
+
+priv fn array_element_count(parsed: pristine.syntax.ParsedFile, lit: u32) -> u64 {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, lit)
+    let count: u64 = 0
+    for i in 0..kids.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if ck != "attribute_item" && ck != "attribute" && !is_comment_kind(ck) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn vec_element_count(parsed: pristine.syntax.ParsedFile, tree: u32) -> u64 {
+    let kids = pristine.syntax.ParsedFile.children(parsed, tree)
+    let limit = if kids.len() > 0 { kids.len() - 1 } else { 0 }
+    let commas: u64 = 0
+    let trailing = false
+    for i in 0..limit {
+        let is_comma = pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == ","
+        trailing = is_comma
+        if is_comma { commas += 1 }
+    }
+    if trailing { commas } else { commas + 1 }
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let test_ranges: Vec<(u64, u64)> = []
+    let string_ranges: Vec<(u64, u64)> = []
+    let errors: Map<u64, str> = Map.new()
+
+    if parsed.text.contains("test") || parsed.text.contains("quickcheck") {
+        let akinds: [str; 2] = ["attribute_item", "inner_attribute_item"]
+        let attrs = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+        for i in 0..attrs.len() {
+            if pristine.syntax.is_rust_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, attrs[i])) {
+                if attribute_target(parsed, attrs[i]) is .Some(t) {
+                    let tn = pristine.syntax.ParsedFile.node(parsed, t)
+                    test_ranges.push((tn.start_byte.to_u64(), tn.end_byte.to_u64()))
+                }
+            }
+        }
+    }
+    let skinds: [str; 2] = ["raw_string_literal", "string_literal"]
+    let strs = pristine.syntax.ParsedFile.nodes_of_any(parsed, skinds)
+    for i in 0..strs.len() {
+        let sn = pristine.syntax.ParsedFile.node(parsed, strs[i])
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, strs[i])
+        if sk == "raw_string_literal" || sn.start_row != sn.end_row {
+            string_ranges.push((sn.start_byte.to_u64(), sn.end_byte.to_u64()))
+        }
+    }
+    let excluded: Vec<(u64, u64)> = test_ranges.clone()
+    for i in 0..string_ranges.len() {
+        excluded.push(string_ranges[i])
+    }
+    let total = pristine.syntax.ParsedFile.line_count(parsed)
+    for ln in 1..=total {
+        let text = pristine.syntax.ParsedFile.line_str(parsed, ln)
+        if long_line_length(text) is .Some(length) {
+            let start = if ln - 1 < parsed.line_starts.len() { parsed.line_starts[ln - 1] } else { 0 }
+            if !overlaps(start, start + text.len(), excluded.view_of()) {
+                errors.insert(ln, "Rust line has ${length} characters (limit ${MAX_LENGTH}); split it across lines")
+            }
+        }
+    }
+    let arrays = pristine.syntax.ParsedFile.nodes_of(parsed, "array_expression")
+    for i in 0..arrays.len() {
+        let n = pristine.syntax.ParsedFile.node(parsed, arrays[i])
+        if n.start_row != n.end_row { continue }
+        if !overlaps(n.start_byte.to_u64(), n.end_byte.to_u64(), test_ranges.view_of()) {
+            record_elem_error(mut errors, n.start_row.to_u64() + 1, array_element_count(parsed, arrays[i]))
+        }
+    }
+    if parsed.text.contains("vec") {
+        let macs = pristine.syntax.ParsedFile.nodes_of(parsed, "macro_invocation")
+        for i in 0..macs.len() {
+            let call = macs[i]
+            let n = pristine.syntax.ParsedFile.node(parsed, call)
+            if n.start_row != n.end_row { continue }
+            let .Some(m) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "macro") else { continue }
+            let mn = pristine.syntax.ParsedFile.text_of(parsed, m)
+            if mn != "vec" && !mn.ends_with("::vec") { continue }
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, call)
+            for j in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "token_tree" {
+                    if !overlaps(n.start_byte.to_u64(), n.end_byte.to_u64(), test_ranges.view_of()) {
+                        record_elem_error(mut errors, n.start_row.to_u64() + 1, vec_element_count(parsed, kids[j]))
+                    }
+                    break
+                }
+            }
+        }
+    }
+    ordered_map_findings(parsed, errors)
+}
+
+priv fn check_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let errors: Map<u64, str> = Map.new()
+    let total = pristine.syntax.ParsedFile.line_count(parsed)
+    for ln in 1..=total {
+        let text = pristine.syntax.ParsedFile.line_str(parsed, ln)
+        if long_line_length(text) is .Some(length) {
+            errors.insert(ln, "Blood line has ${length} characters (limit ${MAX_LENGTH}); split it across lines")
+        }
+    }
+    let arrays = pristine.syntax.ParsedFile.nodes_of(parsed, "array_expression")
+    for i in 0..arrays.len() {
+        let a = arrays[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, a) { continue }
+        let n = pristine.syntax.ParsedFile.node(parsed, a)
+        if n.start_row != n.end_row { continue }
+        record_elem_error(mut errors, n.start_row.to_u64() + 1, array_element_count(parsed, a))
+    }
+    ordered_map_findings(parsed, errors)
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let reported_semi: Set<u64> = Set.new()
+    let reported_tern: Set<u64> = Set.new()
+    let packed: Vec<pristine.model.Finding> = []
+    let nested: Vec<pristine.model.Finding> = []
+    let iifes: Vec<pristine.model.Finding> = []
+
+    if parsed.text.contains(";") {
+        let bkinds: [str; 2] = ["program", "statement_block"]
+        let blocks = pristine.syntax.ParsedFile.nodes_of_any(parsed, bkinds)
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            let bn = pristine.syntax.ParsedFile.node(parsed, b)
+            if pristine.syntax.ParsedFile.kind_of(parsed, b) == "statement_block" && bn.start_row == bn.end_row {
+                continue
+            }
+            collect_same_line(parsed, b, mut reported_semi, mut packed)
+        }
+    }
+    let terns = pristine.syntax.ParsedFile.nodes_of(parsed, "ternary_expression")
+    for i in 0..terns.len() {
+        check_nested_ternary(parsed, terns[i], "ternary_expression", false, mut reported_tern, mut nested)
+    }
+    if parsed.text.contains("(") && parsed.text.contains("{") && (parsed.text.contains("=>") || parsed.text.contains("function")) {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let cn = pristine.syntax.ParsedFile.node(parsed, call)
+            let sb = cn.start_byte.to_u64()
+            if sb >= parsed.text.len() { continue }
+            let fb = parsed.text.byte(sb)
+            if fb != '(' && fb != 'f' { continue }
+            let .Some(func0) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else { continue }
+            let func = func0
+            while pristine.syntax.ParsedFile.kind_of(parsed, func) == "parenthesized_expression" {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, func)
+                if kids.len() != 1 { break }
+                func = kids[0]
+            }
+            let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+            if fk != "arrow_function" && fk != "function_expression" { continue }
+            if pristine.syntax.ParsedFile.text_of(parsed, func).trim().starts_with("async") { continue }
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, body) != "statement_block" { continue }
+            let has_enc = pristine.checks.core.scope_of(parsed, call, pristine.checks.core.SCRIPT_FUNCTION_KINDS).is_some()
+            if has_enc {
+                iifes.push(pristine.checks.core.finding_at(parsed, call, CHECK_ID, .Warning, IIFE_MSG))
+            }
+        }
+    }
+    packed.sort_by { a, b =>
+        if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+    }
+    for i in 0..nested.len() { packed.push(nested[i].clone()) }
+    for i in 0..iifes.len() { packed.push(iifes[i].clone()) }
+    packed
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .Blood => check_blood(parsed)
+        .JavaScript | .TypeScript | .Tsx => check_script(parsed)
+    }
+}
+
+test "str_25 detects dense arrays and code golf across rust, python, and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/golf.rs", .Rust, "const ITEMS: [u8; 21] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-25")
+
+        let py = pristine.syntax.ParsedFile.parse("src/golf.py", .Python, "a = 1; b = 2\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].check_id == "STR-25")
+    }
+
+    let b_src = "namespace demo\npub const ITEMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/golf.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-25")
+}

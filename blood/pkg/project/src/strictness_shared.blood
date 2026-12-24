@@ -1,0 +1,75 @@
+namespace pristine.project
+
+// Shared strictness types and config readers.
+// Mirrors src/project/strictness/linting/shared/mod.rs.
+
+pub struct Shortfall {
+    pub path: str,
+    pub fix: str,
+}
+
+pub struct UnverifiedConfigError {
+    pub path: str,
+    pub reason: str,
+}
+
+pub fn unverified_err(path: str, reason: str) -> UnverifiedConfigError {
+    UnverifiedConfigError { path: path.clone(), reason: reason.clone() }
+}
+
+pub fn passes_strict_flag(calls: Vec<Vec<str>>) -> bool {
+    for i in 0..calls.len() {
+        if vec_contains_str(calls[i], "--strict") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn read_json_config(mut project: Project, path: str) -> Result<Vec<DocField>, UnverifiedConfigError> needs { std.sys.Fs } {
+    match project.json_cache.lookup(path) {
+        .Some(cached) => return .Ok(cached),
+        .None => {},
+    }
+    let .Some(text) = project.reader.text(path) else {
+        return .Err(unverified_err(path, "${path} is unreadable"))
+    }
+    let doc = match parse_jsonc(text) {
+        .Ok(v) => v,
+        .Err(err) => {
+            return .Err(unverified_err(path, "${path} is not valid JSON with comments (${err})"))
+        },
+    }
+    let .Object { fields } = doc else {
+        return .Err(unverified_err(path, "the top level of ${path} is not a JSON object"))
+    }
+    project.json_cache.insert(path.clone(), fields.clone())
+    .Ok(fields)
+}
+
+pub fn resolve_local_relative(
+    project: Project,
+    origin: str,
+    reference: str,
+    suffixes: Vec<str>,
+) -> Result<str, UnverifiedConfigError> needs { std.sys.Fs } {
+    let target = normpath(join(dirname(origin), reference))
+    for i in 0..suffixes.len() {
+        let candidate = normpath("${target}${suffixes[i]}")
+        if project.reader.is_local_file(candidate) {
+            return .Ok(candidate)
+        }
+    }
+    .Err(unverified_err(
+        origin,
+        "${origin} refers to ${reference}, which is not a file of the repository",
+    ))
+}
+
+pub fn unverified_finding(project: Project, path: str, message: str) -> pristine.model.Finding needs { std.sys.Fs } {
+    pristine.model.Finding.verification(project.shown(path), 1, PROJ_3_CHECK_ID, .Warning, message)
+}
+
+pub fn error_finding(project: Project, path: str, message: str) -> pristine.model.Finding needs { std.sys.Fs } {
+    pristine.model.Finding.code(project.shown(path), 1, PROJ_3_CHECK_ID, .Error, message)
+}

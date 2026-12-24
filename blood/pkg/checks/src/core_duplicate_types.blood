@@ -1,0 +1,525 @@
+/// Duplicate-type record extraction for Python, TypeScript, Rust, and Blood.
+namespace pristine.checks.core
+
+pub const MIN_TYPE_FIELDS: u64 = 3
+pub const MIN_RENAMED_FIELDS: u64 = 5
+pub const JACCARD_THRESHOLD: f64 = 0.75
+
+priv const PY_MODEL_BASES: [str; 2] = ["BaseModel", "TypedDict"]
+priv const PY_SKIP_BASES: [str; 5] = ["BaseModel", "TypedDict", "Generic", "Protocol", "object"]
+priv const PY_TYPE_MARKERS: [str; 3] = ["BaseModel", "dataclass", "TypedDict"]
+
+priv const RUST_COMMENT_KINDS_DT: [str; 3] = ["line_comment", "block_comment", "doc_comment"]
+
+priv const EXEMPT_TYPE_NAMES: [str; 17] = [
+    "props", "state", "options", "config", "settings", "params", "result",
+    "response", "request", "error", "payload", "event", "action", "context",
+    "metadata", "filters", "query",
+]
+
+priv const EXEMPT_TYPE_NAMES_EXTRA: [str; 3] = ["row", "item", "node"]
+
+priv const EXEMPT_TYPE_SUFFIXES: [str; 8] = [
+    "props", "state", "context", "contextvalue", "options", "config", "settings", "args",
+]
+
+priv fn dt_str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dt_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn trim_leading_underscores(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '_' {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+/// Whether a type name is exempt from duplicate-type reporting (e.g. `Props`, `Config`, `*Options`).
+pub fn is_exempt_type_name(name: str) -> bool {
+    let lowered = dt_ascii_lower(trim_leading_underscores(name))
+    if dt_str_in(EXEMPT_TYPE_NAMES, lowered) || dt_str_in(EXEMPT_TYPE_NAMES_EXTRA, lowered) {
+        return true
+    }
+    if lowered.ends_with("params") {
+        return true
+    }
+    for i in 0..EXEMPT_TYPE_SUFFIXES.len() {
+        if lowered.ends_with(EXEMPT_TYPE_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sorted_unique(items: Vec<str>) -> Vec<str> {
+    let work = items.clone()
+    if work.len() <= 1 {
+        return work
+    }
+    work.sort()
+    let out: Vec<str> = [work[0].clone()]
+    for i in 1..work.len() {
+        if work[i] != work[i - 1] {
+            out.push(work[i].clone())
+        }
+    }
+    out
+}
+
+priv fn py_expression_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "identifier" {
+        return .Some(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    if kind == "attribute" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") is .Some(attr) {
+            return .Some(pristine.syntax.ParsedFile.text_of(parsed, attr))
+        }
+    }
+    if kind == "subscript" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") is .Some(val) {
+            return py_expression_name(parsed, val)
+        }
+    }
+    .None
+}
+
+priv fn py_is_dataclass(parsed: pristine.syntax.ParsedFile, wrapper: Option<u32>) -> bool {
+    let .Some(w) = wrapper else {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, w)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "decorator" {
+            continue
+        }
+        let dec_kids = pristine.syntax.ParsedFile.named_children(parsed, kids[i])
+        if dec_kids.len() == 0 {
+            continue
+        }
+        let dec = dec_kids[0]
+        let target = if pristine.syntax.ParsedFile.kind_of(parsed, dec) == "call" {
+            pristine.syntax.ParsedFile.child_by_field(parsed, dec, "function") ?? dec
+        } else {
+            dec
+        }
+        if py_expression_name(parsed, target) == .Some("dataclass") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_class_bases(
+    parsed: pristine.syntax.ParsedFile,
+    cls: u32,
+    wrapper: Option<u32>,
+) -> (bool, Vec<str>) {
+    let names: Vec<str> = []
+    if pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") is .Some(supers) {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, supers)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "keyword_argument" {
+                continue
+            }
+            if py_expression_name(parsed, kids[i]) is .Some(name) {
+                names.push(move name)
+            }
+        }
+    }
+    for i in 0..names.len() {
+        if names[i] == "BaseSettings" {
+            return (false, [])
+        }
+    }
+    let is_model = py_is_dataclass(parsed, wrapper)
+    if !is_model {
+        for i in 0..names.len() {
+            if dt_str_in(PY_MODEL_BASES, names[i]) {
+                is_model = true
+                break
+            }
+        }
+    }
+    let filtered: Vec<str> = []
+    for i in 0..names.len() {
+        if !dt_str_in(PY_SKIP_BASES, names[i]) {
+            filtered.push(names[i].clone())
+        }
+    }
+    (is_model, sorted_unique(filtered))
+}
+
+priv fn py_assignment_field_name(parsed: pristine.syntax.ParsedFile, stmt: u32) -> Option<str> {
+    let assign = if pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "expression_statement" {
+        let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, stmt) else {
+            return .None
+        }
+        first
+    } else {
+        stmt
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, assign) != "assignment" {
+        return .None
+    }
+    let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "left") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" {
+        return .None
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, left)
+    if name.starts_with("_") || name == "model_config" {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, assign, "type") is .Some(ann) {
+        if py_expression_name(parsed, ann) == .Some("ClassVar") {
+            return .None
+        }
+    }
+    .Some(move name)
+}
+
+priv fn extract_python_type_records(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.TypeRecordFact> {
+    if !parsed.text.contains("class ") {
+        return []
+    }
+    let has_marker = for i in 0..PY_TYPE_MARKERS.len() {
+        if parsed.text.contains(PY_TYPE_MARKERS[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_marker {
+        return []
+    }
+    let out: Vec<pristine.model.TypeRecordFact> = []
+    let top = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..top.len() {
+        let stmt = top[i]
+        let is_dec = pristine.syntax.ParsedFile.kind_of(parsed, stmt) == "decorated_definition"
+        let wrapper: Option<u32> = if is_dec { .Some(stmt) } else { .None }
+        let cls = if is_dec {
+            pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "definition") ?? stmt
+        } else {
+            stmt
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, cls) != "class_definition" {
+            continue
+        }
+        let (is_model, bases) = py_class_bases(parsed, cls, wrapper)
+        if !is_model {
+            continue
+        }
+        let fields: Vec<str> = []
+        if pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") is .Some(body) {
+            let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+            for j in 0..stmts.len() {
+                if py_assignment_field_name(parsed, stmts[j]) is .Some(fname) {
+                    fields.push(move fname)
+                }
+            }
+        }
+        let unique_fields = sorted_unique(fields)
+        if unique_fields.len() < MIN_TYPE_FIELDS {
+            continue
+        }
+        let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "name") else {
+            continue
+        }
+        let name = pristine.syntax.ParsedFile.text_of(parsed, nn)
+        let line = pristine.syntax.ParsedFile.line_of(parsed, cls)
+        out.push(pristine.model.TypeRecordFact {
+            name: move name,
+            line: line,
+            fields: move unique_fields,
+            methods: move bases,
+        })
+    }
+    out
+}
+
+priv fn ts_extract_object_fields(parsed: pristine.syntax.ParsedFile, body: u32) -> Vec<str> {
+    let fields: Vec<str> = []
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..kids.len() {
+        let member = kids[i]
+        let mk = pristine.syntax.ParsedFile.kind_of(parsed, member)
+        if mk == "property_signature" || mk == "method_signature" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, member, "name") is .Some(nn) {
+                let raw = pristine.syntax.ParsedFile.text_of(parsed, nn)
+                if !raw.is_empty() {
+                    fields.push(move raw)
+                }
+            }
+        }
+    }
+    sorted_unique(fields)
+}
+
+priv fn ts_interface_bases(parsed: pristine.syntax.ParsedFile, iface: u32) -> Vec<str> {
+    let bases: Vec<str> = []
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, iface)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "extends_type_clause" {
+            let ext_kids = pristine.syntax.ParsedFile.named_children(parsed, kids[i])
+            for j in 0..ext_kids.len() {
+                let ek = pristine.syntax.ParsedFile.kind_of(parsed, ext_kids[j])
+                if ek == "type_identifier" {
+                    bases.push(pristine.syntax.ParsedFile.text_of(parsed, ext_kids[j]))
+                } else if ek == "generic_type" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, ext_kids[j], "name") is .Some(gn) {
+                        bases.push(pristine.syntax.ParsedFile.text_of(parsed, gn))
+                    }
+                }
+            }
+        }
+    }
+    sorted_unique(bases)
+}
+
+priv fn extract_ts_type_records(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.TypeRecordFact> {
+    if !parsed.text.contains("interface ") && !parsed.text.contains("type ") {
+        return []
+    }
+    let out: Vec<pristine.model.TypeRecordFact> = []
+    let kinds: [str; 2] = ["interface_declaration", "type_alias_declaration"]
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+            continue
+        }
+        if nk == "interface_declaration" {
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+                continue
+            }
+            let fields = ts_extract_object_fields(parsed, body)
+            if fields.len() < MIN_TYPE_FIELDS {
+                continue
+            }
+            let bases = ts_interface_bases(parsed, node)
+            out.push(pristine.model.TypeRecordFact {
+                name: pristine.syntax.ParsedFile.text_of(parsed, nn),
+                line: pristine.syntax.ParsedFile.line_of(parsed, node),
+                fields: move fields,
+                methods: move bases,
+            })
+        } else if nk == "type_alias_declaration" {
+            let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, val) != "object_type" {
+                continue
+            }
+            let fields = ts_extract_object_fields(parsed, val)
+            if fields.len() < MIN_TYPE_FIELDS {
+                continue
+            }
+            out.push(pristine.model.TypeRecordFact {
+                name: pristine.syntax.ParsedFile.text_of(parsed, nn),
+                line: pristine.syntax.ParsedFile.line_of(parsed, node),
+                fields: move fields,
+                methods: [],
+            })
+        }
+    }
+    out
+}
+
+priv fn rust_is_test_module(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "mod_item" {
+        return false
+    }
+    let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+        return false
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, nn)
+    name == "test" || name == "tests"
+}
+
+priv fn rust_has_inner_cfg_test(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let nk = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if nk != "source_file" && nk != "declaration_list" && nk != "block" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "inner_attribute_item" {
+            if pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, kids[i])) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_struct_or_enum_record(
+    parsed: pristine.syntax.ParsedFile,
+    item: u32,
+) -> Option<pristine.model.TypeRecordFact> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, item)
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "body") else {
+        return .None
+    }
+    let body_kind = pristine.syntax.ParsedFile.kind_of(parsed, body)
+    let fields: Vec<str> = []
+    if kind == "struct_item" && body_kind == "field_declaration_list" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "field_declaration" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "name") is .Some(nn) {
+                    fields.push(pristine.syntax.ParsedFile.text_of(parsed, nn))
+                }
+            }
+        }
+    } else if kind == "enum_item" && body_kind == "enum_variant_list" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "enum_variant" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "name") is .Some(nn) {
+                    fields.push(pristine.syntax.ParsedFile.text_of(parsed, nn))
+                }
+            }
+        }
+    } else {
+        return .None
+    }
+    let unique = sorted_unique(fields)
+    if unique.len() < MIN_TYPE_FIELDS {
+        return .None
+    }
+    let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "name") else {
+        return .None
+    }
+    .Some(pristine.model.TypeRecordFact {
+        name: pristine.syntax.ParsedFile.text_of(parsed, nn),
+        line: pristine.syntax.ParsedFile.line_of(parsed, item),
+        fields: move unique,
+        methods: [],
+    })
+}
+
+priv fn collect_rust_types(
+    parsed: pristine.syntax.ParsedFile,
+    container: u32,
+    has_inner: bool,
+    mut out: Vec<pristine.model.TypeRecordFact>,
+) {
+    if has_inner && rust_has_inner_cfg_test(parsed, container) {
+        return
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, container)
+    let pending_cfg_test = false
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if ck == "attribute_item" {
+            let is_cfg = pristine.syntax.is_rust_cfg_test_attribute(pristine.syntax.ParsedFile.text_of(parsed, child))
+            pending_cfg_test = pending_cfg_test || is_cfg
+            continue
+        }
+        if dt_str_in(RUST_COMMENT_KINDS_DT, ck) {
+            continue
+        }
+        let tested = pending_cfg_test
+        pending_cfg_test = false
+        if tested || rust_is_test_module(parsed, child) {
+            continue
+        }
+        if ck == "struct_item" || ck == "enum_item" {
+            if rust_struct_or_enum_record(parsed, child) is .Some(rec) {
+                out.push(move rec)
+            }
+            continue
+        }
+        let cn = pristine.syntax.ParsedFile.node(parsed, child)
+        if cn.named_child_count > 0 {
+            let sub = pristine.syntax.ParsedFile.text_of(parsed, child)
+            if sub.contains("struct") || sub.contains("enum") {
+                collect_rust_types(parsed, child, has_inner, mut out)
+            }
+        }
+    }
+}
+
+priv fn extract_rust_type_records(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.TypeRecordFact> {
+    if !parsed.text.contains("struct") && !parsed.text.contains("enum") {
+        return []
+    }
+    let out: Vec<pristine.model.TypeRecordFact> = []
+    let root = pristine.syntax.ParsedFile.root(parsed)
+    collect_rust_types(parsed, root, parsed.text.contains("#!["), mut out)
+    out
+}
+
+priv fn extract_blood_type_records(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.TypeRecordFact> {
+    if !parsed.text.contains("struct ") && !parsed.text.contains("enum ") {
+        return []
+    }
+    let out: Vec<pristine.model.TypeRecordFact> = []
+    let kinds: [str; 2] = ["struct_item", "enum_item"]
+    let items = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..items.len() {
+        let item = items[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, item) {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, item)
+        let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "name") else {
+            continue
+        }
+        let fields: Vec<str> = []
+        let target_kind = if kind == "struct_item" { "field_declaration" } else { "enum_variant" }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, item)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == target_kind {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[j], "name") is .Some(fn_node) {
+                    fields.push(pristine.syntax.ParsedFile.text_of(parsed, fn_node))
+                }
+            }
+        }
+        let unique = sorted_unique(fields)
+        if unique.len() < MIN_TYPE_FIELDS {
+            continue
+        }
+        out.push(pristine.model.TypeRecordFact {
+            name: pristine.syntax.ParsedFile.text_of(parsed, nn),
+            line: pristine.syntax.ParsedFile.line_of(parsed, item),
+            fields: move unique,
+            methods: [],
+        })
+    }
+    out
+}
+
+/// Extracts type records for Python, TypeScript, Rust, and Blood source files.
+pub fn extract_type_records(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.TypeRecordFact> {
+    if parsed.is_test || pristine.syntax.ParsedFile.has_error(parsed) {
+        return []
+    }
+    match parsed.language {
+        .Python => extract_python_type_records(parsed),
+        .Rust => extract_rust_type_records(parsed),
+        .Blood => extract_blood_type_records(parsed),
+        .JavaScript | .TypeScript | .Tsx => extract_ts_type_records(parsed),
+    }
+}

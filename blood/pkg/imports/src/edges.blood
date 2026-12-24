@@ -1,0 +1,200 @@
+namespace pristine.imports
+
+pub struct ImportEdge {
+    pub source: str
+    pub target: str
+    pub line: u64
+}
+
+pub fn ImportEdge.new(source: str, target: str, line: u64) -> ImportEdge {
+    ImportEdge {
+        source: source.clone(),
+        target: target.clone(),
+        line: line,
+    }
+}
+
+pub fn ImportEdge.eq(a: ImportEdge, b: ImportEdge) -> bool {
+    a.source == b.source && a.target == b.target && a.line == b.line
+}
+
+pub fn edge_sort_key(e: ImportEdge) -> str {
+    "${e.source}\0${e.target}\0${std.text.show(e.line)}"
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn compare_str(a: str, b: str) -> Ordering {
+    cmp_str(a, b)
+}
+
+pub fn compare_edges(a: ImportEdge, b: ImportEdge) -> Ordering {
+    let c1 = cmp_str(a.source, b.source)
+    if c1 != .Equal {
+        return c1
+    }
+    let c2 = cmp_str(a.target, b.target)
+    if c2 != .Equal {
+        return c2
+    }
+    if a.line < b.line {
+        .Less
+    } else if a.line > b.line {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn sort_and_dedup_edges(mut edges: Vec<ImportEdge>) {
+    edges.sort_by { a, b => compare_edges(a, b) }
+    if edges.len() <= 1 {
+        return
+    }
+    let out: Vec<ImportEdge> = Vec.with_capacity(edges.len())
+    out.push(edges[0].clone())
+    for i in 1..edges.len() {
+        let prev = out[out.len() - 1]
+        let cur = edges[i]
+        if !ImportEdge.eq(prev, cur) {
+            out.push(cur.clone())
+        }
+    }
+    edges.clear()
+    for i in 0..out.len() {
+        edges.push(out[i].clone())
+    }
+}
+
+pub fn sort_and_dedup_strs(mut items: Vec<str>) {
+    items.sort_by { a, b => cmp_str(a, b) }
+    if items.len() <= 1 {
+        return
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    out.push(items[0].clone())
+    for i in 1..items.len() {
+        if items[i] != out[out.len() - 1] {
+            out.push(items[i].clone())
+        }
+    }
+    items.clear()
+    for i in 0..out.len() {
+        items.push(out[i].clone())
+    }
+}
+
+pub fn stat_signature(st: pristine.files.FileStat) -> pristine.model.FileSignature {
+    pristine.model.FileSignature {
+        device: st.dev,
+        inode: st.ino,
+        size: st.size,
+        mtime_ns: st.mtime_ns,
+        ctime_ns: st.ctime_ns,
+    }
+}
+
+pub fn regular_stat(path: str) -> Option<pristine.files.FileStat> needs { std.sys.Fs } {
+    match pristine.files.lstat_path(path) {
+        .Some(st) => if st.is_file { .Some(st) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn read_source_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn read_text_with_sig(path: str) -> (str, Option<pristine.model.FileSignature>) needs { std.sys.Fs } {
+    let sig: Option<pristine.model.FileSignature> = match pristine.files.stat_path(path) {
+        .Some(st) => .Some(stat_signature(st)),
+        .None => .None,
+    }
+    let text = read_source_text(path) ?? ""
+    (text, sig)
+}
+
+pub fn read_with_stat(path: str) -> Option<(str, pristine.model.FileSignature)> needs { std.sys.Fs } {
+    let st = pristine.files.stat_path(path) ?? return .None
+    let text = read_source_text(path) ?? return .None
+    .Some((text, stat_signature(st)))
+}
+
+pub fn realpath(path: str) -> str needs { std.sys.Fs } {
+    pristine.files.realpath(path)
+}
+
+pub fn cwd_realpath() -> str needs { std.sys.Fs } {
+    pristine.files.current_dir()
+}
+
+pub struct SourceFile {
+    pub path: str
+    pub content: str
+    pub loaded: bool
+}
+
+pub fn SourceFile.new(path: str, text: str) -> SourceFile {
+    SourceFile {
+        path: path.clone(),
+        content: text.clone(),
+        loaded: true,
+    }
+}
+
+pub fn SourceFile.lazy(path: str) -> SourceFile {
+    SourceFile {
+        path: path.clone(),
+        content: "",
+        loaded: false,
+    }
+}
+
+pub fn SourceFile.text(sf: SourceFile) -> str {
+    sf.content.clone()
+}
+
+pub fn SourceFile.ensure_loaded(mut sf: SourceFile) -> str needs { std.sys.Fs } {
+    if !sf.loaded {
+        sf.content = read_source_text(sf.path) ?? ""
+        sf.loaded = true
+    }
+    sf.content.clone()
+}
+
+pub fn read_source_file(path: str) -> SourceFile needs { std.sys.Fs } {
+    match read_source_text(path) {
+        .Some(text) => SourceFile.new(path, text),
+        .None => SourceFile {
+            path: path.clone(),
+            content: "",
+            loaded: true,
+        },
+    }
+}

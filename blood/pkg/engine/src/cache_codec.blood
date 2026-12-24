@@ -1,0 +1,258 @@
+namespace pristine.engine
+
+pub const STORE_VERSION: u32 = 11
+pub const ENTRY_LIMIT: u64 = 200000
+pub const DELTA_ENTRY_LIMIT: u64 = 256
+pub const STORE_LIMIT_BYTES: u64 = 268435456
+pub const DELTA_BYTE_LIMIT: u64 = 4194304
+
+priv const BASE_MAGIC: str = "PRISTINE_CACHE\0\x01"
+priv const DELTA_MAGIC: str = "PRISTINE_DELTA\0\x01"
+
+pub struct CacheEntry {
+    pub path: str
+    pub contract_hash: [u8; 32]
+    pub signature: pristine.model.FileSignature
+    pub content_hash: [u8; 32]
+    pub recorded_ns: i64
+    pub outcome: pristine.model.Outcome
+}
+
+pub struct DecodedBaseStore {
+    pub generation: [u8; 16]
+    pub entry_count: u64
+    pub entries: Map<str, CacheEntry>
+}
+
+pub struct DecodedDeltaStore {
+    pub base_generation: [u8; 16]
+    pub upserts: Vec<CacheEntry>
+    pub deletes: Vec<str>
+}
+
+priv fn write_magic(mut buf: std.bytes.Bytes, magic: str) {
+    for i in 0..magic.len() {
+        buf.push_byte(magic.byte(i))
+    }
+}
+
+priv fn read_magic(mut cur: ByteCursor, expected: str) -> bool {
+    if cur.pos + expected.len() > cur.data.len {
+        return false
+    }
+    for i in 0..expected.len() {
+        if cur.data[cur.pos + i] != expected.byte(i) {
+            return false
+        }
+    }
+    cur.pos += expected.len()
+    true
+}
+
+priv fn write_cache_entry(mut buf: std.bytes.Bytes, entry: CacheEntry) {
+    write_str(mut buf, entry.path)
+    write_digest32(mut buf, entry.contract_hash)
+    write_signature(mut buf, entry.signature)
+    write_digest32(mut buf, entry.content_hash)
+    write_i64_le(mut buf, entry.recorded_ns)
+    write_outcome(mut buf, entry.outcome)
+}
+
+priv fn read_cache_entry(mut cur: ByteCursor) -> Option<CacheEntry> {
+    let path = read_str(mut cur)?
+    let contract_hash = read_digest32(mut cur)?
+    let signature = read_signature(mut cur)?
+    let content_hash = read_digest32(mut cur)?
+    let recorded_ns = read_i64_le(mut cur)?
+    let outcome = read_outcome(mut cur)?
+    .Some(CacheEntry {
+        path: path,
+        contract_hash: contract_hash,
+        signature: signature,
+        content_hash: content_hash,
+        recorded_ns: recorded_ns,
+        outcome: outcome,
+    })
+}
+
+priv fn is_cacheable_outcome(outcome: pristine.model.Outcome) -> bool {
+    match outcome {
+        .Unchecked { .. } => false,
+        _ => true,
+    }
+}
+
+pub fn encode_base_store(
+    entries: Map<str, CacheEntry>,
+    toolchain_fingerprint: str,
+    generation: [u8; 16],
+) -> Option<(Vec<u8>, u64)> {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    write_magic(mut buf, BASE_MAGIC)
+    write_u32_le(mut buf, STORE_VERSION)
+    write_str(mut buf, toolchain_fingerprint)
+    write_gen16(mut buf, generation)
+
+    let keys = entries.keys_view()
+    let valid_entries: Vec<CacheEntry> = []
+    for i in 0..keys.len() {
+        if entries.lookup(keys[i]) is .Some(e) {
+            if is_cacheable_outcome(e.outcome) {
+                valid_entries.push(e)
+            }
+        }
+    }
+    let count = valid_entries.len()
+    write_u64_le(mut buf, count)
+    for i in 0..count {
+        write_cache_entry(mut buf, valid_entries[i])
+        if buf.len() > STORE_LIMIT_BYTES {
+            return .None
+        }
+    }
+    let view = buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity(view.len)
+    for i in 0..view.len {
+        out.push(view[i])
+    }
+    .Some((out, count))
+}
+
+pub fn decode_base_store(payload: [u8], expected_fingerprint: str) -> Option<DecodedBaseStore> {
+    if payload.len > STORE_LIMIT_BYTES {
+        return .None
+    }
+    let cur = ByteCursor.new(payload)
+    if !read_magic(mut cur, BASE_MAGIC) {
+        return .None
+    }
+    let ver = read_u32_le(mut cur)?
+    if ver != STORE_VERSION {
+        return .None
+    }
+    let fp = read_str(mut cur)?
+    if fp != expected_fingerprint {
+        return .None
+    }
+    let generation = read_gen16(mut cur)?
+    let count = read_u64_le(mut cur)?
+    if count > ENTRY_LIMIT {
+        return .None
+    }
+    let map: Map<str, CacheEntry> = Map.new()
+    for _ in 0..count {
+        let e = read_cache_entry(mut cur)?
+        if is_cacheable_outcome(e.outcome) {
+            map.insert(e.path.clone(), e)
+        }
+    }
+    if cur.pos != payload.len {
+        return .None
+    }
+    .Some(DecodedBaseStore {
+        generation: generation,
+        entry_count: map.len(),
+        entries: map,
+    })
+}
+
+pub fn encode_delta_store(
+    entries: Map<str, CacheEntry>,
+    upserts: Set<str>,
+    deletes: Set<str>,
+    toolchain_fingerprint: str,
+    base_generation: [u8; 16],
+    byte_cap: u64,
+) -> Option<Vec<u8>> {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    write_magic(mut buf, DELTA_MAGIC)
+    write_u32_le(mut buf, STORE_VERSION)
+    write_str(mut buf, toolchain_fingerprint)
+    write_gen16(mut buf, base_generation)
+
+    let up_keys = upserts.items_view()
+    let up_entries: Vec<CacheEntry> = []
+    for i in 0..up_keys.len() {
+        if entries.lookup(up_keys[i]) is .Some(e) {
+            if is_cacheable_outcome(e.outcome) {
+                up_entries.push(e)
+            }
+        }
+    }
+    let del_keys = deletes.items_view()
+    write_u64_le(mut buf, up_entries.len())
+    for i in 0..up_entries.len() {
+        write_cache_entry(mut buf, up_entries[i])
+        if buf.len() > byte_cap {
+            return .None
+        }
+    }
+    write_u64_le(mut buf, del_keys.len())
+    for i in 0..del_keys.len() {
+        write_str(mut buf, del_keys[i])
+        if buf.len() > byte_cap {
+            return .None
+        }
+    }
+    let view = buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity(view.len)
+    for i in 0..view.len {
+        out.push(view[i])
+    }
+    .Some(out)
+}
+
+pub fn decode_delta_store(
+    payload: [u8],
+    expected_fingerprint: str,
+    expected_generation: [u8; 16],
+) -> Option<DecodedDeltaStore> {
+    if payload.len > DELTA_BYTE_LIMIT {
+        return .None
+    }
+    let cur = ByteCursor.new(payload)
+    if !read_magic(mut cur, DELTA_MAGIC) {
+        return .None
+    }
+    let ver = read_u32_le(mut cur)?
+    if ver != STORE_VERSION {
+        return .None
+    }
+    let fp = read_str(mut cur)?
+    if fp != expected_fingerprint {
+        return .None
+    }
+    let gen = read_gen16(mut cur)?
+    for i in 0..16 {
+        if gen[i] != expected_generation[i] {
+            return .None
+        }
+    }
+    let up_count = read_u64_le(mut cur)?
+    if up_count > DELTA_ENTRY_LIMIT {
+        return .None
+    }
+    let upserts: Vec<CacheEntry> = Vec.with_capacity(up_count)
+    for _ in 0..up_count {
+        let e = read_cache_entry(mut cur)?
+        if is_cacheable_outcome(e.outcome) {
+            upserts.push(e)
+        }
+    }
+    let del_count = read_u64_le(mut cur)?
+    if del_count > DELTA_ENTRY_LIMIT {
+        return .None
+    }
+    let deletes: Vec<str> = Vec.with_capacity(del_count)
+    for _ in 0..del_count {
+        deletes.push(read_str(mut cur)?)
+    }
+    if cur.pos != payload.len {
+        return .None
+    }
+    .Some(DecodedDeltaStore {
+        base_generation: gen,
+        upserts: upserts,
+        deletes: deletes,
+    })
+}

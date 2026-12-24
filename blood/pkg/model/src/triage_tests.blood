@@ -1,0 +1,54 @@
+namespace pristine.model
+
+test "triage density groups and preserves within path order" {
+    let input: Vec<Finding> = [
+        Finding.code("b.rs", 9, "STR-1", .Error, "late"),
+        Finding.code("a.rs", 2, "STR-1", .Error, "only"),
+        Finding.code("b.rs", 1, "STR-2", .Warning, "early"),
+    ]
+    let ranked = ranked_groups(input, .None, .Density)
+    assert(ranked.groups.len() == 2)
+    assert(ranked.groups[0].path == "b.rs")
+    assert(ranked.groups[0].fix_counts.len() == 2)
+    assert(ranked.groups[1].path == "a.rs")
+    assert(ranked.errors == 2)
+    assert(ranked.verification_findings == 0)
+    // b.rs findings keep original relative order.
+    let g0 = ranked.groups[0]
+    assert(ranked.findings[g0.start].line == 9)
+    assert(ranked.findings[g0.start + 1].line == 1)
+}
+
+test "tarjan_ranks dag and cycle" {
+    // 0 -> 1 -> 2, cycle 3 <-> 4
+    let adj: Vec<Vec<u64>> = [
+        [1],
+        [2],
+        [],
+        [4],
+        [3],
+    ]
+    let ranks = tarjan_ranks(adj)
+    assert(ranks[2] == 0)
+    assert(ranks[1] == 1)
+    assert(ranks[0] == 2)
+    assert(ranks[3] == 0)
+    assert(ranks[4] == 0)
+}
+
+test "triage topo orders by rank indegree density then path" {
+    let findings: Vec<Finding> = [
+        Finding.code("app.rs", 1, "STR-1", .Error, "a"),
+        Finding.code("leaf_b.rs", 1, "STR-1", .Error, "b"),
+        Finding.code("leaf_a.rs", 1, "STR-1", .Error, "c"),
+    ]
+    let edges: Vec<DependencyEdge> = [
+        DependencyEdge { source: "app.rs", target: "leaf_b.rs" },
+        DependencyEdge { source: "app.rs", target: "leaf_a.rs" },
+    ]
+    let ranked = ranked_groups(findings, .Some(edges), .Topo)
+    assert(ranked.groups.len() == 3)
+    assert(ranked.groups[0].path == "leaf_a.rs")
+    assert(ranked.groups[1].path == "leaf_b.rs")
+    assert(ranked.groups[2].path == "app.rs")
+}

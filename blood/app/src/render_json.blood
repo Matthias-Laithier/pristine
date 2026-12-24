@@ -1,0 +1,367 @@
+namespace pristine.app
+
+pub const NEXT_STEP: str = "Resolve errors and verification gaps. Warnings need judgment. A clean scan establishes only the patterns listed by pristine checks."
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn push_escaped_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == '"' {
+        out.push_str("\\\"")
+    } else if b == '\\' {
+        out.push_str("\\\\")
+    } else if b == 8 {
+        out.push_str("\\b")
+    } else if b == 12 {
+        out.push_str("\\f")
+    } else if b == '\n' {
+        out.push_str("\\n")
+    } else if b == '\r' {
+        out.push_str("\\r")
+    } else if b == '\t' {
+        out.push_str("\\t")
+    } else {
+        out.push_str("\\u00")
+        out.push_byte(hex_digit((b >> 4) & 0x0f))
+        out.push_byte(hex_digit(b & 0x0f))
+    }
+}
+
+priv fn needs_json_escape(b: u8) -> bool {
+    b < 0x20 || b == '"' || b == '\\'
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte('"')
+    let n = value.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = value.byte(i)
+        if needs_json_escape(b) {
+            if i > start {
+                out.push_str(value[start..i])
+            }
+            push_escaped_byte(mut out, b)
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push_str(value[start..n])
+    }
+    out.push_byte('"')
+}
+
+pub fn json_string(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_str(mut out, value)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_byte(hex_digit(((unit >> 12) & 0x0f).to_u8()))
+    out.push_byte(hex_digit(((unit >> 8) & 0x0f).to_u8()))
+    out.push_byte(hex_digit(((unit >> 4) & 0x0f).to_u8()))
+    out.push_byte(hex_digit((unit & 0x0f).to_u8()))
+}
+
+// Matches Rust `architecture::types::json_string` (escapes non-ASCII and DEL).
+pub fn json_ascii_string(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for cp in value.chars() {
+        if cp == '"' {
+            out.push_str("\\\"")
+        } else if cp == '\\' {
+            out.push_str("\\\\")
+        } else if cp == 8 {
+            out.push_str("\\b")
+        } else if cp == 12 {
+            out.push_str("\\f")
+        } else if cp == '\n' {
+            out.push_str("\\n")
+        } else if cp == '\r' {
+            out.push_str("\\r")
+        } else if cp == '\t' {
+            out.push_str("\\t")
+        } else if cp < 0x20 || cp == 0x7f {
+            push_hex4(mut out, cp)
+        } else if cp < 0x7f {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0xffff {
+            push_hex4(mut out, cp)
+        } else {
+            let adj = cp - 0x10000
+            let hi = 0xd800 + (adj >> 10)
+            let lo = 0xdc00 + (adj & 0x3ff)
+            push_hex4(mut out, hi)
+            push_hex4(mut out, lo)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn push_str_array_ascii(mut out: std.bytes.Bytes, items: Vec<str>, indent: str) {
+    if items.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        out.push_str(indent)
+        out.push_str("  ")
+        out.push_str(json_ascii_string(items[i]))
+    }
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_byte(']')
+}
+
+priv fn push_str_field(mut out: std.bytes.Bytes, prefix: str, value: str) {
+    out.push_str(prefix)
+    push_json_str(mut out, value)
+}
+
+priv fn push_num_field(mut out: std.bytes.Bytes, prefix: str, value: u64) {
+    out.push_str(prefix)
+    out.push_u64(value)
+}
+
+priv fn write_counts(
+    mut out: std.bytes.Bytes,
+    prefix: str,
+    entries: Vec<pristine.model.CheckCount>,
+    entry_indent: str,
+    close_indent: str,
+) {
+    out.push_str(prefix)
+    if entries.is_empty() {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\n")
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        push_str_field(mut out, entry_indent, entries[i].check_id)
+        push_num_field(mut out, ": ", entries[i].count)
+    }
+    out.push_byte('\n')
+    out.push_str(close_indent)
+    out.push_byte('}')
+}
+
+priv fn write_reason_array(
+    mut out: std.bytes.Bytes,
+    field: str,
+    items: Vec<pristine.model.ReportPath>,
+) {
+    out.push_str("  \"")
+    out.push_str(field)
+    if items.is_empty() {
+        out.push_str("\": [],\n")
+        return
+    }
+    out.push_str("\": [\n")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        push_str_field(mut out, "    {\n      \"path\": ", items[i].path)
+        push_str_field(mut out, ",\n      \"reason\": ", items[i].reason)
+        out.push_str("\n    }")
+    }
+    out.push_str("\n  ],\n")
+}
+
+priv fn write_str_array_field(
+    mut out: std.bytes.Bytes,
+    field: str,
+    items: Vec<str>,
+) {
+    out.push_str("  \"")
+    out.push_str(field)
+    if items.is_empty() {
+        out.push_str("\": [],\n")
+        return
+    }
+    out.push_str("\": [\n")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        push_str_field(mut out, "    ", items[i])
+    }
+    out.push_str("\n  ],\n")
+}
+
+priv fn write_finding_json(
+    mut out: std.bytes.Bytes,
+    finding: pristine.model.Finding,
+    context: bool,
+    mut snippets: SnippetCache,
+) needs { std.sys.Fs } {
+    push_str_field(mut out, "    {\n      \"path\": ", finding.path)
+    push_num_field(mut out, ",\n      \"line\": ", finding.line)
+    push_str_field(mut out, ",\n      \"check_id\": ", finding.check_id)
+    push_str_field(mut out, ",\n      \"severity\": ", finding.severity.as_str())
+    push_str_field(mut out, ",\n      \"message\": ", finding.message)
+    if finding.kind != .Code {
+        push_str_field(mut out, ",\n      \"kind\": ", finding.kind.as_str())
+    }
+    if context {
+        if snippets.for_finding(finding) is .Some(snippet) {
+            push_str_field(mut out, ",\n      \"snippet\": ", snippet)
+        }
+    }
+    out.push_str("\n    }")
+}
+
+priv fn write_triage_slice(mut out: std.bytes.Bytes, group: pristine.model.FileGroup) {
+    let count = if group.end >= group.start { group.end - group.start } else { 0 }
+    push_str_field(mut out, "    {\n      \"path\": ", group.path)
+    push_num_field(mut out, ",\n      \"distinct_checks\": ", group.fix_counts.len())
+    push_num_field(mut out, ",\n      \"findings\": ", count)
+    write_counts(mut out, ",\n      \"fix\": ", group.fix_counts, "        ", "      ")
+    write_counts(mut out, ",\n      \"verify\": ", group.verify_counts, "        ", "      ")
+    out.push_str("\n    }")
+}
+
+priv fn by_check_from_ranked(ranked: pristine.model.RankedGroups) -> Vec<pristine.model.CheckCount> {
+    let map: Map<str, u64> = Map.new()
+    for i in 0..ranked.counts.len() {
+        map.insert(ranked.counts[i].check_id.clone(), ranked.counts[i].count)
+    }
+    pristine.model.ordered_checks(map)
+}
+
+pub fn render_json_with_order(
+    report: pristine.model.Report,
+    limit: Option<u64>,
+    context: bool,
+    triage_order: str,
+    edges: Option<Vec<pristine.model.DependencyEdge>>,
+) -> str needs { std.sys.Fs } {
+    let order: pristine.model.TriageOrder = if triage_order == "topo" { .Topo } else { .Density }
+    let ranked = pristine.model.ranked_groups(report.findings, edges, order)
+    let stop = match limit {
+        .Some(max) => if max < report.findings.len() { max } else { report.findings.len() },
+        .None => report.findings.len(),
+    }
+    let failures = report.unchecked_failures() + ranked.verification_findings
+    let status = if failures > 0 { "incomplete" } else { "complete" }
+    let warnings = if report.findings.len() >= ranked.errors {
+        report.findings.len() - ranked.errors
+    } else {
+        0
+    }
+    let by_check = by_check_from_ranked(ranked)
+    let omitted = if report.findings.len() >= stop { report.findings.len() - stop } else { 0 }
+
+    let out = std.bytes.Bytes.with_capacity(stop * 256 + 1024)
+    push_str_field(mut out, "{\n  \"verification_status\": ", status)
+    out.push_str(",\n")
+    push_num_field(mut out, "  \"summary\": {\n    \"errors\": ", ranked.errors)
+    push_num_field(mut out, ",\n    \"warnings\": ", warnings)
+    push_num_field(mut out, ",\n    \"checked_files\": ", report.checked_files)
+    push_num_field(mut out, ",\n    \"unchecked_files\": ", report.unchecked.len())
+    push_num_field(mut out, ",\n    \"skipped_files\": ", report.skipped.len())
+    push_num_field(mut out, ",\n    \"missing_paths\": ", report.missing.len())
+    push_num_field(mut out, ",\n    \"unsupported_files\": ", report.unsupported.len())
+    push_num_field(mut out, ",\n    \"verification_failures\": ", failures)
+    write_counts(mut out, ",\n    \"by_check\": ", by_check, "      ", "    ")
+    push_num_field(mut out, ",\n    \"omitted\": ", omitted)
+    out.push_str("\n  },\n")
+
+    if stop == 0 {
+        out.push_str("  \"findings\": [],\n")
+    } else {
+        out.push_str("  \"findings\": [\n")
+        let snippets = SnippetCache.new()
+        let remaining = stop
+        let first = true
+        for g_idx in 0..ranked.groups.len() {
+            if remaining == 0 { break }
+            let group = ranked.groups[g_idx]
+            let group_len = if group.end >= group.start { group.end - group.start } else { 0 }
+            let take = if group_len < remaining { group_len } else { remaining }
+            remaining -= take
+            for f_idx in 0..take {
+                if !first {
+                    out.push_str(",\n")
+                }
+                first = false
+                write_finding_json(mut out, ranked.findings[group.start + f_idx], context, mut snippets)
+            }
+        }
+        out.push_str("\n  ],\n")
+    }
+
+    out.push_str("  \"triage\": ")
+    if ranked.groups.is_empty() {
+        out.push_str("[],\n")
+    } else {
+        out.push_str("[\n")
+        for i in 0..ranked.groups.len() {
+            if i > 0 {
+                out.push_str(",\n")
+            }
+            write_triage_slice(mut out, ranked.groups[i])
+        }
+        out.push_str("\n  ],\n")
+    }
+
+    write_reason_array(mut out, "unchecked", report.unchecked)
+    write_reason_array(mut out, "skipped", report.skipped)
+    let unsupported_paths: Vec<str> = []
+    for i in 0..report.unsupported.len() {
+        unsupported_paths.push(report.unsupported[i].path.clone())
+    }
+    write_str_array_field(mut out, "unsupported", unsupported_paths)
+    write_str_array_field(mut out, "missing", report.missing)
+    push_str_field(mut out, "  \"next_step\": ", NEXT_STEP)
+    out.push_str("\n}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn render_checks_json(entries: Vec<pristine.model.CheckEntry>) -> str {
+    if entries.is_empty() {
+        return "[]"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\n")
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        let e = entries[i]
+        out.push_str("  {\n")
+        push_str_field(mut out, "    \"check_id\": ", e.check_id)
+        push_str_field(mut out, ",\n    \"title\": ", e.title)
+        push_str_field(mut out, ",\n    \"checked_by\": ", e.checked_by)
+        push_str_field(mut out, ",\n    \"scope\": ", e.scope.as_str())
+        push_str_field(mut out, ",\n    \"summary\": ", e.summary)
+        out.push_str(",\n    \"languages\": ")
+        if e.languages.is_empty() {
+            out.push_str("[]")
+        } else {
+            out.push_str("[\n")
+            for j in 0..e.languages.len() {
+                if j > 0 {
+                    out.push_str(",\n")
+                }
+                push_str_field(mut out, "      ", e.languages[j])
+            }
+            out.push_str("\n    ]")
+        }
+        out.push_str("\n  }")
+    }
+    out.push_str("\n]")
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}

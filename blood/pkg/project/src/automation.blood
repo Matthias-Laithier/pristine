@@ -1,0 +1,263 @@
+namespace pristine.project
+
+// Fast-gate expansion & automated quality check requirements.
+// Mirrors src/project/automation/{mod,requirements}.rs.
+
+pub const PROJ_3_CHECK_ID: str = "PROJ-3"
+
+@derive(Eq, Hash, Show)
+pub struct Invocation {
+    pub tool: str,
+    pub role: Role,
+}
+
+pub struct FastGate {
+    pub rule: Rule,
+    pub direct_commands: Vec<str>,
+    pub commands: Vec<str>,
+    pub invocations: Set<Invocation>,
+}
+
+priv fn record_invocations(name: str, arguments: Vec<str>, mut found: Set<Invocation>) {
+    let .Some(tool) = tool_by_name(name) else {
+        return
+    }
+    let roles = Role.all()
+    for i in 0..roles.len() {
+        let role = roles[i]
+        if tool.matches(role, arguments) {
+            let _ = found.insert(Invocation { tool: name.clone(), role })
+        }
+    }
+}
+
+pub fn invocations(commands: Vec<str>) -> Set<Invocation> {
+    let names = tool_names()
+    let found: Set<Invocation> = Set.new()
+    for i in 0..commands.len() {
+        let cmd = commands[i]
+        let direct = program_calls(cmd, names)
+        for j in 0..direct.len() {
+            record_invocations(direct[j].name, direct[j].arguments, mut found)
+        }
+        let guarded = guarded_program_calls(cmd, names)
+        for j in 0..guarded.len() {
+            record_invocations(guarded[j].name, guarded[j].arguments, mut found)
+        }
+    }
+    found
+}
+
+pub fn invocations_contains(found: Set<Invocation>, tool: str, role: Role) -> bool {
+    found.contains(Invocation { tool: tool.clone(), role })
+}
+
+pub fn package_scripts(project: Project) -> Map<str, str> {
+    match project.root_manifest(.JavaScript) {
+        .Some(m) => m.scripts.clone(),
+        .None => Map.new(),
+    }
+}
+
+pub fn fast_gate(project: Project) -> Option<FastGate> {
+    let .Some(mk) = project.makefile else {
+        return .None
+    }
+    let .Some(rule) = mk.rule(FAST_GATE) else {
+        return .None
+    }
+    let scripts = package_scripts(project)
+    let direct = reach(mk, FAST_GATE).commands
+    let commands = with_package_scripts(direct, scripts)
+    let invs = invocations(commands)
+    .Some(FastGate { rule, direct_commands: direct, commands, invocations: invs })
+}
+
+pub fn is_typescript(project: Project, manifests: Vec<Manifest>) -> bool {
+    if project.entries.contains("tsconfig.json") {
+        return true
+    }
+    for i in 0..manifests.len() {
+        if manifests[i].dependencies.contains("typescript") {
+            return true
+        }
+    }
+    project.file_names().contains("tsconfig.json")
+}
+
+pub fn declares(manifest: Manifest, tool: Tool) -> bool {
+    manifest.declares(tool)
+}
+
+priv fn matches_config(pattern: str, file_names: Set<str>) -> bool {
+    if !has_wildcard(pattern) {
+        return file_names.contains(pattern)
+    }
+    let items = file_names.items_view()
+    for i in 0..items.len() {
+        if component_match(items[i], pattern) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_configured(tool: Tool, manifests: Vec<Manifest>, file_names: Set<str>) -> bool {
+    if (tool.name == "cargo" || tool.name == "blood") && !manifests.is_empty() {
+        return true
+    }
+    for i in 0..tool.config_files.len() {
+        if matches_config(tool.config_files[i], file_names) {
+            return true
+        }
+    }
+    for i in 0..manifests.len() {
+        if declares(manifests[i], tool) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_architecture_contract(project: Project, manifests: Vec<Manifest>) -> bool {
+    let fnames = project.file_names()
+    let tools = all_tools()
+    for i in 0..tools.len() {
+        if tools[i].has_role(.Architecture) && is_configured(tools[i], manifests, fnames) {
+            return true
+        }
+    }
+    false
+}
+
+priv enum Applies {
+    EveryProject,
+    TypeScript,
+}
+
+priv struct Requirement {
+    ecosystem: Ecosystem,
+    role: Role,
+    applies: Applies,
+}
+
+priv fn requirements() -> Vec<Requirement> {
+    [
+        Requirement { ecosystem: .Python, role: .Formatter, applies: .EveryProject },
+        Requirement { ecosystem: .Python, role: .Linter, applies: .EveryProject },
+        Requirement { ecosystem: .Python, role: .TypeChecker, applies: .EveryProject },
+        Requirement { ecosystem: .JavaScript, role: .Formatter, applies: .EveryProject },
+        Requirement { ecosystem: .JavaScript, role: .Linter, applies: .EveryProject },
+        Requirement { ecosystem: .JavaScript, role: .TypeChecker, applies: .TypeScript },
+        Requirement { ecosystem: .Rust, role: .Formatter, applies: .EveryProject },
+        Requirement { ecosystem: .Rust, role: .Linter, applies: .EveryProject },
+        Requirement { ecosystem: .Blood, role: .Linter, applies: .EveryProject },
+        Requirement { ecosystem: .Blood, role: .TypeChecker, applies: .EveryProject },
+        Requirement { ecosystem: .Python, role: .Architecture, applies: .TypeScript },
+        Requirement { ecosystem: .JavaScript, role: .Architecture, applies: .TypeScript },
+    ]
+}
+
+priv fn requirement_applies(req: Requirement, project: Project, manifests: Vec<Manifest>) -> bool {
+    if req.role == .Architecture {
+        return has_architecture_contract(project, manifests)
+    }
+    match req.applies {
+        .EveryProject => true,
+        .TypeScript => is_typescript(project, manifests),
+    }
+}
+
+priv fn run_description(role: Role) -> str {
+    match role {
+        .Formatter => "the formatter in check mode, verifying formatting without rewriting files",
+        .Linter => "the linter",
+        .TypeChecker => "the type checker",
+        .Architecture => "the architecture contract checker",
+    }
+}
+
+priv fn candidate_tools(req: Requirement) -> Vec<Tool> {
+    let tools = all_tools()
+    let out: Vec<Tool> = []
+    for i in 0..tools.len() {
+        if tools[i].ecosystem == req.ecosystem && tools[i].has_role(req.role) {
+            out.push(tools[i].clone())
+        }
+    }
+    out
+}
+
+priv fn gate_runs_candidates(candidates: Vec<Tool>, role: Role, gate: Option<FastGate>) -> bool {
+    let .Some(g) = gate else {
+        return false
+    }
+    for i in 0..candidates.len() {
+        if invocations_contains(g.invocations, candidates[i].name, role) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn automated_quality_checks(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let gate = fast_gate(project)
+    let reqs = requirements()
+    let fnames = project.file_names()
+    let findings: Vec<pristine.model.Finding> = []
+    for i in 0..reqs.len() {
+        let req = reqs[i]
+        let .Some(manifest) = project.root_manifest(req.ecosystem) else {
+            continue
+        }
+        let manifests = project.manifests(req.ecosystem)
+        if !requirement_applies(req, project, manifests) {
+            continue
+        }
+        let candidates = candidate_tools(req)
+        if gate_runs_candidates(candidates, req.role, gate) {
+            continue
+        }
+        let configured: Vec<str> = []
+        for j in 0..candidates.len() {
+            if is_configured(candidates[j], manifests, fnames) {
+                configured.push(candidates[j].name.clone())
+            }
+        }
+        if configured.is_empty() {
+            let names: Vec<str> = []
+            for j in 0..candidates.len() {
+                names.push(candidates[j].name.clone())
+            }
+            let msg = "no ${req.ecosystem.as_str()} ${req.role.as_str()} configured; declare one of ${std.text.join(names, ", ")} and run it in make check"
+            findings.push(pristine.model.Finding.code(
+                project.shown(manifest.path),
+                1,
+                PROJ_3_CHECK_ID,
+                .Error,
+                msg,
+            ))
+        } else if gate is .Some(g) {
+            let msg = "make check does not run ${run_description(req.role)} (configured: ${std.text.join(configured, ", ")})"
+            findings.push(pristine.model.Finding.code(
+                project.shown(g.rule.path),
+                g.rule.line,
+                PROJ_3_CHECK_ID,
+                .Error,
+                msg,
+            ))
+        }
+    }
+    findings
+}
+
+pub fn typescript_configured(project: Project, name: str) -> bool {
+    let .Some(tool) = tool_by_name(name) else {
+        return false
+    }
+    let .Some(manifest) = project.root_manifest(tool.ecosystem) else {
+        return false
+    }
+    is_typescript(project, project.manifests(tool.ecosystem))
+        && is_configured(tool, [manifest], project.entries)
+}

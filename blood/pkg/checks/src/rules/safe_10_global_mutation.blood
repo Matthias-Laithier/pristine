@@ -1,0 +1,706 @@
+/// Global Mutation (`SAFE-10`).
+namespace pristine.checks.rules.safe_10_global_mutation
+
+priv const CHECK_ID: str = "SAFE-10"
+priv const TITLE: str = "Global Mutation"
+priv const SUMMARY: str = "Module-level state written from functions: Python 'global' and in-place writes to module-level collections; JS/TS reassignment of top-level let/var and writes to top-level array, object, Map, or Set literals; Rust mutable statics and production writes through static interior mutability. Python/JS memos and test setup are allowed. Rust exempts test scopes, infrastructure caches/sessions/pools/registries/locks/guards/metrics/counters, OnceLock singletons, and read-only LazyLock values. A registry filled by a function that stores a parameter and hands it back is reported."
+priv const FIX_HINT: str = "give the state an owner passed to its consumers and keep module-level values as read-only config"
+priv const REGISTRY_HINT: str = "write the registry as a dict literal in its owning module, listing every entry"
+
+priv const SCOPE_KINDS: [str; 8] = [
+    "function_definition", "function_declaration", "generator_function_declaration",
+    "method_definition", "lambda", "arrow_function", "function_expression", "generator_function",
+]
+priv const PY_COLL_METHODS: [str; 11] = [
+    "append", "extend", "insert", "add", "update", "setdefault",
+    "pop", "popitem", "clear", "remove", "discard",
+]
+priv const JS_ARRAY_METHODS: [str; 9] = [
+    "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin",
+]
+priv const JS_COLL_METHODS: [str; 4] = ["set", "delete", "clear", "add"]
+priv const PY_LITERALS: [str; 6] = [
+    "list", "dictionary", "set", "list_comprehension", "dictionary_comprehension", "set_comprehension",
+]
+priv const PY_BUILTIN_FACTORIES: [str; 3] = ["dict", "list", "set"]
+priv const PY_COLL_FACTORIES: [str; 4] = [
+    "collections.defaultdict", "collections.Counter", "collections.OrderedDict", "collections.deque",
+]
+priv const PY_COLL_TOKENS: [str; 4] = ["defaultdict", "Counter", "OrderedDict", "deque"]
+priv const TEST_HOOKS: [str; 4] = ["beforeEach", "beforeAll", "afterEach", "afterAll"]
+priv const ITEM_KINDS: [str; 3] = ["subscript", "subscript_expression", "member_expression"]
+priv const METHOD_CALLEE_KINDS: [str; 2] = ["attribute", "member_expression"]
+priv const COMPARISON_KINDS: [str; 2] = ["comparison_operator", "binary_expression"]
+priv const EMPTY_KINDS: [str; 3] = ["none", "null", "undefined"]
+priv const EQ_OPS: [str; 3] = ["is", "==", "==="]
+priv const NEQ_OPS: [str; 3] = ["is not", "!=", "!=="]
+priv const NEG_KINDS: [str; 2] = ["not_operator", "unary_expression"]
+priv const NEG_OPS: [str; 2] = ["not", "!"]
+priv const BLOCK_KINDS: [str; 4] = ["block", "statement_block", "module", "program"]
+priv const ASSIGN_KINDS: [str; 3] = ["assignment", "assignment_expression", "augmented_assignment_expression"]
+priv const LOOKUP_METHODS: [str; 2] = ["get", "has"]
+priv const MEMBER_OPS: [str; 2] = ["in", "not in"]
+priv const ANON_FN_KINDS: [str; 4] = ["lambda", "arrow_function", "function_expression", "generator_function"]
+priv const RUST_SCOPES: [str; 2] = ["function_item", "closure_expression"]
+priv const RUST_INTERIOR: [str; 4] = ["Mutex<", "RwLock<", "RefCell<", "Cell<"]
+priv const RUST_MUT_METHODS: [str; 5] = ["lock", "write", "borrow_mut", "set", "replace"]
+priv const RUST_EXEMPT_NAMES: [str; 19] = [
+    "CACHE", "CACHES", "SESSION", "SESSIONS", "POOL", "POOLS", "REGISTRY", "REGISTRIES",
+    "PARSER", "PARSERS", "LOCK", "LOCKS", "GUARD", "GUARDS",
+    "METRIC", "METRICS", "COUNTER", "COUNTERS", "STATS",
+]
+
+priv const KIND_REBINDS: u8 = 1
+priv const KIND_PY_COLL: u8 = 2
+priv const KIND_ARRAY: u8 = 4
+priv const KIND_OBJECT: u8 = 8
+priv const KIND_COLL: u8 = 16
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv struct Mutation {
+    node: u32,
+    name: str,
+    action: str,
+    rebinds: bool,
+}
+
+priv fn collect_py_globals(parsed: pristine.syntax.ParsedFile) -> Map<str, u8> {
+    let globals: Map<str, u8> = Map.new()
+    let top = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let check_coll = parsed.text.contains("collections")
+    for i in 0..top.len() {
+        let stmt = top[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, stmt) != "assignment" {
+            continue
+        }
+        let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "left") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" {
+            continue
+        }
+        let .Some(right) = pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "right") else {
+            continue
+        }
+        let rk = pristine.syntax.ParsedFile.kind_of(parsed, right)
+        let is_coll = if rk != "call" {
+            pristine.syntax.contains_str(PY_LITERALS, rk)
+        } else {
+            let fn_txt = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, right, "function"))
+            if pristine.syntax.contains_str(PY_BUILTIN_FACTORIES, fn_txt) {
+                true
+            } else if check_coll {
+                match pristine.checks.boundaries.qualified(fn_txt, bindings) {
+                    .Some(q) => pristine.syntax.contains_str(PY_COLL_FACTORIES, q),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+        }
+        if is_coll {
+            globals.insert(pristine.syntax.ParsedFile.text_of(parsed, left), KIND_PY_COLL)
+        }
+    }
+    globals
+}
+
+priv fn collect_script_globals(parsed: pristine.syntax.ParsedFile) -> Map<str, u8> {
+    let globals: Map<str, u8> = Map.new()
+    let top = pristine.syntax.ParsedFile.top_level_statements(parsed)
+    for i in 0..top.len() {
+        let stmt = top[i]
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, stmt)
+        if sk != "lexical_declaration" && sk != "variable_declaration" {
+            continue
+        }
+        let first_tok = match pristine.syntax.ParsedFile.children(parsed, stmt) {
+            kids if kids.len() > 0 => pristine.syntax.ParsedFile.text_of(parsed, kids[0]),
+            _ => "",
+        }
+        let rebindable = first_tok == "let" || first_tok == "var"
+        let decls = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+        for j in 0..decls.len() {
+            let d = decls[j]
+            let .Some(nm) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, nm) != "identifier" {
+                continue
+            }
+            let val_opt = pristine.syntax.ParsedFile.child_by_field(parsed, d, "value")
+            if val_opt is .Some(v) && pristine.syntax.ParsedFile.kind_of(parsed, v) == "satisfies_expression" {
+                val_opt = pristine.syntax.ParsedFile.first_named_child(parsed, v)
+            }
+            let bits: u8 = if rebindable { KIND_REBINDS } else { 0 }
+            if val_opt is .Some(v) {
+                let vk = pristine.syntax.ParsedFile.kind_of(parsed, v)
+                if vk == "new_expression" {
+                    vk = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, v, "constructor"))
+                }
+                if vk == "array" { bits = bits | KIND_ARRAY }
+                else if vk == "object" { bits = bits | KIND_OBJECT }
+                else if vk == "Map" || vk == "Set" { bits = bits | KIND_COLL }
+            }
+            if bits != 0 {
+                globals.insert(pristine.syntax.ParsedFile.text_of(parsed, nm), bits)
+            }
+        }
+    }
+    globals
+}
+
+priv fn written_target(parsed: pristine.syntax.ParsedFile, node: u32, target: Option<u32>, globals: Map<str, u8>) -> Option<Mutation> {
+    let .Some(tgt) = target else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, tgt) == "identifier" {
+        let nm = pristine.syntax.ParsedFile.text_of(parsed, tgt)
+        if globals.lookup(nm) is .Some(bits) && (bits & KIND_REBINDS) != 0 {
+            return .Some(Mutation { node, name: nm, action: "reassigns", rebinds: true })
+        }
+    }
+    if !pristine.syntax.contains_str(ITEM_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, tgt)) {
+        return .None
+    }
+    let root: Option<u32> = .Some(tgt)
+    while root is .Some(cur) {
+        if !pristine.syntax.contains_str(ITEM_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, cur)) {
+            break
+        }
+        root = match pristine.syntax.ParsedFile.child_by_field(parsed, cur, "value") {
+            .Some(v) => .Some(v),
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, cur, "object"),
+        }
+    }
+    let .Some(rn) = root else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, rn) != "identifier" {
+        return .None
+    }
+    let nm = pristine.syntax.ParsedFile.text_of(parsed, rn)
+    if globals.lookup(nm) is .Some(bits) && (bits & ~KIND_REBINDS) != 0 {
+        return .Some(Mutation { node, name: nm, action: "changes an item of", rebinds: false })
+    }
+    .None
+}
+
+priv fn called_mutation(parsed: pristine.syntax.ParsedFile, node: u32, globals: Map<str, u8>) -> Option<Mutation> {
+    let .Some(callee) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+        return .None
+    }
+    if !pristine.syntax.contains_str(METHOD_CALLEE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, callee)) {
+        return .None
+    }
+    let .Some(obj) = pristine.syntax.ParsedFile.child_by_field(parsed, callee, "object") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, obj) != "identifier" {
+        return .None
+    }
+    let nm = pristine.syntax.ParsedFile.text_of(parsed, obj)
+    let .Some(bits) = globals.lookup(nm) else {
+        return .None
+    }
+    let method_node: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, callee, "attribute") {
+        .Some(a) => .Some(a),
+        .None => pristine.syntax.ParsedFile.child_by_field(parsed, callee, "property"),
+    }
+    let .Some(mn) = method_node else {
+        return .None
+    }
+    let method = pristine.syntax.ParsedFile.text_of(parsed, mn)
+    let mutating = ((bits & KIND_PY_COLL) != 0 && pristine.syntax.contains_str(PY_COLL_METHODS, method))
+        || ((bits & KIND_ARRAY) != 0 && pristine.syntax.contains_str(JS_ARRAY_METHODS, method))
+        || ((bits & KIND_COLL) != 0 && pristine.syntax.contains_str(JS_COLL_METHODS, method))
+    if mutating {
+        .Some(Mutation { node, name: nm, action: "calls .${method}() on", rebinds: false })
+    } else {
+        .None
+    }
+}
+
+priv fn is_test_setup(parsed: pristine.syntax.ParsedFile, scope: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, scope) else {
+        return false
+    }
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    if pk == "arguments" {
+        if pristine.syntax.ParsedFile.parent_of(parsed, parent) is .Some(call) {
+            let fn_txt = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+            return pristine.syntax.contains_str(TEST_HOOKS, fn_txt)
+        }
+    }
+    if pk == "decorated_definition" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "decorator"
+                && pristine.syntax.ParsedFile.text_of(parsed, kids[i]).contains("fixture")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compares_with_empty(parsed: pristine.syntax.ParsedFile, cond: u32, name: str, ops: [str]) -> bool {
+    if !pristine.syntax.contains_str(COMPARISON_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, cond))
+        || !pristine.checks.core.has_operator(parsed, cond, ops)
+    {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, cond)
+    let has_empty = false
+    let has_name = false
+    for i in 0..kids.len() {
+        let u = pristine.checks.core.unwrap_parens(parsed, kids[i])
+        if pristine.syntax.contains_str(EMPTY_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, u)) {
+            has_empty = true
+        }
+        if pristine.checks.core.is_name(parsed, .Some(u), name) {
+            has_name = true
+        }
+    }
+    has_empty && has_name
+}
+
+priv fn is_lazy_init(parsed: pristine.syntax.ParsedFile, mutn: Mutation) -> bool {
+    let child = mutn.node
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, mutn.node)
+    while cur is .Some(anc) {
+        if pristine.syntax.contains_str(SCOPE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, anc)) {
+            break
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "if_statement" {
+            let is_cons = match pristine.syntax.ParsedFile.child_by_field(parsed, anc, "consequence") {
+                .Some(c) => c == child,
+                .None => false,
+            }
+            if is_cons {
+                if pristine.checks.core.unparenthesized(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "condition")) is .Some(cond) {
+                    let ck = pristine.syntax.ParsedFile.kind_of(parsed, cond)
+                    if pristine.syntax.contains_str(NEG_KINDS, ck) && pristine.checks.core.has_operator(parsed, cond, NEG_OPS) {
+                        if pristine.checks.core.is_name(parsed, pristine.checks.core.last_named_child(parsed, cond), mutn.name) {
+                            return true
+                        }
+                    } else if compares_with_empty(parsed, cond, mutn.name, EQ_OPS) {
+                        return true
+                    }
+                }
+            }
+        }
+        child = anc
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    let .Some(scope) = pristine.checks.core.scope_of(parsed, mutn.node, SCOPE_KINDS) else {
+        return false
+    }
+    let stmt = mutn.node
+    let sp = pristine.syntax.ParsedFile.parent_of(parsed, stmt)
+    while sp is .Some(parent) {
+        if pristine.syntax.contains_str(BLOCK_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, parent)) {
+            break
+        }
+        stmt = parent
+        sp = pristine.syntax.ParsedFile.parent_of(parsed, stmt)
+    }
+    let .Some(block) = sp else {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, block)
+    let pos: u64 = kids.len()
+    for i in 0..kids.len() {
+        if kids[i] == stmt {
+            pos = i
+            break
+        }
+    }
+    let last_guard: Option<u64> = .None
+    for i in 0..pos {
+        let n = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, n) == "if_statement" {
+            if pristine.checks.core.unparenthesized(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "condition")) is .Some(cond) {
+                let present = pristine.checks.core.is_name(parsed, .Some(cond), mutn.name)
+                    || compares_with_empty(parsed, cond, mutn.name, NEQ_OPS)
+                if present {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, n, "consequence") is .Some(cons) {
+                        let rkinds: [str; 1] = ["return_statement"]
+                        let rets = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, cons, rkinds)
+                        for j in 0..rets.len() {
+                            if pristine.checks.core.scope_of(parsed, rets[j], SCOPE_KINDS) is .Some(rs) {
+                                if rs == scope {
+                                    last_guard = .Some(i)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(gidx) = last_guard else {
+        return false
+    }
+    for i in (gidx + 1)..pos {
+        let assigns = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, kids[i], ASSIGN_KINDS)
+        for j in 0..assigns.len() {
+            if pristine.checks.core.is_name(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, assigns[j], "left"), mutn.name) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_memoized_in_scope(parsed: pristine.syntax.ParsedFile, scope: u32, mutn: Mutation) -> bool {
+    let start = pristine.syntax.ParsedFile.node(parsed, mutn.node).start_byte
+    let own = pristine.syntax.own_nodes_in_scope(parsed, scope, SCOPE_KINDS, .None)
+    for i in 0..own.len() {
+        let n = own[i]
+        if pristine.syntax.ParsedFile.node(parsed, n).start_byte >= start {
+            continue
+        }
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if nk == "call" || nk == "call_expression" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, n, "function") is .Some(fn_node) {
+                let method = pristine.checks.boundaries.node_text(
+                    parsed,
+                    match pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "attribute") {
+                        .Some(a) => .Some(a),
+                        .None => pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "property"),
+                    },
+                )
+                if pristine.syntax.contains_str(LOOKUP_METHODS, method)
+                    && pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "object")) == mutn.name
+                {
+                    return true
+                }
+            }
+        } else if pristine.syntax.contains_str(COMPARISON_KINDS, nk) && pristine.checks.core.has_operator(parsed, n, MEMBER_OPS) {
+            if pristine.checks.boundaries.node_text(parsed, pristine.checks.core.last_named_child(parsed, n)) == mutn.name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn scope_param_names(parsed: pristine.syntax.ParsedFile, scope: u32) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let holder: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameters") {
+        .Some(p) => .Some(p),
+        .None => pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameter"),
+    }
+    let .Some(h) = holder else {
+        return out
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, h) == "identifier" {
+        out.insert(pristine.syntax.ParsedFile.text_of(parsed, h))
+        return out
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, h)
+    for i in 0..kids.len() {
+        let c = kids[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, c, "name") is .Some(n) && pristine.syntax.ParsedFile.kind_of(parsed, n) == "identifier" {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, n))
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, c, "pattern") is .Some(p) && pristine.syntax.ParsedFile.kind_of(parsed, p) == "identifier" {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, p))
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, c) == "identifier" {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, c))
+        }
+    }
+    out
+}
+
+priv fn is_registration(parsed: pristine.syntax.ParsedFile, scope: u32, mutn: Mutation) -> bool {
+    let params = scope_param_names(parsed, scope)
+    if params.len() == 0 {
+        return false
+    }
+    let in_mut = pristine.checks.core.names_in(parsed, mutn.node)
+    let stored: Vec<str> = []
+    let pkeys = params.items_view()
+    for i in 0..pkeys.len() {
+        if in_mut.contains(pkeys[i]) {
+            stored.push(pkeys[i].clone())
+        }
+    }
+    if stored.len() == 0 {
+        return false
+    }
+    let rets: Vec<u32> = []
+    if pristine.syntax.ParsedFile.kind_of(parsed, scope) == "arrow_function" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body") is .Some(b) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, b) != "statement_block" {
+                rets.push(b)
+            }
+        }
+    }
+    if rets.len() == 0 {
+        let rkinds: [str; 1] = ["return_statement"]
+        let own = pristine.syntax.own_nodes_in_scope(parsed, scope, SCOPE_KINDS, .Some(rkinds))
+        for i in 0..own.len() {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, own[i]) is .Some(v) {
+                rets.push(v)
+            }
+        }
+    }
+    for i in 0..stored.len() {
+        for j in 0..rets.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, rets[j]) == "identifier"
+                && pristine.syntax.ParsedFile.text_of(parsed, rets[j]) == stored[i]
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn check_py_or_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let is_py = parsed.language == .Python
+    let globals = if is_py { collect_py_globals(parsed) } else { collect_script_globals(parsed) }
+    let out: Vec<pristine.model.Finding> = []
+    if globals.len() > 0 {
+        let muts: Vec<Mutation> = []
+        if is_py {
+            let akinds: [str; 4] = ["assignment", "augmented_assignment", "delete_statement", "call"]
+            let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+            for i in 0..nodes.len() {
+                let n = nodes[i]
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+                let m: Option<Mutation> = if nk == "assignment" || nk == "augmented_assignment" {
+                    written_target(parsed, n, pristine.syntax.ParsedFile.child_by_field(parsed, n, "left"), globals)
+                } else if nk == "delete_statement" {
+                    written_target(parsed, n, pristine.syntax.ParsedFile.first_named_child(parsed, n), globals)
+                } else {
+                    called_mutation(parsed, n, globals)
+                }
+                if m is .Some(mutn) {
+                    muts.push(move mutn)
+                }
+            }
+        } else {
+            let akinds: [str; 5] = ["assignment_expression", "augmented_assignment_expression", "update_expression", "unary_expression", "call_expression"]
+            let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, akinds)
+            for i in 0..nodes.len() {
+                let n = nodes[i]
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+                let m: Option<Mutation> = if nk == "assignment_expression" || nk == "augmented_assignment_expression" {
+                    let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "operator"))
+                    if op == "??=" || op == "||=" {
+                        .None
+                    } else {
+                        written_target(parsed, n, pristine.syntax.ParsedFile.child_by_field(parsed, n, "left"), globals)
+                    }
+                } else if nk == "update_expression" {
+                    written_target(parsed, n, pristine.syntax.ParsedFile.child_by_field(parsed, n, "argument"), globals)
+                } else if nk == "unary_expression" {
+                    let op = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "operator"))
+                    if op == "delete" {
+                        written_target(parsed, n, pristine.syntax.ParsedFile.child_by_field(parsed, n, "argument"), globals)
+                    } else {
+                        .None
+                    }
+                } else {
+                    called_mutation(parsed, n, globals)
+                }
+                if m is .Some(mutn) {
+                    muts.push(move mutn)
+                }
+            }
+        }
+        for i in 0..muts.len() {
+            let mutn = muts[i]
+            let scopes = pristine.checks.core.scopes_of(parsed, mutn.node, SCOPE_KINDS)
+            if scopes.len() == 0 {
+                continue
+            }
+            let scope = scopes[0]
+            let exempt = is_test_setup(parsed, scope)
+                || is_lazy_init(parsed, mutn)
+                || (!mutn.rebinds && is_memoized_in_scope(parsed, scope, mutn))
+            if exempt {
+                continue
+            }
+            let owner = if is_py {
+                pristine.syntax.ParsedFile.function_name(parsed, scope) ?? "<anonymous>"
+            } else {
+                pristine.syntax.ParsedFile.script_function_name(parsed, scope) ?? "<anonymous>"
+            }
+            let hint = if is_registration(parsed, scope, mutn) { REGISTRY_HINT } else { FIX_HINT }
+            let line = pristine.syntax.ParsedFile.line_of(parsed, mutn.node)
+            let msg = "function '${owner}' ${mutn.action} module-level '${mutn.name}'; ${hint}"
+            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, msg))
+        }
+    }
+    if is_py && parsed.text.contains("global") {
+        let gstmts = pristine.syntax.ParsedFile.nodes_of(parsed, "global_statement")
+        for i in 0..gstmts.len() {
+            let gs = gstmts[i]
+            let scopes = pristine.checks.core.scopes_of(parsed, gs, SCOPE_KINDS)
+            let scope_name = if scopes.len() > 0 {
+                let fnm = pristine.syntax.ParsedFile.function_name(parsed, scopes[0]) ?? "<anonymous>"
+                "function '${fnm}'"
+            } else {
+                "module level code"
+            }
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, gs)
+            let names: Vec<str> = []
+            for j in 0..kids.len() {
+                names.push(pristine.syntax.ParsedFile.text_of(parsed, kids[j]))
+            }
+            let joined = std.text.join(names, ", ")
+            let line = pristine.syntax.ParsedFile.line_of(parsed, gs)
+            let msg = "${scope_name} rebinds module-level '${joined}' through 'global'; ${FIX_HINT}"
+            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, msg))
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn rust_in_test_scope(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.is_in_rust_test_scope(parsed, node) {
+        return true
+    }
+    let cur: Option<u32> = .Some(node)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "mod_item" {
+            let nm = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "name"))
+            if nm == "test" || nm == "tests" {
+                return true
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn rust_is_exempt_static(name: str, ty: str) -> bool {
+    if ty.contains("OnceLock") {
+        return true
+    }
+    let parts = name.split("_")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(RUST_EXEMPT_NAMES, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || !parsed.text.contains("static ") {
+        return []
+    }
+    let has_mut = parsed.text.contains("mut")
+        || parsed.text.contains("Mutex<")
+        || parsed.text.contains("RwLock<")
+        || parsed.text.contains("RefCell<")
+        || parsed.text.contains("Cell<")
+    if !has_mut {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let interior_names: Set<str> = Set.new()
+    let statics = pristine.syntax.ParsedFile.nodes_of(parsed, "static_item")
+    for i in 0..statics.len() {
+        let st = statics[i]
+        if rust_in_test_scope(parsed, st) {
+            continue
+        }
+        let name = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, st, "name"))
+        let is_mut = false
+        let kids = pristine.syntax.ParsedFile.children(parsed, st)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "mutable_specifier" {
+                is_mut = true
+                break
+            }
+        }
+        if is_mut {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, st)
+            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "mutable static '${name}' is global mutable state; ${FIX_HINT}"))
+        } else if pristine.checks.core.scope_of(parsed, st, RUST_SCOPES).is_none() {
+            let ty = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, st, "type"))
+            let is_int = false
+            for j in 0..RUST_INTERIOR.len() {
+                if ty.contains(RUST_INTERIOR[j]) {
+                    is_int = true
+                    break
+                }
+            }
+            if is_int && !rust_is_exempt_static(name, ty) {
+                interior_names.insert(name)
+            }
+        }
+    }
+    if interior_names.len() > 0 {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if rust_in_test_scope(parsed, call) {
+                continue
+            }
+            if pristine.checks.boundaries.rust_method_call(parsed, call) is .Some((recv, method)) {
+                if pristine.syntax.contains_str(RUST_MUT_METHODS, method) && pristine.syntax.ParsedFile.kind_of(parsed, recv) == "identifier" {
+                    let rname = pristine.syntax.ParsedFile.text_of(parsed, recv)
+                    if interior_names.contains(rname) {
+                        if pristine.checks.core.scope_of(parsed, call, RUST_SCOPES) is .Some(scope) {
+                            let owner = pristine.syntax.ParsedFile.function_name(parsed, scope) ?? "<anonymous>"
+                            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+                            out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Error, "function '${owner}' calls .${method}() on module-level '${rname}'; ${FIX_HINT}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => check_rust(parsed)
+        .Python => check_py_or_script(parsed)
+        .JavaScript => check_py_or_script(parsed)
+        .TypeScript => check_py_or_script(parsed)
+        .Tsx => check_py_or_script(parsed)
+        .Blood => []
+    }
+}
+
+test "safe_10 detects global mutation across python, script, and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/g.py", .Python, "ITEMS = []\ndef add(x):\n    ITEMS.append(x)\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_global = pristine.syntax.ParsedFile.parse("src/g.py", .Python, "COUNT = 0\ndef bump():\n    global COUNT\n    COUNT += 1\n", false)
+        assert(run(py_global).len() == 1)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/g.ts", .TypeScript, "let count = 0\nfunction bump() { count += 1 }\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/global_state.rs", .Rust, "static mut STATE: usize = 0;\nfn bump() { unsafe { STATE += 1; } }\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/global_state.rs", .Rust, "static PARSED_CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache));\nfn f() { PARSED_CACHE.lock().unwrap(); }\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

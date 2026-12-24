@@ -1,0 +1,149 @@
+/// Shared CST node-kind constants across supported languages.
+namespace pristine.syntax
+
+pub const IF_KINDS: [str; 2] = ["if_statement", "if_expression"]
+
+pub const ELSE_CONTAINERS: [str; 2] = ["else_clause", "else"]
+
+pub const CONTROL_KINDS: [str; 13] = [
+    "for_statement",
+    "for_in_statement",
+    "for_expression",
+    "while_statement",
+    "while_expression",
+    "loop_expression",
+    "do_statement",
+    "try_statement",
+    "try_expression",
+    "with_statement",
+    "match_statement",
+    "match_expression",
+    "switch_statement",
+]
+
+pub const COMPREHENSION_KINDS: [str; 4] = [
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+]
+
+pub const LEVEL_KINDS: [str; 23] = [
+    "if_statement",
+    "if_expression",
+    "for_statement",
+    "for_in_statement",
+    "for_expression",
+    "while_statement",
+    "while_expression",
+    "loop_expression",
+    "do_statement",
+    "try_statement",
+    "try_expression",
+    "with_statement",
+    "match_statement",
+    "match_expression",
+    "switch_statement",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "closure_expression",
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+]
+
+pub const NAMED_FUNCTION_KINDS: [str; 5] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "function_item",
+]
+
+pub const ANONYMOUS_FUNCTION_KINDS: [str; 4] = [
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "closure_expression",
+]
+
+pub const FUNCTION_KINDS: [str; 9] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "function_item",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "closure_expression",
+]
+
+pub const NESTED_SCOPE_KINDS: [str; 12] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "function_item",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "closure_expression",
+    "class_definition",
+    "impl_item",
+    "mod_item",
+]
+
+pub const ASYNC_KINDS: [str; 9] = [
+    "function_definition",
+    "for_statement",
+    "with_statement",
+    "function_declaration",
+    "function_expression",
+    "arrow_function",
+    "method_definition",
+    "function_item",
+    "async_block",
+]
+
+pub const CALL_KINDS: [str; 3] = ["call", "call_expression", "dot_call_expression"]
+
+pub const COMMENT_KINDS: [str; 4] = ["comment", "line_comment", "block_comment", "doc_comment"]
+
+pub const DOCUMENTATION_PREFIXES: [str; 4] = ["///", "//!", "/**", "/*!"]
+
+pub const DOCSTRING_CONTAINERS: [str; 2] = ["module", "block"]
+
+pub const NAME_BINDING_KINDS: [str; 6] = [
+    "variable_declarator",
+    "assignment",
+    "assignment_expression",
+    "pair",
+    "public_field_definition",
+    "field_definition",
+]
+
+pub const MODULE_EXPRESSION_KIND: str = "expression_statement"
+pub const ASYNC_KEYWORD: str = "async"
+pub const JSX_KINDS: [str; 3] = ["jsx_element", "jsx_self_closing_element", "jsx_fragment"]
+
+pub const HOC_WRAPPERS: [str; 4] = ["memo", "React.memo", "forwardRef", "React.forwardRef"]
+
+pub const UNKNOWN_ARGUMENT_KINDS: [str; 3] = ["list_splat", "dictionary_splat", "spread_element"]
+
+/// Checks whether `target` appears in the slice `list`.
+pub fn contains_str(list: [str], target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns whether `lang` uses Python-style docstrings.
+pub fn is_docstring_language(lang: Language) -> bool {
+    lang == .Python
+}

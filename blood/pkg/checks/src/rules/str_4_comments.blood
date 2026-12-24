@@ -1,0 +1,412 @@
+namespace pristine.checks.rules.str_4_comments
+
+priv const CHECK_ID: str = "STR-4"
+priv const TITLE: str = "No Comments Except Machine-Read Text"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Every comment, doc comment, and docstring. Shebangs and comments that start with a toolchain directive, such as noqa, type: ignore, or eslint-disable, are allowed, and so are Python docstrings of functions under a framework decorator that publishes them, such as an MCP tool or a FastAPI route, module docstrings the module reads through __doc__, PEP 723 script metadata blocks, and JSDoc blocks of only type tags in JavaScript."
+priv const PREVIEW_LENGTH: u64 = 60
+priv const PREVIEW_WORD_LIMIT: u64 = 31
+priv const SCRIPT_METADATA_MARKER: str = "# /// "
+priv const DOC_TEXT_HINT: str = "allowed only on units a framework or published reference generator reads (STR-4 exceptions)"
+priv const COMMENT_REMEDIATION: str = "do NOT just delete it — first make the code itself carry every piece of intent, invariant, or edge-case detail (rename identifiers/types, extract named helpers or constants, tighten types, or simplify control flow so the code is fully self-explanatory), then remove the comment"
+priv const DOC_REMEDIATION: str = "do NOT just delete it — preserve all intent, contracts, and edge-case details in clear names, types, and structure so the code is self-explanatory on its own, then remove the documentation text"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv struct CommentEntry {
+    line: u64
+    text: str
+    is_doc: bool
+}
+
+priv fn trim_start_ctrl(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) <= ' ' {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_documentation(text: str) -> bool {
+    let cand = trim_start_ctrl(text)
+    let prefixes = pristine.syntax.DOCUMENTATION_PREFIXES
+    for i in 0..prefixes.len() {
+        if cand.starts_with(prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_safety_directive(text: str) -> bool {
+    let trimmed = trim_start_ctrl(text)
+    if !trimmed.starts_with("//") {
+        return false
+    }
+    let rest = trimmed[2..trimmed.len()]
+    if rest.starts_with("/") || rest.starts_with("!") {
+        return false
+    }
+    trim_start_ctrl(rest).starts_with("SAFETY:")
+}
+
+priv fn strip_comment_leader(text: str) -> str {
+    let s = trim_start_ctrl(text)
+    let i: u64 = 0
+    if s.starts_with("#") {
+        while i < s.len() && s.byte(i) == '#' { i += 1 }
+    } else if s.starts_with("//") {
+        while i < s.len() && s.byte(i) == '/' { i += 1 }
+        if i < s.len() && s.byte(i) == '!' { i += 1 }
+    } else if s.starts_with("/*") {
+        i = 2
+        while i < s.len() && s.byte(i) == '*' { i += 1 }
+        if i < s.len() && s.byte(i) == '!' { i += 1 }
+    } else if s.starts_with("--") {
+        while i < s.len() && s.byte(i) == '-' { i += 1 }
+    } else if s.starts_with(";") {
+        while i < s.len() && s.byte(i) == ';' { i += 1 }
+    } else if s.starts_with("%") {
+        while i < s.len() && s.byte(i) == '%' { i += 1 }
+    }
+    trim_start_ctrl(s[i..s.len()])
+}
+
+priv fn is_directive_comment(text: str) -> bool {
+    let body = ascii_lower(strip_comment_leader(text))
+    if body.is_empty() {
+        return false
+    }
+    let direct_prefixes: [str; 24] = [
+        "noqa", "type:", "fmt:", "pragma:", "coding:", "coding=", "encoding:", "encoding=",
+        "-*- coding", "-*- encoding", "pyright:", "mypy:", "ty:", "pyrefly:", "pylint:",
+        "ruff:", "flake8:", "isort:", "jshint:", "jscs:", "eslint-disable", "eslint-enable",
+        "stylelint-disable", "stylelint-enable",
+    ]
+    for i in 0..direct_prefixes.len() {
+        if body.starts_with(direct_prefixes[i]) {
+            return true
+        }
+    }
+    let more_prefixes: [str; 17] = [
+        "oxlint-disable", "oxlint-enable", "@ts-ignore", "@ts-expect-error", "@ts-nocheck",
+        "@ts-check", "prettier-ignore", "biome-ignore", "deno-lint-ignore", "dprint-ignore",
+        "istanbul ignore", "c8 ignore", "v8 ignore", "<reference ", "@jsx",
+        "@vitest-environment", "spdx-license-identifier:",
+    ]
+    for i in 0..more_prefixes.len() {
+        if body.starts_with(more_prefixes[i]) {
+            return true
+        }
+    }
+    body.starts_with("@jest-environment")
+}
+
+priv fn is_checked_js_path(path: str) -> bool {
+    path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")
+}
+
+priv fn is_jsdoc_type_tag(line: str) -> bool {
+    let t = line.trim()
+    let tags: [str; 7] = ["@type ", "@satisfies ", "@param ", "@property ", "@returns ", "@return ", "@typedef "]
+    for i in 0..tags.len() {
+        if t.starts_with(tags[i]) && t.contains("{") && t.contains("}") {
+            return true
+        }
+    }
+    t.starts_with("@template ")
+}
+
+priv fn is_jsdoc_type_only(text: str) -> bool {
+    let lines = text.lines()
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        let s = trim_start_ctrl(lines[i])
+        if s.starts_with("/**") {
+            s = s[3..s.len()].clone()
+        } else if s.starts_with("*/") {
+            s = s[2..s.len()].clone()
+        } else if s.starts_with("*") {
+            s = s[1..s.len()].clone()
+        }
+        let t = s.trim()
+        if t.ends_with("*/") {
+            t = t[0..(t.len() - 2)].trim()
+        }
+        if t.is_empty() {
+            continue
+        }
+        if !is_jsdoc_type_tag(t) {
+            return false
+        }
+        count += 1
+    }
+    count > 0
+}
+
+priv fn preview(text: str) -> str {
+    let flat = if !text.contains("\n") && !text.contains("\t") && !text.contains("\r") && !text.contains("  ") {
+        text.trim()
+    } else {
+        let out = std.bytes.Bytes.new()
+        let words: u64 = 0
+        let in_ws = true
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            let ws = b == ' ' || b == '\n' || b == '\t' || b == '\r'
+            if ws {
+                in_ws = true
+            } else {
+                if in_ws && out.len() > 0 {
+                    if words >= PREVIEW_WORD_LIMIT {
+                        break
+                    }
+                    out.push_byte(' ')
+                }
+                if in_ws {
+                    words += 1
+                }
+                out.push_byte(b)
+                in_ws = false
+            }
+        }
+        out.to_str() ?? text.trim()
+    }
+    if flat.len() <= PREVIEW_LENGTH {
+        return flat
+    }
+    let end = flat.floor_char_boundary(PREVIEW_LENGTH)
+    flat[0..end].clone()
+}
+
+priv fn script_metadata_lines(parsed: pristine.syntax.ParsedFile, non_doc_lines: Set<u64>) -> Set<u64> {
+    let exempt: Set<u64> = Set.new()
+    let lines = parsed.text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line == "# /// script" && non_doc_lines.contains(i + 1) {
+            let j = i + 1
+            let ok = false
+            while j < lines.len() {
+                let cur = lines[j]
+                if cur == "# ///" && non_doc_lines.contains(j + 1) {
+                    ok = true
+                    break
+                }
+                if !non_doc_lines.contains(j + 1) || !(cur == "#" || cur.starts_with("# ")) {
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                for k in i..=j {
+                    exempt.insert(k + 1)
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    exempt
+}
+
+priv fn publishes_docstring(parsed: pristine.syntax.ParsedFile, decorator: u32) -> bool {
+    let .Some(expr) = pristine.syntax.ParsedFile.first_named_child(parsed, decorator) else {
+        return false
+    }
+    let target = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "function") ?? expr
+    let name_node = pristine.syntax.ParsedFile.child_by_field(parsed, target, "attribute") ?? target
+    let dec = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+    let serves = dec == "tool" || dec == "tool_plain" || dec == "function_tool"
+        || dec == "resource" || dec == "prompt" || dec == "command" || dec == "group"
+    let routes = dec == "get" || dec == "post" || dec == "put" || dec == "patch"
+        || dec == "delete" || dec == "api_route"
+    if !serves && !routes {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, expr, "arguments") is .Some(args) {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+            for i in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "keyword_argument" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "name") is .Some(n) {
+                        if pristine.syntax.ParsedFile.text_of(parsed, n) == "description" {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn is_doc_read(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.text_of(parsed, node) != "__doc__" {
+        return false
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+        return false
+    }
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    let field = if pk == "attribute" {
+        "attribute"
+    } else if pk == "keyword_argument" {
+        "name"
+    } else if pk == "assignment" {
+        "left"
+    } else {
+        return true
+    }
+    pristine.syntax.ParsedFile.child_by_field(parsed, parent, field) != .Some(node)
+}
+
+priv fn machine_read_docstring_lines(parsed: pristine.syntax.ParsedFile) -> Set<u64> {
+    let lines: Set<u64> = Set.new()
+    let decorated = pristine.syntax.ParsedFile.nodes_of(parsed, "decorated_definition")
+    for i in 0..decorated.len() {
+        let node = decorated[i]
+        let .Some(def) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "definition") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, def) != "function_definition" {
+            continue
+        }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, def, "body") else {
+            continue
+        }
+        let body_kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+        if body_kids.len() == 0 {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "decorator"
+                && publishes_docstring(parsed, kids[j])
+            {
+                lines.insert(pristine.syntax.ParsedFile.line_of(parsed, body_kids[0]))
+                break
+            }
+        }
+    }
+    if parsed.text.contains("__doc__") {
+        let root = pristine.syntax.ParsedFile.root(parsed)
+        let rkids = pristine.syntax.ParsedFile.named_children(parsed, root)
+        if rkids.len() > 0 {
+            let first = rkids[0]
+            let cand = if pristine.syntax.ParsedFile.kind_of(parsed, first) == "expression_statement" {
+                pristine.syntax.ParsedFile.first_named_child(parsed, first) ?? first
+            } else {
+                first
+            }
+            if pristine.syntax.ParsedFile.is_docstring(parsed, cand) {
+                let idents = pristine.syntax.ParsedFile.nodes_of(parsed, "identifier")
+                for i in 0..idents.len() {
+                    if is_doc_read(parsed, idents[i]) {
+                        lines.insert(pristine.syntax.ParsedFile.line_of(parsed, cand))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let is_python = parsed.language == .Python
+    if !is_python && !parsed.text.contains("#") && !parsed.text.contains("/") {
+        return []
+    }
+    let comment_nodes = pristine.syntax.ParsedFile.comments(parsed)
+    if comment_nodes.len() == 0 {
+        return []
+    }
+    let has_meta = is_python && parsed.text.contains(SCRIPT_METADATA_MARKER)
+    let non_doc_lines: Set<u64> = Set.new()
+    let entries: Vec<CommentEntry> = []
+    let has_docstring = false
+    for i in 0..comment_nodes.len() {
+        let nid = comment_nodes[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+        let line = pristine.syntax.ParsedFile.line_of(parsed, nid)
+        let text = pristine.syntax.ParsedFile.text_of(parsed, nid)
+        let is_comment_kind = kind == "comment" || kind == "line_comment" || kind == "block_comment"
+        let is_doc = !is_comment_kind || is_documentation(text)
+        if !is_comment_kind {
+            has_docstring = true
+        } else if has_meta && !is_doc {
+            non_doc_lines.insert(line)
+        }
+        entries.push(CommentEntry { line, text, is_doc })
+    }
+    let skip_lines = if has_meta {
+        script_metadata_lines(parsed, non_doc_lines)
+    } else {
+        Set.new()
+    }
+    let doc_lines = if has_docstring {
+        machine_read_docstring_lines(parsed)
+    } else {
+        Set.new()
+    }
+    let is_rust = parsed.language == .Rust
+    let is_js = is_checked_js_path(parsed.path)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let exempt = (e.line == 1 && e.text.starts_with("#!"))
+            || is_directive_comment(e.text)
+            || (is_rust && is_safety_directive(e.text))
+            || skip_lines.contains(e.line)
+            || (e.is_doc && doc_lines.contains(e.line))
+            || (is_js && e.text.starts_with("/**") && is_jsdoc_type_only(e.text))
+        if exempt {
+            continue
+        }
+        let shown = preview(e.text)
+        let message = if e.is_doc {
+            "documentation text '${shown}' is ${DOC_TEXT_HINT}; ${DOC_REMEDIATION}"
+        } else {
+            "comment '${shown}'; ${COMMENT_REMEDIATION}"
+        }
+        out.push(pristine.model.Finding.code(parsed.path, e.line, CHECK_ID, .Error, message))
+    }
+    out
+}
+
+test "str_4_clean_blood_file_passes" {
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", "pub fn run() -> u64 { 1 }\n", false)
+    assert run(parsed).len() == 0
+}
+
+test "str_4_flags_blood_line_and_doc_comments" {
+    let src = "// explains the obvious\n/// doc prose\npub fn run() -> u64 { 1 }\n"
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/commented.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 2
+    assert found[0].check_id == "STR-4"
+    assert found[0].severity == .Error
+    assert found[0].message.contains("comment '// explains the obvious'")
+    assert found[1].message.contains("documentation text '/// doc prose'")
+}

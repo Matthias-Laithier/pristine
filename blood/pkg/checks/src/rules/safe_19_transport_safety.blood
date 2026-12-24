@@ -1,0 +1,440 @@
+/// Transport and Resource Safety (`SAFE-19`).
+namespace pristine.checks.rules.safe_19_transport_safety
+
+priv const CHECK_ID: str = "SAFE-19"
+priv const TITLE: str = "Transport and Resource Safety"
+priv const SUMMARY: str = "Disabled TLS verification (Python HTTP/TLS verify=False / ssl=False, JS/TS rejectUnauthorized: false, Rust danger_accept_invalid_certs/hostnames(true)), unmanaged Python HTTP clients (httpx.Client, httpx.AsyncClient, aiohttp.ClientSession), and bare open(), tempfile.NamedTemporaryFile(), subprocess.Popen(), or *.acquire() calls inside functions without a context manager, ExitStack, return/yield, attribute storage, or try...finally cleanup. Tests are exempt."
+priv const TLS_FIX: str = "keep TLS certificate verification enabled and configure trusted CA certificates instead"
+priv const CLIENT_FIX: str = "open HTTP clients with 'with' / 'async with' or inject a shared client from the composition root"
+priv const RESOURCE_FIX: str = "manage resources with 'with' / 'ExitStack' or clean them up in a 'try...finally' block"
+
+priv const RESOURCE_TOKENS: [str; 4] = ["open(", "NamedTemporaryFile", "Popen", ".acquire("]
+priv const TLS_KEYWORDS: [str; 2] = ["verify", "ssl"]
+priv const TLS_ROOTS: [str; 6] = ["httpx", "requests", "aiohttp", "urllib", "urllib3", "ssl"]
+priv const CONNECTORS: [str; 5] = ["Client", "AsyncClient", "Session", "ClientSession", "TCPConnector"]
+priv const HTTP_METHODS: [str; 8] = ["get", "post", "put", "patch", "delete", "head", "options", "request"]
+priv const MANAGED_CLIENTS: [str; 3] = ["httpx.Client", "httpx.AsyncClient", "aiohttp.ClientSession"]
+priv const MANAGED_RESOURCES: [str; 4] = ["builtins.open", "io.open", "tempfile.NamedTemporaryFile", "subprocess.Popen"]
+priv const ENTER_METHODS: [str; 2] = ["enter_context", "enter_async_context"]
+priv const DIRECT_EXITS: [str; 3] = ["with_item", "return_statement", "yield"]
+priv const CLOSE_METHODS: [str; 2] = ["close", "aclose"]
+priv const FINALLY_METHODS: [str; 4] = ["close", "release", "wait", "communicate"]
+priv const SCOPE_BREAKS: [str; 2] = ["function_definition", "lambda"]
+priv const PARENS: [str; 1] = ["parenthesized_expression"]
+priv const CONDITIONAL_TESTS: [str; 5] = ["if_statement", "elif_clause", "while_statement", "not_operator", "conditional_expression"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn is_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn rust_tls_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("danger_accept_invalid_") {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if pristine.checks.boundaries.rust_test_scope(parsed, call) {
+            continue
+        }
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+            continue
+        }
+        let method = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field"))
+        if method != "danger_accept_invalid_certs" && method != "danger_accept_invalid_hostnames" {
+            continue
+        }
+        let enabled = match pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") {
+            .Some(args) => match pristine.checks.boundaries.first_non_comment_child(parsed, args) {
+                .Some(arg) => pristine.syntax.ParsedFile.kind_of(parsed, arg) == "boolean_literal"
+                    && pristine.syntax.ParsedFile.text_of(parsed, arg) == "true",
+                .None => false,
+            },
+            .None => false,
+        }
+        if !enabled {
+            continue
+        }
+        let target = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") ?? call
+        let msg = "disables TLS verification ('.${method}(true)'); ${TLS_FIX}"
+        out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, target), msg))
+    }
+    if out.len() > 1 {
+        out.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    out
+}
+
+priv fn script_tls_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("rejectUnauthorized") || !parsed.text.contains("false") {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let pairs = pristine.syntax.ParsedFile.nodes_of(parsed, "pair")
+    for i in 0..pairs.len() {
+        let pair = pairs[i]
+        let key = pristine.checks.boundaries.trim_quotes(
+            pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, pair, "key")),
+        )
+        let is_false = match pristine.syntax.ParsedFile.child_by_field(parsed, pair, "value") {
+            .Some(v) => pristine.syntax.ParsedFile.kind_of(parsed, v) == "false",
+            .None => false,
+        }
+        if key == "rejectUnauthorized" && is_false {
+            let msg = "disables TLS certificate verification ('rejectUnauthorized: false'); ${TLS_FIX}"
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, pair), msg))
+        }
+    }
+    out
+}
+
+priv fn is_attr_assign(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    pristine.syntax.ParsedFile.kind_of(parsed, node) == "assignment"
+        && match pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") {
+            .Some(l) => pristine.syntax.ParsedFile.kind_of(parsed, l) == "attribute",
+            .None => false,
+        }
+}
+
+priv fn in_context_or_return(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if pristine.syntax.contains_str(SCOPE_BREAKS, k) {
+            return false
+        }
+        if pristine.syntax.contains_str(DIRECT_EXITS, k) || is_attr_assign(parsed, anc) {
+            return true
+        }
+        if k == "call" && pristine.syntax.contains_str(ENTER_METHODS, pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, anc))) {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn is_nonblocking_or_timed_acquire(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let args = pristine.checks.boundaries.call_arguments(parsed, call)
+    let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+    if kws.contains("timeout") {
+        return true
+    }
+    if pristine.checks.boundaries.unwrapped(parsed, kws.lookup("blocking"), PARENS) is .Some(b) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, b) == "false" {
+            return true
+        }
+    }
+    let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+    if pos.len() > 0 {
+        if pristine.checks.boundaries.unwrapped(parsed, .Some(pos[0]), PARENS) is .Some(first) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, first) == "false" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn in_conditional_test(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if pristine.syntax.contains_str(SCOPE_BREAKS, k) || k == "block" {
+            return false
+        }
+        if pristine.syntax.contains_str(CONDITIONAL_TESTS, k) {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn direct_ids(parsed: pristine.syntax.ParsedFile, node: u32, mut out: Set<str>) {
+    let group_kinds: [str; 2] = ["tuple", "expression_list"]
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.checks.boundaries.unwrapped(parsed, .Some(kids[i]), PARENS) is .Some(u) {
+            let items = pristine.checks.boundaries.children_if(parsed, u, group_kinds)
+            for j in 0..items.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, items[j]) == "identifier" {
+                    let _ = out.insert(pristine.syntax.ParsedFile.text_of(parsed, items[j]))
+                }
+            }
+        }
+    }
+}
+
+priv fn method_receiver(parsed: pristine.syntax.ParsedFile, call: u32, methods: [str]) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call" {
+        return .None
+    }
+    let callee = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+    match pristine.files.rsplit_once(callee, '.') {
+        .Some((recv, method)) => if pristine.syntax.contains_str(methods, method) { .Some(recv) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn python_transport_findings(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let check_tls = parsed.text.contains("False") && (parsed.text.contains("verify") || parsed.text.contains("ssl"))
+    let check_managed = (parsed.text.contains("httpx") && parsed.text.contains("Client"))
+        || (parsed.text.contains("aiohttp") && parsed.text.contains("ClientSession"))
+        || pristine.checks.boundaries.mentions_any(parsed.text, RESOURCE_TOKENS)
+    if !check_tls && !check_managed {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let has_tls = false
+    if check_tls {
+        bindings.for_each { _, target =>
+            if pristine.syntax.contains_str(TLS_ROOTS, pristine.checks.boundaries.head(target)) {
+                has_tls = true
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if check_tls {
+        let kw_nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "keyword_argument")
+        for i in 0..kw_nodes.len() {
+            let kw = kw_nodes[i]
+            let name = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, kw, "name"))
+            if !pristine.syntax.contains_str(TLS_KEYWORDS, name) {
+                continue
+            }
+            let .Some(val) = pristine.checks.boundaries.unwrapped(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, kw, "value"), PARENS) else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, val) != "false" {
+                continue
+            }
+            let cur = pristine.syntax.ParsedFile.parent_of(parsed, kw)
+            let call_opt: Option<u32> = .None
+            while cur is .Some(anc) {
+                let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+                if ak == "call" {
+                    call_opt = .Some(anc)
+                    break
+                }
+                if ak == "expression_statement" || ak == "function_definition" {
+                    break
+                }
+                cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+            }
+            let .Some(call) = call_opt else {
+                continue
+            }
+            let raw = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+            let qual = match pristine.checks.boundaries.qualified(raw, bindings) {
+                .Some(q) => q,
+                .None => raw.clone(),
+            }
+            let tail = pristine.checks.boundaries.tail(raw)
+            let is_tls = pristine.syntax.contains_str(TLS_ROOTS, pristine.checks.boundaries.head(qual))
+                || pristine.syntax.contains_str(CONNECTORS, tail)
+                || (has_tls && pristine.syntax.contains_str(HTTP_METHODS, tail))
+            if is_tls {
+                let msg = "disables TLS certificate verification ('${name}=False'); ${TLS_FIX}"
+                out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, kw), msg))
+            }
+        }
+    }
+    if check_managed {
+        // Group candidate calls by enclosing function_definition
+        let by_fn: Map<u32, Vec<(u32, u8, str, str)>> = Map.new()
+        let fn_order: Vec<u32> = []
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let raw = pristine.checks.boundaries.callee(parsed, call)
+            let qual_opt = pristine.checks.boundaries.qualified(raw, bindings)
+            let kind: u8 = 0
+            let label: str = ""
+            let recv: str = ""
+            if qual_opt is .Some(q) && pristine.syntax.contains_str(MANAGED_CLIENTS, q) {
+                kind = 1
+                label = q.clone()
+            } else if (raw == "open" && !bindings.contains("open"))
+                || (qual_opt is .Some(q) && pristine.syntax.contains_str(MANAGED_RESOURCES, q))
+            {
+                kind = 2
+                label = (qual_opt ?? "open").clone()
+            } else if pristine.files.rsplit_once(raw, '.') is .Some((r, m)) && m == "acquire" && !r.is_empty() {
+                kind = 3
+                label = raw.clone()
+                recv = r.clone()
+            }
+            if kind == 0 || in_context_or_return(parsed, call) {
+                continue
+            }
+            if kind == 3 && is_nonblocking_or_timed_acquire(parsed, call) && in_conditional_test(parsed, call) {
+                continue
+            }
+            let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+            let fn_opt: Option<u32> = .None
+            while cur is .Some(anc) {
+                let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+                if pristine.syntax.contains_str(SCOPE_BREAKS, ak) {
+                    if ak == "function_definition" {
+                        fn_opt = .Some(anc)
+                    }
+                    break
+                }
+                cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+            }
+            let .Some(fn_node) = fn_opt else {
+                continue
+            }
+            let list = by_fn.lookup(fn_node) ?? []
+            if list.len() == 0 {
+                fn_order.push(fn_node)
+            }
+            list.push((call, kind, label.clone(), recv.clone()))
+            by_fn.insert(fn_node, move list)
+        }
+        let as_kinds: [str; 1] = ["as_pattern"]
+        for i in 0..fn_order.len() {
+            let fn_node = fn_order[i]
+            let list = by_fn.lookup(fn_node) ?? []
+            let fn_nodes = pristine.clients.own_nodes(parsed, fn_node, SCOPE_BREAKS)
+            let managed: Set<str> = Set.new()
+            let closed: Set<str> = Set.new()
+            let cleaned: Set<str> = Set.new()
+            let handed: Set<str> = Set.new()
+            for j in 0..fn_nodes.len() {
+                let n = fn_nodes[j]
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+                if nk == "call" {
+                    if method_receiver(parsed, n, CLOSE_METHODS) is .Some(r) {
+                        let _ = closed.insert(r)
+                    }
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, n, "arguments") is .Some(args) {
+                        let t = pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, n))
+                        if pristine.syntax.contains_str(ENTER_METHODS, t) {
+                            direct_ids(parsed, args, mut managed)
+                        }
+                        let ct = pristine.checks.boundaries.tail(pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "function")))
+                        if !ct.is_empty() && (is_upper(ct.byte(0)) || ct.starts_with("_")) {
+                            direct_ids(parsed, args, mut handed)
+                        }
+                    }
+                } else if nk == "finally_clause" {
+                    let fin_nodes = pristine.clients.own_nodes(parsed, n, SCOPE_BREAKS)
+                    for k in 0..fin_nodes.len() {
+                        if method_receiver(parsed, fin_nodes[k], FINALLY_METHODS) is .Some(r) {
+                            let _ = cleaned.insert(r)
+                        }
+                    }
+                } else if nk == "with_item" {
+                    let v_opt: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, n, "value") {
+                        .Some(v) => .Some(v),
+                        .None => pristine.syntax.ParsedFile.first_named_child(parsed, n),
+                    }
+                    if v_opt is .Some(v) {
+                        let inner = pristine.checks.boundaries.first_child_if(parsed, v, as_kinds)
+                        if pristine.checks.boundaries.unwrapped(parsed, .Some(inner), PARENS) is .Some(u) {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, u) == "identifier" {
+                                let _ = managed.insert(pristine.syntax.ParsedFile.text_of(parsed, u))
+                            }
+                        }
+                    }
+                } else if nk == "return_statement" || nk == "yield" {
+                    direct_ids(parsed, n, mut managed)
+                } else if is_attr_assign(parsed, n) {
+                    if pristine.checks.boundaries.unwrapped(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "right"), PARENS) is .Some(r) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, r) == "identifier" {
+                            let _ = managed.insert(pristine.syntax.ParsedFile.text_of(parsed, r))
+                        }
+                    }
+                }
+            }
+            for j in 0..list.len() {
+                let (call, kind, label, recv) = list[j]
+                let local_name: Option<str> = match pristine.syntax.ParsedFile.parent_of(parsed, call) {
+                    .Some(p) => if pristine.syntax.ParsedFile.kind_of(parsed, p) == "assignment" {
+                        match pristine.syntax.ParsedFile.child_by_field(parsed, p, "left") {
+                            .Some(l) => if pristine.syntax.ParsedFile.kind_of(parsed, l) == "identifier" {
+                                .Some(pristine.syntax.ParsedFile.text_of(parsed, l))
+                            } else { .None },
+                            .None => .None,
+                        }
+                    } else { .None },
+                    .None => .None,
+                }
+                let ok = if kind == 1 {
+                    match local_name {
+                        .Some(name) => managed.contains(name) || closed.contains(name),
+                        .None => false,
+                    }
+                } else if kind == 3 {
+                    cleaned.contains(recv) || match local_name {
+                        .Some(name) => managed.contains(name) || cleaned.contains(name),
+                        .None => false,
+                    }
+                } else {
+                    match local_name {
+                        .Some(name) => managed.contains(name) || cleaned.contains(name) || (label == "subprocess.Popen" && handed.contains(name)),
+                        .None => false,
+                    }
+                }
+                if !ok {
+                    let msg = "opens '${label}()' without a context manager or close; ${if kind == 1 { CLIENT_FIX } else { RESOURCE_FIX }}"
+                    let sev: pristine.model.Severity = if kind == 1 { .Error } else { .Warning }
+                    out.push(pristine.checks.boundaries.exec_finding(parsed, CHECK_ID, pristine.syntax.ParsedFile.line_of(parsed, call), sev, msg))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    if parsed.language == .Rust {
+        return rust_tls_findings(parsed)
+    }
+    if pristine.syntax.Language.is_script(parsed.language) {
+        return script_tls_findings(parsed)
+    }
+    if parsed.language == .Python {
+        return python_transport_findings(parsed)
+    }
+    []
+}
+
+test "safe_19 flags tls bypass and unmanaged clients" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = "fn build() {\n    reqwest::Client::builder().danger_accept_invalid_certs(true);\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/tls.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+
+        let js = "const agent = { rejectUnauthorized: false };\n"
+        let js_hits = run(pristine.syntax.ParsedFile.parse("tls.ts", .TypeScript, js, false))
+        assert(js_hits.len() == 1)
+        assert(js_hits[0].line == 1)
+
+        let py = "import httpx\ndef fetch():\n    return httpx.get('https://x', verify=False)\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("tls.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 3)
+    }
+}

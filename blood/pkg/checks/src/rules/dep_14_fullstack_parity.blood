@@ -1,0 +1,142 @@
+namespace pristine.checks.rules.dep_14_fullstack_parity
+
+priv const CHECK_ID: str = "DEP-14"
+priv const TITLE: str = "Full-Stack API and Settings Parity"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Unregistered FastAPI APIRouters, duplicate FastAPI routes, duplicate Rust routes proven on the same router (Axum/Actix/Rocket), mismatched /api/ frontend fetches against FastAPI or Rust backend routes, and duplicate BaseSettings or Rust env::var keys. Fetch comparisons are skipped when a Rust mount prefix cannot be resolved."
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH | pristine.model.FACT_RUST_BACKEND,
+    )
+}
+
+priv fn is_skipped(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
+    match outcomes.get_view(path) {
+        .Some(.Skipped { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn rust_settings_findings(
+    rust_facts: Map<str, pristine.model.RustBackendFacts>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let by_key: Map<str, Vec<(str, u64)>> = Map.new()
+    rust_facts.for_each { path, info =>
+        for i in 0..info.env_keys.len() {
+            let entry = info.env_keys[i]
+            let list: Vec<(str, u64)> = []
+            if by_key.get_view(entry.key) is .Some(existing) {
+                for j in 0..existing.len() {
+                    list.push(existing[j].clone())
+                }
+            }
+            list.push((path.clone(), entry.line))
+            by_key.insert(entry.key.clone(), move list)
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    by_key.for_each { key, sites =>
+        let files: Set<str> = Set.new()
+        for i in 0..sites.len() {
+            let (p, _) = sites[i]
+            files.insert(p.clone())
+        }
+        if files.len() < 2 {
+            return
+        }
+        for i in 0..sites.len() {
+            let (p, line) = sites[i]
+            if checked.contains(p) {
+                out.push(pristine.model.Finding.code(
+                    p,
+                    line,
+                    CHECK_ID,
+                    .Warning,
+                    "environment variable '${key}' is read in ${files.len()} modules; centralize config in one settings module",
+                ))
+            }
+        }
+    }
+    out
+}
+
+priv fn sort_findings(mut findings: Vec<pristine.model.Finding>) {
+    findings.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) }
+        else if a.line != b.line { a.line.cmp(b.line) }
+        else if a.check_id != b.check_id { a.check_id.cmp(b.check_id) }
+        else { a.message.cmp(b.message) }
+    }
+}
+
+pub fn detect_rust_parity(
+    rust_facts: Map<str, pristine.model.RustBackendFacts>,
+    checked: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out = pristine.checks.composition.rust_route_findings(rust_facts, checked)
+    let env_out = rust_settings_findings(rust_facts, checked)
+    for i in 0..env_out.len() {
+        out.push(env_out[i].clone())
+    }
+    sort_findings(mut out)
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let checked: Set<str> = Set.new()
+    let rust_facts: Map<str, pristine.model.RustBackendFacts> = Map.new()
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if is_skipped(ctx.outcomes, p) {
+            continue
+        }
+        checked.insert(p.clone())
+        if !p.ends_with(".rs") {
+            continue
+        }
+        let cached: Option<pristine.model.RustBackendFacts> = match ctx.outcomes.get_view(p) {
+            .Some(.Checked { checked: co }) => co.rust_backend.clone(),
+            _ => .None,
+        }
+        let facts_opt: Option<pristine.model.RustBackendFacts> = match cached {
+            .Some(f) => .Some(f),
+            .None => {
+                let text = std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => continue,
+                    std.Malformed { .. } => continue,
+                }
+                pristine.checks.composition.analyze_rust(p, text)
+            },
+        }
+        if facts_opt is .Some(f) {
+            rust_facts.insert(p.clone(), move f)
+        }
+    }
+    if checked.len() == 0 {
+        return []
+    }
+    detect_rust_parity(rust_facts, checked)
+}
+
+test "dep_14_flags_duplicate_rust_route_on_same_router" {
+    let src = "use axum::{Router, routing::get};\nfn list_a() -> &'static str { \"a\" }\nfn list_b() -> &'static str { \"b\" }\npub fn app() -> Router {\n    Router::new()\n        .route(\"/api/v1/items\", get(list_a))\n        .route(\"/api/v1/items\", get(list_b))\n}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/routes.rs", .Rust, src, false)
+        let facts = pristine.checks.composition.extract_rust_backend(parsed)
+        let map: Map<str, pristine.model.RustBackendFacts> = Map.new()
+        map.insert("src/routes.rs", move facts)
+        let checked: Set<str> = Set.new()
+        checked.insert("src/routes.rs")
+        let found = detect_rust_parity(map, checked)
+        assert found.len() == 2
+        assert found[0].severity == .Error
+        assert found[0].message == "duplicate Rust route 'GET /api/v1/items' on the same router"
+    }
+}

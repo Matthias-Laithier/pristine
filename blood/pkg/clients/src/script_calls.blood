@@ -1,0 +1,388 @@
+/// JS/TS call qualification, bound-name extraction, and lexical/var scope tracking.
+namespace pristine.clients
+
+pub const LEXICAL_SCOPES: [str; 6] = [
+    "program",
+    "statement_block",
+    "catch_clause",
+    "for_statement",
+    "for_in_statement",
+    "switch_body",
+]
+
+pub const LOCAL_BOUNDARIES: [str; 7] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "class_declaration",
+    "abstract_class_declaration",
+    "class",
+]
+
+pub const VAR_SCOPES: [str; 8] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "program",
+]
+
+pub const PATTERN_CONTAINERS: [str; 4] = [
+    "object_pattern",
+    "array_pattern",
+    "rest_pattern",
+    "formal_parameters",
+]
+
+pub const BOUND_IDENTIFIERS: [str; 3] = [
+    "identifier",
+    "shorthand_property_identifier_pattern",
+    "type_identifier",
+]
+
+priv fn binding_field_for(kind: str) -> Option<str> {
+    if kind == "pair_pattern" {
+        .Some("value")
+    } else if kind == "assignment_pattern" {
+        .Some("left")
+    } else if kind == "required_parameter" {
+        .Some("pattern")
+    } else if kind == "optional_parameter" {
+        .Some("pattern")
+    } else if kind == "object_assignment_pattern" {
+        .Some("left")
+    } else {
+        .None
+    }
+}
+
+priv fn declaration_field_for(kind: str) -> Option<str> {
+    if kind == "variable_declarator" {
+        .Some("name")
+    } else if kind == "assignment_expression" {
+        .Some("left")
+    } else if kind == "function_declaration" {
+        .Some("name")
+    } else if kind == "class_declaration" {
+        .Some("name")
+    } else if kind == "abstract_class_declaration" {
+        .Some("name")
+    } else {
+        .None
+    }
+}
+
+priv fn scope_param_field_for(kind: str) -> Option<str> {
+    if kind == "catch_clause" {
+        .Some("parameter")
+    } else if kind == "for_in_statement" {
+        .Some("left")
+    } else {
+        .None
+    }
+}
+
+/// Iteratively collects all identifier names bound by a JS/TS destructuring or parameter pattern.
+pub fn bound_names(parsed: pristine.syntax.ParsedFile, pattern: Option<u32>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let .Some(root) = pattern else {
+        return names
+    }
+    let pending: Vec<u32> = [root]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        if cur == pristine.syntax.NONE_NODE {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(BOUND_IDENTIFIERS, kind) {
+            names.insert(node_text(parsed, cur))
+            continue
+        }
+        if binding_field_for(kind) is .Some(field) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, field) is .Some(child) {
+                pending.push(child)
+                continue
+            }
+        }
+        if pristine.syntax.contains_str(PATTERN_CONTAINERS, kind) {
+            let kids = named_children(parsed, cur)
+            let i = kids.len()
+            while i > 0 {
+                i -= 1
+                pending.push(kids[i])
+            }
+        }
+    }
+    names
+}
+
+/// Collects descendant nodes inside `scope`, stopping at `LOCAL_BOUNDARIES` (and optionally `LEXICAL_SCOPES`).
+pub fn local_nodes(parsed: pristine.syntax.ParsedFile, scope: u32, include_blocks: bool) -> Vec<u32> {
+    let pending = named_children(parsed, scope)
+    let nodes: Vec<u32> = []
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        if node == pristine.syntax.NONE_NODE {
+            continue
+        }
+        nodes.push(node)
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        let boundary = pristine.syntax.contains_str(LOCAL_BOUNDARIES, kind)
+            || (!include_blocks && pristine.syntax.contains_str(LEXICAL_SCOPES, kind))
+        if !boundary && parsed.nodes[node.to_u64()].named_child_count > 0 {
+            let kids = named_children(parsed, node)
+            for i in 0..kids.len() {
+                pending.push(kids[i])
+            }
+        }
+    }
+    nodes
+}
+
+/// Local runtime names imported by a JS/TS `import_statement`.
+pub fn script_imported_names(parsed: pristine.syntax.ParsedFile, statement: u32) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if is_type_only_import(parsed, statement) {
+        return out
+    }
+    let bindings = script_import_bindings(parsed, statement)
+    for i in 0..bindings.len() {
+        let targets = script_binding_targets(parsed, bindings[i], "", true)
+        for j in 0..targets.len() {
+            let (name, _) = targets[j]
+            out.insert(name.clone())
+        }
+    }
+    out
+}
+
+/// Names declared directly by `node` (optionally including runtime imports).
+pub fn declaration_names(
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    include_imports: bool,
+) -> Set<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "import_statement" {
+        if include_imports {
+            return script_imported_names(parsed, node)
+        }
+        return Set.new()
+    }
+    let .Some(field) = declaration_field_for(kind) else {
+        return Set.new()
+    }
+    bound_names(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, field))
+}
+
+/// Hoisted `var` names declared by a `for_in_statement` or `variable_declarator` under `variable_declaration`.
+pub fn function_var_names(parsed: pristine.syntax.ParsedFile, node: u32) -> Set<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "for_in_statement" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "kind") is .Some(k) {
+            if node_text(parsed, k) == "var" {
+                return bound_names(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "left"))
+            }
+        }
+    }
+    if kind == "variable_declarator" {
+        if pristine.syntax.ParsedFile.parent_of(parsed, node) is .Some(parent) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, parent) == "variable_declaration" {
+                return bound_names(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "name"))
+            }
+        }
+    }
+    Set.new()
+}
+
+priv fn scope_parameter_node(parsed: pristine.syntax.ParsedFile, scope: u32) -> Option<u32> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, scope)
+    if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, kind) {
+        return match pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameters") {
+            .Some(p) => .Some(p),
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameter"),
+        }
+    }
+    let .Some(field) = scope_param_field_for(kind) else {
+        return .None
+    }
+    pristine.syntax.ParsedFile.child_by_field(parsed, scope, field)
+}
+
+priv fn insert_all(mut dst: Set<str>, src: Set<str>) {
+    let items = src.items_view()
+    for i in 0..items.len() {
+        dst.insert(items[i].clone())
+    }
+}
+
+/// All identifier names declared in `scope` (parameters, direct declarations, and hoisted `var`s).
+pub fn scope_names(
+    parsed: pristine.syntax.ParsedFile,
+    scope: u32,
+    include_imports: bool,
+) -> Set<str> {
+    let names = bound_names(parsed, scope_parameter_node(parsed, scope))
+    let hoist_vars = pristine.syntax.contains_str(VAR_SCOPES, pristine.syntax.ParsedFile.kind_of(parsed, scope))
+    let pending_nodes: Vec<u32> = []
+    let pending_in_block: Vec<bool> = []
+    let kids = named_children(parsed, scope)
+    for i in 0..kids.len() {
+        pending_nodes.push(kids[i])
+        pending_in_block.push(false)
+    }
+    while pending_nodes.len() > 0 {
+        let node = pending_nodes.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        let in_block = pending_in_block.pop() catch { NotFound { .. } => false }
+        if node == pristine.syntax.NONE_NODE {
+            continue
+        }
+        if !in_block {
+            insert_all(mut names, declaration_names(parsed, node, include_imports))
+        }
+        if hoist_vars {
+            insert_all(mut names, function_var_names(parsed, node))
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        let enters_block = in_block || pristine.syntax.contains_str(LEXICAL_SCOPES, kind)
+        if !pristine.syntax.contains_str(LOCAL_BOUNDARIES, kind)
+            && (!enters_block || hoist_vars)
+            && parsed.nodes[node.to_u64()].named_child_count > 0
+        {
+            let ck = named_children(parsed, node)
+            for i in 0..ck.len() {
+                pending_nodes.push(ck[i])
+                pending_in_block.push(enters_block)
+            }
+        }
+    }
+    names
+}
+
+/// Memoizing scope-name cache for JS/TS shadowing checks.
+pub struct ScriptScopes {
+    pub cache: Map<u64, Set<str>>
+}
+
+priv fn scope_cache_key(scope: u32, include_imports: bool) -> u64 {
+    let flag: u64 = if include_imports { 1 } else { 0 }
+    (scope.to_u64() * 2) + flag
+}
+
+pub fn ScriptScopes.new() -> ScriptScopes {
+    ScriptScopes {
+        cache: Map.new(),
+    }
+}
+
+pub fn ScriptScopes.declared(
+    mut scopes: ScriptScopes,
+    parsed: pristine.syntax.ParsedFile,
+    scope: u32,
+    include_imports: bool,
+) -> Set<str> {
+    let key = scope_cache_key(scope, include_imports)
+    if scopes.cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let names = scope_names(parsed, scope, include_imports)
+    scopes.cache.insert(key, names.clone())
+    names
+}
+
+pub fn ScriptScopes.is_shadowed(
+    mut scopes: ScriptScopes,
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    name: str,
+    include_imports: bool,
+) -> bool {
+    let list = ancestors(parsed, node)
+    for i in 0..list.len() {
+        let scope = list[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, scope)
+        if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, kind)
+            || pristine.syntax.contains_str(LEXICAL_SCOPES, kind)
+        {
+            let names = ScriptScopes.declared(mut scopes, parsed, scope, include_imports)
+            if names.contains(name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runtime local-name -> `module/export` bindings from non-type-only JS/TS `import_statement`s.
+pub fn script_bindings(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    let targets: Map<str, str> = Map.new()
+    let kinds: [str; 1] = ["import_statement"]
+    let stmts = typed_nodes(parsed, kinds)
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        let .Some(source) = string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "source")) else {
+            continue
+        }
+        if is_type_only_import(parsed, stmt) {
+            continue
+        }
+        let bindings = script_import_bindings(parsed, stmt)
+        for j in 0..bindings.len() {
+            let pairs = script_binding_targets(parsed, bindings[j], source, true)
+            for k in 0..pairs.len() {
+                let (local, target) = pairs[k]
+                targets.insert(local.clone(), target.clone())
+            }
+        }
+    }
+    targets
+}
+
+/// Innermost enclosing function node for `node`, if any.
+pub fn enclosing_function(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let list = ancestors(parsed, node)
+    for i in 0..list.len() {
+        if pristine.syntax.contains_str(pristine.syntax.FUNCTION_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, list[i])) {
+            return .Some(list[i])
+        }
+    }
+    .None
+}
+
+/// Qualifies a JS/TS call expression against `bindings`, returning `None` if shadowed.
+pub fn qualified_script_call(
+    parsed: pristine.syntax.ParsedFile,
+    call: u32,
+    bindings: Map<str, str>,
+    mut scopes: ScriptScopes,
+) -> Option<str> {
+    let callee = match pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") {
+        .Some(func) => node_text(parsed, func),
+        .None => "",
+    }
+    let dot = callee.find(".") catch { NotFound { .. } => callee.len() }
+    let head = callee[0..dot].clone()
+    let tail = if dot < callee.len() {
+        callee[(dot + 1)..callee.len()].clone()
+    } else {
+        ""
+    }
+    let .Some(target) = bindings.lookup(head) else {
+        return .None
+    }
+    if ScriptScopes.is_shadowed(mut scopes, parsed, call, head, false) {
+        return .None
+    }
+    if tail.is_empty() {
+        return .Some(target)
+    }
+    let out = target.clone()
+    out.push("/")
+    out.push(tail.replace(".", "/"))
+    .Some(out)
+}

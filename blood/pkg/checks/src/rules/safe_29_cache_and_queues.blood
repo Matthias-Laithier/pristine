@@ -1,0 +1,464 @@
+/// Cache Bounds and Queue Backpressure (`SAFE-29`).
+namespace pristine.checks.rules.safe_29_cache_and_queues
+
+priv const CHECK_ID: str = "SAFE-29"
+priv const TITLE: str = "Cache Bounds and Queue Backpressure"
+priv const SUMMARY: str = "Flags Python @functools.cache/@lru_cache on async def or instance methods, unbounded @cache or @lru_cache(maxsize=None) on parameterized functions (zero-argument caches are allowed), and unbounded asyncio.Queue / queue.*Queue instances missing a positive maxsize=. Rust unbounded channels (tokio, crossbeam, flume, futures, async_channel, kanal, loole, smol, async_std) and usize::MAX capacities, unbounded #[cached], UnboundCache::new, LruCache::unbounded, and moka/mini_moka builders missing capacity/TTL, stream buffered/buffer_unordered(usize::MAX), Axum to_bytes(..., usize::MAX) / DefaultBodyLimit::disable(), and Redis KEYS/.keys(wildcard) scans are included. Python tests, Rust test scopes, and Cargo test targets are exempt."
+
+priv const PY_QUEUE_FACTORIES: [str; 4] = ["asyncio.Queue", "queue.Queue", "queue.LifoQueue", "queue.PriorityQueue"]
+priv const PY_QUEUE_TARGETS: [str; 6] = ["asyncio", "queue", "asyncio.Queue", "queue.Queue", "queue.LifoQueue", "queue.PriorityQueue"]
+priv const PY_CACHE_DECORATORS: [str; 2] = ["functools.cache", "functools.lru_cache"]
+priv const PY_CACHE_BINDINGS: [str; 3] = ["functools", "functools.cache", "functools.lru_cache"]
+priv const STATIC_OR_CLASS: [str; 4] = ["staticmethod", "classmethod", "builtins.staticmethod", "builtins.classmethod"]
+priv const ASYNC_CACHE_MESSAGE: str = "@lru_cache/@cache on async def caches the single-use coroutine and crashes on the second call"
+priv const METHOD_CACHE_MESSAGE: str = "@lru_cache/@cache on an instance method pins self in memory forever"
+priv const UNBOUNDED_CACHE_MESSAGE: str = "unbounded cache on parameterized function can OOM; pass an explicit maxsize= or use a bounded TTL cache"
+priv const UNBOUNDED_QUEUE_MESSAGE: str = "unbounded queue has no backpressure and can OOM; pass a positive maxsize="
+priv const REDIS_KEYS_MESSAGE: str = "Redis .keys() blocks the single-threaded server in production; use .scan_iter() instead"
+
+priv const RUST_PREFILTER: [str; 7] = ["unbounded", "UnboundCache", "cached", "redis", "moka", "usize::MAX", "DefaultBodyLimit"]
+priv const UNBOUNDED_CRATES: [str; 11] = [
+    "tokio", "mpsc", "crossbeam", "flume", "futures", "async_channel", "kanal", "loole", "smol", "async_std", "lru",
+]
+priv const USIZE_MAX_CRATES: [str; 10] = [
+    "tokio", "futures", "crossbeam", "flume", "async_channel", "kanal", "loole", "smol", "async_std", "axum",
+]
+priv const CHANNEL_PATHS: [str; 13] = [
+    "tokio::sync::mpsc::unbounded_channel", "mpsc::unbounded_channel", "crossbeam::channel::unbounded",
+    "crossbeam_channel::unbounded", "flume::unbounded", "futures::channel::mpsc::unbounded",
+    "futures_channel::mpsc::unbounded", "async_channel::unbounded", "kanal::unbounded",
+    "kanal::unbounded_async", "loole::unbounded", "smol::channel::unbounded", "async_std::channel::unbounded",
+]
+priv const BOUNDED_CHANNEL_PATHS: [str; 13] = [
+    "tokio::sync::mpsc::channel", "tokio::sync::broadcast::channel", "futures::channel::mpsc::channel",
+    "futures_channel::mpsc::channel", "crossbeam::channel::bounded", "crossbeam_channel::bounded",
+    "flume::bounded", "async_channel::bounded", "kanal::bounded", "kanal::bounded_async",
+    "loole::bounded", "smol::channel::bounded", "async_std::channel::bounded",
+]
+priv const UNBOUNDED_CACHE_PATHS: [str; 3] = [
+    "cached::UnboundCache::new", "lru::LruCache::unbounded", "lru::LruCache::unbounded_with_hasher",
+]
+priv const MOKA_BUILDERS: [str; 6] = [
+    "moka::future::Cache::builder", "moka::sync::Cache::builder", "moka::future::CacheBuilder::default",
+    "moka::sync::CacheBuilder::default", "mini_moka::sync::Cache::builder", "mini_moka::unsync::Cache::builder",
+]
+priv const MOKA_BOUNDS: [str; 4] = ["max_capacity", "time_to_live", "time_to_idle", "expire_after"]
+priv const BOUNDED_CACHED_TYPES: [str; 3] = ["SizedCache", "TimedCache", "TimedSizedCache"]
+
+priv const CHANNEL_MESSAGE: str = "unbounded channel without backpressure; use a bounded channel with an explicit capacity"
+priv const RUST_UNBOUNDED_CACHE_MESSAGE: str = "unbounded cache without capacity or TTL bound; set max_capacity, time_to_live, or time_to_idle"
+priv const STREAM_BUFFER_MESSAGE: str = "unbounded stream buffering with usize::MAX disables backpressure; pass an explicit concurrency limit"
+priv const BODY_LIMIT_MESSAGE: str = "unbounded HTTP body buffering disables size limits; pass an explicit byte limit"
+priv const CACHE_ATTR_MESSAGE: str = "unbounded #[cached] attribute without size or time; pass size = ... or time = ..."
+priv const RUST_REDIS_MESSAGE: str = "Redis KEYS scan blocks the single-threaded server in production; use SCAN instead"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PY_AND_RUST,
+        run,
+    )
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_utf8([b + 32]) catch { Malformed { .. } => "" })
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn make_set(items: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let _ = s.insert(items[i].clone())
+    }
+    s
+}
+
+priv fn literal_f64(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<f64> {
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '(' || raw.byte(start) == ')' || raw.byte(start) == ' ') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '(' || raw.byte(end - 1) == ')' || raw.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    let clean = raw[start..end].clone().replace("_", "")
+    let v = std.num.parse_f64(clean) catch { Malformed { .. } => return .None }
+    .Some(v)
+}
+
+priv fn call_base_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return ""
+    }
+    let target = if pristine.syntax.ParsedFile.kind_of(parsed, func) == "subscript" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") ?? func
+    } else {
+        func
+    }
+    pristine.syntax.compact_str(pristine.syntax.ParsedFile.text_of(parsed, target))
+}
+
+priv fn py_caches_and_queues(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let has_dec = parsed.text.contains("cache") && parsed.text.contains("@")
+    let has_q = !parsed.is_test && parsed.text.contains("Queue")
+    let has_keys = !parsed.is_test && parsed.text.contains(".keys(")
+    if !has_dec && !has_q && !has_keys {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let out: Vec<pristine.model.Finding> = []
+
+    if has_dec {
+        let heads = pristine.checks.boundaries.heads_for(bindings, make_set(PY_CACHE_BINDINGS))
+        if heads.len() > 0 {
+            let dec_defs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorated_definition")
+            for i in 0..dec_defs.len() {
+                let dd = dec_defs[i]
+                let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, dd, "definition") else {
+                    continue
+                }
+                if pristine.syntax.ParsedFile.kind_of(parsed, func) != "function_definition" {
+                    continue
+                }
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, dd)
+                for j in 0..kids.len() {
+                    let dec = kids[j]
+                    if pristine.syntax.ParsedFile.kind_of(parsed, dec) != "decorator" {
+                        continue
+                    }
+                    let (expr_opt, raw) = pristine.checks.boundaries.decorator_target(parsed, dec)
+                    let .Some(expr) = expr_opt else {
+                        continue
+                    }
+                    if !heads.contains(pristine.checks.boundaries.head(raw)) {
+                        continue
+                    }
+                    let .Some(qual) = pristine.syntax.python_qualified_callee(raw, bindings) else {
+                        continue
+                    }
+                    if !pristine.syntax.contains_str(PY_CACHE_DECORATORS, qual) {
+                        continue
+                    }
+                    let msg: Option<str> = if pristine.syntax.ParsedFile.is_async(parsed, func) {
+                        .Some(ASYNC_CACHE_MESSAGE)
+                    } else {
+                        let maxsize: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call" {
+                            let args = pristine.checks.boundaries.arguments_without_comments(parsed, expr)
+                            pristine.checks.boundaries.maxsize_arg(parsed, args.view_of())
+                        } else {
+                            .None
+                        }
+                        let is_inst = false
+                        if pristine.clients.is_method(parsed, func) && !pristine.checks.boundaries.has_decorator(parsed, dd, STATIC_OR_CLASS) {
+                            let pnames = pristine.syntax.python_parameter_names(parsed, func)
+                            let self_first = pnames.len() > 0 && pnames[0] == "self"
+                            let zero_lru = qual == "functools.lru_cache" && match maxsize {
+                                .Some(m) => match literal_f64(parsed, m) {
+                                    .Some(v) => v == 0.0,
+                                    .None => false,
+                                },
+                                .None => false,
+                            }
+                            is_inst = self_first && !zero_lru
+                        }
+                        if is_inst {
+                            .Some(METHOD_CACHE_MESSAGE)
+                        } else {
+                            let unbounded = qual == "functools.cache" || match maxsize {
+                                .Some(m) => pristine.syntax.ParsedFile.text_of(parsed, m) == "None",
+                                .None => false,
+                            }
+                            if unbounded && pristine.checks.boundaries.decorator_parameter_count(parsed, dd, func) >= 1 {
+                                .Some(UNBOUNDED_CACHE_MESSAGE)
+                            } else {
+                                .None
+                            }
+                        }
+                    }
+                    if msg is .Some(m) {
+                        out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, dec), CHECK_ID, m))
+                    }
+                }
+            }
+        }
+    }
+
+    if has_q {
+        let heads = pristine.checks.boundaries.heads_for(bindings, make_set(PY_QUEUE_TARGETS))
+        if heads.len() > 0 {
+            let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+            for i in 0..calls.len() {
+                let call = calls[i]
+                let raw = call_base_callee(parsed, call)
+                if !heads.contains(pristine.checks.boundaries.head(raw)) {
+                    continue
+                }
+                let .Some(qual) = pristine.syntax.python_qualified_callee(raw, bindings) else {
+                    continue
+                }
+                if !pristine.syntax.contains_str(PY_QUEUE_FACTORIES, qual) {
+                    continue
+                }
+                let args = pristine.checks.boundaries.arguments_without_comments(parsed, call)
+                let has_unknown = false
+                for j in 0..args.len() {
+                    let ak = pristine.syntax.ParsedFile.kind_of(parsed, args[j])
+                    if ak == "dictionary_splat" || ak == "list_splat" {
+                        has_unknown = true
+                        break
+                    }
+                }
+                if has_unknown {
+                    continue
+                }
+                let unbounded = match pristine.checks.boundaries.maxsize_arg(parsed, args.view_of()) {
+                    .None => true,
+                    .Some(m) => match literal_f64(parsed, m) {
+                        .Some(v) => v <= 0.0,
+                        .None => false,
+                    },
+                }
+                if unbounded {
+                    out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, call), CHECK_ID, UNBOUNDED_QUEUE_MESSAGE))
+                }
+            }
+        }
+    }
+
+    if has_keys {
+        let imported = pristine.checks.boundaries.imports_under(bindings, "redis")
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let raw = call_base_callee(parsed, call)
+            if raw.ends_with(".keys") {
+                let args = pristine.checks.boundaries.arguments_without_comments(parsed, call)
+                if args.len() > 0 {
+                    let recv = to_ascii_lower(raw[0..(raw.len() - 5)].clone())
+                    if imported || recv.contains("redis") {
+                        out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, call), CHECK_ID, REDIS_KEYS_MESSAGE))
+                    }
+                }
+            }
+        }
+    }
+
+    pristine.checks.boundaries.sorted_findings(move out)
+}
+
+priv fn moka_builder_root(parsed: pristine.syntax.ParsedFile, start: u32) -> Option<(str, bool)> {
+    let cur = start
+    let bounded = false
+    loop {
+        let .Some(func) = pristine.checks.boundaries.rust_function_node(parsed, cur) else {
+            return .None
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+            return .Some((pristine.checks.boundaries.rust_callee(parsed, cur), bounded))
+        }
+        let name = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "field"))
+        if pristine.syntax.contains_str(MOKA_BOUNDS, name) {
+            bounded = true
+        }
+        let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+            return .None
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, recv) != "call_expression" {
+            return .None
+        }
+        cur = recv
+    }
+}
+
+priv fn rust_caches(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test
+        || !pristine.checks.boundaries.mentions_any(parsed.text, RUST_PREFILTER)
+        || pristine.checks.boundaries.is_non_production_rust(parsed)
+    {
+        return []
+    }
+    let has_dbl = parsed.text.contains("DefaultBodyLimit")
+    let has_body_limit_layer = has_dbl && parsed.text.contains("RequestBodyLimitLayer")
+    let has_unbounded = parsed.text.contains("unbounded") && pristine.checks.boundaries.mentions_any(parsed.text, UNBOUNDED_CRATES)
+    let has_usize_max = parsed.text.contains("usize::MAX") && pristine.checks.boundaries.mentions_any(parsed.text, USIZE_MAX_CRATES)
+    let has_unbound_cache = parsed.text.contains("UnboundCache")
+    let has_moka = parsed.text.contains("moka")
+    let has_redis = parsed.text.contains("redis")
+    let has_cached = parsed.text.contains("#") && parsed.text.contains("cached")
+    let has_call_targets = has_unbounded || has_usize_max || has_unbound_cache || has_moka || has_dbl || has_redis
+    if !has_call_targets && !has_cached {
+        return []
+    }
+
+    let out: Vec<pristine.model.Finding> = []
+    if has_call_targets {
+        let root = pristine.syntax.ParsedFile.root(parsed)
+        let bindings = pristine.checks.boundaries.RustBindings.from_container(parsed, root)
+        let stream_roots: [str; 3] = ["futures", "futures_util", "tokio_stream"]
+        let redis_cmd_paths: [str; 1] = ["redis::cmd"]
+        let dbl_paths: [str; 1] = ["axum::extract::DefaultBodyLimit::disable"]
+        let to_bytes_paths: [str; 1] = ["axum::body::to_bytes"]
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let raw = pristine.checks.boundaries.rust_callee(parsed, call)
+            let msg: Option<str> = .None
+            if has_unbounded && pristine.checks.boundaries.RustBindings.matches_any(bindings, raw, CHANNEL_PATHS) {
+                msg = .Some(CHANNEL_MESSAGE)
+            } else if has_usize_max && pristine.checks.boundaries.RustBindings.matches_any(bindings, raw, BOUNDED_CHANNEL_PATHS) {
+                if pristine.checks.boundaries.rust_first_argument(parsed, call) is .Some(arg) {
+                    if pristine.checks.boundaries.is_usize_max(parsed, arg) {
+                        msg = .Some(CHANNEL_MESSAGE)
+                    }
+                }
+            }
+            if msg.is_none() {
+                if (has_unbounded || has_unbound_cache) && pristine.checks.boundaries.RustBindings.matches_any(bindings, raw, UNBOUNDED_CACHE_PATHS) {
+                    msg = .Some(RUST_UNBOUNDED_CACHE_MESSAGE)
+                } else if has_moka {
+                    if pristine.checks.boundaries.rust_method(parsed, call) is .Some(m) {
+                        if m == "build" || m == "build_with_hasher" {
+                            if moka_builder_root(parsed, call) is .Some((broot, bounded)) {
+                                if !bounded && pristine.checks.boundaries.RustBindings.matches_any(bindings, broot, MOKA_BUILDERS) {
+                                    msg = .Some(RUST_UNBOUNDED_CACHE_MESSAGE)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if msg.is_none() && has_usize_max && pristine.checks.boundaries.RustBindings.has_root(bindings, stream_roots) {
+                if pristine.checks.boundaries.rust_method(parsed, call) is .Some(m) {
+                    if m == "buffered" || m == "buffer_unordered" {
+                        if pristine.checks.boundaries.rust_first_argument(parsed, call) is .Some(arg) {
+                            if pristine.checks.boundaries.is_usize_max(parsed, arg) {
+                                msg = .Some(STREAM_BUFFER_MESSAGE)
+                            }
+                        }
+                    }
+                }
+            }
+            if msg.is_none() {
+                if has_usize_max && pristine.checks.boundaries.RustBindings.matches_any(bindings, raw, to_bytes_paths) {
+                    if pristine.checks.boundaries.rust_second_argument(parsed, call) is .Some(arg) {
+                        if pristine.checks.boundaries.is_usize_max(parsed, arg) {
+                            msg = .Some(BODY_LIMIT_MESSAGE)
+                        }
+                    }
+                } else if has_dbl && !has_body_limit_layer && pristine.checks.boundaries.RustBindings.matches_any(bindings, raw, dbl_paths) {
+                    msg = .Some(BODY_LIMIT_MESSAGE)
+                }
+            }
+            if msg.is_none() && has_redis {
+                let is_keys_cmd = pristine.checks.boundaries.RustBindings.matches_any(bindings, raw, redis_cmd_paths)
+                    && match pristine.checks.boundaries.rust_first_string(parsed, call) {
+                        .Some(s) => to_ascii_lower(s) == "keys",
+                        .None => false,
+                    }
+                let is_keys_method = raw.ends_with(".keys")
+                    && match pristine.checks.boundaries.rust_first_string(parsed, call) {
+                        .Some(s) => s.contains("*") || s.contains("?"),
+                        .None => false,
+                    }
+                if is_keys_cmd || is_keys_method {
+                    msg = .Some(RUST_REDIS_MESSAGE)
+                }
+            }
+            if msg is .Some(m) && !pristine.checks.testing.in_rust_test_context(parsed, call) {
+                out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, call), CHECK_ID, m))
+            }
+        }
+    }
+
+    if has_cached {
+        let attrs = pristine.syntax.ParsedFile.nodes_of(parsed, "attribute_item")
+        for i in 0..attrs.len() {
+            let item = attrs[i]
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, item)
+            let attr_opt: Option<u32> = .None
+            for j in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "attribute" {
+                    attr_opt = .Some(kids[j])
+                    break
+                }
+            }
+            let .Some(attr) = attr_opt else {
+                continue
+            }
+            let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, attr) else {
+                continue
+            }
+            let name = pristine.checks.boundaries.compact_node(parsed, first)
+            while name.starts_with("::") {
+                name = name[2..name.len()].clone()
+            }
+            if name != "cached" && name != "cached::proc_macro::cached" {
+                continue
+            }
+            let bounded = false
+            if pristine.syntax.ParsedFile.child_by_field(parsed, attr, "arguments") is .Some(args) {
+                let atext = pristine.syntax.ParsedFile.text_of(parsed, args)
+                if pristine.checks.boundaries.mentions_any(atext, BOUNDED_CACHED_TYPES) {
+                    bounded = true
+                } else {
+                    let akids = pristine.syntax.ParsedFile.named_children(parsed, args)
+                    for j in 0..akids.len() {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, akids[j]) == "identifier" {
+                            let id_txt = pristine.syntax.ParsedFile.text_of(parsed, akids[j])
+                            if id_txt == "size" || id_txt == "time" {
+                                if pristine.syntax.ParsedFile.next_sibling(parsed, akids[j]) is .Some(sib) {
+                                    if pristine.syntax.ParsedFile.kind_of(parsed, sib) == "=" {
+                                        bounded = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !bounded && !pristine.checks.testing.in_rust_test_context(parsed, item) {
+                out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, item), CHECK_ID, CACHE_ATTR_MESSAGE))
+            }
+        }
+    }
+
+    pristine.checks.boundaries.sorted_findings(move out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language == .Python {
+        return py_caches_and_queues(parsed)
+    }
+    if parsed.language == .Rust {
+        return rust_caches(parsed)
+    }
+    []
+}
+
+test "safe_29 flags unbounded channels and queues" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = "fn make_bus() {\n    let _ = tokio::sync::mpsc::unbounded_channel::<u8>();\n}\n"
+        let rs_hits = run(pristine.syntax.ParsedFile.parse("src/queues.rs", .Rust, rs, false))
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].line == 2)
+
+        let py = "import asyncio\nq = asyncio.Queue()\n"
+        let py_hits = run(pristine.syntax.ParsedFile.parse("src/queues.py", .Python, py, false))
+        assert(py_hits.len() == 1)
+        assert(py_hits[0].line == 2)
+    }
+}

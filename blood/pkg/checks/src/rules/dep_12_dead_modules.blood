@@ -1,0 +1,346 @@
+namespace pristine.checks.rules.dep_12_dead_modules
+
+priv const CHECK_ID: str = "DEP-12"
+priv const TITLE: str = "Unreachable Production Modules"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Production modules unreachable from discovered entrypoints (pyproject scripts/entry-points, package.json main/module/bin/exports, index.html scripts, standard entrypoint filenames/folders, __main__ guards, package root __init__.py with __all__, Rust crate roots, bin/examples/benches targets and build scripts, Blood package.blood entry/main.blood, or contract.entrypoints) with zero importers or only test importers. Skips tests, pure barrels, and repositories with no discovered entrypoints."
+
+priv const ZERO_MSG: str = "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
+priv const TEST_MSG: str = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
+priv const ISLAND_MSG: str = "module belongs to an unreachable dead import island ({}); remove dead code or wire it from an entrypoint"
+
+priv const STANDARD_ENTRYPOINTS: [str; 11] = [
+    "main.py", "__main__.py", "app.py", "cli.py", "manage.py", "wsgi.py", "asgi.py",
+    "main.ts", "main.tsx", "main.js", "main.jsx",
+]
+priv const RUST_ROOT_NAMES: [str; 3] = ["main.rs", "lib.rs", "build.rs"]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn is_python_init(path: str) -> bool {
+    path == "__init__.py" || path.ends_with("/__init__.py")
+}
+
+priv fn is_rust_root(path: str) -> bool {
+    let base = pristine.files.basename(path)
+    if pristine.syntax.contains_str(RUST_ROOT_NAMES, base) {
+        return true
+    }
+    if path.ends_with(".rs") {
+        let parts = pristine.files.pure_posix_parts(path)
+        for i in 0..parts.len() {
+            if i + 1 < parts.len() && (parts[i] == "bin" || parts[i] == "examples" || parts[i] == "benches") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_blood_entrypoint(path: str) -> bool {
+    pristine.files.basename(path) == "main.blood"
+}
+
+priv fn blood_manifest_entries(all_paths: [str]) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let seen_dirs: Set<str> = Set.new()
+    for i in 0..all_paths.len() {
+        let dir = pristine.imports.dirname(all_paths[i])
+        let cur = dir.clone()
+        loop {
+            if !seen_dirs.insert(cur.clone()) {
+                break
+            }
+            let manifest = if cur.is_empty() { "package.blood" } else { "${cur}/package.blood" }
+            let text = std.sys.Fs.read_text(manifest) catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if !text.is_empty() {
+                let lines = text.lines()
+                for li in 0..lines.len() {
+                    let line = lines[li].trim()
+                    if line.starts_with("entry:") {
+                        let raw = line[6..line.len()].clone().trim()
+                        let cleaned = pristine.checks.boundaries.trim_quotes(raw)
+                        if !cleaned.is_empty() {
+                            let full = if cur.is_empty() {
+                                cleaned
+                            } else {
+                                pristine.imports.normpath(pristine.imports.join(cur, cleaned))
+                            }
+                            out.insert(move full)
+                        }
+                    }
+                }
+            }
+            if cur.is_empty() || cur == "/" || cur == "." {
+                break
+            }
+            let parent = pristine.imports.dirname(cur)
+            if parent == cur {
+                break
+            }
+            cur = parent
+        }
+    }
+    out
+}
+
+priv fn is_standard_entrypoint(path: str, content: str) -> bool {
+    let base = pristine.files.basename(path)
+    if pristine.syntax.contains_str(STANDARD_ENTRYPOINTS, base) || is_rust_root(path) || is_blood_entrypoint(path) {
+        return true
+    }
+    if path.ends_with(".py") && content.contains("__name__") && content.contains("__main__") {
+        return true
+    }
+    if is_python_init(path) && content.contains("__all__") {
+        return true
+    }
+    false
+}
+
+priv fn push_adj(mut map: Map<str, Vec<str>>, key: str, value: str) {
+    let list: Vec<str> = match map.get_view(key) {
+        .Some(existing) => {
+            let v: Vec<str> = Vec.with_capacity(existing.len() + 1)
+            for i in 0..existing.len() {
+                v.push(existing[i].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    if !list.contains(value) {
+        list.push(value.clone())
+        map.insert(key.clone(), move list)
+    }
+}
+
+priv fn expand_reachable(starts: [str], outgoing: Map<str, Vec<str>>) -> Set<str> {
+    let reachable: Set<str> = Set.new()
+    let stack: Vec<str> = []
+    for i in 0..starts.len() {
+        if reachable.insert(starts[i].clone()) {
+            stack.push(starts[i].clone())
+        }
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        if outgoing.get_view(cur) is .Some(nexts) {
+            for i in 0..nexts.len() {
+                if reachable.insert(nexts[i].clone()) {
+                    stack.push(nexts[i].clone())
+                }
+            }
+        }
+    }
+    reachable
+}
+
+pub fn detect_dead_modules(
+    all_paths: [str],
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+    extra_roots: Set<str>,
+    barrels: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let starts: Vec<str> = []
+    for i in 0..all_paths.len() {
+        let p = all_paths[i]
+        let content = match sources.get_view(p) {
+            .Some(s) => s.content,
+            .None => "",
+        }
+        if extra_roots.contains(p) || is_standard_entrypoint(p, content) {
+            starts.push(p.clone())
+        }
+    }
+    if starts.len() == 0 {
+        return []
+    }
+    let outgoing: Map<str, Vec<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.source != e.target {
+            push_adj(mut outgoing, e.source, e.target)
+        }
+    }
+    let reachable = expand_reachable(starts.view_of(), outgoing)
+    let checked: Set<str> = Set.new()
+    for i in 0..checked_paths.len() {
+        checked.insert(checked_paths[i].clone())
+    }
+    let unreached: Vec<str> = []
+    let unreached_set: Set<str> = Set.new()
+    for i in 0..all_paths.len() {
+        let p = all_paths[i]
+        let name = pristine.files.basename(p)
+        if reachable.contains(p)
+            || pristine.syntax.contains_str(pristine.imports.SCRIPT_INDEX_NAMES, name)
+            || pristine.checks.composition.is_declaration_name(name)
+            || pristine.files.is_test_path(p)
+            || (p.ends_with(".rs") && pristine.imports.is_rust_test_support(p))
+            || (is_python_init(p) && barrels.contains(p))
+        {
+            continue
+        }
+        if sources.contains(p) && unreached_set.insert(p.clone()) {
+            unreached.push(p.clone())
+        }
+    }
+    if unreached.len() == 0 {
+        return []
+    }
+    let has_any: Set<str> = Set.new()
+    let prod_importers: Map<str, Set<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.source == e.target || !unreached_set.contains(e.target) {
+            continue
+        }
+        has_any.insert(e.target.clone())
+        if !pristine.files.is_test_path(e.source) {
+            let s: Set<str> = match prod_importers.get_view(e.target) {
+                .Some(existing) => {
+                    let ns: Set<str> = Set.new()
+                    let items = existing.items_view()
+                    for j in 0..items.len() { ns.insert(items[j].clone()) }
+                    ns
+                },
+                .None => Set.new(),
+            }
+            s.insert(e.source.clone())
+            prod_importers.insert(e.target.clone(), move s)
+        }
+    }
+    // Detect closed dead import islands
+    let islands: Map<str, str> = Map.new()
+    if prod_importers.len() >= 2 {
+        let island_g: Map<str, Vec<str>> = Map.new()
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if e.source != e.target && unreached_set.contains(e.source) && unreached_set.contains(e.target) {
+                push_adj(mut island_g, e.source, e.target)
+            }
+        }
+        let comps = pristine.imports.cyclic_components(island_g)
+        for c in 0..comps.len() {
+            let comp = comps[c]
+            if comp.len() < 2 { continue }
+            let items = comp.items_view()
+            let is_closed = true
+            for j in 0..items.len() {
+                if prod_importers.get_view(items[j]) is .Some(imps) {
+                    let ii = imps.items_view()
+                    for k in 0..ii.len() {
+                        if !comp.contains(ii[k]) {
+                            is_closed = false
+                            break
+                        }
+                    }
+                }
+                if !is_closed { break }
+            }
+            if is_closed {
+                for j in 0..items.len() {
+                    let node = items[j]
+                    let peers: Vec<str> = []
+                    for k in 0..items.len() {
+                        if items[k] != node && peers.len() < 3 {
+                            peers.push(items[k].clone())
+                        }
+                    }
+                    peers.sort()
+                    islands.insert(node.clone(), std.text.join(peers, ", "))
+                }
+            }
+        }
+    }
+    unreached.sort()
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..unreached.len() {
+        let p = unreached[i]
+        if !checked.contains(p) {
+            continue
+        }
+        let msg: Option<str> = if islands.lookup(p) is .Some(peers) {
+            .Some(ISLAND_MSG.replace("{}", peers))
+        } else if prod_importers.contains(p) {
+            .None
+        } else if has_any.contains(p) {
+            .Some(TEST_MSG)
+        } else {
+            .Some(ZERO_MSG)
+        }
+        if msg is .Some(m) {
+            out.push(pristine.model.Finding.code(p, 1, CHECK_ID, .Warning, m))
+        }
+    }
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let graph_paths = match ctx.graph_files {
+        .Some(gf) => gf,
+        .None => ctx.files.clone(),
+    }
+    if graph_paths.len() == 0 {
+        return []
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..graph_paths.len() {
+        let p = graph_paths[i]
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            outcomes.insert(k.clone(), checked.clone())
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
+    for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
+    let extra_roots = blood_manifest_entries(graph_paths.view_of())
+    let barrels = pristine.imports.pure_barrels(graph.sources)
+    detect_dead_modules(graph_paths.view_of(), ctx.files.view_of(), edges.view_of(), graph.sources, extra_roots, barrels)
+}
+
+test "dep_12_flags_unreachable_rust_orphan" {
+    let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+    sources.insert("src/lib.rs", pristine.imports.SourceFile.new("src/lib.rs", "pub fn entry() {}\n"))
+    sources.insert("src/orphan.rs", pristine.imports.SourceFile.new("src/orphan.rs", "pub fn unused() {}\n"))
+    let files: [str; 2] = ["src/lib.rs", "src/orphan.rs"]
+    let found = detect_dead_modules(files, files, [], sources, Set.new(), Set.new())
+    assert found.len() == 1
+    assert found[0].path == "src/orphan.rs"
+    assert found[0].severity == .Warning
+    assert found[0].message == "unreachable production module with zero importers; remove dead code or wire it from an entrypoint"
+}
+
+test "dep_12_recognizes_blood_main_and_manifest_entry" {
+    let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+    sources.insert("src/main.blood", pristine.imports.SourceFile.new("src/main.blood", "pub fn main() -> u8 { 0 }\n"))
+    sources.insert("src/cli.blood", pristine.imports.SourceFile.new("src/cli.blood", "pub fn run() {}\n"))
+    let extra: Set<str> = Set.new()
+    extra.insert("src/cli.blood")
+    let files: [str; 2] = ["src/main.blood", "src/cli.blood"]
+    assert detect_dead_modules(files, files, [], sources, extra, Set.new()).len() == 0
+}

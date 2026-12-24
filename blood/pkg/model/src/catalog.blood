@@ -1,0 +1,78 @@
+namespace pristine.model
+
+pub const GUIDE: str = "# Pristine guide\n\n- Follow the user and the project's conventions.\n- Start with the operation the caller needs. Name it, find its owner, search, then reuse or implement it there.\n- Keep responsibilities cohesive. Use the smallest clear solution for the present requirement. Remove what the change makes obsolete.\n- Keep domain decisions independent of concrete infrastructure. Assemble services at startup and pass dependencies explicitly.\n- Validate untrusted input and authorize resource access. Preserve data invariants, atomicity, race safety, retry safety and deployed compatibility.\n- Test observable behavior, boundaries and failure paths against independent expectations. Use deterministic tests for code and evals for model quality.\n- Run relevant checks while working and the project gate before finishing. Report failures, meaningful exceptions and unverified behavior.\n"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Scope {
+    File,
+    Path,
+    Project,
+}
+
+pub fn Scope.as_str(s: Scope) -> str {
+    match s {
+        .File => "file",
+        .Path => "path",
+        .Project => "project",
+    }
+}
+
+@derive(Eq, Show)
+pub struct CheckEntry {
+    pub check_id: str,
+    pub title: str,
+    pub checked_by: str,
+    pub scope: Scope,
+    pub summary: str,
+    pub languages: Vec<str>,
+}
+
+pub fn CheckEntry.new(
+    check_id: str,
+    title: str,
+    scope: Scope,
+    summary: str,
+    languages: Vec<str>,
+) -> CheckEntry {
+    let checked_by = match scope {
+        .Project => "project",
+        _ => "check",
+    }
+    CheckEntry {
+        check_id: check_id.clone(),
+        title: title.clone(),
+        checked_by: checked_by,
+        scope: scope,
+        summary: summary.clone(),
+        languages: languages.clone(),
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn matches_selector(check_id: str, selector: str) -> bool {
+    let slen = selector.len()
+    let clen = check_id.len()
+    if slen == 0 || slen > clen { return false }
+    if !check_id.is_char_boundary(slen) { return false }
+    for i in 0..slen {
+        if ascii_lower(check_id.byte(i)) != ascii_lower(selector.byte(i)) {
+            return false
+        }
+    }
+    slen == clen || check_id.byte(slen) == '-'
+}
+
+priv fn render_entry(entry: CheckEntry) -> str {
+    "${entry.check_id} ${entry.title} (${entry.checked_by}): ${entry.summary}"
+}
+
+pub fn render_checks_text(entries: Vec<CheckEntry>) -> str {
+    let lines: Vec<str> = []
+    for i in 0..entries.len() {
+        lines.push(render_entry(entries[i]))
+    }
+    std.text.join(lines, "\n")
+}

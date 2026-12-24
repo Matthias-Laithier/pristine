@@ -1,0 +1,219 @@
+/// Known client library tables and DI entry points for Python and JS/TS.
+namespace pristine.clients
+
+pub const PYTHON_MODEL_CLIENTS: [str; 6] = [
+    "openai",
+    "anthropic",
+    "mistralai.Mistral",
+    "mistralai.client.Mistral",
+    "google.generativeai",
+    "cohere",
+]
+
+pub const SCRIPT_MODEL_CLIENTS: [str; 3] = [
+    "openai",
+    "@anthropic-ai/sdk",
+    "@mistralai/mistralai",
+]
+
+pub const PYTHON_LIBRARY_CLIENTS: [str; 34] = [
+    "requests",
+    "httpx",
+    "aiohttp",
+    "boto3",
+    "botocore",
+    "aioboto3",
+    "aiobotocore",
+    "google.cloud",
+    "azure",
+    "psycopg",
+    "psycopg2",
+    "asyncpg",
+    "pymongo",
+    "motor",
+    "redis",
+    "kafka",
+    "aiokafka",
+    "confluent_kafka",
+    "pika",
+    "aio_pika",
+    "stripe",
+    "slack_sdk",
+    "smtplib",
+    "urllib.request.urlopen",
+    "urllib.request.urlretrieve",
+    "urllib.request.build_opener",
+    "urllib.request.Request",
+    "ftplib",
+    "imaplib",
+    "paramiko",
+    "elasticsearch",
+    "temporalio.client",
+    "sqlalchemy.create_engine",
+    "sqlalchemy.ext.asyncio.create_async_engine",
+]
+
+pub const SCRIPT_LIBRARY_CLIENTS: [str; 17] = [
+    "axios",
+    "node-fetch",
+    "undici",
+    "@aws-sdk",
+    "@azure",
+    "@google-cloud",
+    "pg",
+    "mysql2",
+    "mongodb",
+    "mongoose",
+    "ioredis",
+    "redis",
+    "kafkajs",
+    "amqplib",
+    "stripe",
+    "@slack/web-api",
+    "nodemailer",
+]
+
+pub const PYTHON_ENTRY_POINTS: [str; 21] = [
+    "httpx.Client",
+    "httpx.AsyncClient",
+    "requests.Session",
+    "requests.sessions.Session",
+    "mistralai.Mistral",
+    "mistralai.client.Mistral",
+    "openai.OpenAI",
+    "openai.AsyncOpenAI",
+    "anthropic.Anthropic",
+    "anthropic.AsyncAnthropic",
+    "boto3.Session",
+    "boto3.session.Session",
+    "botocore.client.BaseClient",
+    "boto3.resources.base.ServiceResource",
+    "redis.Redis",
+    "redis.asyncio.Redis",
+    "asyncpg.Pool",
+    "asyncpg.pool.Pool",
+    "asyncpg.Connection",
+    "asyncpg.connection.Connection",
+    "aiohttp.ClientSession",
+]
+
+pub const SCRIPT_ENTRY_POINTS: [str; 17] = [
+    "axios/AxiosInstance",
+    "@mistralai/mistralai/Mistral",
+    "openai/default",
+    "openai/OpenAI",
+    "@anthropic-ai/sdk/default",
+    "@anthropic-ai/sdk/Anthropic",
+    "@aws-sdk/client-s3/S3Client",
+    "@aws-sdk/client-dynamodb/DynamoDBClient",
+    "@aws-sdk/lib-dynamodb/DynamoDBDocumentClient",
+    "ioredis/default",
+    "ioredis/Redis",
+    "redis/RedisClientType",
+    "pg/Pool",
+    "pg/PoolClient",
+    "pg/Client",
+    "undici/Client",
+    "undici/Pool",
+]
+
+priv fn combined(clients: [str], models: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(clients.len() + models.len())
+    for i in 0..clients.len() {
+        out.push(clients[i].clone())
+    }
+    for i in 0..models.len() {
+        out.push(models[i].clone())
+    }
+    out
+}
+
+priv fn owned_set(names: [str]) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for i in 0..names.len() {
+        set.insert(names[i].clone())
+    }
+    set
+}
+
+priv fn add_prefixes_of(entry: str, separator: u8, mut set: Set<str>) {
+    set.insert(entry.clone())
+    for i in 0..entry.len() {
+        if entry.byte(i) == separator {
+            set.insert(entry[0..i].clone())
+        }
+    }
+}
+
+priv fn entry_prefixes(entries: [str], separator: u8) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for i in 0..entries.len() {
+        add_prefixes_of(entries[i], separator, mut set)
+    }
+    set
+}
+
+/// All recognized Python client packages (library + model clients).
+pub fn python_clients() -> Vec<str> {
+    combined(PYTHON_LIBRARY_CLIENTS, PYTHON_MODEL_CLIENTS)
+}
+
+/// All recognized JS/TS client packages (library + model clients).
+pub fn script_clients() -> Vec<str> {
+    combined(SCRIPT_LIBRARY_CLIENTS, SCRIPT_MODEL_CLIENTS)
+}
+
+/// Set of all recognized Python client packages.
+pub fn python_client_set() -> Set<str> {
+    let list = python_clients()
+    owned_set(list.view_of())
+}
+
+/// Set of recognized Python model client packages.
+pub fn python_model_client_set() -> Set<str> {
+    owned_set(PYTHON_MODEL_CLIENTS)
+}
+
+/// Set of all recognized JS/TS client packages.
+pub fn script_client_set() -> Set<str> {
+    let list = script_clients()
+    owned_set(list.view_of())
+}
+
+/// Set of recognized JS/TS model client packages.
+pub fn script_model_client_set() -> Set<str> {
+    owned_set(SCRIPT_MODEL_CLIENTS)
+}
+
+/// Set of recognized Python DI entry-point type names.
+pub fn python_entry_point_set() -> Set<str> {
+    owned_set(PYTHON_ENTRY_POINTS)
+}
+
+/// Set of recognized JS/TS DI entry-point type names.
+pub fn script_entry_point_set() -> Set<str> {
+    owned_set(SCRIPT_ENTRY_POINTS)
+}
+
+/// All dot-separated prefixes of `PYTHON_ENTRY_POINTS`.
+pub fn python_entry_prefixes() -> Set<str> {
+    entry_prefixes(PYTHON_ENTRY_POINTS, '.')
+}
+
+/// All slash-separated prefixes of `SCRIPT_ENTRY_POINTS`.
+pub fn script_entry_prefixes() -> Set<str> {
+    entry_prefixes(SCRIPT_ENTRY_POINTS, '/')
+}
+
+/// Whether `value` itself or any `separator`-delimited prefix of `value` is in `prefixes`.
+pub fn matches_prefix(value: str, prefixes: Set<str>, separator: u8) -> bool {
+    if prefixes.contains(value) {
+        return true
+    }
+    for i in 0..value.len() {
+        if value.byte(i) == separator && prefixes.contains(value[0..i].clone()) {
+            return true
+        }
+    }
+    false
+}

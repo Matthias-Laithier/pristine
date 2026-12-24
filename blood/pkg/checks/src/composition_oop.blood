@@ -1,0 +1,213 @@
+/// Shared class-syntax helpers for OOP composition checks (DEP-2, etc.).
+namespace pristine.checks.composition
+
+pub const ALL_SCRIPT_CLASSES: [str; 3] = ["class_declaration", "class", "abstract_class_declaration"]
+pub const STATELESS_CHECK_ID: str = "DEP-2"
+pub const STATELESS_MESSAGE: str = "class '{name}' only groups functions that need no instance; make them module-level functions"
+
+priv const EXCLUDED_MODS: [str; 6] = [
+    "static",
+    "get",
+    "set",
+    "decorator",
+    "accessibility_modifier",
+    "abstract",
+]
+priv const EXTENSION_SUFFIXES: [str; 6] = ["Base", "Mixin", "Abstract", "Interface", "Protocol", "Default"]
+priv const WRAPPER_KINDS: [str; 2] = ["decorated_definition", "export_statement"]
+
+pub fn class_children(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<u32> {
+    pristine.syntax.ParsedFile.children(parsed, node)
+}
+
+pub fn extension_name(name: str) -> bool {
+    if name.starts_with("_") {
+        return true
+    }
+    let nl = name.find("\n") catch { NotFound { .. } => name.len() }
+    let head = name[0..nl].clone()
+    for i in 0..EXTENSION_SUFFIXES.len() {
+        if head.contains(EXTENSION_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+pub fn dunder_name(name: str) -> bool {
+    if name.len() < 5 || !name.starts_with("__") || !name.ends_with("__") {
+        return false
+    }
+    let end = name.len() - 2
+    for i in 2..end {
+        if !is_ascii_word_byte(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn unwrap_class_holder(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    while pristine.syntax.contains_str(WRAPPER_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, cur)) {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+        let next: Option<u32> = .None
+        for i in 0..kids.len() {
+            let k = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+            if k != "decorator" && k != "comment" {
+                next = .Some(kids[i])
+                break
+            }
+        }
+        let .Some(inner) = next else {
+            break
+        }
+        cur = inner
+    }
+    cur
+}
+
+pub fn module_classes(parsed: pristine.syntax.ParsedFile, kinds: [str]) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..kids.len() {
+        let node = unwrap_class_holder(parsed, kids[i])
+        if pristine.syntax.contains_str(kinds, pristine.syntax.ParsedFile.kind_of(parsed, node)) {
+            let name = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") {
+                .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+                .None => "",
+            }
+            out.insert(move name, node)
+        }
+    }
+    out
+}
+
+pub fn base_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    let holder: Option<u32> = .None
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "class_heritage" {
+            holder = .Some(kids[i])
+            break
+        }
+    }
+    let .Some(h) = holder else {
+        return .None
+    }
+    let hkids = pristine.syntax.ParsedFile.named_children(parsed, h)
+    let clause: Option<u32> = .None
+    for i in 0..hkids.len() {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, hkids[i])
+        if k == "extends_clause" || k == "identifier" {
+            if clause.is_some() {
+                return .None
+            }
+            clause = .Some(hkids[i])
+        }
+    }
+    let .Some(c) = clause else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, c) == "identifier" {
+        return .Some(pristine.syntax.ParsedFile.text_of(parsed, c))
+    }
+    let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, c, "value") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, val) == "identifier" {
+        .Some(pristine.syntax.ParsedFile.text_of(parsed, val))
+    } else {
+        .None
+    }
+}
+
+pub fn body_children(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<u32> {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return []
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let out: Vec<u32> = []
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "comment" {
+            out.push(kids[i])
+        }
+    }
+    out
+}
+
+pub fn plain_header(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "class_declaration" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if k == "class_heritage" || k == "decorator" {
+            return false
+        }
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, node, "type_parameters").is_some() {
+        return false
+    }
+    if pristine.syntax.ParsedFile.parent_of(parsed, node) is .Some(parent) {
+        let pkids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+        for i in 0..pkids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, pkids[i]) == "decorator" {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn python_docstring(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.is_docstring(parsed, node) {
+        return true
+    }
+    match pristine.syntax.ParsedFile.first_named_child(parsed, node) {
+        .Some(first) => pristine.syntax.ParsedFile.is_docstring(parsed, first),
+        .None => false,
+    }
+}
+
+priv fn has_excluded_mod(parsed: pristine.syntax.ParsedFile, member: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.children(parsed, member)
+    for i in 0..kids.len() {
+        if pristine.syntax.contains_str(EXCLUDED_MODS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn methods(parsed: pristine.syntax.ParsedFile, node: u32, python: bool) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+        return out
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..kids.len() {
+        let member = unwrap_class_holder(parsed, kids[i])
+        let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, member, "name") else {
+            continue
+        }
+        let text = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+        let valid = if python {
+            pristine.syntax.ParsedFile.kind_of(parsed, member) == "function_definition" && !dunder_name(text)
+        } else {
+            pristine.syntax.ParsedFile.kind_of(parsed, member) == "method_definition"
+                && pristine.syntax.ParsedFile.kind_of(parsed, name_node) == "property_identifier"
+                && text != "constructor"
+                && !has_excluded_mod(parsed, member)
+        }
+        if valid {
+            out.insert(move text, member)
+        }
+    }
+    out
+}

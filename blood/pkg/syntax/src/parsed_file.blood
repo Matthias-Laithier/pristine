@@ -1,0 +1,1007 @@
+/// Unified flat CST representation, parsing entry points, and traversal API.
+namespace pristine.syntax
+
+/// Sentinel node ID indicating no parent or sibling.
+pub const NONE_NODE: u32 = 0xFFFF_FFFF
+
+/// Node flag: named CST node.
+pub const FLAG_NAMED: u32 = 1
+/// Node flag: ERROR node.
+pub const FLAG_ERROR: u32 = 2
+/// Node flag: node or descendant contains a syntax error.
+pub const FLAG_HAS_ERROR: u32 = 4
+/// Node flag: MISSING node inserted by error recovery.
+pub const FLAG_MISSING: u32 = 8
+/// Node flag: extra node such as a comment.
+pub const FLAG_EXTRA: u32 = 16
+
+priv const ANONYMOUS_NAME: str = "<anonymous>"
+priv const ASYNC_SCAN_LIMIT: u64 = 3
+priv const FUNCTION_MODIFIERS_KIND: str = "function_modifiers"
+
+/// Unified flat CST node converted from Tree-sitter `RawNode` or Blood `BloodNode`.
+@derive(Copy, Eq)
+pub struct SyntaxNode {
+    pub kind_id: u16
+    pub field_id: u16
+    pub flags: u32
+    pub start_byte: u32
+    pub end_byte: u32
+    pub start_row: u32
+    pub start_col: u32
+    pub end_row: u32
+    pub end_col: u32
+    pub parent: u32
+    pub first_child: u32
+    pub next_sibling: u32
+    pub prev_sibling: u32
+    pub next_named_sibling: u32
+    pub prev_named_sibling: u32
+    pub child_count: u32
+    pub named_child_count: u32
+}
+
+pub fn SyntaxNode.is_named(n: SyntaxNode) -> bool {
+    (n.flags & FLAG_NAMED) != 0
+}
+
+pub fn SyntaxNode.is_error(n: SyntaxNode) -> bool {
+    (n.flags & FLAG_ERROR) != 0
+}
+
+pub fn SyntaxNode.has_error(n: SyntaxNode) -> bool {
+    (n.flags & FLAG_HAS_ERROR) != 0
+}
+
+pub fn SyntaxNode.is_missing(n: SyntaxNode) -> bool {
+    (n.flags & FLAG_MISSING) != 0
+}
+
+pub fn SyntaxNode.is_extra(n: SyntaxNode) -> bool {
+    (n.flags & FLAG_EXTRA) != 0
+}
+
+/// Name and 1-based line span of a function node.
+@derive(Eq)
+pub struct FunctionSpan {
+    pub name: str
+    pub start_line: u64
+    pub end_line: u64
+}
+
+/// Comment or docstring entry with 1-based line number and documentation flag.
+@derive(Eq)
+pub struct CommentText {
+    pub line: u64
+    pub text: str
+    pub is_documentation: bool
+}
+
+/// Parsed source file with flat CST, line index, and eager CSR kind index.
+pub struct ParsedFile {
+    pub path: str
+    pub language: Language
+    pub text: str
+    pub is_test: bool
+    pub nodes: Vec<SyntaxNode>
+    pub kind_names: Vec<str>
+    pub field_names: Vec<str>
+    pub line_starts: Vec<u64>
+    pub csr_offsets: Vec<u32>
+    pub csr_nodes: Vec<u32>
+}
+
+priv fn from_raw_node(n: pristine.ts_ffi.RawNode) -> SyntaxNode {
+    SyntaxNode {
+        kind_id: n.kind_id,
+        field_id: n.field_id,
+        flags: n.flags,
+        start_byte: n.start_byte,
+        end_byte: n.end_byte,
+        start_row: n.start_row,
+        start_col: n.start_col,
+        end_row: n.end_row,
+        end_col: n.end_col,
+        parent: n.parent,
+        first_child: n.first_child,
+        next_sibling: n.next_sibling,
+        prev_sibling: n.prev_sibling,
+        next_named_sibling: n.next_named_sibling,
+        prev_named_sibling: n.prev_named_sibling,
+        child_count: n.child_count,
+        named_child_count: n.named_child_count,
+    }
+}
+
+priv fn from_blood_node(n: pristine.syntax.blood_lang.BloodNode) -> SyntaxNode {
+    SyntaxNode {
+        kind_id: n.kind_id,
+        field_id: n.field_id,
+        flags: n.flags,
+        start_byte: n.start_byte,
+        end_byte: n.end_byte,
+        start_row: n.start_row,
+        start_col: n.start_col,
+        end_row: n.end_row,
+        end_col: n.end_col,
+        parent: n.parent,
+        first_child: n.first_child,
+        next_sibling: n.next_sibling,
+        prev_sibling: n.prev_sibling,
+        next_named_sibling: n.next_named_sibling,
+        prev_named_sibling: n.prev_named_sibling,
+        child_count: n.child_count,
+        named_child_count: n.named_child_count,
+    }
+}
+
+priv fn build_parsed_file(
+    path: str,
+    language: Language,
+    text: str,
+    is_test: bool,
+    move nodes: Vec<SyntaxNode>,
+    move kind_names: Vec<str>,
+    move field_names: Vec<str>,
+) -> ParsedFile {
+    let line_starts = compute_line_starts(text)
+    let root_has_error = nodes.len() > 0 && SyntaxNode.has_error(nodes[0])
+    let csr = if root_has_error {
+        empty_csr(kind_names.len())
+    } else {
+        let kind_ids: Vec<u16> = Vec.with_capacity(nodes.len())
+        let named: Vec<bool> = Vec.with_capacity(nodes.len())
+        for i in 0..nodes.len() {
+            kind_ids.push(nodes[i].kind_id)
+            named.push(SyntaxNode.is_named(nodes[i]))
+        }
+        build_csr_from_kinds(kind_ids.view_of(), named.view_of(), kind_names.len())
+    }
+    ParsedFile {
+        path: path.clone(),
+        language: language,
+        text: text.clone(),
+        is_test: is_test,
+        nodes: move nodes,
+        kind_names: move kind_names,
+        field_names: move field_names,
+        line_starts: move line_starts,
+        csr_offsets: move csr.offsets,
+        csr_nodes: move csr.nodes,
+    }
+}
+
+priv fn blood_kind_table() -> Vec<str> {
+    let names = pristine.syntax.blood_lang.BLOOD_KIND_NAMES
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        out.push(names[i].clone())
+    }
+    out
+}
+
+priv fn blood_field_table() -> Vec<str> {
+    let names = pristine.syntax.blood_lang.BLOOD_FIELD_NAMES
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        out.push(names[i].clone())
+    }
+    out
+}
+
+/// Parses a Blood source file purely with zero FFI effects.
+pub fn ParsedFile.parse_blood_pure(path: str, text: str, is_test: bool) -> ParsedFile {
+    let res = pristine.syntax.blood_lang.parse_blood(text)
+    let nodes: Vec<SyntaxNode> = Vec.with_capacity(res.nodes.len())
+    for i in 0..res.nodes.len() {
+        nodes.push(from_blood_node(res.nodes[i]))
+    }
+    build_parsed_file(path, .Blood, text, is_test, move nodes, move blood_kind_table(), move blood_field_table())
+}
+
+priv fn raw_has_error(raw: [pristine.ts_ffi.RawNode]) -> bool {
+    raw.len() > 0 && (raw[0].flags & FLAG_HAS_ERROR) != 0
+}
+
+priv fn clean_ts_parse(lang_id: u32, language: Language, text: str) -> Vec<pristine.ts_ffi.RawNode> needs { pristine.ts_ffi.TsC } {
+    let content = parser_bytes(text, language)
+    let raw = pristine.ts_ffi.parse_raw(lang_id, content.view_of())
+    if !raw_has_error(raw.view_of()) {
+        return raw
+    }
+    if normalized_script_bytes(text, language) is .Some(script_retry) {
+        let retried = pristine.ts_ffi.parse_raw(lang_id, script_retry.view_of())
+        if !raw_has_error(retried.view_of()) {
+            return retried
+        }
+    }
+    if language == .Python {
+        if normalized_python_splat_bytes(content.view_of()) is .Some(splat_retry) {
+            let retried = pristine.ts_ffi.parse_raw(lang_id, splat_retry.view_of())
+            if !raw_has_error(retried.view_of()) {
+                return retried
+            }
+        }
+    }
+    raw
+}
+
+/// Parses source text in any supported language.
+/// Uses the pure Blood parser for `Language.Blood`, and Tree-sitter FFI for all other languages.
+pub fn ParsedFile.parse(
+    path: str,
+    language: Language,
+    text: str,
+    is_test: bool,
+) -> ParsedFile needs { pristine.ts_ffi.TsC } {
+    let .Some(lang_id) = Language.ts_lang_id(language) else {
+        return ParsedFile.parse_blood_pure(path, text, is_test)
+    }
+    let raw = clean_ts_parse(lang_id, language, text)
+    let nodes: Vec<SyntaxNode> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        nodes.push(from_raw_node(raw[i]))
+    }
+    let kinds = pristine.ts_ffi.symbol_names(lang_id)
+    let fields = pristine.ts_ffi.field_names(lang_id)
+    build_parsed_file(path, language, text, is_test, move nodes, move kinds, move fields)
+}
+
+/// Root node ID (`0`, or the `source_file` root when a Blood file has leading comments).
+pub fn ParsedFile.root(f: ParsedFile) -> u32 {
+    if f.nodes.len() == 0 {
+        return 0
+    }
+    if f.language != .Blood || f.nodes[0].kind_id == 0 {
+        return 0
+    }
+    for i in 0..f.nodes.len() {
+        if f.nodes[i].parent == NONE_NODE && f.nodes[i].kind_id == 0 {
+            return i.to_u32()
+        }
+    }
+    0
+}
+
+/// Whether the root node reports any syntax error.
+pub fn ParsedFile.has_error(f: ParsedFile) -> bool {
+    f.nodes.len() > 0 && SyntaxNode.has_error(f.nodes[0])
+}
+
+/// Node record for `id`.
+pub fn ParsedFile.node(f: ParsedFile, id: u32) -> SyntaxNode {
+    f.nodes[id.to_u64()]
+}
+
+/// Grammar kind name for `id`.
+pub fn ParsedFile.kind_of(f: ParsedFile, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return ""
+    }
+    let k = f.nodes[idx].kind_id.to_u64()
+    if k < f.kind_names.len() {
+        f.kind_names[k].clone()
+    } else {
+        ""
+    }
+}
+
+/// Field name linking `id` to its parent, or `""` if none.
+pub fn ParsedFile.field_of(f: ParsedFile, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return ""
+    }
+    let fid = f.nodes[idx].field_id.to_u64()
+    if fid < f.field_names.len() {
+        f.field_names[fid].clone()
+    } else {
+        ""
+    }
+}
+
+/// All direct child node IDs of `id` in source order.
+pub fn ParsedFile.children(f: ParsedFile, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return []
+    }
+    let n = f.nodes[idx]
+    let out: Vec<u32> = Vec.with_capacity(n.child_count.to_u64())
+    let child = n.first_child
+    while child != NONE_NODE {
+        out.push(child)
+        child = f.nodes[child.to_u64()].next_sibling
+    }
+    out
+}
+
+/// All named direct child node IDs of `id` in source order.
+pub fn ParsedFile.named_children(f: ParsedFile, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return []
+    }
+    let n = f.nodes[idx]
+    let out: Vec<u32> = Vec.with_capacity(n.named_child_count.to_u64())
+    let child = n.first_child
+    while child != NONE_NODE {
+        let cn = f.nodes[child.to_u64()]
+        if SyntaxNode.is_named(cn) {
+            out.push(child)
+        }
+        child = cn.next_sibling
+    }
+    out
+}
+
+/// First direct child of `id` attached via `field`.
+pub fn ParsedFile.child_by_field(f: ParsedFile, id: u32, field: str) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let child = f.nodes[idx].first_child
+    while child != NONE_NODE {
+        if ParsedFile.field_of(f, child) == field {
+            return .Some(child)
+        }
+        child = f.nodes[child.to_u64()].next_sibling
+    }
+    .None
+}
+
+/// All direct children of `id` attached via `field`.
+pub fn ParsedFile.children_by_field(f: ParsedFile, id: u32, field: str) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return []
+    }
+    let out: Vec<u32> = []
+    let child = f.nodes[idx].first_child
+    while child != NONE_NODE {
+        if ParsedFile.field_of(f, child) == field {
+            out.push(child)
+        }
+        child = f.nodes[child.to_u64()].next_sibling
+    }
+    out
+}
+
+/// Parent node ID of `id`, if any.
+pub fn ParsedFile.parent_of(f: ParsedFile, id: u32) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let p = f.nodes[idx].parent
+    if p == NONE_NODE {
+        .None
+    } else {
+        .Some(p)
+    }
+}
+
+/// Next sibling node ID of `id`, if any.
+pub fn ParsedFile.next_sibling(f: ParsedFile, id: u32) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let s = f.nodes[idx].next_sibling
+    if s == NONE_NODE {
+        .None
+    } else {
+        .Some(s)
+    }
+}
+
+/// Previous sibling node ID of `id`, if any.
+pub fn ParsedFile.prev_sibling(f: ParsedFile, id: u32) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let s = f.nodes[idx].prev_sibling
+    if s == NONE_NODE {
+        .None
+    } else {
+        .Some(s)
+    }
+}
+
+/// Next named sibling node ID of `id`, if any.
+pub fn ParsedFile.next_named_sibling(f: ParsedFile, id: u32) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let s = f.nodes[idx].next_named_sibling
+    if s == NONE_NODE {
+        .None
+    } else {
+        .Some(s)
+    }
+}
+
+/// Previous named sibling node ID of `id`, if any.
+pub fn ParsedFile.prev_named_sibling(f: ParsedFile, id: u32) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let s = f.nodes[idx].prev_named_sibling
+    if s == NONE_NODE {
+        .None
+    } else {
+        .Some(s)
+    }
+}
+
+/// First named child of `id`, if any.
+pub fn ParsedFile.first_named_child(f: ParsedFile, id: u32) -> Option<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return .None
+    }
+    let child = f.nodes[idx].first_child
+    while child != NONE_NODE {
+        let cn = f.nodes[child.to_u64()]
+        if SyntaxNode.is_named(cn) {
+            return .Some(child)
+        }
+        child = cn.next_sibling
+    }
+    .None
+}
+
+/// All named preorder node IDs matching `kind`.
+/// Uses the eager CSR index when the tree parsed cleanly; falls back to linear scan when `has_error()`.
+pub fn ParsedFile.nodes_of(f: ParsedFile, kind: str) -> Vec<u32> {
+    if !ParsedFile.has_error(f) {
+        let out: Vec<u32> = []
+        for k in 0..f.kind_names.len() {
+            if f.kind_names[k] == kind && k + 1 < f.csr_offsets.len() {
+                let start = f.csr_offsets[k].to_u64()
+                let end = f.csr_offsets[k + 1].to_u64()
+                for j in start..end {
+                    out.push(f.csr_nodes[j])
+                }
+            }
+        }
+        if out.len() > 1 {
+            out.sort()
+        }
+        return out
+    }
+    let out: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if SyntaxNode.is_named(n) && ParsedFile.kind_of(f, i.to_u32()) == kind {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// All named preorder node IDs matching any kind in `kinds` (sorted in preorder).
+pub fn ParsedFile.nodes_of_any(f: ParsedFile, kinds: [str]) -> Vec<u32> {
+    if kinds.len() == 0 {
+        return []
+    }
+    if kinds.len() == 1 {
+        return ParsedFile.nodes_of(f, kinds[0])
+    }
+    if !ParsedFile.has_error(f) {
+        let out: Vec<u32> = []
+        for k in 0..f.kind_names.len() {
+            if contains_str(kinds, f.kind_names[k]) && k + 1 < f.csr_offsets.len() {
+                let start = f.csr_offsets[k].to_u64()
+                let end = f.csr_offsets[k + 1].to_u64()
+                for j in start..end {
+                    out.push(f.csr_nodes[j])
+                }
+            }
+        }
+        if out.len() > 1 {
+            out.sort()
+        }
+        return out
+    }
+    let out: Vec<u32> = []
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if SyntaxNode.is_named(n) && contains_str(kinds, ParsedFile.kind_of(f, i.to_u32())) {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Whether the file contains at least one named node of `kind`.
+pub fn ParsedFile.has_kind(f: ParsedFile, kind: str) -> bool {
+    if !ParsedFile.has_error(f) {
+        for k in 0..f.kind_names.len() {
+            if f.kind_names[k] == kind && k + 1 < f.csr_offsets.len() {
+                if f.csr_offsets[k + 1] > f.csr_offsets[k] {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    for i in 0..f.nodes.len() {
+        if SyntaxNode.is_named(f.nodes[i]) && ParsedFile.kind_of(f, i.to_u32()) == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects all named nodes in the subtree rooted at `id` (inclusive) in preorder.
+pub fn ParsedFile.subtree_nodes(f: ParsedFile, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return []
+    }
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = [id]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => NONE_NODE }
+        if cur == NONE_NODE {
+            continue
+        }
+        let cn = f.nodes[cur.to_u64()]
+        if SyntaxNode.is_named(cn) {
+            out.push(cur)
+        }
+        let kids = ParsedFile.children(f, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+/// Collects all named nodes in the subtree rooted at `id` matching any kind in `kinds` (preorder).
+pub fn ParsedFile.typed_subtree_nodes(f: ParsedFile, id: u32, kinds: [str]) -> Vec<u32> {
+    if kinds.len() == 0 {
+        return []
+    }
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return []
+    }
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = [id]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => NONE_NODE }
+        if cur == NONE_NODE {
+            continue
+        }
+        let cn = f.nodes[cur.to_u64()]
+        if SyntaxNode.is_named(cn) && contains_str(kinds, ParsedFile.kind_of(f, cur)) {
+            out.push(cur)
+        }
+        let kids = ParsedFile.children(f, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+/// Source text covered by `id`.
+pub fn ParsedFile.text_of(f: ParsedFile, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return ""
+    }
+    let n = f.nodes[idx]
+    let start = n.start_byte.to_u64()
+    let end = n.end_byte.to_u64()
+    if start > end || end > f.text.len() {
+        return ""
+    }
+    if !f.text.is_char_boundary(start) || !f.text.is_char_boundary(end) {
+        return ""
+    }
+    f.text[start..end].clone()
+}
+
+/// Removes ASCII whitespace characters from `text`.
+pub fn compact_str(text: str) -> str {
+    let has_ws = for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_ws {
+        return text.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// Source text of `id` with ASCII whitespace stripped.
+pub fn ParsedFile.compact_text(f: ParsedFile, id: u32) -> str {
+    compact_str(ParsedFile.text_of(f, id))
+}
+
+/// 1-based start line of `id`.
+pub fn ParsedFile.line_of(f: ParsedFile, id: u32) -> u64 {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return 0
+    }
+    f.nodes[idx].start_row.to_u64() + 1
+}
+
+/// 1-based end line of `id`.
+pub fn ParsedFile.end_line_of(f: ParsedFile, id: u32) -> u64 {
+    let idx = id.to_u64()
+    if idx >= f.nodes.len() {
+        return 0
+    }
+    f.nodes[idx].end_row.to_u64() + 1
+}
+
+/// All lines in the file text.
+pub fn ParsedFile.lines(f: ParsedFile) -> Vec<str> {
+    f.text.lines()
+}
+
+/// Text of the 1-based line `one_based` without trailing `\r` or `\n` (empty if out of range).
+pub fn ParsedFile.line_str(f: ParsedFile, one_based: u64) -> str {
+    if one_based == 0 || one_based > f.line_starts.len() {
+        return ""
+    }
+    let idx = one_based - 1
+    let start = f.line_starts[idx]
+    let end = if idx + 1 < f.line_starts.len() {
+        f.line_starts[idx + 1]
+    } else {
+        f.text.len()
+    }
+    while end > start && (f.text.byte(end - 1) == '\n' || f.text.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    if !f.text.is_char_boundary(start) || !f.text.is_char_boundary(end) {
+        return ""
+    }
+    f.text[start..end].clone()
+}
+
+/// Total line count in the file.
+pub fn ParsedFile.line_count(f: ParsedFile) -> u64 {
+    if f.text.is_empty() {
+        0
+    } else {
+        f.line_starts.len()
+    }
+}
+
+/// All function-like node IDs in the file.
+pub fn ParsedFile.functions(f: ParsedFile) -> Vec<u32> {
+    ParsedFile.nodes_of_any(f, FUNCTION_KINDS)
+}
+
+/// Declared name of a function node (or its parent's `name` field for assigned lambdas).
+pub fn ParsedFile.function_name(f: ParsedFile, id: u32) -> Option<str> {
+    if ParsedFile.child_by_field(f, id, "name") is .Some(name_node) {
+        let name = ParsedFile.text_of(f, name_node)
+        if !name.is_empty() {
+            return .Some(name)
+        }
+    }
+    if ParsedFile.parent_of(f, id) is .Some(parent) {
+        if ParsedFile.child_by_field(f, parent, "name") is .Some(name_node) {
+            let name = ParsedFile.text_of(f, name_node)
+            if !name.is_empty() {
+                return .Some(name)
+            }
+        }
+    }
+    .None
+}
+
+priv fn hoc_call_parent(f: ParsedFile, holder: u32) -> Option<u32> {
+    if ParsedFile.kind_of(f, holder) != "arguments" {
+        return .None
+    }
+    let .Some(call) = ParsedFile.parent_of(f, holder) else {
+        return .None
+    }
+    if ParsedFile.kind_of(f, call) != "call_expression" {
+        return .None
+    }
+    let .Some(func) = ParsedFile.child_by_field(f, call, "function") else {
+        return .None
+    }
+    if contains_str(HOC_WRAPPERS, ParsedFile.text_of(f, func)) {
+        ParsedFile.parent_of(f, call)
+    } else {
+        .None
+    }
+}
+
+priv fn script_outer_holder(f: ParsedFile, id: u32) -> Option<u32> {
+    let holder = ParsedFile.parent_of(f, id)
+    while holder is .Some(current) {
+        let wrapped = if ParsedFile.kind_of(f, current) == "parenthesized_expression" {
+            ParsedFile.parent_of(f, current)
+        } else {
+            hoc_call_parent(f, current)
+        }
+        let .Some(parent) = wrapped else {
+            break
+        }
+        holder = .Some(parent)
+    }
+    holder
+}
+
+/// JS/TS function name resolving `variable_declarator`, parenthesized expressions, and React HOC wrappers.
+pub fn ParsedFile.script_function_name(f: ParsedFile, id: u32) -> Option<str> {
+    let kind = ParsedFile.kind_of(f, id)
+    if kind == "function_declaration" || kind == "function_expression" {
+        if ParsedFile.child_by_field(f, id, "name") is .Some(declared) {
+            return .Some(ParsedFile.text_of(f, declared))
+        }
+    }
+    let .Some(holder) = script_outer_holder(f, id) else {
+        return .None
+    }
+    if ParsedFile.kind_of(f, holder) != "variable_declarator" {
+        return .None
+    }
+    let .Some(target) = ParsedFile.child_by_field(f, holder, "name") else {
+        return .None
+    }
+    if ParsedFile.kind_of(f, target) == "identifier" {
+        .Some(ParsedFile.text_of(f, target))
+    } else {
+        .None
+    }
+}
+
+/// 1-based `(start_line, end_line)` span of `id`.
+pub fn ParsedFile.function_span(f: ParsedFile, id: u32) -> (u64, u64) {
+    (ParsedFile.line_of(f, id), ParsedFile.end_line_of(f, id))
+}
+
+/// Named `FunctionSpan` record for `id`.
+pub fn ParsedFile.function_span_info(f: ParsedFile, id: u32) -> FunctionSpan {
+    let name = ParsedFile.function_name(f, id) ?? ANONYMOUS_NAME
+    FunctionSpan {
+        name: name,
+        start_line: ParsedFile.line_of(f, id),
+        end_line: ParsedFile.end_line_of(f, id),
+    }
+}
+
+priv fn trim_start_str(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            break
+        }
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn first_expression_in(f: ParsedFile, container: u32) -> Option<u32> {
+    let .Some(first) = ParsedFile.first_named_child(f, container) else {
+        return .None
+    }
+    if ParsedFile.kind_of(f, first) != MODULE_EXPRESSION_KIND {
+        return .Some(first)
+    }
+    if f.nodes[first.to_u64()].named_child_count != 1 {
+        return .None
+    }
+    ParsedFile.first_named_child(f, first)
+}
+
+/// Whether `id` is the first-statement Python docstring in a `module` or `block`.
+pub fn ParsedFile.is_docstring(f: ParsedFile, id: u32) -> bool {
+    let kind = ParsedFile.kind_of(f, id)
+    if kind != "docstring" && kind != "string" {
+        return false
+    }
+    let .Some(parent) = ParsedFile.parent_of(f, id) else {
+        return false
+    }
+    let container = if ParsedFile.kind_of(f, parent) == MODULE_EXPRESSION_KIND {
+        let .Some(grandparent) = ParsedFile.parent_of(f, parent) else {
+            return false
+        }
+        grandparent
+    } else {
+        parent
+    }
+    if !contains_str(DOCSTRING_CONTAINERS, ParsedFile.kind_of(f, container)) {
+        return false
+    }
+    first_expression_in(f, container) == .Some(id)
+}
+
+/// Raw source text of a comment or docstring node.
+pub fn ParsedFile.comment_text(f: ParsedFile, id: u32) -> str {
+    ParsedFile.text_of(f, id)
+}
+
+/// Structured `CommentText` metadata for a comment or docstring node.
+pub fn ParsedFile.comment_info(f: ParsedFile, id: u32) -> CommentText {
+    let value = ParsedFile.text_of(f, id)
+    let trimmed = trim_start_str(value)
+    let kind = ParsedFile.kind_of(f, id)
+    let is_doc = !contains_str(COMMENT_KINDS, kind)
+        || kind == "doc_comment"
+        || trimmed.starts_with("///")
+        || trimmed.starts_with("//!")
+        || trimmed.starts_with("/**")
+        || trimmed.starts_with("/*!")
+    CommentText {
+        line: ParsedFile.line_of(f, id),
+        text: value,
+        is_documentation: is_doc,
+    }
+}
+
+/// All comment node IDs in the file, plus Python docstring nodes sorted by start line.
+pub fn ParsedFile.comments(f: ParsedFile) -> Vec<u32> {
+    let items = ParsedFile.nodes_of_any(f, COMMENT_KINDS)
+    if f.language == .Python {
+        let containers = ParsedFile.nodes_of_any(f, DOCSTRING_CONTAINERS)
+        for i in 0..containers.len() {
+            if first_expression_in(f, containers[i]) is .Some(cand) {
+                if ParsedFile.is_docstring(f, cand) {
+                    items.push(cand)
+                }
+            }
+        }
+        if items.len() > 1 {
+            items.sort()
+        }
+    }
+    items
+}
+
+priv fn unwrap_module_wrapper(f: ParsedFile, id: u32) -> u32 {
+    let cur = id
+    loop {
+        let kind = ParsedFile.kind_of(f, cur)
+        let next_field: Option<str> = if kind == "export_statement" {
+            .Some("declaration")
+        } else if kind == "decorated_definition" {
+            .Some("definition")
+        } else {
+            .None
+        }
+        let .Some(field) = next_field else {
+            return cur
+        }
+        let .Some(inner) = ParsedFile.child_by_field(f, cur, field) else {
+            return cur
+        }
+        cur = inner
+    }
+}
+
+/// Unwrapped top-level statements in the file.
+pub fn ParsedFile.top_level_statements(f: ParsedFile) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let raw_list = ParsedFile.named_children(f, ParsedFile.root(f))
+    for i in 0..raw_list.len() {
+        let stmt = unwrap_module_wrapper(f, raw_list[i])
+        if ParsedFile.kind_of(f, stmt) == MODULE_EXPRESSION_KIND {
+            let inner = ParsedFile.named_children(f, stmt)
+            for j in 0..inner.len() {
+                out.push(inner[j])
+            }
+        } else {
+            out.push(stmt)
+        }
+    }
+    out
+}
+
+priv fn contains_async_modifier(f: ParsedFile, modifiers: u32) -> bool {
+    let kids = ParsedFile.children(f, modifiers)
+    for i in 0..kids.len() {
+        if ParsedFile.kind_of(f, kids[i]) == ASYNC_KEYWORD {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `id` is an `async` construct.
+pub fn ParsedFile.is_async(f: ParsedFile, id: u32) -> bool {
+    if !contains_str(ASYNC_KINDS, ParsedFile.kind_of(f, id)) {
+        return false
+    }
+    let kids = ParsedFile.children(f, id)
+    let limit = if kids.len() < ASYNC_SCAN_LIMIT { kids.len() } else { ASYNC_SCAN_LIMIT }
+    for i in 0..limit {
+        let ck = ParsedFile.kind_of(f, kids[i])
+        if ck == ASYNC_KEYWORD {
+            return true
+        }
+        if ck == FUNCTION_MODIFIERS_KIND && contains_async_modifier(f, kids[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the body of function `id` directly returns/contains JSX outside nested functions.
+pub fn ParsedFile.returns_jsx(f: ParsedFile, id: u32) -> bool {
+    let .Some(body) = ParsedFile.child_by_field(f, id, "body") else {
+        return false
+    }
+    let stack_id: Vec<u32> = [body]
+    let stack_depth: Vec<u64> = [0]
+    while stack_id.len() > 0 {
+        let cur = stack_id.pop() catch { NotFound { .. } => NONE_NODE }
+        let depth = stack_depth.pop() catch { NotFound { .. } => 0 }
+        if cur == NONE_NODE {
+            continue
+        }
+        let cn = f.nodes[cur.to_u64()]
+        if !SyntaxNode.is_named(cn) {
+            continue
+        }
+        let ck = ParsedFile.kind_of(f, cur)
+        if contains_str(JSX_KINDS, ck) {
+            return true
+        }
+        if depth > 0 && contains_str(FUNCTION_KINDS, ck) {
+            continue
+        }
+        let kids = ParsedFile.children(f, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack_id.push(kids[i])
+            stack_depth.push(depth + 1)
+        }
+    }
+    false
+}
+
+/// Whether `id` resides inside a Blood test file or a `test_item`/`prop_item` declaration.
+pub fn is_in_blood_test_scope(f: ParsedFile, id: u32) -> bool {
+    if f.is_test {
+        return true
+    }
+    if f.language != .Blood {
+        return false
+    }
+    let cur: Option<u32> = .Some(id)
+    while cur is .Some(nid) {
+        let k = ParsedFile.kind_of(f, nid)
+        if k == "test_item" || k == "prop_item" {
+            return true
+        }
+        cur = ParsedFile.parent_of(f, nid)
+    }
+    false
+}

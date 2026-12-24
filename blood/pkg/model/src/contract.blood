@@ -1,0 +1,167 @@
+namespace pristine.model
+
+pub const CONTRACT_FILE: str = "pristine.toml"
+pub const PYPROJECT_FILE: str = "pyproject.toml"
+
+@derive(Eq, Show)
+pub struct ContractError {
+    pub path: str,
+    pub message: str,
+}
+
+pub fn ContractError.new(path: str, message: str) -> ContractError {
+    ContractError { path: path.clone(), message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct BoundaryRule {
+    pub source: str,
+    pub forbid: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct ForbiddenImportRule {
+    pub module: str,
+    pub reason: str,
+    pub allow_in: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct OwnershipRule {
+    pub only_in: Vec<str>,
+    pub calls: Vec<str>,
+    pub imports: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct Contract {
+    pub source_path: Option<str>,
+    pub root_dir: Option<str>,
+    pub exclude: Vec<str>,
+    pub service_dirs: Vec<str>,
+    pub layers: Vec<str>,
+    pub isolated: Vec<str>,
+    pub boundaries: Vec<BoundaryRule>,
+    pub forbidden_imports: Vec<ForbiddenImportRule>,
+    pub path_files: Vec<str>,
+    pub entrypoints: Vec<str>,
+    pub ownership: Vec<OwnershipRule>,
+}
+
+@derive(Eq, Show)
+pub struct RepoContract {
+    pub raw: Contract,
+}
+
+pub fn Contract.default() -> Contract {
+    Contract {
+        source_path: .None,
+        root_dir: .None,
+        exclude: [],
+        service_dirs: [],
+        layers: [],
+        isolated: [],
+        boundaries: [],
+        forbidden_imports: [],
+        path_files: [],
+        entrypoints: [],
+        ownership: [],
+    }
+}
+
+pub fn Contract.has_architecture_rules(c: Contract) -> bool {
+    !(c.layers.is_empty()
+        && c.isolated.is_empty()
+        && c.boundaries.is_empty()
+        && c.forbidden_imports.is_empty()
+        && c.ownership.is_empty())
+}
+
+pub fn contract_relative(path: str, root_dir: Option<str>) -> str {
+    let .Some(root) = root_dir else {
+        return path.clone()
+    }
+    relative_to(std.path.normalize(path), std.path.normalize(root))
+}
+
+pub fn cwd_exclude_patterns(patterns: Vec<str>, root_dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    cwd_exclude_patterns_at(patterns, root_dir, cwd)
+}
+
+priv fn read_toml_file(file: str, shown: str) -> toml.Value needs { std.sys.Fs } fails { ContractError } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => fail ContractError.new(shown, "could not read ${shown}"),
+        std.Malformed { .. } => fail ContractError.new(shown, "invalid UTF-8 in ${shown}"),
+    }
+    toml.parse(text) catch {
+        e => fail ContractError.new(shown, "invalid TOML in ${shown}: ${e.msg}"),
+    }
+}
+
+priv fn parse_document(
+    file: str,
+    shown: str,
+    root_dir: str,
+    is_pyproject: bool,
+) -> Option<Contract> needs { std.sys.Fs } fails { ContractError } {
+    let doc = read_toml_file(file, shown)?
+    if !is_pyproject {
+        return .Some(parse_contract(doc, shown, .Some(root_dir.clone()))?)
+    }
+    let .Some(tool) = doc.get("tool") else { return .None }
+    let .Some(tool_tbl) = (match tool { .Table { .. } => .Some(tool), _ => .None }) else {
+        return .None
+    }
+    let .Some(section) = tool_tbl.get("pristine") else { return .None }
+    match section {
+        .Table { .. } => .Some(parse_contract(section, shown, .Some(root_dir.clone()))?),
+        _ => fail ContractError.new(shown, "[tool.pristine] must be a TOML table"),
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn contract_in_directory(
+    dir: str,
+    current: str,
+) -> Option<Contract> needs { std.sys.Fs } fails { ContractError } {
+    let names: Vec<str> = [CONTRACT_FILE, PYPROJECT_FILE]
+    for i in 0..names.len() {
+        let name = names[i]
+        let file = std.path.join(dir, name)
+        if file_exists(file) {
+            let shown = relative_to(file, current)
+            return parse_document(file, shown, dir, name == PYPROJECT_FILE)?
+        }
+    }
+    .None
+}
+
+pub fn load_contract(start: Option<str>) -> Contract needs { std.sys.Env, std.sys.Fs } fails { ContractError } {
+    let current = std.sys.Env.var("PWD") ?? "."
+    let raw_start = match start {
+        .Some(s) => s.clone(),
+        .None => ".",
+    }
+    let dir = std.path.normalize(raw_start)
+    if dir.is_empty() { dir = "." }
+    loop (cur: str = dir) {
+        if contract_in_directory(cur, current)? is .Some(c) {
+            return c
+        }
+        if file_exists(std.path.join(cur, ".git")) {
+            break
+        }
+        let parent = std.path.parent(cur) catch { std.NotFound { .. } => break }
+        if parent == cur || parent.is_empty() {
+            break
+        }
+        continue(parent)
+    }
+    Contract.default()
+}

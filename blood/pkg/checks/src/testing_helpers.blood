@@ -1,0 +1,490 @@
+/// Testing scope, attribute, script framework resolution, and Blood test-block helpers.
+namespace pristine.checks.testing
+
+pub const TEST_NAMES: [str; 2] = ["test", "it"]
+pub const FRAMEWORKS: [str; 2] = ["vitest", "@jest/globals"]
+pub const MODIFIERS: [str; 7] = ["only", "skip", "todo", "concurrent", "sequential", "each", "for"]
+priv const SCRIPT_EXTENSIONS: [str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"]
+priv const RUST_COMMENT_KINDS: [str; 3] = ["line_comment", "block_comment", "doc_comment"]
+priv const BLOOD_TEST_KINDS: [str; 2] = ["test_item", "prop_item"]
+
+priv fn test_str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[(i + 1)..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn last_segment(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() == 0 {
+        ""
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn file_base_name(path: str) -> str {
+    match rsplit_once_byte(path, '/') {
+        .Some((_, name)) => name,
+        .None => path.clone(),
+    }
+}
+
+priv fn is_script_lang(lang: pristine.syntax.Language) -> bool {
+    lang == .JavaScript || lang == .TypeScript || lang == .Tsx
+}
+
+/// Byte-range classification for Rust test scopes in a parsed file.
+@derive(Eq, Show)
+pub enum RustTestRanges {
+    WholeFile
+    Fallback
+    Ranges { ranges: Vec<(u64, u64)> }
+}
+
+pub fn RustTestRanges.is_empty(r: RustTestRanges) -> bool {
+    match r {
+        .Ranges { ranges } => ranges.len() == 0,
+        _ => false,
+    }
+}
+
+/// Sorts and merges overlapping or adjacent `(start, end)` byte ranges.
+pub fn merge_byte_ranges(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let work = ranges.clone()
+    if work.len() <= 1 {
+        return work
+    }
+    work.sort_by { a, b =>
+        let (sa, ea) = a
+        let (sb, eb) = b
+        if sa != sb {
+            if sa < sb { .Less } else { .Greater }
+        } else if ea != eb {
+            if ea < eb { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let merged: Vec<(u64, u64)> = Vec.with_capacity(work.len())
+    for i in 0..work.len() {
+        let (start, end) = work[i]
+        if merged.len() > 0 {
+            let (last_start, last_end) = merged[merged.len() - 1]
+            if start <= last_end {
+                let new_end = if end > last_end { end } else { last_end }
+                merged[merged.len() - 1] = (last_start, new_end)
+                continue
+            }
+        }
+        merged.push((start, end))
+    }
+    merged
+}
+
+/// Computes merged byte ranges covering all Rust test scopes (and optionally `mod tests`).
+pub fn rust_test_scope_ranges(
+    parsed: pristine.syntax.ParsedFile,
+    include_tests_module: bool,
+) -> RustTestRanges {
+    if parsed.is_test {
+        return .WholeFile
+    }
+    if pristine.syntax.ParsedFile.has_error(parsed) {
+        return .Fallback
+    }
+    let raw = pristine.syntax.rust_test_scope_ranges(parsed)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let (start, end, _) = raw[i]
+        ranges.push((start, end))
+    }
+    if include_tests_module && parsed.text.contains("tests") && parsed.text.contains("mod") {
+        let sem = pristine.syntax.RustFileSemantics.build(parsed)
+        for i in 0..sem.tests_mod_ranges.len() {
+            ranges.push(sem.tests_mod_ranges[i])
+        }
+    }
+    .Ranges { ranges: merge_byte_ranges(ranges) }
+}
+
+/// Whether `node` falls inside a `mod tests` block in `parsed`.
+pub fn in_tests_module(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if !parsed.text.contains("tests") || !parsed.text.contains("mod") {
+        return false
+    }
+    let sem = pristine.syntax.RustFileSemantics.build(parsed)
+    if sem.tests_mod_ranges.len() == 0 {
+        return false
+    }
+    let n = pristine.syntax.ParsedFile.node(parsed, node)
+    let start = n.start_byte.to_u64()
+    let end = n.end_byte.to_u64()
+    for i in 0..sem.tests_mod_ranges.len() {
+        let (mod_start, mod_end) = sem.tests_mod_ranges[i]
+        if mod_start <= start && end <= mod_end {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `node` resides inside an `impl Drop for ...` block.
+pub fn in_drop_impl(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if !parsed.text.contains("Drop") {
+        return false
+    }
+    if !pristine.syntax.ParsedFile.has_kind(parsed, "impl_item") {
+        return false
+    }
+    let cur: Option<u32> = .Some(node)
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) == "impl_item" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, nid, "trait") is .Some(tr) {
+                let name = pristine.syntax.ParsedFile.text_of(parsed, tr)
+                if last_segment(name, "::") == "Drop" {
+                    return true
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    false
+}
+
+/// Whether `node` is inside a Rust test attribute/macro scope or `mod tests` block.
+pub fn in_rust_test_context(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    pristine.syntax.is_in_rust_test_scope(parsed, node) || in_tests_module(parsed, node)
+}
+
+/// Whether `path` ends with a JS/TS test file suffix (`.test.*` or `.spec.*`).
+pub fn has_script_test_suffix(path: str) -> bool {
+    let name = file_base_name(path)
+    let .Some((stem, ext)) = rsplit_once_byte(name, '.') else {
+        return false
+    }
+    (stem.ends_with(".test") || stem.ends_with(".spec")) && test_str_in(SCRIPT_EXTENSIONS, ext)
+}
+
+/// Returns all `test_item` and `prop_item` node IDs in a parsed Blood file.
+pub fn blood_test_blocks(parsed: pristine.syntax.ParsedFile) -> Vec<u32> {
+    if parsed.language != .Blood {
+        return []
+    }
+    pristine.syntax.ParsedFile.nodes_of_any(parsed, BLOOD_TEST_KINDS)
+}
+
+/// Cached script test-framework resolution state.
+pub struct ScriptResolution {
+    pub semantics: pristine.syntax.ScriptTestSemantics
+    pub calls: Map<u32, str>
+}
+
+pub fn ScriptResolution.new(parsed: pristine.syntax.ParsedFile) -> ScriptResolution {
+    ScriptResolution {
+        semantics: pristine.syntax.ScriptTestSemantics.build(parsed),
+        calls: Map.new(),
+    }
+}
+
+pub fn ScriptResolution.resolve(
+    res: ScriptResolution,
+    parsed: pristine.syntax.ParsedFile,
+    name: str,
+    at: u32,
+) -> Option<str> {
+    pristine.syntax.ScriptTestSemantics.resolve(res.semantics, parsed, name, at)
+}
+
+pub fn ScriptResolution.qualified(
+    mut res: ScriptResolution,
+    parsed: pristine.syntax.ParsedFile,
+    call: u32,
+) -> str {
+    if res.calls.lookup(call) is .Some(found) {
+        return found
+    }
+    let qualified = pristine.syntax.ScriptTestSemantics.qualified(res.semantics, parsed, call)
+    res.calls.insert(call, qualified.clone())
+    qualified
+}
+
+priv fn resolution_head_matches(qualified: str, names: [str]) -> bool {
+    let parts = qualified.split(".")
+    if parts.len() == 0 {
+        return false
+    }
+    let idx: u64 = 0
+    let head = parts[0]
+    if test_str_in(FRAMEWORKS, head) {
+        idx = 1
+        if idx >= parts.len() {
+            return false
+        }
+        head = parts[idx]
+    }
+    if !test_str_in(names, head) {
+        return false
+    }
+    for i in (idx + 1)..parts.len() {
+        if !test_str_in(MODIFIERS, parts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn framework_target(parsed: pristine.syntax.ParsedFile, call: u32) -> u32 {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return call
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "call_expression" {
+        return call
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "function").is_none() {
+        return call
+    }
+    let tail = last_segment(pristine.syntax.callee_of(parsed, func), ".")
+    if tail == "each" || tail == "for" {
+        func
+    } else {
+        call
+    }
+}
+
+priv fn callee_members_match(callee: str, names: [str]) -> bool {
+    let dot = callee.find(".") catch { NotFound { .. } => return true }
+    let tail = callee[(dot + 1)..callee.len()].clone()
+    let members = tail.split(".")
+    if members.len() == 0 {
+        return true
+    }
+    let head = members[0]
+    if !test_str_in(names, head) && !test_str_in(MODIFIERS, head) {
+        return false
+    }
+    for i in 1..members.len() {
+        if !test_str_in(MODIFIERS, members[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `call` invokes one of `names` on a supported JS/TS test framework.
+pub fn framework_call(
+    parsed: pristine.syntax.ParsedFile,
+    mut resolution: ScriptResolution,
+    call: u32,
+    names: [str],
+) -> bool {
+    let target = framework_target(parsed, call)
+    let callee = pristine.syntax.callee_of(parsed, target)
+    if !callee_members_match(callee, names) {
+        return false
+    }
+    let qualified = ScriptResolution.qualified(mut resolution, parsed, target)
+    resolution_head_matches(qualified, names)
+}
+
+/// Returns the last function-valued argument passed to `call`, if any.
+pub fn callback_of(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if test_str_in(pristine.syntax.FUNCTION_KINDS, k) {
+            return .Some(kids[i])
+        }
+    }
+    .None
+}
+
+/// Result of discovering JS/TS test callbacks in a parsed file.
+pub struct ScriptTests {
+    pub resolution: ScriptResolution
+    pub callbacks: Vec<u32>
+}
+
+/// Discovers framework test callbacks in a JS/TS test file.
+pub fn script_tests(parsed: pristine.syntax.ParsedFile) -> ScriptTests {
+    let resolution = ScriptResolution.new(parsed)
+    let callbacks: Vec<u32> = []
+    if is_script_lang(parsed.language) && has_script_test_suffix(parsed.path) {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if callback_of(parsed, call) is .Some(cb) {
+                if framework_call(parsed, mut resolution, call, TEST_NAMES) {
+                    callbacks.push(cb)
+                }
+            }
+        }
+    }
+    ScriptTests { resolution: move resolution, callbacks: move callbacks }
+}
+
+/// Returns all `call_expression` nodes directly owned by `scope` (excluding nested functions).
+pub fn owned_calls(parsed: pristine.syntax.ParsedFile, scope: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = [scope]
+    let is_root = true
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if !is_root && test_str_in(pristine.syntax.FUNCTION_KINDS, kind) {
+            continue
+        }
+        is_root = false
+        if kind == "call_expression" {
+            out.push(cur)
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+/// Filters `nodes` to those completely contained within any span of `containers`.
+pub fn nodes_in_spans(
+    parsed: pristine.syntax.ParsedFile,
+    nodes: [u32],
+    containers: [u32],
+) -> Vec<u32> {
+    if nodes.len() == 0 || containers.len() == 0 {
+        return []
+    }
+    let raw: Vec<(u64, u64)> = Vec.with_capacity(containers.len())
+    for i in 0..containers.len() {
+        let cn = pristine.syntax.ParsedFile.node(parsed, containers[i])
+        raw.push((cn.start_byte.to_u64(), cn.end_byte.to_u64()))
+    }
+    let spans = merge_byte_ranges(raw)
+    let out: Vec<u32> = []
+    for i in 0..nodes.len() {
+        let nid = nodes[i]
+        let n = pristine.syntax.ParsedFile.node(parsed, nid)
+        let start = n.start_byte.to_u64()
+        let end = n.end_byte.to_u64()
+        for s in 0..spans.len() {
+            let (ss, se) = spans[s]
+            if ss <= start && end <= se {
+                out.push(nid)
+                break
+            }
+            if ss > start {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Returns all `attribute_item` siblings immediately preceding `item` (skipping comments).
+pub fn attributes(parsed: pristine.syntax.ParsedFile, item: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cur = pristine.syntax.ParsedFile.prev_named_sibling(parsed, item)
+    while cur is .Some(sib) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, sib)
+        if k == "attribute_item" {
+            out.push(sib)
+        } else if !test_str_in(RUST_COMMENT_KINDS, k) {
+            break
+        }
+        cur = pristine.syntax.ParsedFile.prev_named_sibling(parsed, sib)
+    }
+    out
+}
+
+/// Returns the leading attribute name text of a Rust `attribute_item`.
+pub fn attribute_name(parsed: pristine.syntax.ParsedFile, attribute: u32) -> str {
+    let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, attribute) else {
+        return ""
+    }
+    let .Some(name_node) = pristine.syntax.ParsedFile.first_named_child(parsed, inner) else {
+        return ""
+    }
+    pristine.syntax.ParsedFile.text_of(parsed, name_node)
+}
+
+/// Whether any preceding `attribute_item` on `item` satisfies `predicate`.
+pub fn any_attribute(
+    parsed: pristine.syntax.ParsedFile,
+    item: u32,
+    predicate: (pristine.syntax.ParsedFile, u32) -> bool,
+) -> bool {
+    let cur = pristine.syntax.ParsedFile.prev_named_sibling(parsed, item)
+    while cur is .Some(sib) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, sib)
+        if k == "attribute_item" && predicate(parsed, sib) {
+            return true
+        }
+        if k != "attribute_item" && !test_str_in(RUST_COMMENT_KINDS, k) {
+            break
+        }
+        cur = pristine.syntax.ParsedFile.prev_named_sibling(parsed, sib)
+    }
+    false
+}
+
+/// Whether `item` carries any attribute whose name is in `names`.
+pub fn has_attribute(parsed: pristine.syntax.ParsedFile, item: u32, names: [str]) -> bool {
+    let attrs = attributes(parsed, item)
+    for i in 0..attrs.len() {
+        if test_str_in(names, attribute_name(parsed, attrs[i])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a Rust function item carries a test-function attribute (`#[test]`, etc.).
+pub fn is_test_function(parsed: pristine.syntax.ParsedFile, function: u32) -> bool {
+    let attrs = attributes(parsed, function)
+    for i in 0..attrs.len() {
+        if pristine.syntax.is_rust_test_fn_attribute(pristine.syntax.ParsedFile.text_of(parsed, attrs[i])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves framework test callbacks from a caller-provided list of `call_expression` nodes.
+pub fn resolved_tests(parsed: pristine.syntax.ParsedFile, calls: [u32]) -> Vec<u32> {
+    if !is_script_lang(parsed.language) || !has_script_test_suffix(parsed.path) {
+        return []
+    }
+    let resolution = ScriptResolution.new(parsed)
+    let out: Vec<u32> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if callback_of(parsed, call) is .Some(cb) {
+            if framework_call(parsed, mut resolution, call, TEST_NAMES) {
+                out.push(cb)
+            }
+        }
+    }
+    out
+}

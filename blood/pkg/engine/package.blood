@@ -1,0 +1,27 @@
+Package {
+    name: "pristine_engine"
+    version: "0.26.0"
+    src: "src"
+    caps: [.Env, .Fs, .Process, .Clock, .Scheduler, .Stdio, .Random]
+    ffi: Ffi {
+        symbols: [
+            "pts_parse",
+            "pts_result_node_count",
+            "pts_result_copy_nodes",
+            "pts_result_free",
+            "pts_symbol_count",
+            "pts_symbol_name",
+            "pts_symbol_is_named",
+            "pts_field_count",
+            "pts_field_name",
+            "pts_id_for_kind",
+        ]
+    }
+    deps: [
+        Dep { name: "pristine_model" }
+        Dep { name: "pristine_syntax", allow_ffi: true }
+        Dep { name: "pristine_files", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "pristine_imports", caps: [.Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "pristine_checks", caps: [.Env, .Fs, .Process], allow_ffi: true }
+    ]
+}

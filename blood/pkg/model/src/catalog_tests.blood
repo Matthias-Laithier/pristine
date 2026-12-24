@@ -1,0 +1,23 @@
+namespace pristine.model
+
+test "catalog selectors require complete group or id" {
+    let good: Vec<str> = ["str", "STR-10", "str-10"]
+    for i in 0..good.len() {
+        assert(matches_selector("STR-10", good[i]))
+    }
+    let bad: Vec<str> = ["", "STR-", "STR-1", "str-100", "é"]
+    for i in 0..bad.len() {
+        assert(!matches_selector("STR-10", bad[i]))
+    }
+}
+
+test "catalog render_checks_text formats entries" {
+    let entries: Vec<CheckEntry> = [
+        CheckEntry.new("STR-1", "Long function", .File, "keep functions short", ["rust"]),
+        CheckEntry.new("PROJ-1", "Missing gate", .Project, "define a quality gate", []),
+    ]
+    let rendered = render_checks_text(entries)
+    let expected = "STR-1 Long function (check): keep functions short\nPROJ-1 Missing gate (project): define a quality gate"
+    assert(rendered == expected)
+    assert(GUIDE.starts_with("# Pristine guide\n"))
+}

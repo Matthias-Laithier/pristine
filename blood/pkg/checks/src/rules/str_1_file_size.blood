@@ -1,0 +1,52 @@
+namespace pristine.checks.rules.str_1_file_size
+
+priv const CHECK_ID: str = "STR-1"
+priv const TITLE: str = "File Size"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Code file length in lines, all lines counted (hard limit 200)."
+priv const FILE_LINE_LIMIT: u64 = 200
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let line_count = pristine.syntax.ParsedFile.line_count(parsed)
+    if line_count <= FILE_LINE_LIMIT {
+        return []
+    }
+    let message = "file has ${line_count} lines (hard limit ${FILE_LINE_LIMIT}); split along cohesive responsibilities with small interfaces — do NOT compress formatting, strip blank lines, or slice into vague '_helpers'/'_part2' files"
+    [pristine.model.Finding.code(parsed.path, 1, CHECK_ID, .Error, message)]
+}
+
+priv fn make_blood_lines(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 16)
+    for i in 0..count {
+        out.push_str("fn step_${i}() {}\n")
+    }
+    out.to_str() ?? ""
+}
+
+test "str_1_accepts_file_at_limit" {
+    let src = make_blood_lines(200)
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/ok.blood", src, false)
+    assert run(parsed).len() == 0
+}
+
+test "str_1_flags_oversized_blood_file" {
+    let src = make_blood_lines(205)
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure("src/big.blood", src, false)
+    let found = run(parsed)
+    assert found.len() == 1
+    assert found[0].check_id == "STR-1"
+    assert found[0].severity == .Error
+    assert found[0].line == 1
+    assert found[0].message.contains("file has 205 lines (hard limit 200)")
+}

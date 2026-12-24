@@ -1,0 +1,744 @@
+/// TEST-3: Nondeterministic Test Patterns (Python, JS/TS, Rust, and Blood).
+namespace pristine.checks.rules.test_3_nondeterministic
+
+priv const CHECK_ID: str = "TEST-3"
+priv const OUTSIDE_WORLD: str = "test reads the outside world through"
+priv const SEED_FIX: str = "seed it with random.seed or random.Random(seed), or inject fixed values"
+priv const SLEEP_FIX: str = "wait on an explicit signal from a fake, or poll for the condition with a deadline, instead of guessing a delay"
+priv const CLOCK_FIX: str = "freeze the clock with freezegun or time_machine, or inject a fixed timestamp instead of reading wall-clock time"
+priv const SCRIPT_CLOCK_FIX: str = "use fake timers, setSystemTime, or an explicit fixed Date instead of reading wall-clock time"
+priv const SCRIPT_SEED_FIX: str = "inject fixed values or a seeded random generator"
+priv const RUST_GLOBAL_STATE_FIX: str = "pass configuration or paths explicitly, or serialize with a lock/serial_test and restore in a guard"
+priv const BLOOD_CLOCK_FIX: str = "provide std.sys.Clock.Fixed or Clock.Test instead of reading wall-clock time"
+priv const BLOOD_SLEEP_FIX: str = "wait on an explicit signal or fake clock instead of sleeping"
+priv const BLOOD_RANDOM_FIX: str = "seed the generator or inject fixed values instead of reading unfixed randomness"
+
+priv const RUST_SLEEP_CALLS: [str; 4] = [
+    "std::thread::sleep",
+    "thread::sleep",
+    "tokio::time::sleep",
+    "async_std::task::sleep",
+]
+priv const RUST_ENV_WRITES: [str; 4] = [
+    "std::env::set_var",
+    "env::set_var",
+    "std::env::remove_var",
+    "env::remove_var",
+]
+priv const RUST_CWD_WRITES: [str; 2] = ["std::env::set_current_dir", "env::set_current_dir"]
+priv const ZERO_DURATION_FORMS: [str; 10] = [
+    "ZERO",
+    "from_secs(0)",
+    "from_millis(0)",
+    "from_micros(0)",
+    "from_nanos(0)",
+    "from_secs_f64(0.0)",
+    "from_secs_f64(0.)",
+    "from_secs_f32(0.0)",
+    "from_secs_f32(0.)",
+    "new(0,0)",
+]
+priv const DEADLINE_MARKERS: [str; 4] = ["deadline", "timeout", "elapsed", "Instant::now"]
+priv const WHILE_BOUND_MARKERS: [str; 7] = [
+    "deadline", "timeout", "elapsed", "Instant::now", "attempts", "retries", "remaining",
+]
+priv const LOOP_EXITS: [str; 3] = ["break", "return", "panic!"]
+priv const MULTI_TEST_ATTRIBUTES: [str; 5] = ["rstest", "test_case", "test_matrix", "proptest", "quickcheck"]
+
+priv const PY_SLEEP_CALLS: [str; 2] = ["time.sleep", "asyncio.sleep"]
+priv const PY_CLOCK_CALLS: [str; 3] = [
+    "datetime.datetime.now",
+    "datetime.datetime.today",
+    "datetime.date.today",
+]
+priv const PY_SEEDING_CALLS: [str; 2] = ["random.seed", "random.Random"]
+priv const PY_UNSEEDED_EXEMPT: [str; 5] = [
+    "random.seed", "random.Random", "random.SystemRandom", "random.getstate", "random.setstate",
+]
+priv const PY_PATCH_CALLEES: [str; 3] = ["patch", "patch.object", "monkeypatch.setattr"]
+priv const PY_CLOCK_FREEZE_NAMES: [str; 3] = ["freezegun", "freeze_time", "time_machine"]
+priv const PY_IMPLICIT_MODULES: [str; 3] = ["time", "random", "asyncio"]
+
+priv const SCRIPT_HEADS: [str; 4] = ["vi", "jest", "vitest.vi", "@jest/globals.jest"]
+priv const HOOKS: [str; 2] = ["beforeEach", "beforeAll"]
+priv const SUITES: [str; 1] = ["describe"]
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn last_segment(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn first_segment(s: str, sep: str) -> str {
+    let dot = s.find(sep) catch { NotFound { .. } => return s.clone() }
+    s[0..dot].clone()
+}
+
+priv fn trim_leading_colons(s: str) -> str {
+    let cur = s.clone()
+    while cur.starts_with("::") {
+        cur = cur[2..cur.len()].clone()
+    }
+    cur
+}
+
+priv fn warn_outside(parsed: pristine.syntax.ParsedFile, node: u32, callee: str, fix: str) -> pristine.model.Finding {
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, "${OUTSIDE_WORLD} '${callee}()'; ${fix}")
+}
+
+// --- Blood ---
+
+priv fn blood_provides_fixed_clock(parsed: pristine.syntax.ParsedFile, block: u32) -> bool {
+    let text = pristine.syntax.ParsedFile.text_of(parsed, block)
+    text.contains("Clock.Fixed") || text.contains("Clock.Test")
+}
+
+priv fn blood_dotted_callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    let tail = pristine.syntax.callee_of(parsed, call)
+    let parts: Vec<str> = []
+    if !tail.is_empty() {
+        parts.push(tail)
+    }
+    let cur = pristine.syntax.ParsedFile.prev_named_sibling(parsed, call)
+    while cur is .Some(sib) {
+        let sk = pristine.syntax.ParsedFile.kind_of(parsed, sib)
+        if sk == "field_expression" {
+            let seg = match pristine.syntax.ParsedFile.child_by_field(parsed, sib, "name") {
+                .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+                .None => pristine.syntax.ParsedFile.text_of(parsed, sib),
+            }
+            parts.push(seg)
+            cur = pristine.syntax.ParsedFile.prev_named_sibling(parsed, sib)
+        } else if sk == "identifier" || sk == "qualified_path" {
+            parts.push(pristine.syntax.ParsedFile.text_of(parsed, sib))
+            break
+        } else {
+            break
+        }
+    }
+    if parts.len() == 0 {
+        return ""
+    }
+    let rev: Vec<str> = []
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        rev.push(parts[i].clone())
+    }
+    std.text.join(rev, ".")
+}
+
+priv fn run_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let has_clock = parsed.text.contains("Clock.now")
+    let has_sleep = parsed.text.contains("sleep")
+    let has_rand = parsed.text.contains("random") || parsed.text.contains("Random")
+    if !has_clock && !has_sleep && !has_rand {
+        return []
+    }
+    let blocks = pristine.checks.testing.blood_test_blocks(parsed)
+    if blocks.len() == 0 {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        let fixed_clock = blood_provides_fixed_clock(parsed, block)
+        let block_text = pristine.syntax.ParsedFile.text_of(parsed, block)
+        let seeded_rand = block_text.contains("seed") || block_text.contains("Seeded")
+        let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, block, ["call_expression", "dot_call_expression"])
+        for j in 0..calls.len() {
+            let call = calls[j]
+            let callee = blood_dotted_callee(parsed, call)
+            if callee.is_empty() {
+                continue
+            }
+            if !fixed_clock && (callee == "std.sys.Clock.now" || callee == "Clock.now" || callee.ends_with(".Clock.now")) {
+                out.push(warn_outside(parsed, call, callee, BLOOD_CLOCK_FIX))
+            } else if callee == "std.os.sleep" || callee == "std.sys.Clock.sleep" || callee == "Clock.sleep" || callee.ends_with(".Clock.sleep") {
+                out.push(warn_outside(parsed, call, callee, BLOOD_SLEEP_FIX))
+            } else if !seeded_rand && (callee.contains("std.random.") || callee == "random.next" || callee == "Random.next") {
+                out.push(warn_outside(parsed, call, callee, BLOOD_RANDOM_FIX))
+            }
+        }
+    }
+    out
+}
+
+// --- Rust ---
+
+priv fn rust_enclosing_fn(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) == "function_item" {
+            return .Some(nid)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    .None
+}
+
+priv fn rust_is_zero_sleep(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return false
+    }
+    let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, args) else {
+        return false
+    }
+    let compact = pristine.syntax.ParsedFile.compact_text(parsed, first)
+    let idx = compact.len()
+    let found: Option<u64> = .None
+    while idx >= 10 {
+        let start = idx - 10
+        if compact[start..idx] == "Duration::" {
+            found = .Some(idx)
+            break
+        }
+        idx -= 1
+    }
+    match found {
+        .Some(start) => str_in(ZERO_DURATION_FORMS, compact[start..compact.len()].clone()),
+        .None => false,
+    }
+}
+
+priv fn rust_is_bounded_loop(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "for_expression" {
+        let .Some(val_raw) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") else {
+            return false
+        }
+        let expr = pristine.checks.core.unwrap_parens(parsed, val_raw)
+        return pristine.syntax.ParsedFile.kind_of(parsed, expr) == "range_expression"
+            && pristine.syntax.ParsedFile.node(parsed, expr).named_child_count == 2
+    }
+    if k == "while_expression" {
+        let .Some(cond) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "condition") else {
+            return false
+        }
+        let text = pristine.syntax.ParsedFile.text_of(parsed, cond)
+        for i in 0..WHILE_BOUND_MARKERS.len() {
+            if text.contains(WHILE_BOUND_MARKERS[i]) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == "loop_expression" {
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else {
+            return false
+        }
+        let text = pristine.syntax.ParsedFile.text_of(parsed, body)
+        let has_d = false
+        for i in 0..DEADLINE_MARKERS.len() {
+            if text.contains(DEADLINE_MARKERS[i]) {
+                has_d = true
+                break
+            }
+        }
+        if !has_d {
+            return false
+        }
+        for i in 0..LOOP_EXITS.len() {
+            if text.contains(LOOP_EXITS[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_is_bounded_polling_sleep(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) == "function_item" {
+            return false
+        }
+        if rust_is_bounded_loop(parsed, nid) {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    false
+}
+
+priv fn rust_has_serial_attr(parsed: pristine.syntax.ParsedFile, fn_node: u32) -> bool {
+    let attrs = pristine.checks.testing.attributes(parsed, fn_node)
+    for i in 0..attrs.len() {
+        let short = last_segment(pristine.checks.testing.attribute_name(parsed, attrs[i]), "::")
+        if short == "serial" || short == "file_serial" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rust_has_prior_lock(parsed: pristine.syntax.ParsedFile, fn_node: u32, call: u32) -> bool {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "body") else {
+        return false
+    }
+    let call_start = pristine.syntax.ParsedFile.node(parsed, call).start_byte
+    let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, body, ["call_expression"])
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if pristine.syntax.ParsedFile.node(parsed, c).end_byte > call_start {
+            continue
+        }
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, c, "function") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+            continue
+        }
+        let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else {
+            continue
+        }
+        let fname = pristine.syntax.ParsedFile.text_of(parsed, field)
+        if fname != "lock" && fname != "write" {
+            continue
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, c, "arguments") is .Some(args) {
+            if pristine.syntax.ParsedFile.node(parsed, args).named_child_count == 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_is_single_sync_integration(parsed: pristine.syntax.ParsedFile) -> bool {
+    let parts = pristine.files.pure_posix_parts(parsed.path)
+    if parts.len() < 2 {
+        return false
+    }
+    for i in 0..parts.len() {
+        if parts[i] == "src" || parts[i] == "SRC" {
+            return false
+        }
+    }
+    if parts[parts.len() - 2] != "tests" {
+        return false
+    }
+    let invs = pristine.syntax.ParsedFile.nodes_of(parsed, "macro_invocation")
+    for i in 0..invs.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, invs[i], "macro") is .Some(m) {
+            let short = last_segment(pristine.syntax.ParsedFile.text_of(parsed, m), "::")
+            if short == "proptest" || short == "quickcheck" {
+                return false
+            }
+        }
+    }
+    let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    let test_fn: Option<u32> = .None
+    let count: u64 = 0
+    for i in 0..funcs.len() {
+        if pristine.checks.testing.is_test_function(parsed, funcs[i]) {
+            test_fn = .Some(funcs[i])
+            count += 1
+        }
+    }
+    if count != 1 {
+        return false
+    }
+    let .Some(tf) = test_fn else { return false }
+    if pristine.syntax.ParsedFile.is_async(parsed, tf) {
+        return false
+    }
+    let attrs = pristine.checks.testing.attributes(parsed, tf)
+    for i in 0..attrs.len() {
+        let short = last_segment(pristine.checks.testing.attribute_name(parsed, attrs[i]), "::")
+        if str_in(MULTI_TEST_ATTRIBUTES, short) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("::") {
+        return []
+    }
+    let has_mention = parsed.text.contains("sleep")
+        || parsed.text.contains("set_var")
+        || parsed.text.contains("remove_var")
+        || parsed.text.contains("set_current_dir")
+    if !has_mention || (!parsed.is_test && !parsed.text.contains("test") && !parsed.text.contains("quickcheck")) {
+        return []
+    }
+    let scope = pristine.checks.testing.rust_test_scope_ranges(parsed, false)
+    if pristine.checks.testing.RustTestRanges.is_empty(scope) {
+        return []
+    }
+    let single_opt: Option<bool> = .None
+    let seen_state: Set<str> = Set.new()
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        let func_text = pristine.syntax.ParsedFile.text_of(parsed, func)
+        if !func_text.contains("::") {
+            continue
+        }
+        let callee = trim_leading_colons(pristine.syntax.callee_of(parsed, call))
+        if str_in(RUST_SLEEP_CALLS, callee) {
+            if pristine.syntax.is_in_rust_test_scope(parsed, call)
+                && !rust_is_zero_sleep(parsed, call)
+                && !rust_is_bounded_polling_sleep(parsed, call)
+            {
+                out.push(warn_outside(parsed, call, callee, SLEEP_FIX))
+            }
+            continue
+        }
+        let state_kind = if str_in(RUST_ENV_WRITES, callee) {
+            "env"
+        } else if str_in(RUST_CWD_WRITES, callee) {
+            "cwd"
+        } else {
+            continue
+        }
+        if !pristine.syntax.is_in_rust_test_scope(parsed, call) {
+            continue
+        }
+        let is_single = match single_opt {
+            .Some(v) => v,
+            .None => {
+                let v = rust_is_single_sync_integration(parsed)
+                single_opt = .Some(v)
+                v
+            }
+        }
+        if is_single || pristine.checks.testing.in_drop_impl(parsed, call) {
+            continue
+        }
+        let owner_fn = rust_enclosing_fn(parsed, call)
+        let serialized = match owner_fn {
+            .Some(f) => rust_has_serial_attr(parsed, f) || rust_has_prior_lock(parsed, f, call),
+            .None => false,
+        }
+        if serialized {
+            continue
+        }
+        let owner_id = match owner_fn {
+            .Some(f) => f,
+            .None => 0,
+        }
+        let key = "${owner_id}:${state_kind}"
+        if seen_state.insert(key) {
+            out.push(pristine.checks.core.finding_at(
+                parsed,
+                call,
+                CHECK_ID,
+                .Warning,
+                "test mutates process-global state through '${callee}()'; ${RUST_GLOBAL_STATE_FIX}",
+            ))
+        }
+    }
+    out
+}
+
+// --- Python ---
+
+priv fn py_patched_args(parsed: pristine.syntax.ParsedFile, call: u32, callee: str) -> Option<str> {
+    let is_patch = str_in(PY_PATCH_CALLEES, callee)
+        || callee.ends_with(".patch")
+        || callee.ends_with(".patch.object")
+    if !is_patch {
+        return .None
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    .Some(pristine.syntax.ParsedFile.text_of(parsed, args))
+}
+
+priv fn py_enclosing_fn(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) == "function_definition" {
+            return .Some(nid)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    .None
+}
+
+priv fn py_in_test_fn(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(fn_node) = py_enclosing_fn(parsed, call) else {
+        return false
+    }
+    pristine.syntax.is_python_test_function(parsed, fn_node)
+}
+
+priv fn py_tolerated_sleep(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(fn_node) = py_enclosing_fn(parsed, call) else {
+        return true
+    }
+    if !pristine.syntax.is_python_test_function(parsed, fn_node) {
+        return true
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") is .Some(args) {
+        if pristine.syntax.ParsedFile.text_of(parsed, args) == "(0)" {
+            return true
+        }
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(nid) {
+        if nid == fn_node {
+            return false
+        }
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, nid)
+        if k == "while_statement" || k == "for_statement" {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    false
+}
+
+priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test {
+        return []
+    }
+    let has_tok = parsed.text.contains("sleep") || parsed.text.contains("random")
+        || parsed.text.contains("now") || parsed.text.contains("today")
+    if !has_tok || !pristine.syntax.is_python_test_module(parsed) {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    let raw_callees: Vec<str> = []
+    let qualifieds: Vec<str> = []
+    let seeded = false
+    let sleep_patched = false
+    let clock_frozen = false
+
+    let bkeys = bindings.keys_view()
+    for i in 0..bkeys.len() {
+        if bindings.lookup(bkeys[i]) is .Some(target) {
+            if str_in(PY_CLOCK_FREEZE_NAMES, first_segment(target, "."))
+                || str_in(PY_CLOCK_FREEZE_NAMES, last_segment(target, "."))
+            {
+                clock_frozen = true
+            }
+        }
+    }
+
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee = pristine.syntax.callee_of(parsed, call)
+        let head = first_segment(callee, ".")
+        let q = match pristine.syntax.python_qualified_callee(callee, bindings) {
+            .Some(res) => res,
+            .None => {
+                if str_in(PY_IMPLICIT_MODULES, head) && !bindings.contains(head) {
+                    callee.clone()
+                } else {
+                    ""
+                }
+            }
+        }
+        if str_in(PY_SEEDING_CALLS, q) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") is .Some(args) {
+                if pristine.syntax.ParsedFile.node(parsed, args).named_child_count > 0 {
+                    seeded = true
+                }
+            }
+        }
+        if py_patched_args(parsed, call, callee) is .Some(arg_text) {
+            if arg_text.contains("sleep") {
+                sleep_patched = true
+            }
+            if arg_text.contains("datetime") || arg_text.contains("date") || arg_text.contains("time") {
+                clock_frozen = true
+            }
+        }
+        if str_in(PY_CLOCK_FREEZE_NAMES, last_segment(callee, ".")) {
+            clock_frozen = true
+        }
+        raw_callees.push(callee)
+        qualifieds.push(q)
+    }
+
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee = raw_callees[i]
+        let q = qualifieds[i]
+        if str_in(PY_SLEEP_CALLS, q) {
+            if !sleep_patched && !py_tolerated_sleep(parsed, call) {
+                out.push(warn_outside(parsed, call, callee, SLEEP_FIX))
+            }
+        } else if str_in(PY_CLOCK_CALLS, q) {
+            if !clock_frozen && py_in_test_fn(parsed, call) {
+                out.push(warn_outside(parsed, call, callee, CLOCK_FIX))
+            }
+        } else if first_segment(q, ".") == "random" && !q.contains("(") && !seeded && !str_in(PY_UNSEEDED_EXEMPT, q) {
+            out.push(warn_outside(parsed, call, callee, SEED_FIX))
+        }
+    }
+    out
+}
+
+// --- Script ---
+
+priv fn script_framework_method(name: str, method: str) -> bool {
+    if !name.ends_with(method) || name.len() <= method.len() {
+        return false
+    }
+    let sep_pos = name.len() - method.len() - 1
+    if name.byte(sep_pos) != '.' {
+        return false
+    }
+    str_in(SCRIPT_HEADS, name[0..sep_pos].clone())
+}
+
+priv fn script_scope_has_fake_timers(
+    parsed: pristine.syntax.ParsedFile,
+    mut resolution: pristine.checks.testing.ScriptResolution,
+    scope: u32,
+    before: Option<u32>,
+    is_clock: bool,
+) -> bool {
+    let calls = pristine.checks.testing.owned_calls(parsed, scope)
+    let state = false
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if before is .Some(limit) {
+            if pristine.syntax.ParsedFile.node(parsed, c).start_byte >= limit {
+                break
+            }
+        }
+        let q = pristine.checks.testing.ScriptResolution.qualified(mut resolution, parsed, c)
+        if script_framework_method(q, "useRealTimers") {
+            state = false
+        } else if script_framework_method(q, "useFakeTimers")
+            || (is_clock && script_framework_method(q, "setSystemTime"))
+        {
+            state = true
+        } else if is_clock && script_framework_method(q, "spyOn") {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, c, "arguments") is .Some(args) {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, args) is .Some(first) {
+                    if pristine.syntax.ParsedFile.text_of(parsed, first) == "Date" {
+                        state = true
+                    }
+                }
+            }
+        }
+    }
+    state
+}
+
+priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test || !pristine.checks.testing.has_script_test_suffix(parsed.path) {
+        return []
+    }
+    if !parsed.text.contains("random") && !parsed.text.contains("setTimeout") && !parsed.text.contains("Date") {
+        return []
+    }
+    let tests = pristine.checks.testing.script_tests(parsed)
+    if tests.callbacks.len() == 0 {
+        return []
+    }
+    let resolution = tests.resolution
+    let has_setup = parsed.text.contains("useFakeTimers")
+        || parsed.text.contains("setSystemTime")
+        || parsed.text.contains("spyOn")
+    let hook_bodies: Vec<u32> = []
+    if has_setup {
+        let all_calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..all_calls.len() {
+            let hc = all_calls[i]
+            if pristine.checks.testing.framework_call(parsed, mut resolution, hc, HOOKS) {
+                if pristine.checks.testing.callback_of(parsed, hc) is .Some(hb) {
+                    hook_bodies.push(hb)
+                }
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for t in 0..tests.callbacks.len() {
+        let cb = tests.callbacks[t]
+        let owned = pristine.checks.testing.owned_calls(parsed, cb)
+        let hooks_fake_clock = false
+        let hooks_fake_sleep = false
+        for h in 0..hook_bodies.len() {
+            if script_scope_has_fake_timers(parsed, mut resolution, hook_bodies[h], .None, true) {
+                hooks_fake_clock = true
+            }
+            if script_scope_has_fake_timers(parsed, mut resolution, hook_bodies[h], .None, false) {
+                hooks_fake_sleep = true
+            }
+        }
+        for i in 0..owned.len() {
+            let call = owned[i]
+            let callee = pristine.syntax.callee_of(parsed, call)
+            let q = pristine.checks.testing.ScriptResolution.qualified(mut resolution, parsed, call)
+            let cb_start = pristine.syntax.ParsedFile.node(parsed, call).start_byte
+            if callee == "Math.random" && q == "Math.random" {
+                out.push(warn_outside(parsed, call, "Math.random", SCRIPT_SEED_FIX))
+            } else if callee == "setTimeout" && q == "setTimeout" {
+                let settled = has_setup && (hooks_fake_sleep
+                    || script_scope_has_fake_timers(parsed, mut resolution, cb, .Some(cb_start), false))
+                if !settled {
+                    out.push(warn_outside(parsed, call, "setTimeout", SLEEP_FIX))
+                }
+            } else if callee == "Date.now" && q == "Date.now" {
+                let settled = has_setup && (hooks_fake_clock
+                    || script_scope_has_fake_timers(parsed, mut resolution, cb, .Some(cb_start), true))
+                if !settled {
+                    out.push(warn_outside(parsed, call, "Date.now", SCRIPT_CLOCK_FIX))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => run_rust(parsed),
+        .Blood => run_blood(parsed),
+        .Python => run_python(parsed),
+        .JavaScript => run_script(parsed),
+        .TypeScript => run_script(parsed),
+        .Tsx => run_script(parsed),
+    }
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        "Nondeterministic Test Patterns",
+        "check",
+        "Python test modules (test paths that define test functions or classes, and conftest.py) that sleep directly in a test function outside loops, call module-level random functions without a seed, or read wall-clock time via datetime.now/datetime.today/date.today without clock freezing or patching. Files that patch sleep exempt sleeps, a zero sleep is a yield, and a seeded file exempts randomness. JS/TS/JSX/TSX .test/.spec callbacks check global Math.random, setTimeout, Date.now(), and zero-arg new Date(); proven Jest/Vitest fake timers in the same callback or enclosing beforeEach/beforeAll hook exempt timers and wall-clock time, while setSystemTime and spyOn(Date, ...) exempt wall-clock time. Rust test scopes check std::thread::sleep/thread::sleep/tokio::time::sleep/async_std::task::sleep (exempting zero-duration yields and bounded deadline/range polling loops) and unguarded process-global state writes (std::env::set_var, remove_var, set_current_dir), exempting Drop restores, single-test sync integration targets, and functions serialized with #[serial]/#[file_serial] or a prior 0-arg .lock()/.write() guard.",
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+test "test_3 flags blood Clock.now without fixed clock provider" {
+    let bad = "test \"clock\" {\n    let t = std.sys.Clock.now()\n    assert t > 0\n}\n"
+    let good = "test \"fixed\" {\n    provide { std.sys.Clock.Fixed } {\n        let t = std.sys.Clock.now()\n        assert t > 0\n    }\n}\n"
+    assert(run(pristine.syntax.ParsedFile.parse_blood_pure("a_tests.blood", bad, true)).len() == 1)
+    assert(run(pristine.syntax.ParsedFile.parse_blood_pure("a_tests.blood", good, true)).len() == 0)
+}
+
+test "test_3 flags rust sleep in tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn sleeps() {\n    std::thread::sleep(std::time::Duration::from_millis(10));\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Warning)
+    }
+}

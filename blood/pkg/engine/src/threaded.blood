@@ -1,0 +1,23 @@
+namespace pristine.engine
+
+pub fn inspect_files_threaded(
+    paths: Vec<str>,
+    jobs: u64,
+    only: Vec<str>,
+    fact_mask: u64,
+) -> Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> needs { std.sys.Fs, std.tasks.Tasks, pristine.ts_ffi.TsC } {
+    if paths.is_empty() {
+        return []
+    }
+    let _jobs = if jobs < 1 { 1 } else { jobs }
+    // Blood 0.0.19 forbids wiring host/FFI layers (`std.sys.Fs`, `pristine.ts_ffi.TsC`)
+    // inside `par_map_dynamic` closures, so in-process inspection runs directly on the
+    // caller's services while keeping identical outcomes to process mode.
+    let out: Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        let (outcome, digest) = inspect_file(p, only, fact_mask)
+        out.push((p, outcome, digest))
+    }
+    out
+}

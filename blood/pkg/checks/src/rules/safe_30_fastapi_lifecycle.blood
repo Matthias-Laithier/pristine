@@ -1,0 +1,950 @@
+/// FastAPI Lifecycle, BackgroundTasks, and CORS Safety (`SAFE-30`).
+namespace pristine.checks.rules.safe_30_fastapi_lifecycle
+
+priv const CHECK_ID: str = "SAFE-30"
+priv const TITLE: str = "FastAPI Lifecycle, BackgroundTasks, and CORS Safety"
+priv const SUMMARY: str = "FastAPI request-scoped deps in BackgroundTasks, deprecated @*.on_event, CORSMiddleware wildcard+credentials, unclosed lifespan resources before yield, unbounded UploadFile.read(), broad except swallowing HTTPException, legacy default-arg Depends/Query/Body/Path/Header/Cookie/Form/File syntax, and direct ORM model returns without response_model. Tests are exempt."
+
+priv const ROUTE_METHODS: [str; 8] = ["get", "post", "put", "patch", "delete", "options", "head", "api_route"]
+priv const LEGACY_PARAM_FUNCS: [str; 8] = ["Depends", "Query", "Body", "Path", "Header", "Cookie", "Form", "File"]
+priv const ORM_TEXT: [str; 5] = [".get(", ".scalar(", ".scalars(", ".scalar_one(", ".scalar_one_or_none("]
+priv const ORM_SCALAR_METHODS: [str; 3] = ["scalar", "scalar_one", "scalar_one_or_none"]
+priv const SESSION_NAMES: [str; 4] = ["session", "db", "db_session", "async_session"]
+priv const SESSION_TYPES: [str; 2] = ["Session", "AsyncSession"]
+priv const SA_BASES: [str; 4] = ["Base", "DeclarativeBase", "AsyncAttrs", "SQLModel"]
+priv const SPECIFIC_SCOPED: [str; 4] = ["AsyncSession", "AsyncConnection", "AsyncClient", "ClientSession"]
+priv const GENERIC_SCOPED: [str; 3] = ["Client", "Session", "Connection"]
+priv const CLIENT_ROOTS: [str; 7] = ["httpx", "requests", "aiohttp", "openai", "anthropic", "qdrant_client", "redis"]
+priv const SESSION_ROOTS: [str; 5] = ["sqlalchemy", "sqlmodel", "requests", "aiohttp", "boto3"]
+priv const CONNECTION_ROOTS: [str; 6] = ["sqlalchemy", "asyncpg", "psycopg", "psycopg2", "aiosqlite", "sqlite3"]
+priv const CLOSEABLE: [str; 4] = ["httpx.AsyncClient", "httpx.Client", "aiohttp.ClientSession", "asyncpg.create_pool"]
+priv const CLOSEABLE_TAILS: [str; 5] = ["create_async_engine", "create_engine", "AsyncOpenAI", "AsyncAnthropic", "Mistral"]
+priv const ASYNC_CLEANUP: [str; 2] = ["aclose", "__aexit__"]
+priv const CLEANUP: [str; 4] = ["close", "dispose", "aclose", "__aexit__"]
+priv const ENTER: [str; 2] = ["enter_context", "enter_async_context"]
+priv const IDENT_ATTR: [str; 2] = ["identifier", "attribute"]
+priv const UPLOAD_GUARDS: [str; 3] = ["max_size", "content-length", "content_length"]
+priv const BROAD_EXCEPTS: [str; 2] = ["Exception", "BaseException"]
+priv const NON_PARAM_KINDS: [str; 3] = ["positional_separator", "keyword_separator", "comment"]
+
+priv const BG_MESSAGE_PREFIX: str = "passes request-scoped dependency '"
+priv const BG_MESSAGE_SUFFIX: str = "' into BackgroundTasks (closed before the task runs); open a fresh session/client inside the task"
+priv const EV_MESSAGE: str = "deprecated '@on_event' hook (silently ignored when lifespan is set); use an '@asynccontextmanager' lifespan"
+priv const CORS_MESSAGE: str = "CORSMiddleware sets allow_credentials=True with wildcard allow_origins '*'; list explicit origins"
+priv const HTTP_EXC_MESSAGE: str = "broad except Exception catches HTTPException raised in the try block and turns 4xx responses into 500s; re-raise HTTPException first or catch specific exceptions"
+priv const NO_CONTENT_MESSAGE: str = "FastAPI 204 No Content route returns a body, which raises a runtime error; return None or Response(status_code=204)"
+priv const ORM_MESSAGE: str = "returning ORM models directly without response_model risks MissingGreenlet lazy loads and leaking internal columns; serialize via a Pydantic response model"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PYTHON_ONLY,
+        run,
+    )
+}
+
+priv struct ParamInfo {
+    name: str
+    types: Set<str>
+    default: Option<u32>
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push(std.text.from_utf8([b + 32]) catch { Malformed { .. } => "" })
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn collect_type_names(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let .Some(id) = node else {
+        return out
+    }
+    let id_kinds: [str; 1] = ["identifier"]
+    let idents = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, id, id_kinds)
+    for i in 0..idents.len() {
+        let _ = out.insert(pristine.syntax.ParsedFile.text_of(parsed, idents[i]))
+    }
+    out
+}
+
+priv fn param_name_of(parsed: pristine.syntax.ParsedFile, param: u32) -> str {
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, param)
+    if pk == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, param)
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, param, "name") is .Some(n) {
+        return pristine.syntax.ParsedFile.text_of(parsed, n)
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, param)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "identifier" {
+            return pristine.syntax.ParsedFile.text_of(parsed, kids[i])
+        }
+    }
+    ""
+}
+
+priv fn parameter_info(parsed: pristine.syntax.ParsedFile, func: u32) -> Vec<ParamInfo> {
+    let out: Vec<ParamInfo> = []
+    let .Some(params_node) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else {
+        return out
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params_node)
+    for i in 0..kids.len() {
+        let p = kids[i]
+        if pristine.syntax.contains_str(NON_PARAM_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, p)) {
+            continue
+        }
+        out.push(ParamInfo {
+            name: param_name_of(parsed, p),
+            types: collect_type_names(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, p, "type")),
+            default: pristine.syntax.ParsedFile.child_by_field(parsed, p, "value"),
+        })
+    }
+    out
+}
+
+priv fn param_names_with_type(params: [ParamInfo], type_name: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..params.len() {
+        if !params[i].name.is_empty() && params[i].types.contains(type_name) {
+            let _ = out.insert(params[i].name.clone())
+        }
+    }
+    out
+}
+
+priv fn arg_targets(parsed: pristine.syntax.ParsedFile, call: u32, kinds: [str], filter_set: Option<Set<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(args_node) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return out
+    }
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, args_node)
+    for i in 0..sub.len() {
+        let n = sub[i]
+        if !pristine.syntax.contains_str(kinds, pristine.syntax.ParsedFile.kind_of(parsed, n)) {
+            continue
+        }
+        let txt = pristine.syntax.ParsedFile.text_of(parsed, n)
+        let keep = match filter_set {
+            .Some(fs) => fs.contains(txt),
+            .None => true,
+        }
+        if keep {
+            out.push(txt)
+        }
+    }
+    out
+}
+
+priv fn is_depends_call(parsed: pristine.syntax.ParsedFile, node: Option<u32>, bindings: Map<str, str>) -> bool {
+    let .Some(id) = node else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, id) != "call" {
+        return false
+    }
+    let raw = pristine.checks.boundaries.callee(parsed, id)
+    let target = match pristine.syntax.python_qualified_callee(raw, bindings) {
+        .Some(q) => q,
+        .None => raw,
+    }
+    pristine.checks.boundaries.tail(target) == "Depends"
+}
+
+priv fn roots_hit(types: Set<str>, roots: Set<str>) -> bool {
+    let any_c = false
+    for i in 0..CLIENT_ROOTS.len() {
+        if roots.contains(CLIENT_ROOTS[i]) { any_c = true; break }
+    }
+    if types.contains("Client") && any_c { return true }
+    let any_s = false
+    for i in 0..SESSION_ROOTS.len() {
+        if roots.contains(SESSION_ROOTS[i]) { any_s = true; break }
+    }
+    if types.contains("Session") && any_s { return true }
+    let any_cn = false
+    for i in 0..CONNECTION_ROOTS.len() {
+        if roots.contains(CONNECTION_ROOTS[i]) { any_cn = true; break }
+    }
+    types.contains("Connection") && any_cn
+}
+
+priv fn is_scoped_param(parsed: pristine.syntax.ParsedFile, p: ParamInfo, bindings: Map<str, str>, roots: Set<str>) -> bool {
+    let items = p.types.items_view()
+    for i in 0..items.len() {
+        if pristine.syntax.contains_str(SPECIFIC_SCOPED, items[i]) {
+            return true
+        }
+    }
+    let depends = p.types.contains("Depends") || is_depends_call(parsed, p.default, bindings)
+    let generic = false
+    for i in 0..items.len() {
+        if pristine.syntax.contains_str(GENERIC_SCOPED, items[i]) {
+            generic = true
+            break
+        }
+    }
+    if generic && (depends || roots_hit(p.types, roots)) {
+        return true
+    }
+    if depends {
+        if p.default is .Some(def) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, def, "arguments") is .Some(args) {
+                let dtypes = collect_type_names(parsed, .Some(args))
+                let ditems = dtypes.items_view()
+                for i in 0..ditems.len() {
+                    if pristine.syntax.contains_str(SPECIFIC_SCOPED, ditems[i])
+                        || pristine.syntax.contains_str(GENERIC_SCOPED, ditems[i])
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_upload_guard(parsed: pristine.syntax.ParsedFile, body: u32) -> bool {
+    let owned = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+    for i in 0..owned.len() {
+        let n = owned[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if nk == "identifier" {
+            let name = pristine.syntax.ParsedFile.text_of(parsed, n)
+            if name.starts_with("MAX_") || pristine.checks.boundaries.mentions_any(to_ascii_lower(name), UPLOAD_GUARDS) {
+                return true
+            }
+        } else if nk == "string" {
+            if pristine.checks.boundaries.mentions_any(to_ascii_lower(pristine.syntax.ParsedFile.text_of(parsed, n)), UPLOAD_GUARDS) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_unbounded_upload_read(parsed: pristine.syntax.ParsedFile, args_opt: Option<u32>) -> bool {
+    let .Some(args) = args_opt else {
+        return false
+    }
+    let items = pristine.checks.boundaries.py_non_comment_children(parsed, args)
+    if items.len() == 0 {
+        return true
+    }
+    if items.len() != 1 {
+        return false
+    }
+    let val = pristine.syntax.ParsedFile.child_by_field(parsed, items[0], "value") ?? items[0]
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, val)
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '(' || raw.byte(start) == ')' || raw.byte(start) == ' ') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '(' || raw.byte(end - 1) == ')' || raw.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    raw[start..end] == "-1"
+}
+
+priv fn collect_route_bg_and_upload(
+    parsed: pristine.syntax.ParsedFile,
+    body: u32,
+    params: [ParamInfo],
+    bindings: Map<str, str>,
+    roots: Set<str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let background = param_names_with_type(params, "BackgroundTasks")
+    let uploads = param_names_with_type(params, "UploadFile")
+    if background.len() == 0 && uploads.len() == 0 {
+        return
+    }
+    let scoped: Set<str> = Set.new()
+    if background.len() > 0 {
+        for i in 0..params.len() {
+            if !params[i].name.is_empty() && is_scoped_param(parsed, params[i], bindings, roots) {
+                let _ = scoped.insert(params[i].name.clone())
+            }
+        }
+    }
+    let guarded = uploads.len() == 0 || has_upload_guard(parsed, body)
+    if scoped.len() == 0 && guarded {
+        return
+    }
+    let owned = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+    let id_kinds: [str; 1] = ["identifier"]
+    for i in 0..owned.len() {
+        let call = owned[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call" {
+            continue
+        }
+        let raw = pristine.checks.boundaries.callee(parsed, call)
+        let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+        if raw.ends_with(".add_task") && background.contains(raw[0..(raw.len() - 9)].clone()) {
+            let targets = arg_targets(parsed, call, id_kinds, .Some(scoped.clone()))
+            for j in 0..targets.len() {
+                let msg = "${BG_MESSAGE_PREFIX}${targets[j]}${BG_MESSAGE_SUFFIX}"
+                out.push(pristine.checks.boundaries.backend_error(parsed, line, CHECK_ID, msg))
+            }
+        }
+        if !guarded && raw.ends_with(".read") && uploads.contains(raw[0..(raw.len() - 5)].clone()) {
+            if is_unbounded_upload_read(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments")) {
+                let msg = "unbounded '${raw}()' reads upload into memory; stream chunks or check content-length / MAX_SIZE"
+                out.push(pristine.checks.boundaries.backend_warning(parsed, line, CHECK_ID, msg))
+            }
+        }
+    }
+}
+
+priv fn collect_legacy_params(
+    parsed: pristine.syntax.ParsedFile,
+    params: [ParamInfo],
+    bindings: Map<str, str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    for i in 0..params.len() {
+        let .Some(def) = params[i].default else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, def) != "call" {
+            continue
+        }
+        let qual = match pristine.syntax.python_qualified_callee(pristine.checks.boundaries.callee(parsed, def), bindings) {
+            .Some(q) => q,
+            .None => "",
+        }
+        let name = pristine.checks.boundaries.tail(qual)
+        if qual.starts_with("fastapi.") && pristine.syntax.contains_str(LEGACY_PARAM_FUNCS, name) {
+            let msg = "legacy FastAPI default-argument syntax '= ${name}(...)'; use Annotated[T, ${name}(...)]"
+            out.push(pristine.checks.boundaries.backend_warning(parsed, pristine.syntax.ParsedFile.line_of(parsed, def), CHECK_ID, msg))
+        }
+    }
+}
+
+priv fn is_awaited_node(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if k != "parenthesized_expression" {
+            return k == "await"
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn is_closeable_lifespan_call(parsed: pristine.syntax.ParsedFile, call: u32, bindings: Map<str, str>) -> bool {
+    let raw = pristine.checks.boundaries.callee(parsed, call)
+    let qual = match pristine.syntax.python_qualified_callee(raw, bindings) {
+        .Some(q) => q,
+        .None => raw.clone(),
+    }
+    let tail = pristine.checks.boundaries.tail(qual)
+    let ok = pristine.syntax.contains_str(CLOSEABLE, qual)
+        || raw == "Redis"
+        || raw == "Redis.from_url"
+        || pristine.syntax.contains_str(CLOSEABLE_TAILS, tail)
+        || qual.ends_with(".Redis")
+        || qual.ends_with(".Redis.from_url")
+        || (qual.starts_with("redis.") && tail == "from_url")
+    if !ok {
+        return false
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(anc) {
+        let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        let entering = ak == "call" && pristine.syntax.contains_str(ENTER, pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, anc)))
+        if ak == "with_item" || entering {
+            return false
+        }
+        if pristine.syntax.contains_str(pristine.checks.boundaries.SCOPE_BREAK, ak) {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    true
+}
+
+priv fn collect_lifespan_findings(
+    parsed: pristine.syntax.ParsedFile,
+    body: u32,
+    bindings: Map<str, str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let nodes = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+    let yield_byte_opt: Option<u32> = .None
+    for i in 0..nodes.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nodes[i]) == "yield" {
+            yield_byte_opt = .Some(pristine.syntax.ParsedFile.node(parsed, nodes[i]).start_byte)
+            break
+        }
+    }
+    let .Some(yield_byte) = yield_byte_opt else {
+        return
+    }
+    let managed: Set<str> = Set.new()
+    let aliases: Map<str, Set<str>> = Map.new()
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let sb = pristine.syntax.ParsedFile.node(parsed, n).start_byte
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if sb > yield_byte {
+            if nk == "call" {
+                let raw = pristine.checks.boundaries.callee(parsed, n)
+                if pristine.files.rsplit_once(raw, '.') is .Some((recv, method)) {
+                    if pristine.syntax.contains_str(CLEANUP, method)
+                        && (!pristine.syntax.contains_str(ASYNC_CLEANUP, method) || is_awaited_node(parsed, n))
+                    {
+                        let _ = managed.insert(recv)
+                    }
+                }
+            }
+        } else if nk == "assignment" {
+            let l_opt = pristine.syntax.ParsedFile.child_by_field(parsed, n, "left")
+            let r_opt = pristine.syntax.ParsedFile.child_by_field(parsed, n, "right")
+            if l_opt is .Some(l) && r_opt is .Some(r) {
+                if pristine.syntax.contains_str(IDENT_ATTR, pristine.syntax.ParsedFile.kind_of(parsed, l))
+                    && pristine.syntax.contains_str(IDENT_ATTR, pristine.syntax.ParsedFile.kind_of(parsed, r))
+                {
+                    let lt = pristine.syntax.ParsedFile.text_of(parsed, l)
+                    let rt = pristine.syntax.ParsedFile.text_of(parsed, r)
+                    let s1 = aliases.lookup(lt) ?? Set.new()
+                    let _ = s1.insert(rt.clone())
+                    aliases.insert(lt.clone(), move s1)
+                    let s2 = aliases.lookup(rt) ?? Set.new()
+                    let _ = s2.insert(lt)
+                    aliases.insert(rt, move s2)
+                }
+            }
+        } else if nk == "with_item" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, n, "value") is .Some(v) {
+                let inner = if pristine.syntax.ParsedFile.kind_of(parsed, v) == "as_pattern"
+                    && pristine.syntax.ParsedFile.node(parsed, v).named_child_count > 0
+                {
+                    pristine.syntax.ParsedFile.first_named_child(parsed, v) ?? v
+                } else {
+                    v
+                }
+                if pristine.syntax.contains_str(IDENT_ATTR, pristine.syntax.ParsedFile.kind_of(parsed, inner)) {
+                    let _ = managed.insert(pristine.syntax.ParsedFile.text_of(parsed, inner))
+                }
+            }
+        } else if nk == "call" {
+            if pristine.syntax.contains_str(ENTER, pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, n))) {
+                let targets = arg_targets(parsed, n, IDENT_ATTR, .None)
+                for j in 0..targets.len() {
+                    let _ = managed.insert(targets[j].clone())
+                }
+            }
+        }
+    }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if pristine.syntax.ParsedFile.node(parsed, n).start_byte >= yield_byte
+            || pristine.syntax.ParsedFile.kind_of(parsed, n) != "call"
+            || !is_closeable_lifespan_call(parsed, n, bindings)
+        {
+            continue
+        }
+        let parent = pristine.syntax.ParsedFile.parent_of(parsed, n)
+        let holder: Option<u32> = match parent {
+            .Some(p) => if pristine.syntax.ParsedFile.kind_of(parsed, p) == "await" {
+                pristine.syntax.ParsedFile.parent_of(parsed, p)
+            } else {
+                .Some(p)
+            },
+            .None => .None,
+        }
+        let is_cleaned = false
+        if holder is .Some(h) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, h) == "assignment" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, h, "left") is .Some(l) {
+                    if pristine.syntax.contains_str(IDENT_ATTR, pristine.syntax.ParsedFile.kind_of(parsed, l)) {
+                        let lt = pristine.syntax.ParsedFile.text_of(parsed, l)
+                        if managed.contains(lt) {
+                            is_cleaned = true
+                        } else if aliases.lookup(lt) is .Some(aset) {
+                            let aitems = aset.items_view()
+                            for j in 0..aitems.len() {
+                                if managed.contains(aitems[j]) {
+                                    is_cleaned = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !is_cleaned {
+            let msg = "lifespan creates '${pristine.checks.boundaries.callee(parsed, n)}()' before yield without .close()/.aclose()/.dispose() after yield"
+            out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, n), CHECK_ID, msg))
+        }
+    }
+}
+
+priv fn collect_cors_and_events(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    has_events: bool,
+    has_cors: bool,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    if has_events && pristine.checks.boundaries.imports_under(bindings, "fastapi") {
+        let decs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorator")
+        for i in 0..decs.len() {
+            if pristine.checks.boundaries.decorator_expr(parsed, decs[i]) is .Some(expr) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call" {
+                    let raw = pristine.checks.boundaries.callee(parsed, expr)
+                    if raw.contains(".") && pristine.checks.boundaries.tail(raw) == "on_event" {
+                        out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, decs[i]), CHECK_ID, EV_MESSAGE))
+                    }
+                }
+            }
+        }
+    }
+    if has_cors {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let .Some((_, method)) = pristine.checks.boundaries.attribute_call(parsed, call) else {
+                continue
+            }
+            if method != "add_middleware" {
+                continue
+            }
+            let args = pristine.checks.boundaries.arguments_without_comments(parsed, call)
+            let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+            let mw_node: Option<u32> = if pos.len() > 0 { .Some(pos[0]) } else { kws.lookup("middleware_class") }
+            let mw = pristine.checks.boundaries.node_text(parsed, mw_node)
+            let target = match pristine.syntax.python_qualified_callee(mw, bindings) {
+                .Some(q) => q,
+                .None => mw,
+            }
+            if pristine.checks.boundaries.tail(target) != "CORSMiddleware" {
+                continue
+            }
+            let creds = match kws.lookup("allow_credentials") {
+                .Some(n) => pristine.syntax.ParsedFile.kind_of(parsed, n) == "true",
+                .None => false,
+            }
+            let wildcard = false
+            if creds {
+                if kws.lookup("allow_origins") is .Some(origins) {
+                    let str_kinds: [str; 1] = ["string"]
+                    let strs = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, origins, str_kinds)
+                    for j in 0..strs.len() {
+                        let skids = pristine.syntax.ParsedFile.named_children(parsed, strs[j])
+                        let is_const = true
+                        for k in 0..skids.len() {
+                            if pristine.syntax.ParsedFile.kind_of(parsed, skids[k]) == "interpolation" {
+                                is_const = false
+                                break
+                            }
+                        }
+                        if is_const && pristine.checks.boundaries.py_string_content(parsed, strs[j]) == "*" {
+                            wildcard = true
+                            break
+                        }
+                    }
+                }
+            }
+            if creds && wildcard {
+                out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, call), CHECK_ID, CORS_MESSAGE))
+            }
+        }
+    }
+}
+
+priv fn collect_http_exc_findings(parsed: pristine.syntax.ParsedFile, body: u32, mut out: Vec<pristine.model.Finding>) {
+    if !parsed.text.contains("HTTPException") || !parsed.text.contains("except") {
+        return
+    }
+    let owned = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+    for i in 0..owned.len() {
+        let stmt = owned[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, stmt) != "try_statement" {
+            continue
+        }
+        let .Some(try_body) = pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "body") else {
+            continue
+        }
+        let tb_nodes = pristine.clients.own_nodes(parsed, try_body, pristine.checks.boundaries.SCOPE_BREAK)
+        let raises_http = false
+        for j in 0..tb_nodes.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, tb_nodes[j]) == "raise_statement" {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, tb_nodes[j]) is .Some(expr) {
+                    if pristine.checks.boundaries.tail(pristine.checks.boundaries.expr_callee(parsed, expr)) == "HTTPException" {
+                        raises_http = true
+                        break
+                    }
+                }
+            }
+        }
+        if !raises_http {
+            continue
+        }
+        let reraised = false
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, stmt)
+        for j in 0..kids.len() {
+            let clause = kids[j]
+            if pristine.syntax.ParsedFile.kind_of(parsed, clause) != "except_clause" {
+                continue
+            }
+            let ckids = pristine.syntax.ParsedFile.named_children(parsed, clause)
+            let is_bare = true
+            let has_http = false
+            let is_broad = false
+            let has_raise = false
+            let id_kinds: [str; 1] = ["identifier"]
+            for k in 0..ckids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, ckids[k]) == "block" {
+                    let bnodes = pristine.clients.own_nodes(parsed, ckids[k], pristine.checks.boundaries.SCOPE_BREAK)
+                    for m in 0..bnodes.len() {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, bnodes[m]) == "raise_statement" {
+                            has_raise = true
+                            break
+                        }
+                    }
+                } else {
+                    is_bare = false
+                    let idents = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, ckids[k], id_kinds)
+                    for m in 0..idents.len() {
+                        let name = pristine.syntax.ParsedFile.text_of(parsed, idents[m])
+                        if name == "HTTPException" {
+                            has_http = true
+                        }
+                        if pristine.syntax.contains_str(BROAD_EXCEPTS, name) {
+                            is_broad = true
+                        }
+                    }
+                }
+            }
+            if has_http && has_raise {
+                reraised = true
+                continue
+            }
+            if (is_bare || is_broad) && !reraised {
+                out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, clause), CHECK_ID, HTTP_EXC_MESSAGE))
+                break
+            }
+        }
+    }
+}
+
+priv fn collect_no_content_findings(
+    parsed: pristine.syntax.ParsedFile,
+    body: u32,
+    routes: [u32],
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let is_204 = false
+    for i in 0..routes.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, routes[i], "arguments") is .Some(args_node) {
+            let args = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+            let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            if kws.lookup("status_code") is .Some(v) {
+                let raw = pristine.syntax.ParsedFile.text_of(parsed, v).trim()
+                if raw == "204" || raw.ends_with("HTTP_204_NO_CONTENT") || raw.ends_with(".NO_CONTENT") {
+                    is_204 = true
+                    break
+                }
+            }
+        }
+    }
+    if !is_204 {
+        return
+    }
+    let owned = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+    for i in 0..owned.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, owned[i]) == "return_statement" {
+            if pristine.syntax.ParsedFile.first_named_child(parsed, owned[i]) is .Some(v) {
+                let vk = pristine.syntax.ParsedFile.kind_of(parsed, v)
+                if vk != "none" && !(vk == "call" && pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, v)).ends_with("Response")) {
+                    out.push(pristine.checks.boundaries.backend_error(parsed, pristine.syntax.ParsedFile.line_of(parsed, owned[i]), CHECK_ID, NO_CONTENT_MESSAGE))
+                }
+            }
+        }
+    }
+}
+
+priv fn is_orm_result_call(parsed: pristine.syntax.ParsedFile, expr: Option<u32>, session_vars: Set<str>) -> bool {
+    let .Some(call) = pristine.checks.boundaries.unwrap_await_expr(parsed, expr) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call" {
+        return false
+    }
+    let .Some((func, method)) = pristine.checks.boundaries.attribute_call(parsed, call) else {
+        return false
+    }
+    if pristine.syntax.contains_str(ORM_SCALAR_METHODS, method) {
+        return true
+    }
+    let obj = pristine.checks.boundaries.unwrap_await_expr(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "object"))
+    if method == "all" {
+        if obj is .Some(o) && pristine.syntax.ParsedFile.kind_of(parsed, o) == "call" {
+            return pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, o)) == "scalars"
+        }
+        return false
+    }
+    if method == "get" {
+        return match obj {
+            .Some(o) => session_vars.contains(pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, o))),
+            .None => false,
+        }
+    }
+    false
+}
+
+priv fn collect_orm_return_findings(
+    parsed: pristine.syntax.ParsedFile,
+    func: u32,
+    body: u32,
+    routes: [u32],
+    params: [ParamInfo],
+    mut out: Vec<pristine.model.Finding>,
+) {
+    if !parsed.text.contains("sqlalchemy") {
+        return
+    }
+    for i in 0..routes.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, routes[i], "arguments") is .Some(args_node) {
+            let args = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+            let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+            if kws.lookup("response_model") is .Some(m) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, m) != "none" {
+                    return
+                }
+            }
+        }
+    }
+    let unsafe_ret = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "return_type") {
+        .None => true,
+        .Some(rt) => {
+            let rnames = collect_type_names(parsed, .Some(rt))
+            if rnames.contains("Any") {
+                true
+            } else {
+                let models: Set<str> = Set.new()
+                let classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+                for i in 0..classes.len() {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, classes[i], "superclasses") is .Some(supers) {
+                        let bases = pristine.syntax.ParsedFile.named_children(parsed, supers)
+                        for j in 0..bases.len() {
+                            if pristine.syntax.contains_str(SA_BASES, pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, bases[j]))) {
+                                let _ = models.insert(pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, classes[i], "name")))
+                                break
+                            }
+                        }
+                    }
+                }
+                let bnodes = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+                for i in 0..bnodes.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, bnodes[i]) == "call" {
+                        let t = pristine.checks.boundaries.tail(pristine.checks.boundaries.callee(parsed, bnodes[i]))
+                        if t == "get" || t == "select" {
+                            let args = pristine.checks.boundaries.arguments_without_comments(parsed, bnodes[i])
+                            let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+                            if pos.len() > 0 && pristine.syntax.ParsedFile.kind_of(parsed, pos[0]) == "identifier" {
+                                let _ = models.insert(pristine.syntax.ParsedFile.text_of(parsed, pos[0]))
+                            }
+                        }
+                    }
+                }
+                let hit = false
+                let ritems = rnames.items_view()
+                for i in 0..ritems.len() {
+                    if models.contains(ritems[i]) {
+                        hit = true
+                        break
+                    }
+                }
+                hit
+            }
+        },
+    }
+    if !unsafe_ret {
+        return
+    }
+    let session_vars: Set<str> = Set.new()
+    for i in 0..SESSION_NAMES.len() {
+        let _ = session_vars.insert(SESSION_NAMES[i].clone())
+    }
+    for i in 0..params.len() {
+        if !params[i].name.is_empty() {
+            for j in 0..SESSION_TYPES.len() {
+                if params[i].types.contains(SESSION_TYPES[j]) {
+                    let _ = session_vars.insert(params[i].name.clone())
+                    break
+                }
+            }
+        }
+    }
+    let orm_vars: Set<str> = Set.new()
+    let owned = pristine.clients.own_nodes(parsed, body, pristine.checks.boundaries.SCOPE_BREAK)
+    for i in 0..owned.len() {
+        let n = owned[i]
+        let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if nk == "assignment" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, n, "left") is .Some(l) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, l) == "identifier" {
+                    let vname = pristine.syntax.ParsedFile.text_of(parsed, l)
+                    if is_orm_result_call(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "right"), session_vars) {
+                        let _ = orm_vars.insert(vname)
+                    } else {
+                        let _ = orm_vars.remove(vname)
+                    }
+                }
+            }
+        } else if nk == "return_statement" {
+            if pristine.checks.boundaries.unwrap_await_expr(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, n)) is .Some(v) {
+                let is_orm = is_orm_result_call(parsed, .Some(v), session_vars)
+                    || (pristine.syntax.ParsedFile.kind_of(parsed, v) == "identifier" && orm_vars.contains(pristine.syntax.ParsedFile.text_of(parsed, v)))
+                if is_orm {
+                    out.push(pristine.checks.boundaries.backend_warning(parsed, pristine.syntax.ParsedFile.line_of(parsed, n), CHECK_ID, ORM_MESSAGE))
+                }
+            }
+        }
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language != .Python || parsed.is_test {
+        return []
+    }
+    let text = parsed.text
+    let bg = text.contains("BackgroundTasks") && text.contains("add_task")
+    let up = text.contains("UploadFile") && text.contains("read")
+    let ev = text.contains("on_event") && text.contains("fastapi")
+    let cors = text.contains("add_middleware") && text.contains("CORSMiddleware") && text.contains("*")
+    let life = text.contains("asynccontextmanager") && text.contains("yield") && (text.contains("lifespan") || text.contains("FastAPI"))
+    let legacy = text.contains("fastapi") && pristine.checks.boundaries.mentions_any(text, LEGACY_PARAM_FUNCS)
+    let route_extra = (text.contains("HTTPException") && text.contains("except"))
+        || (text.contains("204") && text.contains("return"))
+        || (text.contains("sqlalchemy") && text.contains("return") && pristine.checks.boundaries.mentions_any(text, ORM_TEXT))
+    let bodies = bg || up || life || legacy || route_extra
+    if !ev && !cors && !bodies {
+        return []
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    collect_cors_and_events(parsed, bindings, ev, cors, mut out)
+    let route_ids: Set<u32> = Set.new()
+    if bodies && pristine.syntax.ParsedFile.has_kind(parsed, "decorated_definition") {
+        let roots: Set<str> = Set.new()
+        if bg {
+            bindings.for_each { _, target =>
+                let _ = roots.insert(pristine.checks.boundaries.head(target))
+            }
+        }
+        let dec_defs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorated_definition")
+        for i in 0..dec_defs.len() {
+            let dd = dec_defs[i]
+            let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, dd, "definition") else {
+                continue
+            }
+            if pristine.syntax.ParsedFile.kind_of(parsed, func) != "function_definition" {
+                continue
+            }
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else {
+                continue
+            }
+            let routes: Vec<u32> = []
+            let dec_names: Set<str> = Set.new()
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, dd)
+            for j in 0..kids.len() {
+                if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "decorator" {
+                    if pristine.checks.boundaries.decorator_expr(parsed, kids[j]) is .Some(expr) {
+                        let raw = pristine.checks.boundaries.expr_callee(parsed, expr)
+                        if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call"
+                            && raw.contains(".")
+                            && pristine.syntax.contains_str(ROUTE_METHODS, pristine.checks.boundaries.tail(raw))
+                        {
+                            routes.push(expr)
+                        }
+                        let _ = dec_names.insert(pristine.checks.boundaries.tail(raw))
+                        if pristine.syntax.python_qualified_callee(raw, bindings) is .Some(q) {
+                            let _ = dec_names.insert(q)
+                        }
+                    }
+                }
+            }
+            let is_ctx = dec_names.contains("asynccontextmanager") || dec_names.contains("contextlib.asynccontextmanager")
+            if routes.len() == 0 && !is_ctx {
+                continue
+            }
+            let params = parameter_info(parsed, func)
+            if routes.len() > 0 {
+                let _ = route_ids.insert(pristine.syntax.ParsedFile.node(parsed, func).start_byte)
+                collect_route_bg_and_upload(parsed, body, params.view_of(), bindings, roots, mut out)
+                collect_http_exc_findings(parsed, body, mut out)
+                collect_legacy_params(parsed, params.view_of(), bindings, mut out)
+                collect_orm_return_findings(parsed, func, body, routes.view_of(), params.view_of(), mut out)
+                collect_no_content_findings(parsed, body, routes.view_of(), mut out)
+            }
+            if is_ctx {
+                let is_life = match pristine.syntax.ParsedFile.function_name(parsed, func) {
+                    .Some(fn_name) => fn_name == "lifespan",
+                    .None => false,
+                }
+                if !is_life {
+                    for j in 0..params.len() {
+                        if params[j].types.contains("FastAPI") {
+                            is_life = true
+                            break
+                        }
+                    }
+                }
+                if is_life {
+                    collect_lifespan_findings(parsed, body, bindings, mut out)
+                }
+            }
+        }
+    }
+    if legacy && text.contains("Depends") {
+        let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_definition")
+        for i in 0..funcs.len() {
+            if route_ids.contains(pristine.syntax.ParsedFile.node(parsed, funcs[i]).start_byte) {
+                continue
+            }
+            let params = parameter_info(parsed, funcs[i])
+            let helper = false
+            for j in 0..params.len() {
+                if params[j].types.contains("Depends") || is_depends_call(parsed, params[j].default, bindings) {
+                    helper = true
+                    break
+                }
+            }
+            if helper {
+                collect_legacy_params(parsed, params.view_of(), bindings, mut out)
+            }
+        }
+    }
+    pristine.checks.boundaries.sorted_findings(move out)
+}
+
+test "safe_30 flags on_event and wildcard cors" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "from fastapi import FastAPI\nfrom fastapi.middleware.cors import CORSMiddleware\napp = FastAPI()\napp.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n@app.on_event('startup')\nasync def start():\n    pass\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("app.py", .Python, src, false))
+        assert(hits.len() == 2)
+        assert(hits[0].line == 4)
+        assert(hits[1].line == 5)
+    }
+}

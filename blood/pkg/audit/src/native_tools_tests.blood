@@ -1,0 +1,130 @@
+namespace pristine.audit
+
+priv fn try_trusted(url: str) -> Result<(), NativeToolUnavailable> {
+    try {
+        trusted_url(url)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn try_response(result: view ProcessResult) -> Result<HttpResponse, NativeToolUnavailable> {
+    try {
+        .Ok(response_from_process(result)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+test "sha256 matches known vector" {
+    let bytes = std.bytes.of_str("abc")
+    let digest = sha256_hex(bytes.view_of())
+    assert(digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "default releases has pinned osv 2.7.0 hashes" {
+    let releases = default_releases()
+    assert(releases.len() == 1)
+    assert(releases[0].name == "osv-scanner")
+    assert(releases[0].version == "2.7.0")
+    assert(releases[0].artifacts.len() == 4)
+    assert(releases[0].artifacts[0].sha256 == "e82c5df7ab0a42dff29a1cd0660711447b56b4c0483ff66ad8634df10fd81a45")
+    assert(releases[0].artifacts[1].sha256 == "d4926ef8da134332543be276dff157e4c170f99ad91fc48e89448a8816bdf70b")
+    assert(releases[0].artifacts[2].sha256 == "160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b")
+    assert(releases[0].artifacts[3].sha256 == "4061ef4c021ed3c47f203b818f337e351336cc5cd67c0274fc36bd1dfc728dd7")
+}
+
+test "trusted url and redirect resolution" {
+    assert(try_trusted("https://github.com/google/osv-scanner/releases/download/v2.7.0/bin") is .Ok(()))
+    assert(try_trusted("https://release-assets.githubusercontent.com/abc") is .Ok(()))
+    let bad = try_trusted("https://evil.example.com/bin")
+    let .Err(err) = bad else { assert(false) }
+    assert(err.message == UNTRUSTED_URL)
+
+    assert(redirect_url("https://github.com/a/b", "/c/d") == "https://github.com/c/d")
+    assert(redirect_url("https://github.com/a/b", "//release-assets.githubusercontent.com/x") == "https://release-assets.githubusercontent.com/x")
+}
+
+test "download with fn follows bounded redirects" {
+    let body: Result<Vec<u8>, NativeToolUnavailable> = provide { std.sys.Clock.Fixed } {
+        try {
+            .Ok(download_with_fn(
+                "https://github.com/start",
+                1_000_000_000,
+                5_000_000_000,
+                |url, _rem, _sock| {
+                    if (url == "https://github.com/start") {
+                        .Ok(HttpResponse {
+                            status: 302,
+                            location: .Some("https://release-assets.githubusercontent.com/final"),
+                            body: [],
+                        })
+                    } else {
+                        .Ok(HttpResponse {
+                            status: 200,
+                            location: .None,
+                            body: [1, 2, 3],
+                        })
+                    }
+                },
+            )?)
+        } catch {
+            e => .Err(e),
+        }
+    }
+    let .Ok(bytes) = body else { assert(false) }
+    assert(bytes.len() == 3)
+}
+
+test "parse response skips 100 continue and connect" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    let .Some(resp) = parse_response(raw.view_of()) else { assert(false) }
+    assert(resp.status == 200)
+    assert(resp.body.len() == 2)
+    assert(std.text.from_utf8_slice(resp.body.view_of())? == "ok")
+}
+
+test "curl command has exact security flags" {
+    let cmd = curl_command("https://github.com/x", 10_000_000_000, 5_000_000_000)
+    assert(cmd[0] == "curl")
+    assert(cmd[1] == "-q")
+    assert(cmd[2] == "--globoff")
+    assert(cmd.contains("--suppress-connect-headers"))
+    assert(cmd.contains("--max-time"))
+    assert(cmd.contains("10.000"))
+    assert(cmd.contains("--connect-timeout"))
+    assert(cmd.contains("5.000"))
+    assert(cmd.contains("--"))
+    assert(cmd[cmd.len() - 1] == "https://github.com/x")
+}
+
+test "response from process maps curl exit codes" {
+    let timeout_res = ProcessResult.new([], [], .Some(28), .None)
+    let .Err(err1) = try_response(timeout_res) else { assert(false) }
+    assert(err1.message == "native tool timed out")
+
+    let size_res = ProcessResult.new([], [], .Some(63), .None)
+    let .Err(err2) = try_response(size_res) else { assert(false) }
+    assert(err2.message == SIZE_LIMIT)
+}
+
+test "compatible installed rejects cache binary and checks version" {
+    let releases = default_releases()
+    let rel = releases[0]
+    let inside = compatible_installed_with(
+        rel,
+        "/home/user/.pristine-native-tools",
+        |_name| .Some("/home/user/.pristine-native-tools/osv-scanner"),
+        |_cmd, _cwd, _to, _lim| ProcessResult.new(std.bytes.of_str("osv-scanner version: 2.7.0\n"), [], .Some(0), .None),
+    )
+    assert(inside.is_none())
+
+    let outside = compatible_installed_with(
+        rel,
+        "/home/user/.pristine-native-tools",
+        |_name| .Some("/usr/local/bin/osv-scanner"),
+        |_cmd, _cwd, _to, _lim| ProcessResult.new(std.bytes.of_str("osv-scanner version: 2.7.0\ncommit: abc\n"), [], .Some(0), .None),
+    )
+    assert(outside is .Some("/usr/local/bin/osv-scanner"))
+}

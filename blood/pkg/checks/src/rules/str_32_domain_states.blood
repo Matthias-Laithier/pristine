@@ -1,0 +1,368 @@
+/// Stringly Typed Finite Domain States (`STR-32`).
+namespace pristine.checks.rules.str_32_domain_states
+
+priv const CHECK_ID: str = "STR-32"
+priv const TITLE: str = "Stringly Typed Finite Domain States"
+priv const SUMMARY: str = "Rust match expressions dispatching a finite domain state/status/role/phase/stage/mode/tier/severity/priority/outcome string on 3+ domain string literals (warning); model finite states as a Rust enum. Parsing boundaries (From, FromStr, TryFrom, Deserialize, parse_*/from_str), matches converting directly to one enum type (including Some/Ok wrappers), and test scopes are exempt."
+
+priv const MIN_DOMAIN_LITERALS: u64 = 3
+priv const MAX_LABEL_LEN: u64 = 32
+
+priv const DOMAIN_STATE_NAMES: [str; 16] = [
+    "status", "state", "role", "phase", "stage", "mode", "tier", "severity",
+    "priority", "outcome", "verdict", "lifecycle", "visibility", "health", "env", "environment",
+]
+
+priv const STRING_VIEW_METHODS: [str; 7] = [
+    "as_str", "as_deref", "trim", "to_lowercase", "to_ascii_lowercase", "to_uppercase", "to_ascii_uppercase",
+]
+
+priv const PARSE_TRAIT_SUFFIXES: [str; 5] = ["From", "FromStr", "TryFrom", "Deserialize", "Visitor"]
+priv const PARSE_FN_PREFIXES: [str; 4] = ["parse_", "from_str", "try_from", "deserialize"]
+priv const PARSE_FN_NAMES: [str; 4] = ["parse", "from_str", "try_from", "deserialize"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_RUST_AND_BLOOD,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_domain_state_name(ident: str) -> bool {
+    let low = ascii_lower_str(ident)
+    for i in 0..DOMAIN_STATE_NAMES.len() {
+        let name = DOMAIN_STATE_NAMES[i]
+        if low == name || low.ends_with("_${name}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_domain_label(raw: str) -> Option<str> {
+    if raw.len() < 4 || !raw.starts_with("\"") || !raw.ends_with("\"") {
+        return .None
+    }
+    let inner = raw[1..(raw.len() - 1)]
+    if inner.len() < 2 || inner.len() > MAX_LABEL_LEN || !is_ascii_alnum(inner.byte(0)) {
+        return .None
+    }
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' && b != ' ' {
+            return .None
+        }
+    }
+    .Some(inner.clone())
+}
+
+priv fn is_parse_trait_impl(parsed: pristine.syntax.ParsedFile, impl_item: u32) -> bool {
+    let .Some(tr) = pristine.syntax.ParsedFile.child_by_field(parsed, impl_item, "trait") else {
+        return false
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, tr)
+    let base = text.split("<")[0]
+    let parts = base.split("::")
+    let tail = parts[parts.len() - 1].trim()
+    for i in 0..PARSE_TRAIT_SUFFIXES.len() {
+        if tail.ends_with(PARSE_TRAIT_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_parse_function(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "name") else {
+        return false
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, nn)
+    if str_in(PARSE_FN_NAMES, name) {
+        return true
+    }
+    for i in 0..PARSE_FN_PREFIXES.len() {
+        if name.starts_with(PARSE_FN_PREFIXES[i]) {
+            return true
+        }
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, func, "return_type") is .Some(rt) {
+        if pristine.syntax.ParsedFile.text_of(parsed, rt).contains("Self") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn in_parsing_boundary(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(p) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+        if pk == "impl_item" && is_parse_trait_impl(parsed, p) {
+            return true
+        }
+        if pk == "function_item" && is_parse_function(parsed, p) {
+            return true
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, p)
+    }
+    false
+}
+
+priv fn unwrap_option_or_result(parsed: pristine.syntax.ParsedFile, expr: u32) -> u32 {
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) != "call_expression" {
+        return expr
+    }
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "function") else { return expr }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, expr, "arguments") else { return expr }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, func)
+    let parts = text.split("::")
+    let tail = parts[parts.len() - 1]
+    if tail == "Some" || tail == "Ok" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+        if kids.len() == 1 {
+            return pristine.checks.core.unwrap_parens(parsed, kids[0])
+        }
+    }
+    expr
+}
+
+priv fn enum_target_name(parsed: pristine.syntax.ParsedFile, expr: u32) -> Option<str> {
+    let u = unwrap_option_or_result(parsed, pristine.checks.core.unwrap_parens(parsed, expr))
+    let uk = pristine.syntax.ParsedFile.kind_of(parsed, u)
+    let path_node = if uk == "scoped_identifier" {
+        u
+    } else if uk == "call_expression" || uk == "struct_expression" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, u, "function") {
+            .Some(f) => f
+            .None => match pristine.syntax.ParsedFile.child_by_field(parsed, u, "name") {
+                .Some(n) => n
+                .None => return .None
+            }
+        }
+    } else {
+        return .None
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, path_node)
+    let parts = text.split("::")
+    if parts.len() < 2 {
+        return .None
+    }
+    let enum_name = parts[parts.len() - 2]
+    let variant = parts[parts.len() - 1]
+    if enum_name.len() > 0 && variant.len() > 0 && is_ascii_upper(enum_name.byte(0)) && is_ascii_upper(variant.byte(0)) {
+        .Some(enum_name.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn collect_pattern_literals(parsed: pristine.syntax.ParsedFile, node: u32, mut out: Set<str>) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "string_literal" {
+        if extract_domain_label(pristine.syntax.ParsedFile.text_of(parsed, node)) is .Some(label) {
+            out.insert(move label)
+        }
+        return
+    }
+    if kind != "match_pattern" && kind != "or_pattern" && kind != "tuple_struct_pattern" && kind != "pattern" {
+        return
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    if kind == "pattern" && kids.len() == 0 {
+        let parts = pristine.syntax.ParsedFile.text_of(parsed, node).split("|")
+        for i in 0..parts.len() {
+            if extract_domain_label(parts[i].trim()) is .Some(label) {
+                out.insert(move label)
+            }
+        }
+        return
+    }
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "match_guard" {
+            collect_pattern_literals(parsed, kids[i], mut out)
+        }
+    }
+}
+
+priv fn peel_string_view_step(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "reference_expression" || kind == "dereference_expression" {
+        return match pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") {
+            .Some(v) => .Some(v)
+            .None => pristine.syntax.ParsedFile.first_named_child(parsed, node)
+        }
+    }
+    if kind == "call_expression" {
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else { return .None }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" { return .None }
+        let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else { return .None }
+        let method = pristine.syntax.ParsedFile.text_of(parsed, field)
+        let args = pristine.syntax.call_arguments(parsed, node)
+        if args.len() == 0 && str_in(STRING_VIEW_METHODS, method) {
+            return pristine.syntax.ParsedFile.child_by_field(parsed, func, "value")
+        }
+    }
+    if kind == "dot_call_expression" {
+        let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else { return .None }
+        let method = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+        let args = pristine.syntax.call_arguments(parsed, node)
+        if args.len() == 0 && str_in(STRING_VIEW_METHODS, method) {
+            return pristine.syntax.ParsedFile.child_by_field(parsed, node, "receiver")
+        }
+    }
+    .None
+}
+
+priv fn domain_subject_ident(parsed: pristine.syntax.ParsedFile, expr: u32) -> Option<str> {
+    let cur = pristine.checks.core.unwrap_parens(parsed, expr)
+    while peel_string_view_step(parsed, cur) is .Some(next) {
+        cur = pristine.checks.core.unwrap_parens(parsed, next)
+    }
+    let ck = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+    let ident = if ck == "identifier" {
+        pristine.syntax.ParsedFile.text_of(parsed, cur)
+    } else if ck == "field_expression" {
+        let .Some(f) = pristine.syntax.ParsedFile.child_by_field(parsed, cur, "field") else {
+            return .None
+        }
+        pristine.syntax.ParsedFile.text_of(parsed, f)
+    } else {
+        return .None
+    }
+    if is_domain_state_name(ident) { .Some(ident) } else { .None }
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if pristine.checks.core.is_exempt_rust_file(parsed) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let matches = pristine.syntax.ParsedFile.nodes_of(parsed, "match_expression")
+    for i in 0..matches.len() {
+        let node = matches[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, node) || in_parsing_boundary(parsed, node) {
+            continue
+        }
+        let .Some(value) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") else { continue }
+        let .Some(ident) = domain_subject_ident(parsed, value) else { continue }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "body") else { continue }
+        let literals: Set<str> = Set.new()
+        let target_enums: Set<str> = Set.new()
+        let all_arms_enum = true
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+        for j in 0..kids.len() {
+            let arm = kids[j]
+            if pristine.syntax.ParsedFile.kind_of(parsed, arm) != "match_arm" { continue }
+            let before = literals.len()
+            if pristine.syntax.ParsedFile.child_by_field(parsed, arm, "pattern") is .Some(pat) {
+                collect_pattern_literals(parsed, pat, mut literals)
+            }
+            if literals.len() == before { continue }
+            let enum_opt: Option<str> = match pristine.syntax.ParsedFile.child_by_field(parsed, arm, "value") {
+                .Some(v) => enum_target_name(parsed, v)
+                .None => .None
+            }
+            match enum_opt {
+                .Some(ename) => { target_enums.insert(move ename) }
+                .None => { all_arms_enum = false }
+            }
+        }
+        if literals.len() >= MIN_DOMAIN_LITERALS && !(all_arms_enum && target_enums.len() == 1) {
+            let msg = "match on stringly typed domain value '${ident}' dispatches on ${literals.len()} string literals; model finite states as a Rust enum"
+            out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, msg))
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn check_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let matches = pristine.syntax.ParsedFile.nodes_of(parsed, "match_expression")
+    for i in 0..matches.len() {
+        let node = matches[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, node) || in_parsing_boundary(parsed, node) {
+            continue
+        }
+        let subject_opt: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") {
+            .Some(v) => .Some(v)
+            .None => pristine.syntax.ParsedFile.first_named_child(parsed, node)
+        }
+        let .Some(value) = subject_opt else { continue }
+        let .Some(ident) = domain_subject_ident(parsed, value) else { continue }
+        let literals: Set<str> = Set.new()
+        let arms = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, node, ["match_arm"])
+        for j in 0..arms.len() {
+            let arm = arms[j]
+            // Only consider arms belonging directly to this match_expression.
+            if pristine.syntax.ParsedFile.parent_of(parsed, arm) != .Some(node) { continue }
+            if pristine.syntax.ParsedFile.child_by_field(parsed, arm, "pattern") is .Some(pat) {
+                collect_pattern_literals(parsed, pat, mut literals)
+            } else if pristine.syntax.ParsedFile.first_named_child(parsed, arm) is .Some(pat) {
+                collect_pattern_literals(parsed, pat, mut literals)
+            }
+        }
+        if literals.len() >= MIN_DOMAIN_LITERALS {
+            let msg = "match on stringly typed domain value '${ident}' dispatches on ${literals.len()} string literals; model finite states as a Blood enum"
+            out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, msg))
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => check_rust(parsed)
+        .Blood => check_blood(parsed)
+        _ => []
+    }
+}
+
+test "str_32 detects stringly typed domain state matches in rust and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/states.rs", .Rust, "fn rate(order_status: &str) -> u8 {\n    match order_status { \"pending\" => 1, \"active\" => 2, \"closed\" => 3, _ => 0 }\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-32")
+        assert(rs_hits[0].severity == .Warning)
+    }
+
+    let b_src = "namespace demo\npub fn rate(order_status: str) -> u8 {\n    match order_status {\n        \"pending\" => 1\n        \"active\" => 2\n        \"closed\" => 3\n        _ => 0\n    }\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/states.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-32")
+}

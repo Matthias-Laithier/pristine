@@ -1,0 +1,233 @@
+namespace pristine.imports
+
+pub const SCRIPT_INDEX_NAMES: [str; 8] = [
+    "index.ts",
+    "index.tsx",
+    "index.js",
+    "index.jsx",
+    "index.mts",
+    "index.cts",
+    "index.mjs",
+    "index.cjs",
+]
+
+pub const PACKAGE_INIT: str = "__init__.py"
+
+priv fn is_py_barrel_import_kind(kind: str) -> bool {
+    kind == "import_statement" || kind == "import_from_statement" || kind == "future_import_statement"
+}
+
+priv fn is_plain_py_string(f: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(f, node) != "string" {
+        return false
+    }
+    let raw = pristine.syntax.ParsedFile.text_of(f, node)
+    let quote_pos: u64 = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 39 || b == 34 {
+            quote_pos = i
+            break
+        }
+    }
+    if quote_pos >= raw.len() {
+        return false
+    }
+    for i in 0..quote_pos {
+        let b = raw.byte(i)
+        if b == 'f' || b == 'F' || b == 'b' || b == 'B' {
+            return false
+        }
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(f, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(f, kids[i]) == "interpolation" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn single_py_expr_child(f: pristine.syntax.ParsedFile, stmt: u32, kind: str) -> Option<u32> {
+    if pristine.syntax.ParsedFile.kind_of(f, stmt) != "expression_statement" {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(f, stmt)
+    if kids.len() != 1 {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(f, kids[0]) == kind {
+        .Some(kids[0])
+    } else {
+        .None
+    }
+}
+
+priv fn is_py_string_expression(f: pristine.syntax.ParsedFile, stmt: u32) -> bool {
+    if single_py_expr_child(f, stmt, "string") is .Some(s) {
+        return is_plain_py_string(f, s)
+    }
+    let .Some(concat) = single_py_expr_child(f, stmt, "concatenated_string") else {
+        return false
+    }
+    let parts = pristine.syntax.ParsedFile.named_children(f, concat)
+    if parts.len() == 0 {
+        return false
+    }
+    for i in 0..parts.len() {
+        if !is_plain_py_string(f, parts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_py_all_assignment(f: pristine.syntax.ParsedFile, stmt: u32) -> bool {
+    let .Some(assign) = single_py_expr_child(f, stmt, "assignment") else {
+        return false
+    }
+    let .Some(left) = pristine.syntax.ParsedFile.child_by_field(f, assign, "left") else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(f, left) != "identifier"
+        || pristine.syntax.ParsedFile.text_of(f, left) != "__all__"
+    {
+        return false
+    }
+    if pristine.syntax.ParsedFile.child_by_field(f, assign, "type").is_some() {
+        return false
+    }
+    match pristine.syntax.ParsedFile.child_by_field(f, assign, "right") {
+        .Some(right) => pristine.syntax.ParsedFile.kind_of(f, right) != "assignment",
+        .None => false,
+    }
+}
+
+pub fn is_python_barrel_parsed(f: pristine.syntax.ParsedFile) -> bool {
+    if f.text.trim().is_empty() {
+        return true
+    }
+    if pristine.syntax.ParsedFile.has_error(f) {
+        return false
+    }
+    let root = pristine.syntax.ParsedFile.root(f)
+    let stmts = pristine.syntax.ParsedFile.named_children(f, root)
+    for i in 0..stmts.len() {
+        let s = stmts[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(f, s)
+        if !is_py_barrel_import_kind(kind)
+            && !is_py_all_assignment(f, s)
+            && !is_py_string_expression(f, s)
+        {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_python_barrel(text: str) -> bool needs { pristine.ts_ffi.TsC } {
+    if text.trim().is_empty() {
+        return true
+    }
+    let parsed = pristine.syntax.ParsedFile.parse("__init__.py", .Python, text, false)
+    is_python_barrel_parsed(parsed)
+}
+
+pub fn is_script_barrel(path: str) -> bool {
+    let name = basename(path)
+    for i in 0..SCRIPT_INDEX_NAMES.len() {
+        if SCRIPT_INDEX_NAMES[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_rust_barrel_item(f: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(f, node)
+    if kind == "line_comment"
+        || kind == "block_comment"
+        || kind == "doc_comment"
+        || kind == "inner_attribute_item"
+        || kind == "attribute_item"
+        || kind == "use_declaration"
+    {
+        return true
+    }
+    if kind == "mod_item" {
+        return pristine.syntax.ParsedFile.child_by_field(f, node, "body").is_none()
+    }
+    false
+}
+
+pub fn is_rust_barrel_parsed(f: pristine.syntax.ParsedFile) -> bool {
+    if f.language != .Rust {
+        return false
+    }
+    let root = pristine.syntax.ParsedFile.root(f)
+    let kids = pristine.syntax.ParsedFile.named_children(f, root)
+    let has_item = false
+    for i in 0..kids.len() {
+        let kind = pristine.syntax.ParsedFile.kind_of(f, kids[i])
+        if kind != "line_comment" && kind != "block_comment" && kind != "doc_comment" && kind != "inner_attribute_item" && kind != "attribute_item" {
+            has_item = true
+        }
+        if !is_rust_barrel_item(f, kids[i]) {
+            return false
+        }
+    }
+    has_item
+}
+
+pub fn is_rust_barrel(path: str, text: str) -> bool needs { pristine.ts_ffi.TsC } {
+    let name = basename(path)
+    if name != "mod.rs" && name != "lib.rs" {
+        return false
+    }
+    let parsed = pristine.syntax.ParsedFile.parse(path, .Rust, text, false)
+    is_rust_barrel_parsed(parsed)
+}
+
+pub fn is_pure_barrel(path: str, text: str) -> bool needs { pristine.ts_ffi.TsC } {
+    let name = basename(path)
+    if is_script_barrel(path) {
+        return true
+    }
+    if name == PACKAGE_INIT {
+        return is_python_barrel(text)
+    }
+    false
+}
+
+pub fn is_pure_barrel_source(source: SourceFile) -> bool needs { pristine.ts_ffi.TsC } {
+    is_pure_barrel(source.path, source.content)
+}
+
+pub fn is_barrel_file(path: str, text: str) -> bool needs { pristine.ts_ffi.TsC } {
+    is_pure_barrel(path, text) || is_rust_barrel(path, text)
+}
+
+pub fn pure_barrels(sources: Map<str, SourceFile>) -> Set<str> needs { pristine.ts_ffi.TsC } {
+    let out: Set<str> = Set.new()
+    let keys = sources.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if sources.get_view(k) is .Some(src) {
+            if is_pure_barrel_source(src) {
+                out.insert(k.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn barrel_reexports(path: str, edges: [ImportEdge]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..edges.len() {
+        if edges[i].source == path {
+            out.push(edges[i].target.clone())
+        }
+    }
+    sort_and_dedup_strs(mut out)
+    out
+}

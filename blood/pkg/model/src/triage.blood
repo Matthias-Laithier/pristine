@@ -1,0 +1,206 @@
+namespace pristine.model
+
+@derive(Eq, Hash, Show)
+pub struct DependencyEdge {
+    pub source: str,
+    pub target: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriageOrder {
+    Density,
+    Topo,
+}
+
+@derive(Eq, Show)
+pub struct FileGroup {
+    pub path: str,
+    pub start: u64,
+    pub end: u64,
+    pub fix_counts: Vec<CheckCount>,
+    pub verify_counts: Vec<CheckCount>,
+    pub errors: u64,
+}
+
+@derive(Eq, Show)
+pub struct RankedGroups {
+    pub findings: Vec<Finding>,
+    pub groups: Vec<FileGroup>,
+    pub errors: u64,
+    pub verification_findings: u64,
+    pub counts: Vec<CheckCount>,
+}
+
+priv fn is_path_sorted(findings: Vec<Finding>) -> bool {
+    if findings.len() < 2 { return true }
+    for i in 1..findings.len() {
+        if cmp_str(findings[i - 1].path, findings[i].path) == .Greater {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_to_sorted_counts(map: Map<str, u64>) -> Vec<CheckCount> {
+    let out: Vec<CheckCount> = []
+    let keys = map.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = map.lookup(k) ?? 0
+        out.push(CheckCount { check_id: k, count: v })
+    }
+    out.sort_by { a, b => cmp_str(a.check_id, b.check_id) }
+    out
+}
+
+priv fn bump_map(mut map: Map<str, u64>, key: str) {
+    let prev = map.lookup(key) ?? 0
+    map.insert(key.clone(), prev + 1)
+}
+
+priv struct ModuleGraph {
+    ids: Map<str, u64>,
+    adjacency: Vec<Vec<u64>>,
+    adj_sets: Vec<Set<u64>>,
+    in_degree: Vec<u64>,
+}
+
+priv fn intern_node(mut g: ModuleGraph, name: str) -> u64 {
+    match g.ids.lookup(name) {
+        .Some(id) => id,
+        .None => {
+            let id = g.adjacency.len()
+            g.ids.insert(name.clone(), id)
+            g.adjacency.push([])
+            g.adj_sets.push(Set.new())
+            g.in_degree.push(0)
+            id
+        },
+    }
+}
+
+priv fn build_graph(paths: Vec<str>, edges: Vec<DependencyEdge>) -> ModuleGraph {
+    let g = ModuleGraph {
+        ids: Map.new(),
+        adjacency: [],
+        adj_sets: [],
+        in_degree: [],
+    }
+    for i in 0..paths.len() {
+        let _ = intern_node(mut g, paths[i])
+    }
+    for i in 0..edges.len() {
+        let src = intern_node(mut g, edges[i].source)
+        let tgt = intern_node(mut g, edges[i].target)
+        if src != tgt && !g.adj_sets[src].contains(tgt) {
+            g.adj_sets[src].insert(tgt)
+            g.adjacency[src].push(tgt)
+            g.in_degree[tgt] += 1
+        }
+    }
+    g
+}
+
+priv fn order_by_density(groups: Vec<FileGroup>) -> Vec<FileGroup> {
+    let out = groups.clone()
+    out.sort_by { a, b =>
+        let c = cmp_u64(b.fix_counts.len(), a.fix_counts.len())
+        if c != .Equal { c } else { cmp_str(a.path, b.path) }
+    }
+    out
+}
+
+priv fn order_by_topo(groups: Vec<FileGroup>, edges: Vec<DependencyEdge>) -> Vec<FileGroup> {
+    let paths: Vec<str> = []
+    for i in 0..groups.len() {
+        paths.push(groups[i].path.clone())
+    }
+    let g = build_graph(paths, edges)
+    let ranks = tarjan_ranks(g.adjacency)
+    let indices: Vec<u64> = []
+    for i in 0..groups.len() {
+        indices.push(i)
+    }
+    indices.sort_by { left, right =>
+        let rc = cmp_i64(ranks[left], ranks[right])
+        if rc != .Equal { return rc }
+        let dc = cmp_u64(g.in_degree[right], g.in_degree[left])
+        if dc != .Equal { return dc }
+        let fc = cmp_u64(groups[right].fix_counts.len(), groups[left].fix_counts.len())
+        if fc != .Equal { return fc }
+        cmp_str(groups[left].path, groups[right].path)
+    }
+    let out: Vec<FileGroup> = []
+    for i in 0..indices.len() {
+        out.push(groups[indices[i]].clone())
+    }
+    out
+}
+
+pub fn ranked_groups(
+    findings_in: Vec<Finding>,
+    edges: Option<Vec<DependencyEdge>>,
+    order: TriageOrder,
+) -> RankedGroups {
+    let findings = findings_in.clone()
+    if !is_path_sorted(findings) {
+        findings.sort_by { a, b => cmp_str(a.path, b.path) }
+    }
+
+    let groups: Vec<FileGroup> = []
+    let all_counts: Map<str, u64> = Map.new()
+    let total_errors: u64 = 0
+    let total_ver: u64 = 0
+
+    let start: u64 = 0
+    let n = findings.len()
+    while start < n {
+        let cur_path = findings[start].path.clone()
+        let end = start
+        let fix_map: Map<str, u64> = Map.new()
+        let verify_map: Map<str, u64> = Map.new()
+        let group_errors: u64 = 0
+
+        while end < n && findings[end].path == cur_path {
+            let f = findings[end]
+            if f.severity == .Error {
+                group_errors += 1
+                total_errors += 1
+            }
+            bump_map(mut all_counts, f.check_id)
+            if f.kind == .Code {
+                bump_map(mut fix_map, f.check_id)
+            } else {
+                total_ver += 1
+                bump_map(mut verify_map, f.check_id)
+            }
+            end += 1
+        }
+
+        groups.push(FileGroup {
+            path: cur_path,
+            start: start,
+            end: end,
+            fix_counts: map_to_sorted_counts(fix_map),
+            verify_counts: map_to_sorted_counts(verify_map),
+            errors: group_errors,
+        })
+        start = end
+    }
+
+    let ordered = match order {
+        .Topo => match edges {
+            .Some(e) => order_by_topo(groups, e),
+            .None => order_by_density(groups),
+        },
+        .Density => order_by_density(groups),
+    }
+
+    RankedGroups {
+        findings: findings,
+        groups: ordered,
+        errors: total_errors,
+        verification_findings: total_ver,
+        counts: ordered_check_counts_by_freq(all_counts),
+    }
+}

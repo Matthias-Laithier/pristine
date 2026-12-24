@@ -1,0 +1,54 @@
+namespace pristine.audit
+
+test "scan evidence accepts valid three line stderr" {
+    let stderr = "Starting filesystem walk for root: /\nScanned /repo/uv.lock file and found 42 packages\nEnd status: 0 dirs visited, 1 inodes visited, 1 Extract calls, 12.5ms elapsed, 15.1ms wall time\n"
+    let ev = scan_evidence(.Some(0), stderr, "/repo/uv.lock")
+    assert(ev.problem.is_none())
+    assert(ev.extracted_packages is .Some(42))
+}
+
+test "scan evidence accepts singular package" {
+    let stderr = "Starting filesystem walk for root: /\nScanned /repo/uv.lock file and found 1 package\nEnd status: 0 dirs visited, 1 inodes visited, 1 Extract calls, 1s elapsed, 2s wall time\n"
+    let ev = scan_evidence(.Some(1), stderr, "/repo/uv.lock")
+    assert(ev.problem.is_none())
+    assert(ev.extracted_packages is .Some(1))
+}
+
+test "scan evidence rejects bad exit code and diagnostics" {
+    let bad_exit = scan_evidence(.Some(2), "", "/repo/uv.lock")
+    assert(bad_exit.problem is .Some("osv-scanner exited with code 2"))
+    assert(bad_exit.extracted_packages.is_none())
+
+    let wrong_path = "Starting filesystem walk for root: /\nScanned /other/uv.lock file and found 1 package\nEnd status: 0 dirs visited, 1 inodes visited, 1 Extract calls, 1ms elapsed, 1ms wall time\n"
+    let ev = scan_evidence(.Some(0), wrong_path, "/repo/uv.lock")
+    assert(ev.problem.is_some())
+    assert(ev.extracted_packages.is_none())
+
+    let zero_pkgs = "Starting filesystem walk for root: /\nScanned /repo/uv.lock file and found 0 packages\nEnd status: 0 dirs visited, 1 inodes visited, 1 Extract calls, 1ms elapsed, 1ms wall time\n"
+    let ev2 = scan_evidence(.Some(0), zero_pkgs, "/repo/uv.lock")
+    assert(ev2.problem.is_some())
+}
+
+test "build scan command matches reference flags" {
+    let cmd = build_scan_command("/bin/osv-scanner", "/tmp/empty.toml", "/repo/uv.lock")
+    assert(cmd[0] == "/bin/osv-scanner")
+    assert(cmd[1] == "scan")
+    assert(cmd[2] == "source")
+    assert(cmd[3] == "--format=json")
+    assert(cmd[10] == "--x-plugins=python/uvlock")
+    assert(cmd[11] == "--verbosity=info")
+    assert(cmd[12] == "--config")
+    assert(cmd[13] == "/tmp/empty.toml")
+    assert(cmd[14] == "--lockfile")
+    assert(cmd[15] == ":/repo/uv.lock")
+}
+
+test "scanner result flags invalid utf8 and rewrites prefix" {
+    let proc = ProcessResult.new([0xff], [], .Some(0), .Some("native tool timed out"))
+    let res = scanner_result(proc, "/repo/uv.lock")
+    assert(res.problem is .Some("osv-scanner timed out"))
+
+    let bad_utf8 = ProcessResult.new([0xff], [], .Some(0), .None)
+    let res2 = scanner_result(bad_utf8, "/repo/uv.lock")
+    assert(res2.problem is .Some("osv-scanner output is not UTF-8"))
+}

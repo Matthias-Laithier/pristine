@@ -1,0 +1,111 @@
+namespace pristine.project
+
+// Cargo fmt/clippy strictness checks.
+// Mirrors src/project/strictness/linting/cargo.rs.
+
+pub fn fmt_check(arguments: Vec<str>) -> bool {
+    first_positional(arguments) == .Some("fmt") && vec_contains_str(arguments, "--check")
+}
+
+pub fn clippy_denies_warnings(arguments: Vec<str>) -> bool {
+    if first_positional(arguments) != .Some("clippy") {
+        return false
+    }
+    let sep_idx: Option<u64> = .None
+    for i in 0..arguments.len() {
+        if arguments[i] == "--" {
+            sep_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(sep) = sep_idx else {
+        return false
+    }
+    let rustflags = arguments.slice(sep + 1, arguments.len())
+    for i in 0..rustflags.len() {
+        if rustflags[i] == "-Dwarnings" || rustflags[i] == "--deny=warnings" {
+            return true
+        }
+        if i + 1 < rustflags.len() {
+            let a = rustflags[i]
+            let b = rustflags[i + 1]
+            if (a == "-D" || a == "--deny") && b == "warnings" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn lint_tables(manifest: Manifest) -> Vec<DocField> {
+    cargo_lints(manifest.settings)
+}
+
+pub fn has_lint_configuration(manifest: Manifest) -> bool {
+    let lints = lint_tables(manifest)
+    obj_contains(lints, "rust") || obj_contains(lints, "clippy")
+}
+
+priv fn denies_warnings_val(val: Option<DocValue>) -> bool {
+    let level: Option<str> = match val {
+        .Some(.Str { v }) => .Some(v.clone()),
+        .Some(.Object { fields }) => match obj_get(fields, "level") {
+            .Some(.Str { v }) => .Some(v.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    match level {
+        .Some(l) => l == "deny" || l == "forbid",
+        .None => false,
+    }
+}
+
+priv fn lints_deny_warnings(manifest: Manifest) -> bool {
+    let lints = lint_tables(manifest)
+    let rust_tbl = doc_table(lints, "rust")
+    let clippy_tbl = doc_table(lints, "clippy")
+    denies_warnings_val(obj_get(rust_tbl, "warnings"))
+        || denies_warnings_val(obj_get(clippy_tbl, "warnings"))
+        || denies_warnings_val(obj_get(clippy_tbl, "all"))
+}
+
+pub fn cargo_shortfall(project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let .Some(manifest) = project.root_manifest(.Rust) else {
+        return []
+    }
+    let .Some(gate) = fast_gate(project) else {
+        return []
+    }
+    let clippy: Vec<Vec<str>> = []
+    for i in 0..gate.commands.len() {
+        let calls = program_calls(gate.commands[i], ["cargo"])
+        for j in 0..calls.len() {
+            if first_positional(calls[j].arguments) == .Some("clippy") {
+                clippy.push(calls[j].arguments.clone())
+            }
+        }
+    }
+    if clippy.is_empty() {
+        return []
+    }
+    let denied = lints_deny_warnings(manifest)
+    if !denied {
+        for i in 0..clippy.len() {
+            if clippy_denies_warnings(clippy[i]) {
+                denied = true
+                break
+            }
+        }
+    }
+    if denied {
+        return []
+    }
+    [pristine.model.Finding.code(
+        project.shown(gate.rule.path),
+        gate.rule.line,
+        PROJ_3_CHECK_ID,
+        .Error,
+        "cargo clippy does not deny warnings; use 'cargo clippy -- -D warnings' or deny warnings in [lints.rust] / [lints.clippy]",
+    )]
+}

@@ -1,0 +1,406 @@
+namespace pristine.checks.rules.str_16_zod_type_drift
+
+priv const CHECK_ID: str = "STR-16"
+priv const TITLE: str = "Zod and TypeScript Schema-Type Duplication"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "TypeScript interfaces and object type aliases duplicating a same-file z.object() schema (matching normalized name stem with 2+ shared keys, or exact 3+ key match). Schemas coupled via z.ZodType/z.ZodSchema, z.infer/input/output aliases, *Props types, tests, and .d.ts files are exempt."
+
+priv const ZOD_COUPLED_MARKERS: [str; 4] = ["z.ZodType", "ZodType", "z.ZodSchema", "ZodSchema"]
+priv const ZOD_DERIVED_MARKERS: [str; 3] = ["z.infer", "z.input", "z.output"]
+priv const NON_DATA_MEMBER_KINDS: [str; 3] = ["method_signature", "call_signature", "index_signature"]
+priv const SCHEMA_SUFFIXES: [str; 2] = ["Schema", "schema"]
+priv const PROPS_SUFFIX: str = "Props"
+priv const MIN_STEM_SHARED_KEYS: u64 = 2
+priv const MIN_EXACT_MATCH_KEYS: u64 = 3
+priv const LITERAL_KEY_KINDS: [str; 3] = ["property_identifier", "shorthand_property_identifier", "number"]
+priv const KEY_PRESERVING_METHODS: [str; 11] = [
+    "strict",
+    "passthrough",
+    "strip",
+    "readonly",
+    "nullable",
+    "optional",
+    "describe",
+    "brand",
+    "refine",
+    "superRefine",
+    "default",
+]
+
+priv struct ZodSchema {
+    name: str
+    stem: str
+    keys: Set<str>
+    has_spread: bool
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.LANGS_TS_ONLY,
+        run,
+    )
+}
+
+priv fn normalize_stem(name: str) -> str {
+    for i in 0..SCHEMA_SUFFIXES.len() {
+        let suffix = SCHEMA_SUFFIXES[i]
+        if name.ends_with(suffix) {
+            let cut = name.len() - suffix.len()
+            return pristine.files.ascii_lower(name[0..cut].clone())
+        }
+    }
+    pristine.files.ascii_lower(name)
+}
+
+priv fn is_key_preserving_method(name: str) -> bool {
+    name == "catch" || pristine.syntax.contains_str(KEY_PRESERVING_METHODS, name)
+}
+
+priv fn literal_key(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<str> {
+    let .Some(id) = node else {
+        return .None
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, id)
+    if text.is_empty() {
+        return .None
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, id)
+    if pristine.syntax.contains_str(LITERAL_KEY_KINDS, kind) {
+        return .Some(text)
+    }
+    if kind == "string" {
+        let stripped = pristine.checks.boundaries.trim_quotes(text)
+        if !stripped.is_empty() {
+            return .Some(stripped)
+        }
+    }
+    .None
+}
+
+priv fn has_marker(parsed: pristine.syntax.ParsedFile, node: Option<u32>, markers: [str]) -> bool {
+    let .Some(id) = node else {
+        return false
+    }
+    let text = pristine.syntax.ParsedFile.text_of(parsed, id)
+    for i in 0..markers.len() {
+        if text.contains(markers[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn object_literal_keys(parsed: pristine.syntax.ParsedFile, obj: u32) -> (Set<str>, bool) {
+    let keys: Set<str> = Set.new()
+    let has_spread = false
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, obj)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if kind == "pair" {
+            if literal_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, child, "key")) is .Some(k) {
+                keys.insert(move k)
+            }
+        } else if kind == "shorthand_property_identifier" {
+            if literal_key(parsed, .Some(child)) is .Some(k) {
+                keys.insert(move k)
+            }
+        } else if kind == "spread_element" {
+            has_spread = true
+        }
+    }
+    (keys, has_spread)
+}
+
+priv fn is_zod_coupled(parsed: pristine.syntax.ParsedFile, decl: u32, value: u32) -> bool {
+    let satisfied: Option<u32> = if pristine.syntax.ParsedFile.kind_of(parsed, value) == "satisfies_expression" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, value)
+        if kids.len() > 1 { .Some(kids[1]) } else { .None }
+    } else {
+        .None
+    }
+    has_marker(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, decl, "type"), ZOD_COUPLED_MARKERS)
+        || has_marker(parsed, satisfied, ZOD_COUPLED_MARKERS)
+}
+
+priv fn key_preserving_object(parsed: pristine.syntax.ParsedFile, found: u32) -> Option<u32> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, found, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "member_expression" {
+        return .None
+    }
+    let prop = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "property") {
+        .Some(p) => pristine.syntax.ParsedFile.text_of(parsed, p),
+        .None => "",
+    }
+    if !is_key_preserving_method(prop) {
+        return .None
+    }
+    pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")
+}
+
+priv fn zod_object_argument(parsed: pristine.syntax.ParsedFile, found: u32) -> Option<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, found, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    if kids.len() == 0 {
+        return .None
+    }
+    let obj = kids[0]
+    if pristine.syntax.ParsedFile.kind_of(parsed, obj) == "object" {
+        .Some(obj)
+    } else {
+        .None
+    }
+}
+
+priv fn unwrap_zod_object(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let current = pristine.checks.core.unparenthesized(parsed, .Some(node))
+    while current is .Some(found) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, found) != "call_expression" {
+            return .None
+        }
+        if pristine.checks.boundaries.callee_text(parsed, found) == "z.object" {
+            return zod_object_argument(parsed, found)
+        }
+        current = key_preserving_object(parsed, found)
+    }
+    .None
+}
+
+priv fn is_const_declarator(parsed: pristine.syntax.ParsedFile, decl: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, decl) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "lexical_declaration" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.children(parsed, parent)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "const" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn schema_from_declarator(parsed: pristine.syntax.ParsedFile, decl: u32) -> Option<ZodSchema> {
+    if !is_const_declarator(parsed, decl) {
+        return .None
+    }
+    let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "name") else {
+        return .None
+    }
+    let .Some(value) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "value") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, name_node) != "identifier" || is_zod_coupled(parsed, decl, value) {
+        return .None
+    }
+    let .Some(obj) = unwrap_zod_object(parsed, value) else {
+        return .None
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+    let (keys, has_spread) = object_literal_keys(parsed, obj)
+    if name.is_empty() || keys.len() == 0 {
+        return .None
+    }
+    .Some(ZodSchema {
+        name: name.clone(),
+        stem: normalize_stem(name),
+        keys: move keys,
+        has_spread: has_spread,
+    })
+}
+
+priv fn type_property_keys(parsed: pristine.syntax.ParsedFile, body: u32) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if pristine.syntax.contains_str(NON_DATA_MEMBER_KINDS, kind) {
+            return Set.new()
+        }
+        if kind == "property_signature" {
+            if literal_key(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, child, "name")) is .Some(k) {
+                keys.insert(move k)
+            }
+        }
+    }
+    keys
+}
+
+priv fn has_extends(parsed: pristine.syntax.ParsedFile, iface: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, iface)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "extends_type_clause" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shared_key_count(a: Set<str>, b: Set<str>) -> u64 {
+    let count: u64 = 0
+    let items = a.items_view()
+    for i in 0..items.len() {
+        if b.contains(items[i]) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn sets_equal(a: Set<str>, b: Set<str>) -> bool {
+    a.len() == b.len() && shared_key_count(a, b) == a.len()
+}
+
+priv fn matching_schema(name: str, keys: Set<str>, schemas: [ZodSchema]) -> Option<str> {
+    let type_stem = normalize_stem(name)
+    for i in 0..schemas.len() {
+        let schema = schemas[i]
+        let stem_match = !schema.stem.is_empty()
+            && type_stem == schema.stem
+            && shared_key_count(keys, schema.keys) >= MIN_STEM_SHARED_KEYS
+        let exact_match = !schema.has_spread
+            && keys.len() >= MIN_EXACT_MATCH_KEYS
+            && sets_equal(keys, schema.keys)
+        if stem_match || exact_match {
+            return .Some(schema.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_decl(
+    parsed: pristine.syntax.ParsedFile,
+    decl: u32,
+    is_interface: bool,
+    schemas: [ZodSchema],
+) -> Option<pristine.model.Finding> {
+    let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "name") else {
+        return .None
+    }
+    let name = pristine.syntax.ParsedFile.text_of(parsed, name_node)
+    if name.is_empty() || name.ends_with(PROPS_SUFFIX) {
+        return .None
+    }
+    let body: u32 = if is_interface {
+        if has_extends(parsed, decl) {
+            return .None
+        }
+        let .Some(b) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "body") else {
+            return .None
+        }
+        b
+    } else {
+        let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "value") else {
+            return .None
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, val) != "object_type" {
+            return .None
+        }
+        if has_marker(parsed, .Some(val), ZOD_DERIVED_MARKERS) {
+            return .None
+        }
+        val
+    }
+    let keys = type_property_keys(parsed, body)
+    if keys.len() == 0 {
+        return .None
+    }
+    let .Some(schema_name) = matching_schema(name, keys, schemas) else {
+        return .None
+    }
+    .Some(pristine.checks.boundaries.frontend_finding(
+        parsed,
+        decl,
+        CHECK_ID,
+        .Error,
+        "duplicates Zod schema '${schema_name}'; derive the type with 'type ${name} = z.infer<typeof ${schema_name}>'",
+    ))
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.is_ts_language(parsed.language)
+        || !pristine.checks.boundaries.is_eligible(parsed, true)
+    {
+        return []
+    }
+    let text = parsed.text
+    if !text.contains("const")
+        || !text.contains("object")
+        || !text.contains("z")
+        || !(text.contains("interface") || text.contains("type"))
+    {
+        return []
+    }
+    let schemas: Vec<ZodSchema> = []
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        if schema_from_declarator(parsed, decls[i]) is .Some(schema) {
+            schemas.push(move schema)
+        }
+    }
+    if schemas.len() == 0 {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let ifaces = pristine.syntax.ParsedFile.nodes_of(parsed, "interface_declaration")
+    for i in 0..ifaces.len() {
+        if check_decl(parsed, ifaces[i], true, schemas.view_of()) is .Some(f) {
+            out.push(move f)
+        }
+    }
+    let aliases = pristine.syntax.ParsedFile.nodes_of(parsed, "type_alias_declaration")
+    for i in 0..aliases.len() {
+        if check_decl(parsed, aliases[i], false, schemas.view_of()) is .Some(f) {
+            out.push(move f)
+        }
+    }
+    out
+}
+
+test "str_16_flags_stem_matched_interface_and_object_type_alias" {
+    let src = "import { z } from 'zod';\nexport const UserSchema = z.object({ id: z.string(), email: z.string(), name: z.string() });\nexport interface User { id: string; email: string; role?: string; }\nconst orderSchema = z.object({ total: z.number(), currency: z.string() }).strict();\nexport type Order = { total: number; currency: string };\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/models.ts", .TypeScript, src, false)
+        let found = run(parsed)
+        assert found.len() == 2
+        assert found[0].line == 3
+        assert found[0].severity == .Error
+        assert found[0].message == "duplicates Zod schema 'UserSchema'; derive the type with 'type User = z.infer<typeof UserSchema>'"
+        assert found[1].line == 5
+        assert found[1].message == "duplicates Zod schema 'orderSchema'; derive the type with 'type Order = z.infer<typeof orderSchema>'"
+    }
+}
+
+test "str_16_flags_exact_three_key_match" {
+    let src = "import { z } from 'zod';\nconst PayloadSchema = z.object({ id: z.string(), email: z.string(), role: z.string() });\nexport interface AccountRecord { id: string; email: string; role: string; }\nexport interface SmallRecord { id: string; email: string; }\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("src/account.ts", .TypeScript, src, false)
+        let found = run(parsed)
+        assert found.len() == 1
+        assert found[0].line == 3
+        assert found[0].message.contains("PayloadSchema")
+    }
+}
+
+test "str_16_exempts_coupled_derived_props_tests_and_dts" {
+    let src = "import { z } from 'zod';\nexport interface Coupled { a: string; b: number; c: boolean; }\nexport const CoupledSchema: z.ZodType<Coupled> = z.object({ a: z.string(), b: z.number(), c: z.boolean() });\nexport interface Sat { x: string; y: number; z: boolean; }\nexport const SatSchema = z.object({ x: z.string(), y: z.number(), z: z.boolean() }) satisfies z.ZodType<Sat>;\nexport const ItemSchema = z.object({ id: z.string(), title: z.string(), price: z.number() });\nexport type Item = z.infer<typeof ItemSchema>;\nexport interface ItemProps { id: string; title: string; price: number; }\n"
+    provide { pristine.ts_ffi.TsC } {
+        let p1 = pristine.syntax.ParsedFile.parse("src/items.ts", .TypeScript, src, false)
+        assert run(p1).len() == 0
+        let p2 = pristine.syntax.ParsedFile.parse("src/Form.test.ts", .TypeScript, src, false)
+        assert run(p2).len() == 0
+        let p3 = pristine.syntax.ParsedFile.parse("src/Form.d.ts", .TypeScript, src, false)
+        assert run(p3).len() == 0
+    }
+}

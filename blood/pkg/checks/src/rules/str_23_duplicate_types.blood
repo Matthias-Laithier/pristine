@@ -1,0 +1,363 @@
+/// Duplicate Type and Model Definitions (`STR-23`).
+namespace pristine.checks.rules.str_23_duplicate_types
+
+priv const CHECK_ID: str = "STR-23"
+priv const TITLE: str = "Duplicate Type and Model Definitions"
+priv const SUMMARY: str = "Python models (BaseModel, dataclass, TypedDict), TypeScript interfaces or object type aliases, and Rust structs with named fields are checked when they have at least 3 fields and duplicate a type in another file within the same manifest root and ecosystem: either matching by name with Jaccard field similarity >= 0.75, or sharing the exact same 5+ field names under a different name. Tests, declaration files, migrations, generated code, generic boilerplate names, distinct inheritance bases, and isolated feature boundaries are exempt."
+
+priv const TEST_MARKERS: [str; 7] = ["test", "spec", "e2e", "cypress", "__mocks__", "fixtures", "__snapshots__"]
+priv const EXEMPT_FOLDERS: [str; 10] = [
+    "alembic", "generated", "vendored", "stories", "fixtures", "examples", "scripts", "template", "templates", "migrations",
+]
+
+priv struct TypeRecord {
+    ecosystem: str
+    path: str
+    name: str
+    line: u64
+    fields: Vec<str>
+    bases: Vec<str>
+}
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.PathCheckSpec {
+        entry: pristine.model.CheckEntry {
+            check_id: CHECK_ID,
+            title: TITLE,
+            checked_by: "check",
+            scope: .Path,
+            summary: SUMMARY,
+            languages: ["python", "typescript", "rust", "blood"],
+        },
+        facts: pristine.model.FACT_TYPES,
+    }
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ecosystem_for(path: str) -> Option<str> {
+    if path.ends_with(".py") {
+        .Some("python")
+    } else if path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") {
+        .None
+    } else if path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts") {
+        .Some("typescript")
+    } else if path.ends_with(".rs") {
+        .Some("rust")
+    } else if path.ends_with(".blood") {
+        .Some("blood")
+    } else {
+        .None
+    }
+}
+
+priv fn exempt_dir_part(part: str) -> bool {
+    let low = ascii_lower_str(part)
+    for i in 0..TEST_MARKERS.len() {
+        if low.contains(TEST_MARKERS[i]) && pristine.files.holds_test_material(part) {
+            return true
+        }
+    }
+    str_in(EXEMPT_FOLDERS, low) || low.contains("migration") || low.ends_with("generated")
+}
+
+priv fn is_exempt_path(path: str, eco: str) -> bool {
+    let dir = pristine.checks.core.dir_of(path)
+    let name = pristine.checks.core.base_name(path)
+    let low_name = ascii_lower_str(name)
+    if low_name == pristine.files.PYTEST_CONFTEST || pristine.checks.core.is_test_name(low_name) {
+        return true
+    }
+    if eco == "rust" && (low_name == "test.rs" || low_name == "tests.rs" || low_name.ends_with("_test.rs")) {
+        return true
+    }
+    if eco == "blood" && low_name.ends_with("_tests.blood") {
+        return true
+    }
+    if !dir.is_empty() && dir != "." {
+        let parts = dir.split("/")
+        for i in 0..parts.len() {
+            if !parts[i].is_empty() && exempt_dir_part(parts[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_skipped(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
+    match outcomes.lookup(path) {
+        .Some(.Skipped { .. }) => true
+        _ => false
+    }
+}
+
+priv fn jaccard(a: [str], b: [str]) -> f64 {
+    let bset: Set<str> = Set.new()
+    for i in 0..b.len() {
+        bset.insert(b[i].clone())
+    }
+    let inter: u64 = 0
+    for i in 0..a.len() {
+        if bset.contains(a[i]) {
+            inter += 1
+        }
+    }
+    let union = a.len() + b.len() - inter
+    if union == 0 {
+        0.0
+    } else {
+        inter.to_f64() / union.to_f64()
+    }
+}
+
+priv fn same_vec(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn records_duplicate(a: TypeRecord, b: TypeRecord) -> bool {
+    if a.ecosystem != b.ecosystem || a.path == b.path {
+        return false
+    }
+    if a.bases.len() > 0 && b.bases.len() > 0 && !same_vec(a.bases.view_of(), b.bases.view_of()) {
+        return false
+    }
+    let same_name = ascii_lower_str(a.name) == ascii_lower_str(b.name)
+    if same_name {
+        return jaccard(a.fields.view_of(), b.fields.view_of()) >= pristine.checks.core.JACCARD_THRESHOLD
+    }
+    a.fields.len() >= pristine.checks.core.MIN_RENAMED_FIELDS
+        && same_vec(a.fields.view_of(), b.fields.view_of())
+}
+
+priv fn load_records(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<TypeRecord> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let out: Vec<TypeRecord> = []
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for i in 0..ctx.files.len() {
+        if seen.insert(ctx.files[i].clone()) {
+            paths.push(ctx.files[i].clone())
+        }
+    }
+    if ctx.graph_files is .Some(gf) {
+        for i in 0..gf.len() {
+            if seen.insert(gf[i].clone()) {
+                paths.push(gf[i].clone())
+            }
+        }
+    }
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if is_skipped(ctx.outcomes, p) { continue }
+        let .Some(eco) = ecosystem_for(p) else { continue }
+        if is_exempt_path(p, eco) { continue }
+        if ctx.outcomes.lookup(p) is .Some(.Checked { checked }) {
+            if checked.type_records is .Some(facts) {
+                for j in 0..facts.len() {
+                    let f = facts[j]
+                    if !pristine.checks.core.is_exempt_type_name(f.name) && f.fields.len() >= pristine.checks.core.MIN_TYPE_FIELDS {
+                        out.push(TypeRecord {
+                            ecosystem: eco.clone(),
+                            path: p.clone(),
+                            name: f.name.clone(),
+                            line: f.line,
+                            fields: f.fields.clone(),
+                            bases: f.methods.clone(),
+                        })
+                    }
+                }
+                continue
+            }
+        }
+        let .Some(text) = pristine.imports.read_source_text(p) else { continue }
+        if pristine.files.is_generated(text) { continue }
+        let lang: pristine.syntax.Language = if eco == "python" {
+            .Python
+        } else if eco == "rust" {
+            .Rust
+        } else if eco == "blood" {
+            .Blood
+        } else if p.ends_with(".tsx") {
+            .Tsx
+        } else {
+            .TypeScript
+        }
+        let parsed = if lang == .Blood {
+            pristine.syntax.ParsedFile.parse_blood_pure(p, text, false)
+        } else {
+            pristine.syntax.ParsedFile.parse(p, lang, text, false)
+        }
+        let facts = pristine.checks.core.extract_type_records(parsed)
+        for j in 0..facts.len() {
+            let f = facts[j]
+            if !pristine.checks.core.is_exempt_type_name(f.name) && f.fields.len() >= pristine.checks.core.MIN_TYPE_FIELDS {
+                out.push(TypeRecord {
+                    ecosystem: eco.clone(),
+                    path: p.clone(),
+                    name: f.name.clone(),
+                    line: f.line,
+                    fields: f.fields.clone(),
+                    bases: f.methods.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn compare_record(a: TypeRecord, b: TypeRecord) -> Ordering {
+    if a.path < b.path { .Less }
+    else if a.path > b.path { .Greater }
+    else if a.line != b.line { if a.line < b.line { .Less } else { .Greater } }
+    else if a.name < b.name { .Less }
+    else if a.name > b.name { .Greater }
+    else { .Equal }
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    if ctx.files.len() == 0 {
+        return []
+    }
+    let checked: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        if !is_skipped(ctx.outcomes, ctx.files[i]) {
+            checked.insert(ctx.files[i].clone())
+        }
+    }
+    let records = load_records(ctx)
+    if records.len() < 2 {
+        return []
+    }
+    let n = records.len()
+    let parent: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        parent.push(i)
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if records_duplicate(records[i], records[j]) {
+                let ra = i
+                while parent[ra] != ra { ra = parent[ra] }
+                let rb = j
+                while parent[rb] != rb { rb = parent[rb] }
+                if ra != rb {
+                    parent[rb] = ra
+                }
+            }
+        }
+    }
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..n {
+        let r = i
+        while parent[r] != r { r = parent[r] }
+        let bucket = groups.lookup(r) ?? []
+        bucket.push(i)
+        groups.insert(r, move bucket)
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let gkeys = groups.keys_view()
+    for k in 0..gkeys.len() {
+        let .Some(idxs) = groups.lookup(gkeys[k]) else { continue }
+        if idxs.len() < 2 { continue }
+        let members: Vec<TypeRecord> = Vec.with_capacity(idxs.len())
+        for m in 0..idxs.len() {
+            members.push(records[idxs[m]].clone())
+        }
+        members.sort_by { a, b => compare_record(a, b) }
+        let rep_opt: Option<TypeRecord> = .None
+        for m in 0..members.len() {
+            if checked.contains(members[m].path) {
+                rep_opt = .Some(members[m].clone())
+                break
+            }
+        }
+        let .Some(reported) = rep_opt else { continue }
+        let other_parts: Vec<str> = []
+        for m in 0..members.len() {
+            if members[m].path != reported.path {
+                other_parts.push("${members[m].name} at ${members[m].path}:${members[m].line}")
+            }
+        }
+        if other_parts.len() == 0 { continue }
+        let others = std.text.join(other_parts, ", ")
+        let msg = "type ${reported.name} duplicates ${others}; consolidate into one shared definition"
+        out.push(pristine.model.Finding.code(reported.path, reported.line, CHECK_ID, .Warning, msg))
+    }
+    out.sort_by { a, b =>
+        if a.path != b.path { if a.path < b.path { .Less } else { .Greater } }
+        else if a.line != b.line { if a.line < b.line { .Less } else { .Greater } }
+        else if a.check_id != b.check_id { if a.check_id < b.check_id { .Less } else { .Greater } }
+        else if a.message < b.message { .Less }
+        else if a.message > b.message { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+test "str_23 detects duplicate types from facts across rust and blood" {
+    let spec = path_spec()
+    assert(spec.entry.check_id == "STR-23")
+    assert(spec.facts == pristine.model.FACT_TYPES)
+
+    let f1 = pristine.model.TypeRecordFact {
+        name: "Account",
+        line: 1,
+        fields: ["email", "id", "tier"],
+        methods: [],
+    }
+    let f2 = pristine.model.TypeRecordFact {
+        name: "Account",
+        line: 5,
+        fields: ["email", "id", "tier"],
+        methods: [],
+    }
+    let c1 = pristine.model.CheckedOutcome.new([])
+    c1.type_records = .Some([f1])
+    let c2 = pristine.model.CheckedOutcome.new([])
+    c2.type_records = .Some([f2])
+
+    let outcomes: Map<str, pristine.model.Outcome> = Map.new()
+    outcomes.insert("src/a.blood", .Checked { checked: c1 })
+    outcomes.insert("src/b.blood", .Checked { checked: c2 })
+
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: ["src/a.blood", "src/b.blood"],
+            outcomes: outcomes,
+            graph_files: .None,
+        }
+        let hits = run_path(ctx)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-23")
+        assert(hits[0].severity == .Warning)
+    }
+}

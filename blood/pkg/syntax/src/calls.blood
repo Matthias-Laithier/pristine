@@ -1,0 +1,80 @@
+/// Call-expression helpers for extracting callees, arguments, and spread/splat checks.
+namespace pristine.syntax
+
+/// Compact text of a call's callee node (`function` field, `callee` field, or Blood CST callee sibling/name).
+pub fn callee_of(f: ParsedFile, call: u32) -> str {
+    if ParsedFile.child_by_field(f, call, "function") is .Some(func) {
+        return ParsedFile.compact_text(f, func)
+    }
+    if ParsedFile.child_by_field(f, call, "callee") is .Some(callee) {
+        return ParsedFile.compact_text(f, callee)
+    }
+    if f.language == .Blood {
+        let kind = ParsedFile.kind_of(f, call)
+        if kind == "dot_call_expression" {
+            if ParsedFile.child_by_field(f, call, "name") is .Some(name) {
+                return ParsedFile.compact_text(f, name)
+            }
+        } else if kind == "call_expression" {
+            if ParsedFile.prev_named_sibling(f, call) is .Some(prev) {
+                return ParsedFile.compact_text(f, prev)
+            }
+        }
+    }
+    ""
+}
+
+/// Alias for `callee_of`.
+pub fn call_name(f: ParsedFile, call: u32) -> str {
+    callee_of(f, call)
+}
+
+/// Named argument node IDs passed to `call`.
+pub fn call_arguments(f: ParsedFile, call: u32) -> Vec<u32> {
+    let .Some(args) = ParsedFile.child_by_field(f, call, "arguments") else {
+        return []
+    }
+    ParsedFile.named_children(f, args)
+}
+
+/// Whether any argument in `arguments` is a list/dict splat or spread element.
+pub fn has_unknown_argument(f: ParsedFile, arguments: [u32]) -> bool {
+    for i in 0..arguments.len() {
+        if contains_str(UNKNOWN_ARGUMENT_KINDS, ParsedFile.kind_of(f, arguments[i])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Unwraps enclosing `parenthesized_expression` nodes.
+pub fn unwrap_parens(f: ParsedFile, id: u32) -> u32 {
+    let cur = id
+    while ParsedFile.kind_of(f, cur) == "parenthesized_expression" {
+        let .Some(inner) = ParsedFile.first_named_child(f, cur) else {
+            return cur
+        }
+        cur = inner
+    }
+    cur
+}
+
+/// Returns all call node IDs of `call_kind` in `f`.
+pub fn calls_of(f: ParsedFile, call_kind: str) -> Vec<u32> {
+    ParsedFile.nodes_of(f, call_kind)
+}
+
+/// Returns all call node IDs of `call_kind` in the subtree rooted at `scope`.
+pub fn calls_in(f: ParsedFile, scope: u32, call_kind: str) -> Vec<u32> {
+    let kinds: [str; 1] = [call_kind.clone()]
+    ParsedFile.typed_subtree_nodes(f, scope, kinds)
+}
+
+/// Convenience methods on `ParsedFile`.
+pub fn ParsedFile.callee_of(f: ParsedFile, call: u32) -> str {
+    callee_of(f, call)
+}
+
+pub fn ParsedFile.call_name(f: ParsedFile, call: u32) -> str {
+    call_name(f, call)
+}

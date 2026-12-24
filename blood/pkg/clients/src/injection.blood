@@ -1,0 +1,754 @@
+/// Dependency-injection client recognition for Python and JS/TS.
+namespace pristine.clients
+
+pub const RECEIVER: str = "<receiver>"
+
+pub const SCRIPT_PARAMETER_KINDS: [str; 2] = ["required_parameter", "optional_parameter"]
+pub const PROPERTY_MODIFIERS: [str; 3] = ["accessibility_modifier", "readonly", "override_modifier"]
+pub const SCRIPT_CLASS_KINDS: [str; 3] = ["class_declaration", "abstract_class_declaration", "class"]
+pub const TYPE_NAME_KINDS: [str; 2] = ["type_identifier", "nested_type_identifier"]
+pub const SCRIPT_WRAPPER_KINDS: [str; 3] = ["type_annotation", "union_type", "parenthesized_type"]
+pub const SCRIPT_GENERIC_KIND: str = "generic_type"
+pub const FIELD_KIND: str = "public_field_definition"
+pub const THIS: str = "this"
+
+pub const PYTHON_PARAMETER_KINDS: [str; 2] = ["typed_parameter", "typed_default_parameter"]
+pub const PYTHON_WRAPPER_KINDS: [str; 6] = [
+    "type",
+    "binary_operator",
+    "union_type",
+    "parenthesized_expression",
+    "type_parameter",
+    "type_parameters",
+]
+pub const PYTHON_GENERIC_KIND: str = "generic_type"
+pub const OPTIONAL_OR_UNION: [str; 2] = ["typing.Optional", "typing.Union"]
+pub const CLASS_STOP: [str; 1] = ["class_definition"]
+
+/// A single candidate injected client binding inside a function or class scope.
+pub struct InjectedClient {
+    pub scope: u32
+    pub path: Vec<str>
+    pub entry_point: str
+    pub line: u64
+}
+
+priv fn is_segment_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_segment_char(b: u8) -> bool {
+    is_segment_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn valid_segment(segment: str) -> bool {
+    if segment.is_empty() || !is_segment_start(segment.byte(0)) {
+        return false
+    }
+    for i in 1..segment.len() {
+        if !is_segment_char(segment.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a dotted callee expression into validated identifier segments (requiring at least one `.`).
+pub fn dotted_path(parsed: pristine.syntax.ParsedFile, callee: Option<u32>) -> Option<Vec<str>> {
+    let text = compact_text(parsed, callee)
+    let segments = text.split(".")
+    if segments.len() <= 1 {
+        return .None
+    }
+    for i in 0..segments.len() {
+        if !valid_segment(segments[i]) {
+            return .None
+        }
+    }
+    .Some(segments)
+}
+
+priv fn path_has_prefix(path: [str], prefix: [str]) -> bool {
+    if path.len() <= prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if path[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes a validated path vector into a dot-joined string key.
+priv fn path_key(path: [str]) -> str {
+    std.text.join(path_to_vec(path), ".")
+}
+
+priv fn path_to_vec(path: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(path.len())
+    for i in 0..path.len() {
+        out.push(path[i].clone())
+    }
+    out
+}
+
+/// Whether any path in `paths` strictly extends `injected.path`.
+pub fn is_called_injection(injected: InjectedClient, paths: [Vec<str>]) -> bool {
+    for i in 0..paths.len() {
+        if path_has_prefix(paths[i].view_of(), injected.path.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any dot-joined path key in `keys` strictly extends `injected.path`.
+priv fn is_called_key(injected: InjectedClient, keys: Set<str>) -> bool {
+    let prefix = path_key(injected.path.view_of())
+    prefix.push(".")
+    let items = keys.items_view()
+    for i in 0..items.len() {
+        if items[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_slash_inj(base: str, rest: str) -> str {
+    let out = base.clone()
+    out.push("/")
+    out.push(rest)
+    out
+}
+
+// ============================================================================
+// JS/TS dependency injection
+// ============================================================================
+
+/// Collects all import bindings (including type-only imports) for JS/TS DI resolution.
+pub fn type_bindings(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    let bindings: Map<str, str> = Map.new()
+    let kinds: [str; 1] = ["import_statement"]
+    let stmts = typed_nodes(parsed, kinds)
+    for i in 0..stmts.len() {
+        let stmt = stmts[i]
+        let .Some(module) = string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, stmt, "source")) else {
+            continue
+        }
+        let stmt_bindings = script_import_bindings(parsed, stmt)
+        for j in 0..stmt_bindings.len() {
+            let pairs = script_binding_targets(parsed, stmt_bindings[j], module, false)
+            for k in 0..pairs.len() {
+                let (local, target) = pairs[k]
+                bindings.insert(local.clone(), target.clone())
+            }
+        }
+    }
+    bindings
+}
+
+/// Unwraps wrapper and generic TS type annotations to collect referenced type names.
+pub fn type_names(parsed: pristine.syntax.ParsedFile, annotation: u32) -> Vec<str> {
+    let names: Vec<str> = []
+    let pending: Vec<u32> = [annotation]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        if cur == pristine.syntax.NONE_NODE {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(SCRIPT_WRAPPER_KINDS, kind) {
+            let kids = named_children(parsed, cur)
+            let i = kids.len()
+            while i > 0 {
+                i -= 1
+                pending.push(kids[i])
+            }
+        } else if kind == SCRIPT_GENERIC_KIND {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "name") is .Some(name_node) {
+                pending.push(name_node)
+            }
+        } else if pristine.syntax.contains_str(TYPE_NAME_KINDS, kind) {
+            names.push(node_text(parsed, cur))
+        }
+    }
+    names
+}
+
+/// Resolves a JS/TS type name (optionally namespace-qualified) against import bindings.
+pub fn qualified_type(name: str, bindings: Map<str, str>) -> Option<str> {
+    let dot = name.find(".") catch { NotFound { .. } => name.len() }
+    let head = name[0..dot].clone()
+    let rest = if dot < name.len() {
+        name[(dot + 1)..name.len()].clone()
+    } else {
+        ""
+    }
+    let .Some(base) = bindings.lookup(head) else {
+        return .None
+    }
+    if rest.is_empty() {
+        .Some(base)
+    } else {
+        .Some(join_slash_inj(base, rest))
+    }
+}
+
+/// Matches a TS type annotation against `SCRIPT_ENTRY_POINTS`.
+pub fn script_entry_point(
+    parsed: pristine.syntax.ParsedFile,
+    annotation: Option<u32>,
+    bindings: Map<str, str>,
+) -> Option<str> {
+    let .Some(ann) = annotation else {
+        return .None
+    }
+    let entry_points = script_entry_point_set()
+    let names = type_names(parsed, ann)
+    for i in 0..names.len() {
+        if qualified_type(names[i], bindings) is .Some(qual) {
+            if entry_points.contains(qual) {
+                return .Some(qual)
+            }
+        }
+    }
+    .None
+}
+
+/// Innermost enclosing JS/TS class node for `node`.
+pub fn script_owning_class(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let list = ancestors(parsed, node)
+    for i in 0..list.len() {
+        if pristine.syntax.contains_str(SCRIPT_CLASS_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, list[i])) {
+            return .Some(list[i])
+        }
+    }
+    .None
+}
+
+priv fn has_property_modifier(parsed: pristine.syntax.ParsedFile, parameter: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.children(parsed, parameter)
+    for i in 0..kids.len() {
+        if pristine.syntax.contains_str(PROPERTY_MODIFIERS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Injected client bindings created by a typed TS parameter (and constructor parameter property).
+pub fn parameter_injections(
+    parsed: pristine.syntax.ParsedFile,
+    parameter: u32,
+    client: str,
+) -> Vec<InjectedClient> {
+    let .Some(name) = pristine.syntax.ParsedFile.child_by_field(parsed, parameter, "pattern") else {
+        return []
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, name) != "identifier" {
+        return []
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, parameter) else {
+        return []
+    }
+    let .Some(function) = pristine.syntax.ParsedFile.parent_of(parsed, parent) else {
+        return []
+    }
+    let parameter_name = node_text(parsed, name)
+    let line = pristine.syntax.ParsedFile.line_of(parsed, parameter)
+    let found: Vec<InjectedClient> = [
+        InjectedClient {
+            scope: function,
+            path: [parameter_name.clone()],
+            entry_point: client.clone(),
+            line: line,
+        },
+    ]
+    if script_owning_class(parsed, function) is .Some(owner) {
+        if has_property_modifier(parsed, parameter) {
+            found.push(InjectedClient {
+                scope: owner,
+                path: [RECEIVER.clone(), parameter_name],
+                entry_point: client.clone(),
+                line: line,
+            })
+        }
+    }
+    found
+}
+
+/// Injected client binding created by a typed TS class field.
+pub fn field_injections(
+    parsed: pristine.syntax.ParsedFile,
+    field: u32,
+    client: str,
+) -> Vec<InjectedClient> {
+    let .Some(name) = pristine.syntax.ParsedFile.child_by_field(parsed, field, "name") else {
+        return []
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, name) != "property_identifier" {
+        return []
+    }
+    let .Some(owner) = script_owning_class(parsed, field) else {
+        return []
+    }
+    [
+        InjectedClient {
+            scope: owner,
+            path: [RECEIVER.clone(), node_text(parsed, name)],
+            entry_point: client.clone(),
+            line: pristine.syntax.ParsedFile.line_of(parsed, field),
+        },
+    ]
+}
+
+priv fn has_any_matching_value(bindings: Map<str, str>, prefixes: Set<str>) -> bool {
+    let keys = bindings.keys_view()
+    for i in 0..keys.len() {
+        if bindings.lookup(keys[i]) is .Some(val) {
+            if prefixes.contains(val) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// All candidate JS/TS DI bindings in `parsed`.
+pub fn script_injections(parsed: pristine.syntax.ParsedFile) -> Vec<InjectedClient> {
+    let bindings = type_bindings(parsed)
+    let prefixes = script_entry_prefixes()
+    if !has_any_matching_value(bindings, prefixes) {
+        return []
+    }
+    let kinds: [str; 3] = [SCRIPT_PARAMETER_KINDS[0], SCRIPT_PARAMETER_KINDS[1], FIELD_KIND]
+    let nodes = typed_nodes(parsed, kinds)
+    let out: Vec<InjectedClient> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let .Some(client) = script_entry_point(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "type"), bindings) else {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+        let found = if pristine.syntax.contains_str(SCRIPT_PARAMETER_KINDS, kind) {
+            parameter_injections(parsed, node, client)
+        } else {
+            field_injections(parsed, node, client)
+        }
+        for j in 0..found.len() {
+            out.push(found[j].clone())
+        }
+    }
+    out
+}
+
+/// Dotted call paths inside a JS/TS scope (stopping at nested classes), normalizing `this` to `<receiver>`.
+pub fn script_callee_paths(parsed: pristine.syntax.ParsedFile, scope: u32) -> Set<str> {
+    let paths: Set<str> = Set.new()
+    let nodes = own_nodes(parsed, scope, SCRIPT_CLASS_KINDS)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call_expression" {
+            continue
+        }
+        let .Some(path) = dotted_path(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "function")) else {
+            continue
+        }
+        if path.len() > 0 && path[0] == THIS {
+            path[0] = RECEIVER.clone()
+        }
+        paths.insert(std.text.join(path, "."))
+    }
+    paths
+}
+
+/// Called injected JS/TS clients as `(entry_point, 1-based line)` pairs.
+pub fn script_injected_clients(parsed: pristine.syntax.ParsedFile) -> Vec<(str, u64)> {
+    let injections = script_injections(parsed)
+    if injections.len() == 0 {
+        return []
+    }
+    let cache: Map<u32, Set<str>> = Map.new()
+    let out: Vec<(str, u64)> = []
+    for i in 0..injections.len() {
+        let injected = injections[i]
+        let keys = match cache.lookup(injected.scope) {
+            .Some(cached) => cached,
+            .None => {
+                let computed = script_callee_paths(parsed, injected.scope)
+                cache.insert(injected.scope, computed.clone())
+                computed
+            },
+        }
+        if is_called_key(injected, keys) {
+            out.push((injected.entry_point.clone(), injected.line))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Python dependency injection
+// ============================================================================
+
+priv fn python_nested_scopes() -> Vec<str> {
+    let scopes: Vec<str> = []
+    let fks = pristine.syntax.FUNCTION_KINDS
+    for i in 0..fks.len() {
+        scopes.push(fks[i].clone())
+    }
+    scopes.push(CLASS_KIND.clone())
+    scopes
+}
+
+/// Innermost enclosing Python `class_definition` node for `node`.
+pub fn python_owning_class(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let list = ancestors(parsed, node)
+    for i in 0..list.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, list[i]) == CLASS_KIND {
+            return .Some(list[i])
+        }
+    }
+    .None
+}
+
+/// Attribute name when `target` is `<receiver>.<attr>` for the enclosing method `function`.
+pub fn receiver_attribute(
+    parsed: pristine.syntax.ParsedFile,
+    target: Option<u32>,
+    function: u32,
+) -> Option<str> {
+    let .Some(t) = target else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, t) != "attribute" {
+        return .None
+    }
+    let .Some(obj) = pristine.syntax.ParsedFile.child_by_field(parsed, t, "object") else {
+        return .None
+    }
+    let recv = receiver_name(parsed, function) ?? ""
+    if node_text(parsed, obj) != recv {
+        return .None
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, t, "attribute") {
+        .Some(attr) => .Some(node_text(parsed, attr)),
+        .None => .None,
+    }
+}
+
+/// Receiver attribute assignments (`self.x = value`) directly inside a Python method.
+pub fn receiver_stores(
+    parsed: pristine.syntax.ParsedFile,
+    function: u32,
+) -> Vec<(u32, str, Option<u32>)> {
+    if !is_method(parsed, function) {
+        return []
+    }
+    let .Some(owner) = python_owning_class(parsed, function) else {
+        return []
+    }
+    let boundaries = python_nested_scopes()
+    let nodes = own_nodes(parsed, function, boundaries.view_of())
+    let out: Vec<(u32, str, Option<u32>)> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "assignment" {
+            continue
+        }
+        let left = pristine.syntax.ParsedFile.child_by_field(parsed, node, "left")
+        let .Some(attr) = receiver_attribute(parsed, left, function) else {
+            continue
+        }
+        out.push((owner, move attr, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right")))
+    }
+    out
+}
+
+/// Resolves an annotated assignment to its owning `(class_node, attribute_name)`.
+pub fn attribute_target(
+    parsed: pristine.syntax.ParsedFile,
+    assignment: u32,
+) -> Option<(u32, str)> {
+    let left = pristine.syntax.ParsedFile.child_by_field(parsed, assignment, "left")
+    let enclosing = enclosing_functions(parsed, assignment)
+    if enclosing.len() > 0 {
+        let function = enclosing[0]
+        let .Some(attr) = receiver_attribute(parsed, left, function) else {
+            return .None
+        }
+        if !is_method(parsed, function) {
+            return .None
+        }
+        let .Some(owner) = python_owning_class(parsed, function) else {
+            return .None
+        }
+        return .Some((owner, move attr))
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, assignment) else {
+        return .None
+    }
+    let block = if pristine.syntax.ParsedFile.kind_of(parsed, parent) == "expression_statement" {
+        let .Some(gp) = pristine.syntax.ParsedFile.parent_of(parsed, parent) else {
+            return .None
+        }
+        gp
+    } else {
+        parent
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, block) != "block" {
+        return .None
+    }
+    let .Some(owner) = pristine.syntax.ParsedFile.parent_of(parsed, block) else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, owner) != CLASS_KIND {
+        return .None
+    }
+    let .Some(left_node) = left else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, left_node) != "identifier" {
+        return .None
+    }
+    .Some((owner, node_text(parsed, left_node)))
+}
+
+/// Dotted call paths inside a Python scope (stopping at nested classes), normalizing method receiver to `<receiver>`.
+pub fn python_callee_paths(parsed: pristine.syntax.ParsedFile, scope: u32) -> Set<str> {
+    let paths: Set<str> = Set.new()
+    let receivers: Map<u32, Option<str>> = Map.new()
+    let nodes = own_nodes(parsed, scope, CLASS_STOP)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call" {
+            continue
+        }
+        let .Some(path) = dotted_path(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "function")) else {
+            continue
+        }
+        let enclosing = enclosing_functions(parsed, node)
+        if enclosing.len() > 0 {
+            let func = enclosing[0]
+            let recv_opt = match receivers.lookup(func) {
+                .Some(cached) => cached,
+                .None => {
+                    let r = receiver_name(parsed, func)
+                    receivers.insert(func, r.clone())
+                    r
+                },
+            }
+            if recv_opt is .Some(recv) {
+                if path.len() > 0 && path[0] == recv {
+                    path[0] = RECEIVER.clone()
+                }
+            }
+        }
+        paths.insert(std.text.join(path, "."))
+    }
+    paths
+}
+
+priv fn python_generic_args(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    node: u32,
+) -> Option<Vec<u32>> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == PYTHON_GENERIC_KIND && parsed.nodes[node.to_u64()].named_child_count > 0 {
+        let children = named_children(parsed, node)
+        let head = qualified_callee(node_text(parsed, children[0]), bindings) ?? ""
+        if !pristine.syntax.contains_str(OPTIONAL_OR_UNION, head) {
+            return .None
+        }
+        let args: Vec<u32> = []
+        for i in 1..children.len() {
+            args.push(children[i])
+        }
+        return .Some(args)
+    }
+    if kind != "subscript" {
+        return .None
+    }
+    let head = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") {
+        .Some(v) => qualified_callee(node_text(parsed, v), bindings) ?? "",
+        .None => "",
+    }
+    if !pristine.syntax.contains_str(OPTIONAL_OR_UNION, head) {
+        return .None
+    }
+    .Some(field_children(parsed, node, "subscript"))
+}
+
+priv fn python_type_members(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    annotation: u32,
+) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let pending: Vec<u32> = [annotation]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        if cur == pristine.syntax.NONE_NODE {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if pristine.syntax.contains_str(PYTHON_WRAPPER_KINDS, kind) {
+            let kids = named_children(parsed, cur)
+            let i = kids.len()
+            while i > 0 {
+                i -= 1
+                pending.push(kids[i])
+            }
+        } else if python_generic_args(parsed, bindings, cur) is .Some(args) {
+            let i = args.len()
+            while i > 0 {
+                i -= 1
+                pending.push(args[i])
+            }
+        } else {
+            found.push(cur)
+        }
+    }
+    found
+}
+
+priv fn python_entry_point_for(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    entry_points: Set<str>,
+    annotation: Option<u32>,
+) -> Option<str> {
+    let .Some(ann) = annotation else {
+        return .None
+    }
+    let members = python_type_members(parsed, bindings, ann)
+    for i in 0..members.len() {
+        if qualified_callee(node_text(parsed, members[i]), bindings) is .Some(name) {
+            if entry_points.contains(name) {
+                return .Some(name)
+            }
+        }
+    }
+    .None
+}
+
+priv fn python_parameter_injections(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    entry_points: Set<str>,
+    parameter: u32,
+) -> Vec<InjectedClient> {
+    let .Some(ep) = python_entry_point_for(parsed, bindings, entry_points, pristine.syntax.ParsedFile.child_by_field(parsed, parameter, "type")) else {
+        return []
+    }
+    let name_opt: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, parameter, "name") {
+        .Some(n) => .Some(n),
+        .None => pristine.syntax.ParsedFile.first_named_child(parsed, parameter),
+    }
+    let .Some(name) = name_opt else {
+        return []
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, name) != "identifier" {
+        return []
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, parameter) else {
+        return []
+    }
+    let .Some(function) = pristine.syntax.ParsedFile.parent_of(parsed, parent) else {
+        return []
+    }
+    let parameter_name = node_text(parsed, name)
+    let line = pristine.syntax.ParsedFile.line_of(parsed, parameter)
+    let found: Vec<InjectedClient> = [
+        InjectedClient {
+            scope: function,
+            path: [parameter_name.clone()],
+            entry_point: ep.clone(),
+            line: line,
+        },
+    ]
+    let stores = receiver_stores(parsed, function)
+    for i in 0..stores.len() {
+        let (owner, attr, value_opt) = stores[i]
+        if value_opt is .Some(val) {
+            if node_text(parsed, val) == parameter_name {
+                found.push(InjectedClient {
+                    scope: owner,
+                    path: [RECEIVER.clone(), attr.clone()],
+                    entry_point: ep.clone(),
+                    line: line,
+                })
+            }
+        }
+    }
+    found
+}
+
+priv fn python_attribute_injections(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    entry_points: Set<str>,
+    assignment: u32,
+) -> Vec<InjectedClient> {
+    let .Some(ep) = python_entry_point_for(parsed, bindings, entry_points, pristine.syntax.ParsedFile.child_by_field(parsed, assignment, "type")) else {
+        return []
+    }
+    let .Some((owner, attr)) = attribute_target(parsed, assignment) else {
+        return []
+    }
+    [
+        InjectedClient {
+            scope: owner,
+            path: [RECEIVER.clone(), attr],
+            entry_point: ep,
+            line: pristine.syntax.ParsedFile.line_of(parsed, assignment),
+        },
+    ]
+}
+
+/// Called injected Python clients as `(entry_point, 1-based line)` pairs.
+pub fn python_injected_clients(parsed: pristine.syntax.ParsedFile) -> Vec<(str, u64)> {
+    let bindings = import_bindings(parsed)
+    let prefixes = python_entry_prefixes()
+    if !has_any_matching_value(bindings, prefixes) {
+        return []
+    }
+    let entry_points = python_entry_point_set()
+    let kinds: [str; 3] = [PYTHON_PARAMETER_KINDS[0], PYTHON_PARAMETER_KINDS[1], "assignment"]
+    let nodes = typed_nodes(parsed, kinds)
+    let candidates: Vec<InjectedClient> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let found = if pristine.syntax.contains_str(PYTHON_PARAMETER_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, node)) {
+            python_parameter_injections(parsed, bindings, entry_points, node)
+        } else {
+            python_attribute_injections(parsed, bindings, entry_points, node)
+        }
+        for j in 0..found.len() {
+            candidates.push(found[j].clone())
+        }
+    }
+    if candidates.len() == 0 {
+        return []
+    }
+    let cache: Map<u32, Set<str>> = Map.new()
+    let out: Vec<(str, u64)> = []
+    for i in 0..candidates.len() {
+        let injected = candidates[i]
+        let keys = match cache.lookup(injected.scope) {
+            .Some(cached) => cached,
+            .None => {
+                let computed = python_callee_paths(parsed, injected.scope)
+                cache.insert(injected.scope, computed.clone())
+                computed
+            },
+        }
+        if is_called_key(injected, keys) {
+            out.push((injected.entry_point.clone(), injected.line))
+        }
+    }
+    out
+}

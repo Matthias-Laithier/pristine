@@ -1,0 +1,288 @@
+namespace pristine.files
+
+@derive(Copy)
+priv struct Hunk {
+    old_count: i64,
+    start: u64,
+    new_count: u64,
+}
+
+@derive(Copy)
+priv struct HunkState {
+    in_header: bool,
+    old_remaining: i64,
+    new_remaining: i64,
+}
+
+priv fn HunkState.initial() -> HunkState {
+    HunkState { in_header: true, old_remaining: 0, new_remaining: 0 }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_str(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn split_count(part: str) -> Option<(str, str)> {
+    match find_str(part, ",") {
+        .Some(idx) => {
+            let head = part[0..idx].clone()
+            let count = part[(idx + 1)..part.len()].clone()
+            if all_ascii_digits(head) && (count.is_empty() || all_ascii_digits(count)) {
+                .Some((head, count))
+            } else {
+                .None
+            }
+        },
+        .None => {
+            if all_ascii_digits(part) {
+                .Some((part.clone(), ""))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn parse_count_u64(count: str, default_val: u64) -> Option<u64> {
+    if count.is_empty() {
+        return .Some(default_val)
+    }
+    try {
+        .Some(std.num.parse_u64(count)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_hunk_header(line: str) -> Option<Hunk> {
+    if !line.starts_with("@@ -") {
+        return .None
+    }
+    let rest = line[4..line.len()].clone()
+    let .Some(sp1) = find_str(rest, " ") else {
+        return .None
+    }
+    let old_part = rest[0..sp1].clone()
+    let after_old = rest[(sp1 + 1)..rest.len()].clone()
+    if !after_old.starts_with("+") {
+        return .None
+    }
+    let after_plus = after_old[1..after_old.len()].clone()
+    let .Some(sp2) = find_str(after_plus, " ") else {
+        return .None
+    }
+    let new_part = after_plus[0..sp2].clone()
+    let tail = after_plus[(sp2 + 1)..after_plus.len()].clone()
+    if !tail.starts_with("@@") {
+        return .None
+    }
+    let .Some((_, old_count_s)) = split_count(old_part) else {
+        return .None
+    }
+    let .Some((start_s, new_count_s)) = split_count(new_part) else {
+        return .None
+    }
+    let .Some(old_count_u) = parse_count_u64(old_count_s, 1) else {
+        return .None
+    }
+    let .Some(start) = parse_count_u64(start_s, 0) else {
+        return .None
+    }
+    let .Some(new_count) = parse_count_u64(new_count_s, 1) else {
+        return .None
+    }
+    .Some(Hunk {
+        old_count: old_count_u.to_i64(),
+        start,
+        new_count,
+    })
+}
+
+priv fn trim_end_tabs(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\t' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_end_cr_line(s: str) -> str {
+    let end = s.len()
+    if end > 0 && s.byte(end - 1) == '\r' {
+        s[0..(end - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_diff_file_path(root: str, line: str) -> Option<str> {
+    let body = if line.starts_with("+++ ") {
+        line[4..line.len()].clone()
+    } else {
+        line.clone()
+    }
+    body = trim_end_tabs(body)
+    if body.len() > 1 && body.starts_with("\"") && body.ends_with("\"") {
+        let inner = body[1..(body.len() - 1)].clone()
+        body = unescape_git_path(inner)
+    }
+    if !body.starts_with("b/") {
+        return .None
+    }
+    .Some(join_path(root, body[2..body.len()].clone()))
+}
+
+// Parses unified diff hunks into a map of resolved file path -> 1-based added/modified line numbers.
+pub fn parse_unified_hunks(root: str, patch: str) -> Map<str, Set<u64>> {
+    let result: Map<str, Set<u64>> = Map.new()
+    let current: Option<str> = .None
+    let state = HunkState.initial()
+    let lines = patch.split("\n")
+    for i in 0..lines.len() {
+        let line = trim_end_cr_line(lines[i])
+        if line.starts_with("diff --git ") {
+            current = .None
+            state = HunkState.initial()
+        } else if state.in_header && line.starts_with("+++ ") {
+            current = parse_diff_file_path(root, line)
+            match current {
+                .Some(ref_path) => {
+                    if !result.contains(ref_path) {
+                        result.insert(ref_path.clone(), Set.new())
+                    }
+                },
+                .None => {},
+            }
+        } else {
+            match current {
+                .Some(ref_path) => {
+                    match parse_hunk_header(line) {
+                        .Some(hunk) => {
+                            let set = match result.lookup(ref_path) {
+                                .Some(existing) => existing,
+                                .None => Set.new(),
+                            }
+                            let end = hunk.start + hunk.new_count
+                            for ln in hunk.start..end {
+                                let _ = set.insert(ln)
+                            }
+                            result.insert(ref_path.clone(), set)
+                            state = HunkState {
+                                in_header: hunk.old_count == 0 && hunk.new_count == 0,
+                                old_remaining: hunk.old_count,
+                                new_remaining: hunk.new_count.to_i64(),
+                            }
+                        },
+                        .None => {
+                            if !state.in_header {
+                                if line.starts_with("-") || line.starts_with(" ") {
+                                    state.old_remaining -= 1
+                                }
+                                if line.starts_with("+") || line.starts_with(" ") {
+                                    state.new_remaining -= 1
+                                }
+                                state.in_header = state.old_remaining <= 0 && state.new_remaining <= 0
+                            }
+                        },
+                    }
+                },
+                .None => {
+                    if !state.in_header {
+                        if line.starts_with("-") || line.starts_with(" ") {
+                            state.old_remaining -= 1
+                        }
+                        if line.starts_with("+") || line.starts_with(" ") {
+                            state.new_remaining -= 1
+                        }
+                        state.in_header = state.old_remaining <= 0 && state.new_remaining <= 0
+                    }
+                },
+            }
+        }
+    }
+    result
+}
+
+priv fn line_diff_args(target: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--diff-filter=ACMR",
+    ]
+    for i in 0..target.len() {
+        args.push(target[i].clone())
+    }
+    args.push("--")
+    args
+}
+
+// Returns 1-based added/modified line numbers per file for `--diff-lines`.
+pub fn git_diff_added_lines(cwd: str, diff_ref: Option<str>) -> Option<Map<str, Set<u64>>> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(root) = git_repo_root(cwd) else {
+        return .None
+    }
+    let .Some(target) = resolve_diff_target(root, diff_ref) else {
+        return .None
+    }
+    let .Some(patch) = run_git(root, line_diff_args(target)) else {
+        return .None
+    }
+    .Some(parse_unified_hunks(root, patch))
+}
+
+// Returns line ranges per changed file; `.None` means an untracked file (all lines changed).
+pub fn git_diff_line_ranges(cwd: str, diff_ref: Option<str>) -> Option<Map<str, Option<Set<u64>>>> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(root) = git_repo_root(cwd) else {
+        return .None
+    }
+    let .Some(target) = resolve_diff_target(root, diff_ref) else {
+        return .None
+    }
+    let .Some(patch) = run_git(root, line_diff_args(target)) else {
+        return .None
+    }
+    let .Some(untracked) = git_ls_files(root, ["--others", "--exclude-standard"]) else {
+        return .None
+    }
+    let parsed = parse_unified_hunks(root, patch)
+    let out: Map<str, Option<Set<u64>>> = Map.new()
+    let keys = parsed.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        match parsed.lookup(k) {
+            .Some(lines) => out.insert(k.clone(), .Some(lines)),
+            .None => {},
+        }
+    }
+    for i in 0..untracked.len() {
+        let full = join_path(root, untracked[i])
+        if is_file(full) {
+            out.insert(full, .None)
+        }
+    }
+    .Some(out)
+}

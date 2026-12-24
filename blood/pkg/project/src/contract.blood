@@ -1,0 +1,344 @@
+namespace pristine.project
+
+// Repo contract parser & loader (pristine.toml / [tool.pristine]).
+// Mirrors src/project/contract.rs and src/project/contract/parse.rs.
+
+pub const CONTRACT_FILE: str = "pristine.toml"
+pub const PYPROJECT_FILE: str = "pyproject.toml"
+
+priv const TOP_LEVEL_KEYS: str = "exclude service_dirs layers isolated boundaries forbidden_imports path_files entrypoints ownership"
+priv const BOUNDARY_KEYS: str = "from forbid reason"
+priv const FORBIDDEN_IMPORT_KEYS: str = "module reason allow_in"
+priv const OWNERSHIP_KEYS: str = "only_in calls imports reason"
+
+pub struct BoundaryRule {
+    pub source: str,
+    pub forbid: Vec<str>,
+}
+
+pub struct OwnershipRule {
+    pub only_in: Vec<str>,
+}
+
+pub struct RepoContract {
+    pub source_path: Option<str>,
+    pub root_dir: Option<str>,
+    pub exclude: Vec<str>,
+    pub isolated: Vec<str>,
+    pub boundaries: Vec<BoundaryRule>,
+    pub ownership: Vec<OwnershipRule>,
+}
+
+pub fn RepoContract.empty() -> RepoContract {
+    RepoContract {
+        source_path: .None,
+        root_dir: .None,
+        exclude: [],
+        isolated: [],
+        boundaries: [],
+        ownership: [],
+    }
+}
+
+pub struct ContractError {
+    pub path: str,
+    pub message: str,
+}
+
+priv fn contract_err(path: str, message: str) -> ContractError {
+    ContractError { path: path.clone(), message: message.clone() }
+}
+
+priv fn parse_string_list(tbl: Vec<DocField>, key: str, path: str, section: str) -> Result<Vec<str>, ContractError> {
+    let .Some(val) = obj_get(tbl, key) else {
+        return .Ok([])
+    }
+    let .Array { items } = val else {
+        return .Err(contract_err(path, "${section}.${key} must be a list of non-empty strings"))
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .Str { v } => {
+                let t = v.trim()
+                if t.is_empty() {
+                    return .Err(contract_err(path, "${section}.${key} must be a list of non-empty strings"))
+                }
+                out.push(t)
+            },
+            _ => return .Err(contract_err(path, "${section}.${key} must be a list of non-empty strings")),
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_required_string(tbl: Vec<DocField>, key: str, path: str, section: str) -> Result<str, ContractError> {
+    match obj_get(tbl, key) {
+        .Some(.Str { v }) => {
+            let t = v.trim()
+            if t.is_empty() {
+                .Err(contract_err(path, "${section}.${key} must be a non-empty string"))
+            } else {
+                .Ok(t)
+            }
+        },
+        _ => .Err(contract_err(path, "${section}.${key} must be a non-empty string")),
+    }
+}
+
+priv fn parse_optional_string(tbl: Vec<DocField>, key: str, path: str, section: str) -> Result<str, ContractError> {
+    match obj_get(tbl, key) {
+        .None => .Ok(""),
+        .Some(.Str { v }) => .Ok(v.trim()),
+        .Some(_) => .Err(contract_err(path, "${section}.${key} must be a string")),
+    }
+}
+
+priv fn check_allowed_keys(tbl: Vec<DocField>, allowed: str, path: str, section: str) -> Result<(), ContractError> {
+    let unknown: Vec<str> = []
+    for i in 0..tbl.len() {
+        if !contains_word(allowed, tbl[i].key) {
+            unknown.push(tbl[i].key.clone())
+        }
+    }
+    if unknown.is_empty() {
+        return .Ok(())
+    }
+    let dedup = vec_dedup_sorted(mut unknown)
+    .Err(contract_err(path, "unknown key in ${section}: ${std.text.join(dedup, ", ")}"))
+}
+
+priv fn parse_table_list(tbl: Vec<DocField>, key: str, path: str) -> Result<Vec<Vec<DocField>>, ContractError> {
+    let .Some(val) = obj_get(tbl, key) else {
+        return .Ok([])
+    }
+    let .Array { items } = val else {
+        return .Err(contract_err(path, "${key} must be a list of tables"))
+    }
+    let out: Vec<Vec<DocField>> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .Object { fields } => out.push(fields.clone()),
+            _ => return .Err(contract_err(path, "${key} must be a list of tables")),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn parse_contract(raw: Vec<DocField>, path: str, root_dir: Option<str>) -> Result<RepoContract, ContractError> {
+    match check_allowed_keys(raw, TOP_LEVEL_KEYS, path, "pristine contract") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    let boundaries: Vec<BoundaryRule> = []
+    let b_tables = match parse_table_list(raw, "boundaries", path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..b_tables.len() {
+        let entry = b_tables[i]
+        let section = "boundaries[${i}]"
+        match check_allowed_keys(entry, BOUNDARY_KEYS, path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        let source = match parse_required_string(entry, "from", path, section) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let forbid = match parse_string_list(entry, "forbid", path, section) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        if forbid.is_empty() {
+            return .Err(contract_err(path, "${section}.forbid must list at least one glob pattern"))
+        }
+        match parse_optional_string(entry, "reason", path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        boundaries.push(BoundaryRule { source, forbid })
+    }
+
+    let f_tables = match parse_table_list(raw, "forbidden_imports", path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..f_tables.len() {
+        let entry = f_tables[i]
+        let section = "forbidden_imports[${i}]"
+        match check_allowed_keys(entry, FORBIDDEN_IMPORT_KEYS, path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        match parse_required_string(entry, "module", path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        match parse_optional_string(entry, "reason", path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        match parse_string_list(entry, "allow_in", path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    let ownership: Vec<OwnershipRule> = []
+    let o_tables = match parse_table_list(raw, "ownership", path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..o_tables.len() {
+        let entry = o_tables[i]
+        let section = "ownership[${i}]"
+        match check_allowed_keys(entry, OWNERSHIP_KEYS, path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        let only_in = match parse_string_list(entry, "only_in", path, section) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        if only_in.is_empty() {
+            return .Err(contract_err(path, "${section}.only_in must list at least one glob pattern"))
+        }
+        let calls = match parse_string_list(entry, "calls", path, section) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        let imports = match parse_string_list(entry, "imports", path, section) {
+            .Ok(im) => im,
+            .Err(e) => return .Err(e),
+        }
+        if calls.is_empty() && imports.is_empty() {
+            return .Err(contract_err(path, "${section} must list at least one of calls or imports"))
+        }
+        match parse_optional_string(entry, "reason", path, section) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        ownership.push(OwnershipRule { only_in })
+    }
+
+    let exclude = match parse_string_list(raw, "exclude", path, "pristine contract") {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    match parse_string_list(raw, "service_dirs", path, "pristine contract") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match parse_string_list(raw, "layers", path, "pristine contract") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let isolated = match parse_string_list(raw, "isolated", path, "pristine contract") {
+        .Ok(x) => x,
+        .Err(e) => return .Err(e),
+    }
+    match parse_string_list(raw, "path_files", path, "pristine contract") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match parse_string_list(raw, "entrypoints", path, "pristine contract") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    .Ok(RepoContract {
+        source_path: .Some(path.clone()),
+        root_dir: root_dir.clone(),
+        exclude,
+        isolated,
+        boundaries,
+        ownership,
+    })
+}
+
+priv fn read_toml_contract(file: str, shown: str) -> Result<Vec<DocField>, ContractError> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(contract_err(shown, "could not read ${shown}")),
+        std.Malformed { .. } => return .Err(contract_err(shown, "invalid UTF-8 in ${shown}")),
+    }
+    match parse_toml_doc(text) {
+        .Ok(doc) => .Ok(doc),
+        .Err(err) => .Err(contract_err(shown, "invalid TOML in ${shown}: ${err}")),
+    }
+}
+
+priv fn contract_in_dir(dir: str) -> Result<Option<RepoContract>, ContractError> needs { std.sys.Fs } {
+    let current = pristine.files.current_dir()
+    let dedicated = join(dir, CONTRACT_FILE)
+    if pristine.files.is_file(dedicated) {
+        let shown = relative_display(pristine.files.realpath(dedicated), current)
+        let doc = match read_toml_contract(dedicated, shown) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        return match parse_contract(doc, shown, .Some(dir.clone())) {
+            .Ok(c) => .Ok(.Some(c)),
+            .Err(e) => .Err(e),
+        }
+    }
+    let pyproject = join(dir, PYPROJECT_FILE)
+    if !pristine.files.is_file(pyproject) {
+        return .Ok(.None)
+    }
+    let shown = relative_display(pristine.files.realpath(pyproject), current)
+    let doc = match read_toml_contract(pyproject, shown) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let tool_tbl = doc_table(doc, "tool")
+    let .Some(pristine_val) = obj_get(tool_tbl, "pristine") else {
+        return .Ok(.None)
+    }
+    let .Object { fields: section } = pristine_val else {
+        return .Err(contract_err(shown, "[tool.pristine] must be a TOML table"))
+    }
+    match parse_contract(section, shown, .Some(dir.clone())) {
+        .Ok(c) => .Ok(.Some(c)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn search_directories(start: str) -> Vec<str> needs { std.sys.Fs } {
+    let resolved = pristine.files.realpath(start)
+    let dir = if pristine.files.is_dir(resolved) {
+        resolved
+    } else {
+        let parent = dirname(resolved)
+        if parent.is_empty() { "/" } else { parent }
+    }
+    let out: Vec<str> = []
+    let cur = dir.clone()
+    loop {
+        out.push(cur.clone())
+        if pristine.files.path_exists(join(cur, ".git")) {
+            break
+        }
+        let parent = dirname(cur)
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    out
+}
+
+pub fn load_contract(start: str) -> Result<RepoContract, ContractError> needs { std.sys.Fs } {
+    let dirs = search_directories(start)
+    for i in 0..dirs.len() {
+        match contract_in_dir(dirs[i]) {
+            .Ok(.Some(c)) => return .Ok(c),
+            .Ok(.None) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(RepoContract.empty())
+}

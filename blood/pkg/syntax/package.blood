@@ -1,0 +1,23 @@
+Package {
+    name: "pristine_syntax"
+    version: "0.26.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "pts_parse",
+            "pts_result_node_count",
+            "pts_result_copy_nodes",
+            "pts_result_free",
+            "pts_symbol_count",
+            "pts_symbol_name",
+            "pts_symbol_is_named",
+            "pts_field_count",
+            "pts_field_name",
+            "pts_id_for_kind",
+        ]
+    }
+    deps: [
+        Dep { name: "pristine_ts_ffi", allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

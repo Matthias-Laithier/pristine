@@ -1,0 +1,187 @@
+/// Low-level Tree-sitter C FFI bindings and flat-CST decoder.
+namespace pristine.ts_ffi
+
+/// Language identifier for Python.
+pub const LANG_PYTHON: u32 = 0
+/// Language identifier for TypeScript.
+pub const LANG_TYPESCRIPT: u32 = 1
+/// Language identifier for TSX.
+pub const LANG_TSX: u32 = 2
+/// Language identifier for JavaScript.
+pub const LANG_JAVASCRIPT: u32 = 3
+/// Language identifier for Rust.
+pub const LANG_RUST: u32 = 4
+
+/// Sentinel node index indicating no parent or sibling.
+pub const NONE_NODE: u32 = 0xFFFF_FFFF
+
+/// Node flag: named CST node.
+pub const FLAG_NAMED: u32 = 1
+/// Node flag: ERROR node.
+pub const FLAG_ERROR: u32 = 2
+/// Node flag: node or descendant contains a syntax error.
+pub const FLAG_HAS_ERROR: u32 = 4
+/// Node flag: MISSING node inserted by error recovery.
+pub const FLAG_MISSING: u32 = 8
+/// Node flag: extra node such as a comment.
+pub const FLAG_EXTRA: u32 = 16
+
+priv const NODE_BYTES: u64 = 64
+
+/// Decoded flat Tree-sitter CST node record (64 bytes in C ABI).
+@derive(Copy, Eq)
+pub struct RawNode {
+    pub kind_id: u16,
+    pub field_id: u16,
+    pub flags: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_row: u32,
+    pub start_col: u32,
+    pub end_row: u32,
+    pub end_col: u32,
+    pub parent: u32,
+    pub first_child: u32,
+    pub next_sibling: u32,
+    pub prev_sibling: u32,
+    pub next_named_sibling: u32,
+    pub prev_named_sibling: u32,
+    pub child_count: u32,
+    pub named_child_count: u32,
+}
+
+/// Foreign C service backed by `c/ts_bridge.c`.
+pub extern service TsC {
+    fn parse(lang_id: u32, src: [u8]) -> u64 = "pts_parse";
+    fn result_node_count(handle: u64) -> u64 = "pts_result_node_count";
+    fn result_copy_nodes(handle: u64, mut dst: [u8]) -> u64 = "pts_result_copy_nodes";
+    fn result_free(handle: u64) = "pts_result_free";
+    fn symbol_count(lang_id: u32) -> u32 = "pts_symbol_count";
+    fn symbol_name(lang_id: u32, sym_id: u32, mut dst: [u8]) -> u64 = "pts_symbol_name";
+    fn symbol_is_named(lang_id: u32, sym_id: u32) -> u32 = "pts_symbol_is_named";
+    fn field_count(lang_id: u32) -> u32 = "pts_field_count";
+    fn field_name(lang_id: u32, field_id: u32, mut dst: [u8]) -> u64 = "pts_field_name";
+    fn id_for_kind(lang_id: u32, name: [u8], named: u32) -> u32 = "pts_id_for_kind";
+}
+
+priv fn read_u32_le(buf: [u8], offset: u64) -> u32 {
+    let b0: u32 = buf[offset].to_u32()
+    let b1: u32 = buf[offset + 1].to_u32()
+    let b2: u32 = buf[offset + 2].to_u32()
+    let b3: u32 = buf[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn decode_node(buf: [u8], offset: u64) -> RawNode {
+    let w0 = read_u32_le(buf, offset)
+    RawNode {
+        kind_id: (w0 & 0xFFFF).to_u16(),
+        field_id: ((w0 >> 16) & 0xFFFF).to_u16(),
+        flags: read_u32_le(buf, offset + 4),
+        start_byte: read_u32_le(buf, offset + 8),
+        end_byte: read_u32_le(buf, offset + 12),
+        start_row: read_u32_le(buf, offset + 16),
+        start_col: read_u32_le(buf, offset + 20),
+        end_row: read_u32_le(buf, offset + 24),
+        end_col: read_u32_le(buf, offset + 28),
+        parent: read_u32_le(buf, offset + 32),
+        first_child: read_u32_le(buf, offset + 36),
+        next_sibling: read_u32_le(buf, offset + 40),
+        prev_sibling: read_u32_le(buf, offset + 44),
+        next_named_sibling: read_u32_le(buf, offset + 48),
+        prev_named_sibling: read_u32_le(buf, offset + 52),
+        child_count: read_u32_le(buf, offset + 56),
+        named_child_count: read_u32_le(buf, offset + 60),
+    }
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+priv fn decode_c_string(buf: [u8], len: u64) -> str {
+    std.text.from_utf8_lossy(buf[0..len])
+}
+
+/// Parses `src` with the Tree-sitter grammar identified by `lang_id` into a flat preorder CST.
+pub fn parse_raw(lang_id: u32, src: [u8]) -> Vec<RawNode> needs { TsC } {
+    let handle = TsC.parse(lang_id, src)
+    if handle == 0 {
+        return []
+    }
+    defer {
+        TsC.result_free(handle)
+    }
+    let count = TsC.result_node_count(handle)
+    if count == 0 {
+        return []
+    }
+    let byte_len = count * NODE_BYTES
+    let buf: Vec<u8> = alloc_zero_bytes(byte_len)
+    let copied = TsC.result_copy_nodes(handle, mut buf.items.slice_mut(0, byte_len))
+    let decoded_count = copied / NODE_BYTES
+    let nodes: Vec<RawNode> = Vec.with_capacity(decoded_count)
+    for i in 0..decoded_count {
+        nodes.push(decode_node(buf.view_of(), i * NODE_BYTES))
+    }
+    nodes
+}
+
+/// Returns the symbol name table indexed by `kind_id` for `lang_id`.
+pub fn symbol_names(lang_id: u32) -> Vec<str> needs { TsC } {
+    let count = TsC.symbol_count(lang_id).to_u64()
+    let names: Vec<str> = Vec.with_capacity(count)
+    let scratch: Vec<u8> = alloc_zero_bytes(256)
+    for i in 0..count {
+        let len = TsC.symbol_name(lang_id, i.to_u32(), mut scratch.items.slice_mut(0, scratch.len()))
+        if len > scratch.len() {
+            let big: Vec<u8> = alloc_zero_bytes(len)
+            let copied = TsC.symbol_name(lang_id, i.to_u32(), mut big.items.slice_mut(0, len))
+            names.push(decode_c_string(big.view_of(), copied))
+        } else {
+            names.push(decode_c_string(scratch.view_of(), len))
+        }
+    }
+    names
+}
+
+/// Returns whether `sym_id` represents a named grammar symbol in `lang_id`.
+pub fn symbol_is_named(lang_id: u32, sym_id: u16) -> bool needs { TsC } {
+    TsC.symbol_is_named(lang_id, sym_id.to_u32()) != 0
+}
+
+/// Returns the field name table indexed by `field_id` for `lang_id` (index 0 is empty).
+pub fn field_names(lang_id: u32) -> Vec<str> needs { TsC } {
+    let count = TsC.field_count(lang_id).to_u64()
+    let names: Vec<str> = Vec.with_capacity(count + 1)
+    let scratch: Vec<u8> = alloc_zero_bytes(256)
+    for i in 0..=count {
+        let len = TsC.field_name(lang_id, i.to_u32(), mut scratch.items.slice_mut(0, scratch.len()))
+        if len == 0 {
+            names.push("")
+        } else if len > scratch.len() {
+            let big: Vec<u8> = alloc_zero_bytes(len)
+            let copied = TsC.field_name(lang_id, i.to_u32(), mut big.items.slice_mut(0, len))
+            names.push(decode_c_string(big.view_of(), copied))
+        } else {
+            names.push(decode_c_string(scratch.view_of(), len))
+        }
+    }
+    names
+}
+
+/// Looks up the numeric symbol ID for a grammar kind name, or `None` if absent.
+pub fn id_for_kind(lang_id: u32, name: str, named: bool) -> Option<u16> needs { TsC } {
+    let bytes = std.bytes.of_str(name)
+    let flag: u32 = if named { 1 } else { 0 }
+    let raw = TsC.id_for_kind(lang_id, bytes.view_of(), flag)
+    if raw == 0xFFFF {
+        .None
+    } else {
+        .Some(raw.to_u16())
+    }
+}

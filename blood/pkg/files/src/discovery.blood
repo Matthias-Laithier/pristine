@@ -1,0 +1,307 @@
+namespace pristine.files
+
+pub struct DiscoveryResult {
+    pub files: Vec<str>,
+    pub missing: Vec<str>,
+    pub stats: Map<str, FileStat>,
+}
+
+priv fn has_ignored_parent_segment(name: str) -> bool {
+    let .Some((parent, _)) = rsplit_once(name, '/') else {
+        return false
+    }
+    let parts = parent.split("/")
+    for i in 0..parts.len() {
+        if is_ignored_dir_name(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_target(name: str, target: str) -> bool {
+    let t = trim_end_slashes(target)
+    name == t || (name.starts_with(t) && name.len() > t.len() && name.byte(t.len()) == '/')
+}
+
+priv fn matches_any_target(name: str, targets: Vec<str>) -> bool {
+    if targets.is_empty() {
+        return true
+    }
+    for i in 0..targets.len() {
+        if matches_target(name, targets[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_directory(base: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let subdirs: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let name = entry.name
+        if name.starts_with(".") {
+            continue
+        }
+        let full = join_path(base, name)
+        match entry.kind {
+            .Dir => {
+                if !is_ignored_dir_name(name) {
+                    subdirs.push(full)
+                }
+            },
+            .File => {
+                out.push(full)
+            },
+            .Symlink => {
+                if is_file(full) {
+                    out.push(full)
+                }
+            },
+            .Other => {},
+        }
+    }
+    for i in 0..subdirs.len() {
+        scan_directory(subdirs[i], mut out)
+    }
+}
+
+pub fn walked_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    scan_directory(dir, mut out)
+    out
+}
+
+priv struct GitGroup {
+    root: str,
+    entries: Vec<str>,
+    targets: Vec<str>,
+}
+
+priv fn push_git_group(mut groups: Vec<GitGroup>, root: str, orig_dir: str, rel_target: str) {
+    for i in 0..groups.len() {
+        if groups[i].root == root {
+            groups[i].entries.push(orig_dir.clone())
+            if !rel_target.is_empty() {
+                groups[i].targets.push(rel_target.clone())
+            }
+            return
+        }
+    }
+    let targets: Vec<str> = []
+    if !rel_target.is_empty() {
+        targets.push(rel_target.clone())
+    }
+    groups.push(GitGroup {
+        root: root.clone(),
+        entries: [orig_dir.clone()],
+        targets,
+    })
+}
+
+priv fn record_and_show(
+    full_path: str,
+    current: str,
+    matcher: ExcludeMatcher,
+    mut seen: Set<str>,
+    mut stats: Map<str, FileStat>,
+    mut kept: Vec<str>,
+) needs { std.sys.Fs } {
+    let resolved = realpath(full_path)
+    let st_opt = lstat_path(resolved)
+    match st_opt {
+        .Some(st) => {
+            if st.is_file {
+                stats.insert(resolved.clone(), st)
+            }
+        },
+        .None => {},
+    }
+    let shown = relative_to(resolved, current)
+    if matcher.is_match(shown) {
+        return
+    }
+    if seen.insert(shown.clone()) {
+        if !stats.contains(shown) {
+            match st_opt {
+                .Some(st) => {
+                    if st.is_file {
+                        stats.insert(shown.clone(), st)
+                    }
+                },
+                .None => {},
+            }
+        }
+        kept.push(shown)
+    }
+}
+
+pub fn expand_paths(paths: Vec<str>, excludes: Vec<str>) -> DiscoveryResult needs { std.sys.Fs, std.sys.Process } {
+    let current = current_dir()
+    let matcher = exclude_matcher(excludes)
+    let missing: Vec<str> = []
+    let raw_files: Vec<str> = []
+    let groups: Vec<GitGroup> = []
+    let ungrouped: Vec<str> = []
+
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if is_file(p) {
+            raw_files.push(p.clone())
+        } else if is_dir(p) {
+            let resolved = realpath(p)
+            match git_repo_root(resolved) {
+                .Some(root) => {
+                    let rel = relative_to(resolved, root)
+                    let target = if rel == "." { "" } else { rel }
+                    push_git_group(mut groups, root, p, target)
+                },
+                .None => {
+                    ungrouped.push(p.clone())
+                },
+            }
+        } else {
+            missing.push(relative_to(realpath(p), current))
+        }
+    }
+
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let has_root_target = g.targets.len() < g.entries.len()
+        match git_unignored_files(g.root) {
+            .Some(listed) => {
+                for j in 0..listed.len() {
+                    let name = listed[j]
+                    if has_ignored_parent_segment(name) {
+                        continue
+                    }
+                    if !has_root_target && !matches_any_target(name, g.targets) {
+                        continue
+                    }
+                    let full = join_path(g.root, name)
+                    if is_file(full) {
+                        raw_files.push(full)
+                    }
+                }
+            },
+            .None => {
+                for j in 0..g.entries.len() {
+                    ungrouped.push(g.entries[j].clone())
+                }
+            },
+        }
+    }
+
+    for i in 0..ungrouped.len() {
+        scan_directory(ungrouped[i], mut raw_files)
+    }
+
+    let seen: Set<str> = Set.new()
+    let stats: Map<str, FileStat> = Map.new()
+    let files: Vec<str> = []
+    for i in 0..raw_files.len() {
+        let abs = join_path(current, raw_files[i])
+        record_and_show(abs, current, matcher, mut seen, mut stats, mut files)
+    }
+    files.sort()
+    DiscoveryResult { files, missing, stats }
+}
+
+priv fn anchor_of(path: str) -> str needs { std.sys.Fs } {
+    if is_dir(path) {
+        return path.clone()
+    }
+    let parent = dirname(path)
+    if parent.is_empty() { "." } else { parent }
+}
+
+priv fn changed_anchor(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for i in 0..paths.len() {
+        if path_exists(paths[i]) {
+            return anchor_of(paths[i])
+        }
+    }
+    "."
+}
+
+pub fn discover_changed(
+    paths: Vec<str>,
+    diff_ref: Option<str>,
+    excludes: Vec<str>,
+) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let anchor = changed_anchor(paths)
+    let .Some(changed) = git_changed_files(anchor, diff_ref) else {
+        return .None
+    }
+    let root = git_repo_root(anchor)
+    let current = current_dir()
+    let matcher = exclude_matcher(excludes)
+    let allowed: Option<Set<str>> = if paths.is_empty() {
+        .None
+    } else {
+        let discovered = expand_paths(paths, excludes)
+        let s: Set<str> = Set.new()
+        for i in 0..discovered.files.len() {
+            let _ = s.insert(discovered.files[i].clone())
+        }
+        .Some(s)
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..changed.len() {
+        let file = changed[i]
+        let rel = match root {
+            .Some(r) => relative_to(file, r),
+            .None => file.clone(),
+        }
+        if is_vendored_path(rel) || is_cache_path(rel) {
+            continue
+        }
+        let shown = relative_to(realpath(file), current)
+        if matcher.is_match(shown) {
+            continue
+        }
+        match allowed {
+            .Some(s) => {
+                if !s.contains(shown) {
+                    continue
+                }
+            },
+            .None => {},
+        }
+        if seen.insert(shown.clone()) {
+            out.push(shown)
+        }
+    }
+    out.sort()
+    .Some(out)
+}
+
+pub fn discover_changed_lines(
+    paths: Vec<str>,
+    diff_ref: Option<str>,
+) -> Option<Map<str, Option<Set<u64>>>> needs { std.sys.Fs, std.sys.Process } {
+    let anchor = changed_anchor(paths)
+    let .Some(raw) = git_diff_line_ranges(anchor, diff_ref) else {
+        return .None
+    }
+    let current = current_dir()
+    let out: Map<str, Option<Set<u64>>> = Map.new()
+    let keys = raw.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let shown = relative_to(realpath(k), current)
+        match raw.lookup(k) {
+            .Some(entry) => out.insert(shown, entry),
+            .None => {},
+        }
+    }
+    .Some(out)
+}

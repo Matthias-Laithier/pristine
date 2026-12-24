@@ -1,0 +1,113 @@
+namespace pristine.model
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FindingKind {
+    Code,
+    Verification,
+}
+
+pub fn FindingKind.as_str(k: FindingKind) -> str {
+    match k {
+        .Code => "code",
+        .Verification => "verification",
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct Finding {
+    pub path: str,
+    pub line: u64,
+    pub check_id: str,
+    pub severity: Severity,
+    pub message: str,
+    pub kind: FindingKind,
+}
+
+pub fn Finding.code(
+    path: str,
+    line: u64,
+    check_id: str,
+    severity: Severity,
+    message: str,
+) -> Finding {
+    Finding {
+        path: path.clone(),
+        line: line,
+        check_id: check_id.clone(),
+        severity: severity,
+        message: message.clone(),
+        kind: .Code,
+    }
+}
+
+pub fn Finding.verification(
+    path: str,
+    line: u64,
+    check_id: str,
+    severity: Severity,
+    message: str,
+) -> Finding {
+    Finding {
+        path: path.clone(),
+        line: line,
+        check_id: check_id.clone(),
+        severity: severity,
+        message: message.clone(),
+        kind: .Verification,
+    }
+}
+
+pub fn Finding.error(
+    path: str,
+    line: u64,
+    check_id: str,
+    message: str,
+) -> Finding {
+    Finding.code(path, line, check_id, .Error, message)
+}
+
+pub fn Finding.warning(
+    path: str,
+    line: u64,
+    check_id: str,
+    message: str,
+) -> Finding {
+    Finding.code(path, line, check_id, .Warning, message)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limit {
+    pub target: u64,
+    pub hard: u64,
+}
+
+pub fn Limit.new(target: u64, hard: u64) -> Limit {
+    Limit { target: target, hard: hard }
+}
+
+pub fn Limit.severity_for(lim: Limit, measured: u64) -> Option<Severity> {
+    if measured > lim.hard {
+        .Some(.Error)
+    } else if measured > lim.target {
+        .Some(.Warning)
+    } else {
+        .None
+    }
+}
+
+pub fn Limit.describe(lim: Limit) -> str {
+    "target ${lim.target}, hard limit ${lim.hard}"
+}

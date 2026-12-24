@@ -1,0 +1,254 @@
+namespace pristine.syntax.blood_lang
+
+priv fn count_kind(res: ParseResult, kind_id: u16) -> u64 {
+    let n: u64 = 0
+    for i in 0..res.nodes.len() {
+        if res.nodes[i].kind_id == kind_id { n += 1 }
+    }
+    n
+}
+
+priv fn check_invariants(res: ParseResult) {
+    assert res.nodes.len() > 0
+    assert res.nodes[0].kind_id == BK_SOURCE_FILE
+    assert res.nodes[0].parent == NONE_NODE
+
+    for i in 0..res.nodes.len() {
+        let node = res.nodes[i]
+        assert node.end_byte >= node.start_byte
+        if i > 0 {
+            assert node.parent != NONE_NODE
+            assert node.parent.to_u64() < res.nodes.len()
+        }
+        let child = node.first_child
+        let seen_all: u64 = 0
+        let seen_named: u64 = 0
+        let prev_all: u32 = NONE_NODE
+        let prev_named: u32 = NONE_NODE
+        while child != NONE_NODE {
+            let c = res.nodes[child.to_u64()]
+            assert c.parent == i.to_u32()
+            assert c.prev_sibling == prev_all
+            assert c.start_byte >= node.start_byte
+            assert c.end_byte <= node.end_byte
+            if (c.flags & FLAG_NAMED) != 0 {
+                assert c.prev_named_sibling == prev_named
+                if prev_named != NONE_NODE {
+                    assert res.nodes[prev_named.to_u64()].next_named_sibling == child
+                }
+                prev_named = child
+                seen_named += 1
+            } else {
+                assert c.prev_named_sibling == NONE_NODE
+                assert c.next_named_sibling == NONE_NODE
+            }
+            prev_all = child
+            child = c.next_sibling
+            seen_all += 1
+            assert seen_all <= res.nodes.len()
+        }
+        assert seen_all == node.child_count.to_u64()
+        assert seen_named == node.named_child_count.to_u64()
+        if prev_named != NONE_NODE {
+            assert res.nodes[prev_named.to_u64()].next_named_sibling == NONE_NODE
+        }
+    }
+}
+
+test "blood_nodes kind lookup round-trips" {
+    assert kind_name(BK_SOURCE_FILE) == "source_file"
+    assert kind_name(BK_FUNCTION_ITEM) == "function_item"
+    assert kind_name(BK_LINE_COMMENT) == "line_comment"
+    assert kind_name(BK_DOC_COMMENT) == "doc_comment"
+    assert kind_name(BK_ERROR) == "ERROR"
+    assert field_name(BF_NAME) == "name"
+    assert field_name(BF_BODY) == "body"
+    assert kind_id_for("struct_item") == .Some(BK_STRUCT_ITEM)
+    assert kind_id_for("dot_call_expression") == .Some(BK_DOT_CALL_EXPRESSION)
+    assert kind_id_for("definitely_not_a_kind") == .None
+}
+
+test "lexer distinguishes strings, interpolation, raw, block, and comments" {
+    let src = "/// doc\n// line\n\"plain\" \"hi $$name\" \"$$$$literal\" r#\"raw\"# \"\"\"\nblock\n\"\"\"\n"
+    let toks = tokenize(src)
+    assert toks[0].kind == .DocComment
+    assert toks[1].kind == .LineComment
+    assert toks[2].kind == .String
+    assert toks[3].kind == .InterpString
+    assert toks[4].kind == .String
+    assert toks[5].kind == .RawString
+    assert toks[6].kind == .String
+    assert toks[7].kind == .Eof
+}
+
+test "lexer reports block comment as Error" {
+    let toks = tokenize("fn ok() {} /* forbidden */")
+    let saw_err: bool = false
+    for i in 0..toks.len() {
+        if toks[i].kind == .Error { saw_err = true }
+    }
+    assert saw_err
+}
+
+test "parser handles all top-level item kinds" {
+    let src = r#"
+namespace demo.sample
+
+/// A doc comment.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: u64
+    priv y: u64 = 0
+}
+
+pub linear enum Handle {
+    Open(u64)
+    Closed
+}
+
+pub type Percent = u64 where self <= 100
+pub const MAX: u64 = 100
+
+pub trait Show {
+    fn show(x: Self) -> str
+}
+
+impl Show for Point {
+    fn show(p: Point) -> str { "pt" }
+}
+
+pub service Greeter default Greeter.Plain {
+    fn greet(name: str) -> str
+}
+
+pub layer Greeter.Plain: Greeter {
+    fn greet(name: str) -> str { "hi $name" }
+}
+
+pub bundle Quiet = { Greeter.Plain }
+
+pub fn Point.sum(p: Point) -> u64 {
+    p.x + p.y
+}
+
+pub fn make_id(mut n: u64) -> u64 fails { NotFound } {
+    n += 1
+    n
+}
+
+test "smoke" provide { Quiet } {
+    assert Greeter.greet("world") == "hi world"
+}
+
+prop "idempotent" {
+    assert true
+}
+"#
+    let res = parse_blood(src)
+    assert !res.has_error()
+    check_invariants(res)
+    assert count_kind(res, BK_NAMESPACE_DECL) == 1
+    assert count_kind(res, BK_DOC_COMMENT) == 1
+    assert count_kind(res, BK_ATTRIBUTE) == 1
+    assert count_kind(res, BK_STRUCT_ITEM) == 1
+    assert count_kind(res, BK_ENUM_ITEM) == 1
+    assert count_kind(res, BK_TYPE_ITEM) == 1
+    assert count_kind(res, BK_CONST_ITEM) == 1
+    assert count_kind(res, BK_TRAIT_ITEM) == 1
+    assert count_kind(res, BK_IMPL_ITEM) == 1
+    assert count_kind(res, BK_SERVICE_ITEM) == 1
+    assert count_kind(res, BK_LAYER_ITEM) == 1
+    assert count_kind(res, BK_BUNDLE_ITEM) == 1
+    assert count_kind(res, BK_TEST_ITEM) == 1
+    assert count_kind(res, BK_PROP_ITEM) == 1
+    assert count_kind(res, BK_FUNCTION_ITEM) >= 5
+}
+
+test "parser handles nested control flow and comments" {
+    let src = r#"
+namespace demo.flow
+
+// Top comment.
+pub fn run(xs: Vec<u64>, opt: Option<u64>) -> u64 {
+    let .Some(v) = opt else { return 0 }
+    if v > 10 {
+        let _ = try {
+            xs.get(0)?
+        } catch {
+            NotFound { .. } => 0
+        }
+    } else if v is 5 {
+        return v
+    } else {
+        let _ = match v {
+            0 => 1
+            n if n > 1 => n
+            _ => 0
+        }
+    }
+    while v > 0 {
+        v -= 1
+    }
+    for x in xs {
+        if x == 0 { break }
+    } else {
+        return 1
+    }
+    let acc = loop (i: u64 = 0, sum: u64 = 0) {
+        if i >= 3 { break sum }
+        continue(i + 1, sum + i)
+    }
+    provide { std.mem.Arena } {
+        scope {
+            let _ = fork { acc }
+        }
+    }
+    acc
+}
+"#
+    let res = parse_blood(src)
+    assert !res.has_error()
+    check_invariants(res)
+    assert count_kind(res, BK_LINE_COMMENT) == 1
+    assert count_kind(res, BK_IF_EXPRESSION) >= 2
+    assert count_kind(res, BK_ELSE_CLAUSE) >= 3
+    assert count_kind(res, BK_WHILE_EXPRESSION) == 1
+    assert count_kind(res, BK_FOR_EXPRESSION) == 1
+    assert count_kind(res, BK_LOOP_EXPRESSION) == 1
+    assert count_kind(res, BK_MATCH_EXPRESSION) == 1
+    assert count_kind(res, BK_TRY_EXPRESSION) == 1
+    assert count_kind(res, BK_CATCH_CLAUSE) == 1
+    assert count_kind(res, BK_PROVIDE_EXPRESSION) == 1
+    assert count_kind(res, BK_SCOPE_EXPRESSION) == 1
+    assert count_kind(res, BK_FORK_EXPRESSION) == 1
+}
+
+test "parser sets HAS_ERROR on invalid syntax" {
+    let r1 = parse_blood("fn bad() { /* block comment */ }")
+    assert r1.has_error()
+    assert count_kind(r1, BK_ERROR) >= 1
+    check_invariants(r1)
+
+    let r2 = parse_blood("fn unclosed() { let x = 1")
+    assert r2.has_error()
+    check_invariants(r2)
+}
+
+test "parser self-parses blood_nodes and blood_lexer cleanly" {
+    provide { std.sys.Host } {
+        let base = if (std.sys.Fs.exists("pkg/syntax/src/blood_nodes.blood") ?? false) {
+            "pkg/syntax/src"
+        } else {
+            "src"
+        }
+        let nodes_src = std.sys.Fs.read_text("$base/blood_nodes.blood")?
+        let r_nodes = parse_blood(nodes_src)
+        assert !r_nodes.has_error()
+        check_invariants(r_nodes)
+
+        let lexer_src = std.sys.Fs.read_text("$base/blood_lexer.blood")?
+        let r_lexer = parse_blood(lexer_src)
+        assert !r_lexer.has_error()
+        check_invariants(r_lexer)
+    }
+}

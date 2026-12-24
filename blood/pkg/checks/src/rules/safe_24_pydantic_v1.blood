@@ -1,0 +1,558 @@
+/// Deprecated Pydantic v1 APIs (`SAFE-24`).
+namespace pristine.checks.rules.safe_24_pydantic_v1
+
+priv const CHECK_ID: str = "SAFE-24"
+priv const TITLE: str = "Deprecated Pydantic v1 APIs"
+priv const SUMMARY: str = "Deprecated Pydantic v1 imports (pydantic.v1), decorators (@validator, @root_validator), inner 'class Config', v1 methods (.parse_obj, .parse_raw, .parse_file, .from_orm, .update_forward_refs, and receiver-proven .dict, .json, .copy, .schema, .schema_json), ConfigDict(json_encoders=...), contradictory Field(default=None) on non-optional types, and model_construct() validation bypasses in non-test code."
+priv const JSON_ENCODERS_MSG: str = "json_encoders is deprecated in Pydantic v2; use @field_serializer or Annotated[..., PlainSerializer(...)]"
+priv const CONSTRUCT_MSG: str = "model_construct() bypasses Pydantic validation; use model_validate() for untrusted data"
+priv const FIELD_NONE_MSG: str = "Field(default=None) contradicts non-optional type annotation; make the type optional (T | None) or provide a valid default"
+priv const V1_TOKENS: [str; 17] = [
+    "pydantic.v1",
+    "validator",
+    "Config",
+    "json_encoders",
+    "Field",
+    "model_construct",
+    "parse_obj",
+    "parse_raw",
+    "parse_file",
+    "from_orm",
+    "update_forward_refs",
+    "dict",
+    "json",
+    "copy",
+    "schema",
+    "schema_json",
+    "pydantic",
+]
+priv const MODEL_BASES: [str; 2] = ["pydantic.BaseModel", "pydantic_settings.BaseSettings"]
+priv const MODEL_FACTORIES: [str; 3] = ["model_validate", "model_validate_json", "model_construct"]
+priv const SCOPE_BREAK: [str; 3] = ["function_definition", "class_definition", "lambda"]
+priv const V1_METHODS: [(str, str); 5] = [
+    ("parse_obj", "use 'model_validate(...)' in Pydantic v2"),
+    ("parse_raw", "use 'model_validate_json(...)' in Pydantic v2"),
+    ("parse_file", "read the file and call 'model_validate_json(...)' in Pydantic v2"),
+    ("from_orm", "use 'model_validate(..., from_attributes=True)' in Pydantic v2"),
+    ("update_forward_refs", "use 'model_rebuild()' in Pydantic v2"),
+]
+priv const V1_DECORATORS: [(str, str); 2] = [
+    ("pydantic.validator", "use '@field_validator' in Pydantic v2"),
+    ("pydantic.root_validator", "use '@model_validator' in Pydantic v2"),
+]
+priv const RECEIVER_V1_METHODS: [(str, str); 5] = [
+    ("dict", "use 'model_dump()' in Pydantic v2"),
+    ("json", "use 'model_dump_json()' in Pydantic v2"),
+    ("copy", "use 'model_copy()' in Pydantic v2"),
+    ("schema", "use 'model_json_schema()' in Pydantic v2"),
+    ("schema_json", "use 'json.dumps(Model.model_json_schema())' in Pydantic v2"),
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PYTHON_ONLY,
+        run,
+    )
+}
+
+priv fn qualified_or_raw(callee_name: str, bindings: Map<str, str>) -> str {
+    match pristine.syntax.python_qualified_callee(callee_name, bindings) {
+        .Some(q) => q,
+        .None => callee_name.clone(),
+    }
+}
+
+priv fn unwrap_type(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> Option<u32> {
+    let kinds: [str; 2] = ["type", "parenthesized_expression"]
+    pristine.checks.boundaries.unwrap_nodes(parsed, node, kinds, pristine.checks.boundaries.first_named_child, true)
+}
+
+priv fn tail_of_opt(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> str {
+    pristine.checks.boundaries.tail(pristine.checks.boundaries.node_text(parsed, node))
+}
+
+priv fn generic_parts(parsed: pristine.syntax.ParsedFile, node: u32) -> (str, Vec<u32>) {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "generic_type" && pristine.syntax.ParsedFile.node(parsed, node).named_child_count > 1 {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        return (tail_of_opt(parsed, .Some(kids[0])), pristine.syntax.ParsedFile.named_children(parsed, kids[1]))
+    }
+    if kind == "subscript" {
+        let .Some(base) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") else {
+            return ("", [])
+        }
+        let raw_args = pristine.syntax.ParsedFile.children_by_field(parsed, node, "subscript")
+        let args = if raw_args.len() == 1 && pristine.syntax.ParsedFile.kind_of(parsed, raw_args[0]) == "tuple" {
+            pristine.syntax.ParsedFile.named_children(parsed, raw_args[0])
+        } else {
+            raw_args
+        }
+        return (tail_of_opt(parsed, .Some(base)), args)
+    }
+    ("", [])
+}
+
+priv fn annotation_model_name(
+    parsed: pristine.syntax.ParsedFile,
+    type_node: Option<u32>,
+    model_names: Set<str>,
+) -> Option<str> {
+    let .Some(inner) = unwrap_type(parsed, type_node) else {
+        return .None
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, inner)
+    if kind == "identifier" {
+        let name = pristine.syntax.ParsedFile.text_of(parsed, inner)
+        return if model_names.contains(name) { .Some(name) } else { .None }
+    }
+    if kind == "union_type" || kind == "binary_operator" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, inner)
+        for i in 0..kids.len() {
+            if annotation_model_name(parsed, .Some(kids[i]), model_names) is .Some(found) {
+                return .Some(found)
+            }
+        }
+        return .None
+    }
+    let (base, args) = generic_parts(parsed, inner)
+    if (base == "Optional" || base == "Annotated") && args.len() > 0 {
+        return annotation_model_name(parsed, .Some(args[0]), model_names)
+    }
+    .None
+}
+
+priv fn is_optional_type(parsed: pristine.syntax.ParsedFile, type_node: Option<u32>) -> bool {
+    let .Some(inner) = unwrap_type(parsed, type_node) else {
+        return true
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, inner)
+    if kind == "none" {
+        return true
+    }
+    if kind == "identifier" || kind == "attribute" {
+        let t = pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, inner))
+        return t == "Any" || t == "object" || t == "None"
+    }
+    if kind == "union_type" || kind == "binary_operator" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, inner)
+        for i in 0..kids.len() {
+            if is_optional_type(parsed, .Some(kids[i])) {
+                return true
+            }
+        }
+        return false
+    }
+    let (base, args) = generic_parts(parsed, inner)
+    if base == "Optional" {
+        return true
+    }
+    if base == "Union" {
+        for i in 0..args.len() {
+            if is_optional_type(parsed, .Some(args[i])) {
+                return true
+            }
+        }
+        return false
+    }
+    if base == "Annotated" && args.len() > 0 {
+        return is_optional_type(parsed, .Some(args[0]))
+    }
+    false
+}
+
+priv fn is_model_construction(
+    parsed: pristine.syntax.ParsedFile,
+    node: Option<u32>,
+    model_names: Set<str>,
+) -> bool {
+    let .Some(call) = node else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call" {
+        return false
+    }
+    let callee = pristine.syntax.callee_of(parsed, call)
+    if model_names.contains(callee) {
+        return true
+    }
+    match pristine.files.rsplit_once(callee, '.') {
+        .Some((recv, method)) => model_names.contains(recv) && pristine.syntax.contains_str(MODEL_FACTORIES, method),
+        .None => false,
+    }
+}
+
+priv fn param_name(parsed: pristine.syntax.ParsedFile, param: u32) -> Option<str> {
+    let node = pristine.syntax.ParsedFile.child_by_field(parsed, param, "name")
+    if node.is_none() && pristine.syntax.ParsedFile.kind_of(parsed, param) == "typed_parameter" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, param)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "identifier" {
+                node = .Some(kids[i])
+                break
+            }
+        }
+    }
+    match node {
+        .Some(n) => .Some(pristine.syntax.ParsedFile.text_of(parsed, n)),
+        .None => .None,
+    }
+}
+
+priv fn is_model_base(parsed: pristine.syntax.ParsedFile, node: u32, names: Set<str>, bindings: Map<str, str>) -> bool {
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    names.contains(raw) || pristine.syntax.contains_str(MODEL_BASES, qualified_or_raw(raw, bindings))
+}
+
+priv fn model_state(parsed: pristine.syntax.ParsedFile, bindings: Map<str, str>) -> (Set<str>, Set<u32>) {
+    let names: Set<str> = Set.new()
+    let ids: Set<u32> = Set.new()
+    if !pristine.syntax.ParsedFile.has_kind(parsed, "class_definition") {
+        return (move names, move ids)
+    }
+    let classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+    loop {
+        let added = false
+        for i in 0..classes.len() {
+            let cls = classes[i]
+            let sb = pristine.syntax.ParsedFile.node(parsed, cls).start_byte
+            if ids.contains(sb) {
+                continue
+            }
+            let is_model = false
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") is .Some(supers) {
+                let bases = pristine.syntax.ParsedFile.named_children(parsed, supers)
+                for j in 0..bases.len() {
+                    if is_model_base(parsed, bases[j], names, bindings) {
+                        is_model = true
+                        break
+                    }
+                }
+            }
+            if is_model {
+                let _ = ids.insert(sb)
+                if pristine.syntax.ParsedFile.child_by_field(parsed, cls, "name") is .Some(n) {
+                    let cname = pristine.syntax.ParsedFile.text_of(parsed, n)
+                    if !cname.is_empty() {
+                        let _ = names.insert(cname)
+                    }
+                }
+                added = true
+            }
+        }
+        if !added {
+            break
+        }
+    }
+    (move names, move ids)
+}
+
+priv fn attribute_method(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" {
+        return .None
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute") {
+        .Some(a) => .Some(pristine.syntax.ParsedFile.text_of(parsed, a)),
+        .None => .None,
+    }
+}
+
+priv fn field_has_none_default(parsed: pristine.syntax.ParsedFile, args_opt: Option<u32>) -> bool {
+    let .Some(args_node) = args_opt else {
+        return false
+    }
+    let args = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+    let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+    if kws.lookup("default") is .Some(def) {
+        return pristine.syntax.ParsedFile.kind_of(parsed, def) == "none"
+    }
+    let pos = pristine.checks.boundaries.positional_arguments(parsed, args.view_of())
+    if pos.len() > 0 {
+        pristine.syntax.ParsedFile.kind_of(parsed, pos[0]) == "none"
+    } else {
+        false
+    }
+}
+
+priv fn field_none_finding(parsed: pristine.syntax.ParsedFile, stmt: u32, bindings: Map<str, str>) -> Option<pristine.model.Finding> {
+    let .Some(assign) = pristine.checks.boundaries.assignment_statement(parsed, stmt) else {
+        return .None
+    }
+    let .Some(right) = pristine.syntax.ParsedFile.child_by_field(parsed, assign, "right") else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, right) != "call" {
+        return .None
+    }
+    let callee = pristine.syntax.callee_of(parsed, right)
+    if pristine.checks.boundaries.tail(qualified_or_raw(callee, bindings)) != "Field" {
+        return .None
+    }
+    if !field_has_none_default(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, right, "arguments")) {
+        return .None
+    }
+    if is_optional_type(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, assign, "type")) {
+        return .None
+    }
+    .Some(pristine.checks.boundaries.finding_at(parsed, right, CHECK_ID, .Error, FIELD_NONE_MSG))
+}
+
+priv fn scope_model_vars(
+    parsed: pristine.syntax.ParsedFile,
+    scope: u32,
+    model_names: Set<str>,
+    in_model_class: bool,
+) -> Set<str> {
+    let vars: Set<str> = Set.new()
+    if in_model_class {
+        let _ = vars.insert("self")
+        let _ = vars.insert("cls")
+    }
+    if pristine.syntax.ParsedFile.child_by_field(parsed, scope, "parameters") is .Some(params) {
+        let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+        for i in 0..pkids.len() {
+            if annotation_model_name(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, pkids[i], "type"), model_names).is_some() {
+                if param_name(parsed, pkids[i]) is .Some(pname) {
+                    let _ = vars.insert(pname)
+                }
+            }
+        }
+    }
+    let body = pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body") ?? scope
+    let owned = pristine.clients.own_nodes(parsed, body, SCOPE_BREAK)
+    for i in 0..owned.len() {
+        let node = owned[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) == "assignment" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") is .Some(left) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, left) == "identifier" {
+                    let v = pristine.syntax.ParsedFile.text_of(parsed, left)
+                    if !v.is_empty() {
+                        let ann = annotation_model_name(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "type"), model_names).is_some()
+                        let ctor = is_model_construction(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "right"), model_names)
+                        if ann || ctor {
+                            let _ = vars.insert(v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vars
+}
+
+priv fn collect_receiver_findings(
+    parsed: pristine.syntax.ParsedFile,
+    scope: u32,
+    model_names: Set<str>,
+    model_vars: Set<str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    let body = pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body") ?? scope
+    let owned = pristine.clients.own_nodes(parsed, body, SCOPE_BREAK)
+    for i in 0..owned.len() {
+        let node = owned[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) != "call" {
+            continue
+        }
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" {
+            continue
+        }
+        let method = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute"))
+        let .Some(fix) = pristine.checks.boundaries.method_fix(RECEIVER_V1_METHODS, method) else {
+            continue
+        }
+        let obj = pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")
+        let obj_text = pristine.checks.boundaries.node_text(parsed, obj)
+        if model_names.contains(obj_text) || model_vars.contains(obj_text) || is_model_construction(parsed, obj, model_names) {
+            let msg = "deprecated Pydantic v1 method '.${method}()'; ${fix}"
+            out.push(pristine.checks.boundaries.finding_at(parsed, node, CHECK_ID, .Error, msg))
+        }
+    }
+}
+
+priv fn may_use_pydantic_v1(parsed: pristine.syntax.ParsedFile) -> bool {
+    if parsed.language != .Python {
+        return false
+    }
+    if parsed.text.contains("model_construct") && !parsed.is_test {
+        return true
+    }
+    if !parsed.text.contains("pydantic") {
+        return false
+    }
+    for i in 0..(V1_TOKENS.len() - 1) {
+        if parsed.text.contains(V1_TOKENS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !may_use_pydantic_v1(parsed) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if parsed.text.contains("pydantic.v1") {
+        let imp_kinds: [str; 2] = ["import_from_statement", "import_statement"]
+        let imps = pristine.syntax.ParsedFile.nodes_of_any(parsed, imp_kinds)
+        for i in 0..imps.len() {
+            if pristine.syntax.ParsedFile.text_of(parsed, imps[i]).contains("pydantic.v1") {
+                out.push(pristine.checks.boundaries.finding_at(
+                    parsed,
+                    imps[i],
+                    CHECK_ID,
+                    .Error,
+                    "imports deprecated 'pydantic.v1' compatibility layer; migrate directly to Pydantic v2",
+                ))
+            }
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    if !parsed.is_test && parsed.text.contains("model_construct") {
+        for i in 0..calls.len() {
+            if attribute_method(parsed, calls[i]) is .Some(m) {
+                if m == "model_construct" {
+                    out.push(pristine.checks.boundaries.finding_at(parsed, calls[i], CHECK_ID, .Warning, CONSTRUCT_MSG))
+                }
+            }
+        }
+    }
+    let bindings = pristine.syntax.python_import_bindings(parsed)
+    let has_pydantic = false
+    bindings.for_each { _, target =>
+        if target == "pydantic" || target.starts_with("pydantic.") || target.starts_with("pydantic_settings.") {
+            has_pydantic = true
+        }
+    }
+    if has_pydantic {
+        for i in 0..calls.len() {
+            let call = calls[i]
+            if attribute_method(parsed, call) is .Some(m) {
+                if pristine.checks.boundaries.method_fix(V1_METHODS, m) is .Some(fix) {
+                    let msg = "deprecated Pydantic v1 method '.${m}()'; ${fix}"
+                    out.push(pristine.checks.boundaries.finding_at(parsed, call, CHECK_ID, .Error, msg))
+                }
+            }
+            if parsed.text.contains("json_encoders") {
+                let callee = pristine.syntax.callee_of(parsed, call)
+                if pristine.checks.boundaries.tail(qualified_or_raw(callee, bindings)) == "ConfigDict" {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") is .Some(args_node) {
+                        let args = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+                        let kws = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+                        if kws.contains("json_encoders") {
+                            out.push(pristine.checks.boundaries.finding_at(parsed, call, CHECK_ID, .Warning, JSON_ENCODERS_MSG))
+                        }
+                    }
+                }
+            }
+        }
+        if parsed.text.contains("validator") && pristine.syntax.ParsedFile.has_kind(parsed, "decorator") {
+            let decs = pristine.syntax.ParsedFile.nodes_of(parsed, "decorator")
+            for i in 0..decs.len() {
+                let .Some(expr) = pristine.syntax.ParsedFile.first_named_child(parsed, decs[i]) else {
+                    continue
+                }
+                let raw = pristine.checks.boundaries.expr_callee(parsed, expr)
+                if pristine.checks.boundaries.method_fix(V1_DECORATORS, qualified_or_raw(raw, bindings)) is .Some(fix) {
+                    let msg = "deprecated Pydantic v1 decorator '@${raw}'; ${fix}"
+                    out.push(pristine.checks.boundaries.finding_at(parsed, decs[i], CHECK_ID, .Error, msg))
+                }
+            }
+        }
+        let (model_names, model_ids) = model_state(parsed, bindings)
+        let classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+        for i in 0..classes.len() {
+            let cls = classes[i]
+            if !model_ids.contains(pristine.syntax.ParsedFile.node(parsed, cls).start_byte) {
+                continue
+            }
+            if parsed.text.contains("Config") {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") is .Some(body) {
+                    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+                    for j in 0..kids.len() {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "class_definition" {
+                            if pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, kids[j], "name")) == "Config" {
+                                out.push(pristine.checks.boundaries.finding_at(
+                                    parsed,
+                                    kids[j],
+                                    CHECK_ID,
+                                    .Error,
+                                    "deprecated Pydantic v1 inner 'class Config'; use 'model_config = ConfigDict(...)'",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+            if parsed.text.contains("Field") {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") is .Some(body) {
+                    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+                    for j in 0..kids.len() {
+                        if field_none_finding(parsed, kids[j], bindings) is .Some(f) {
+                            out.push(move f)
+                        }
+                    }
+                }
+            }
+        }
+        let has_recv_method = false
+        for i in 0..RECEIVER_V1_METHODS.len() {
+            let (mname, _) = RECEIVER_V1_METHODS[i]
+            if parsed.text.contains(mname) {
+                has_recv_method = true
+                break
+            }
+        }
+        if model_names.len() > 0 && has_recv_method {
+            let root = pristine.syntax.ParsedFile.root(parsed)
+            let module_vars = scope_model_vars(parsed, root, model_names, false)
+            collect_receiver_findings(parsed, root, model_names, module_vars, mut out)
+            let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_definition")
+            for i in 0..funcs.len() {
+                let func = funcs[i]
+                let in_model_cls = false
+                let cur = pristine.syntax.ParsedFile.parent_of(parsed, func)
+                while cur is .Some(anc) {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "class_definition" {
+                        in_model_cls = model_ids.contains(pristine.syntax.ParsedFile.node(parsed, anc).start_byte)
+                        break
+                    }
+                    cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+                }
+                let fn_vars = module_vars.clone()
+                let own_vars = scope_model_vars(parsed, func, model_names, in_model_cls)
+                let items = own_vars.items_view()
+                for j in 0..items.len() {
+                    let _ = fn_vars.insert(items[j].clone())
+                }
+                collect_receiver_findings(parsed, func, model_names, fn_vars, mut out)
+            }
+        }
+    }
+    if out.len() > 1 {
+        out.sort_by { a, b => a.line.cmp(b.line) }
+    }
+    out
+}
+
+test "safe_24 flags pydantic v1 apis and field default none" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "from pydantic import BaseModel, Field, validator\nclass User(BaseModel):\n    name: str = Field(default=None)\n    class Config:\n        orm_mode = True\n    @validator('name')\n    def check_name(cls, v):\n        return v\ndef dump(u: User):\n    return u.dict()\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("models.py", .Python, src, false))
+        assert(hits.len() == 4)
+        assert(hits[0].line == 3)
+        assert(hits[1].line == 4)
+        assert(hits[2].line == 6)
+        assert(hits[3].line == 10)
+    }
+}

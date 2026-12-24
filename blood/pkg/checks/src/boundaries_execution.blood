@@ -1,0 +1,740 @@
+/// Shared execution-boundary helpers for Python, script, and Rust analysis.
+namespace pristine.checks.boundaries
+
+pub const EXEC_SCRIPT_FUNCTION_KINDS: [str; 8] = [
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "lambda",
+    "arrow_function",
+    "function_expression",
+    "generator_function",
+]
+
+priv const SUPPORT_DIRECTORIES: [str; 3] = ["benches", "examples", "test_helpers"]
+priv const EXEC_CALL_KINDS: [str; 2] = ["call", "call_expression"]
+priv const RUST_VALUE_SHADOW_ITEMS: [str; 4] = ["function_item", "const_item", "static_item", "struct_item"]
+priv const RUST_TYPE_SHADOW_ITEMS: [str; 5] = ["struct_item", "enum_item", "type_item", "mod_item", "trait_item"]
+
+pub fn node_text(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> str {
+    match node {
+        .Some(id) => pristine.syntax.ParsedFile.text_of(parsed, id),
+        .None => "",
+    }
+}
+
+pub fn callee(parsed: pristine.syntax.ParsedFile, call: u32) -> str {
+    pristine.syntax.callee_of(parsed, call)
+}
+
+pub fn qualified(callee_name: str, bindings: Map<str, str>) -> Option<str> {
+    pristine.clients.qualified_callee(callee_name, bindings)
+}
+
+pub fn qualified_call(parsed: pristine.syntax.ParsedFile, call: u32, bindings: Map<str, str>) -> Option<str> {
+    qualified(callee(parsed, call), bindings)
+}
+
+pub fn binding_target(binding: str, tail_part: str) -> str {
+    if tail_part.is_empty() {
+        return binding.clone()
+    }
+    "${binding}/${tail_part.replace(".", "/")}"
+}
+
+pub fn python_bindings(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    pristine.syntax.python_import_bindings(parsed)
+}
+
+pub fn compact_node_opt(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> str {
+    pristine.clients.compact_text(parsed, node)
+}
+
+pub fn compact_node(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    pristine.clients.compact_text(parsed, .Some(node))
+}
+
+priv fn collapse_whitespace(text: str) -> str {
+    let out = ""
+    let in_ws = true
+    let idx: u64 = 0
+    while idx < text.len() {
+        let dec = std.text.decode_char(text, idx)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        let ch = dec.c
+        let is_ws = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+        if is_ws {
+            if !in_ws {
+                in_ws = true
+            }
+        } else {
+            if !out.is_empty() && in_ws {
+                out.push(" ")
+            }
+            out.push(text[idx..(idx + step)])
+            in_ws = false
+        }
+        idx += step
+    }
+    out
+}
+
+pub fn normalized(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    let joined = collapse_whitespace(pristine.syntax.ParsedFile.text_of(parsed, node))
+    let end = joined.len()
+    while end > 0 && joined.byte(end - 1) == ';' {
+        end -= 1
+    }
+    joined[0..end].clone()
+}
+
+pub fn enclosing_function(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    pristine.clients.enclosing_function(parsed, node)
+}
+
+pub fn call_arguments(parsed: pristine.syntax.ParsedFile, call: u32) -> Vec<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return []
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    let out: Vec<u32> = []
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "comment" {
+            out.push(kids[i])
+        }
+    }
+    out
+}
+
+pub fn keyword_values(parsed: pristine.syntax.ParsedFile, arguments: [u32]) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    for i in 0..arguments.len() {
+        let arg = arguments[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, arg) == "keyword_argument" {
+            let name = node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, arg, "name"))
+            let value = pristine.syntax.ParsedFile.child_by_field(parsed, arg, "value") ?? arg
+            out.insert(move name, value)
+        }
+    }
+    out
+}
+
+pub fn positional_arguments(parsed: pristine.syntax.ParsedFile, arguments: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..arguments.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, arguments[i]) != "keyword_argument" {
+            out.push(arguments[i])
+        }
+    }
+    out
+}
+
+pub fn is_none_node(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '(' || raw.byte(start) == ')' || raw.byte(start) == ' ') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '(' || raw.byte(end - 1) == ')' || raw.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    raw[start..end] == "None"
+}
+
+pub fn tail(value: str) -> str {
+    match pristine.files.rsplit_once(value, '.') {
+        .Some((_, t)) => t,
+        .None => value.clone(),
+    }
+}
+
+pub fn base_name(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    let target = if pristine.syntax.ParsedFile.kind_of(parsed, node) == "subscript" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") ?? node
+    } else {
+        node
+    }
+    tail(pristine.syntax.ParsedFile.text_of(parsed, target))
+}
+
+pub fn node_tail(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    tail(pristine.syntax.ParsedFile.text_of(parsed, node))
+}
+
+pub fn async_token(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "async" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn statements_of(parsed: pristine.syntax.ParsedFile, body: u32) -> Vec<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let out: Vec<u32> = []
+    for i in 0..kids.len() {
+        if !pristine.syntax.contains_str(SCRIPT_COMMENT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            out.push(kids[i])
+        }
+    }
+    out
+}
+
+pub fn children_if(parsed: pristine.syntax.ParsedFile, node: u32, kinds: [str]) -> Vec<u32> {
+    if !pristine.syntax.contains_str(kinds, pristine.syntax.ParsedFile.kind_of(parsed, node)) {
+        return [node]
+    }
+    pristine.syntax.ParsedFile.named_children(parsed, node)
+}
+
+pub fn unwrapped(parsed: pristine.syntax.ParsedFile, node: Option<u32>, kinds: [str]) -> Option<u32> {
+    let cur = node
+    while cur is .Some(current) {
+        if !pristine.syntax.contains_str(kinds, pristine.syntax.ParsedFile.kind_of(parsed, current)) {
+            return .Some(current)
+        }
+        cur = pristine.syntax.ParsedFile.first_named_child(parsed, current)
+    }
+    .None
+}
+
+pub fn first_child_if(parsed: pristine.syntax.ParsedFile, node: u32, kinds: [str]) -> u32 {
+    if !pristine.syntax.contains_str(kinds, pristine.syntax.ParsedFile.kind_of(parsed, node)) {
+        return node
+    }
+    pristine.syntax.ParsedFile.first_named_child(parsed, node) ?? node
+}
+
+pub fn body_text(parsed: pristine.syntax.ParsedFile, statements: [u32]) -> Option<str> {
+    if statements.len() == 0 {
+        .Some("")
+    } else if statements.len() == 1 {
+        .Some(normalized(parsed, statements[0]))
+    } else {
+        .None
+    }
+}
+
+pub fn call_function(parsed: pristine.syntax.ParsedFile, statement: u32) -> Option<u32> {
+    let expr_kinds: [str; 1] = ["expression_statement"]
+    let expressions = children_if(parsed, statement, expr_kinds)
+    if expressions.len() == 1 && pristine.syntax.contains_str(EXEC_CALL_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, expressions[0])) {
+        pristine.syntax.ParsedFile.child_by_field(parsed, expressions[0], "function")
+    } else {
+        .None
+    }
+}
+
+pub fn exception_head(parsed: pristine.syntax.ParsedFile, caught: Option<u32>) -> str {
+    match caught {
+        .Some(c) => "except ${normalized(parsed, c)}",
+        .None => "except",
+    }
+}
+
+pub fn exec_finding(
+    parsed: pristine.syntax.ParsedFile,
+    check_id: str,
+    line: u64,
+    severity: pristine.model.Severity,
+    message: str,
+) -> pristine.model.Finding {
+    pristine.model.Finding.code(parsed.path, line, check_id, severity, message)
+}
+
+pub fn exec_error(parsed: pristine.syntax.ParsedFile, check_id: str, line: u64, message: str) -> pristine.model.Finding {
+    exec_finding(parsed, check_id, line, .Error, message)
+}
+
+pub fn exec_warning(parsed: pristine.syntax.ParsedFile, check_id: str, line: u64, message: str) -> pristine.model.Finding {
+    exec_finding(parsed, check_id, line, .Warning, message)
+}
+
+pub fn unwrap_parens(parsed: pristine.syntax.ParsedFile, node: u32) -> u32 {
+    let cur = node
+    while pristine.syntax.ParsedFile.kind_of(parsed, cur) == "parenthesized_expression" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+        let found: Option<u32> = .None
+        for i in 0..kids.len() {
+            if !pristine.syntax.contains_str(SCRIPT_COMMENT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+                found = .Some(kids[i])
+                break
+            }
+        }
+        let .Some(inner) = found else {
+            break
+        }
+        cur = inner
+    }
+    cur
+}
+
+pub fn expression_head(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) == "call" {
+        callee(parsed, node)
+    } else {
+        pristine.syntax.ParsedFile.text_of(parsed, node)
+    }
+}
+
+pub fn rust_test_scope(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    pristine.syntax.is_in_rust_test_scope(parsed, node)
+}
+
+pub fn is_cargo_support(parsed: pristine.syntax.ParsedFile) -> bool {
+    let name = pristine.files.basename(parsed.path)
+    if name == "testutil.rs" {
+        return true
+    }
+    let parts = parsed.path.split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(SUPPORT_DIRECTORIES, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_build_script(parsed: pristine.syntax.ParsedFile) -> bool {
+    pristine.files.basename(parsed.path) == "build.rs"
+}
+
+pub fn is_non_production_rust(parsed: pristine.syntax.ParsedFile) -> bool {
+    is_cargo_support(parsed) || is_build_script(parsed)
+}
+
+pub fn rust_path_tail(path: str) -> str {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1 < path.len() {
+        if path.byte(i) == ':' && path.byte(i + 1) == ':' {
+            idx = .Some(i)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    match idx {
+        .Some(pos) => path[(pos + 2)..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn strip_leading_colons(raw: str) -> str {
+    let i: u64 = 0
+    while i + 1 < raw.len() && raw.byte(i) == ':' && raw.byte(i + 1) == ':' {
+        i += 2
+    }
+    raw[i..raw.len()].clone()
+}
+
+priv fn strip_raw_ident(raw: str) -> str {
+    if raw.starts_with("r#") { raw[2..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn rust_path_segments(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "generic_function" || kind == "generic_type" || kind == "generic_type_with_turbofish" {
+        let inner: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") {
+            .Some(n) => .Some(n),
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, node, "type"),
+        }
+        return match inner {
+            .Some(n) => rust_path_segments(parsed, n),
+            .None => "",
+        }
+    }
+    if kind == "scoped_identifier" || kind == "scoped_type_identifier" {
+        let path_part = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "path") {
+            .Some(n) => rust_path_segments(parsed, n),
+            .None => "",
+        }
+        let name_part = compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, node, "name"))
+        if path_part.is_empty() {
+            return name_part
+        }
+        return "${path_part}::${name_part}"
+    }
+    compact_node(parsed, node)
+}
+
+pub fn call_function_node(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    while pristine.syntax.ParsedFile.kind_of(parsed, func) == "generic_function" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "function") else {
+            return .None
+        }
+        func = inner
+    }
+    .Some(func)
+}
+
+pub fn function_path(parsed: pristine.syntax.ParsedFile, func: u32) -> Option<(str, bool)> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, func)
+    if kind == "field_expression" {
+        return .None
+    }
+    if kind == "identifier" {
+        let t = pristine.syntax.ParsedFile.text_of(parsed, func)
+        return if t.is_empty() { .None } else { .Some((t, false)) }
+    }
+    let raw = rust_path_segments(parsed, func)
+    if raw.is_empty() {
+        return .None
+    }
+    let is_abs = pristine.syntax.ParsedFile.text_of(parsed, func).starts_with("::")
+    let norm = strip_leading_colons(raw)
+    if norm.is_empty() { .None } else { .Some((norm, is_abs)) }
+}
+
+pub fn call_path(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(str, bool)> {
+    let .Some(func) = call_function_node(parsed, call) else {
+        return .None
+    }
+    function_path(parsed, func)
+}
+
+pub fn rust_method_call(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<(u32, str)> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, call) != "call_expression" {
+        return .None
+    }
+    let .Some(func) = call_function_node(parsed, call) else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+        return .None
+    }
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+        return .None
+    }
+    let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else {
+        return .None
+    }
+    .Some((recv, pristine.syntax.ParsedFile.text_of(parsed, field)))
+}
+
+pub fn rust_root_call(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<u32> {
+    let cur = node
+    loop {
+        cur = unwrap_parens(parsed, cur)
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if kind == "await_expression" || kind == "try_expression" || kind == "reference_expression" {
+            let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, cur) else {
+                return .None
+            }
+            cur = inner
+            continue
+        }
+        if kind != "call_expression" {
+            return .None
+        }
+        let .Some(func) = call_function_node(parsed, cur) else {
+            return .None
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "field_expression" {
+            return .Some(cur)
+        }
+        let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else {
+            return .None
+        }
+        cur = recv
+    }
+}
+
+pub fn rust_nth_argument(parsed: pristine.syntax.ParsedFile, call: u32, index: u64) -> Option<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    let seen: u64 = 0
+    for i in 0..kids.len() {
+        if !pristine.syntax.contains_str(SCRIPT_COMMENT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            if seen == index {
+                return .Some(unwrap_parens(parsed, kids[i]))
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+pub fn rust_single_argument(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+    let found: Option<u32> = .None
+    for i in 0..kids.len() {
+        if !pristine.syntax.contains_str(SCRIPT_COMMENT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(unwrap_parens(parsed, kids[i]))
+        }
+    }
+    found
+}
+
+pub fn rust_is_wildcard_let_value(parsed: pristine.syntax.ParsedFile, expr: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, expr) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "let_declaration" {
+        return false
+    }
+    let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, parent, "value") else {
+        return false
+    }
+    if val != expr {
+        return false
+    }
+    node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, parent, "pattern")) == "_"
+}
+
+priv fn split_first_colons(raw: str) -> (str, str) {
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw.byte(i) == ':' && raw.byte(i + 1) == ':' {
+            return (raw[0..i].clone(), raw[(i + 2)..raw.len()].clone())
+        }
+        i += 1
+    }
+    (raw.clone(), "")
+}
+
+priv fn pattern_binds(parsed: pristine.syntax.ParsedFile, pattern: u32, name: str) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, pattern)
+    if kind == "identifier" || kind == "shorthand_field_identifier" {
+        return strip_raw_ident(pristine.syntax.ParsedFile.text_of(parsed, pattern)) == name
+    }
+    if kind == "field_pattern" {
+        let inner: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, pattern, "pattern") {
+            .Some(n) => .Some(n),
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, pattern, "name"),
+        }
+        return match inner {
+            .Some(n) => pattern_binds(parsed, n, name),
+            .None => false,
+        }
+    }
+    if kind == "scoped_identifier" || kind == "type_identifier" || kind == "scoped_type_identifier" {
+        return false
+    }
+    let skip_id: Option<u32> = if kind == "match_pattern" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, pattern, "condition")
+    } else if kind == "struct_pattern" || kind == "tuple_struct_pattern" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, pattern, "type")
+    } else {
+        .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, pattern)
+    for i in 0..kids.len() {
+        if skip_id is .Some(s) && kids[i] == s {
+            continue
+        }
+        if pattern_binds(parsed, kids[i], name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_within(parsed: pristine.syntax.ParsedFile, container: u32, target: u32) -> bool {
+    let cn = pristine.syntax.ParsedFile.node(parsed, container)
+    let tn = pristine.syntax.ParsedFile.node(parsed, target)
+    cn.start_byte <= tn.start_byte && tn.end_byte <= cn.end_byte
+}
+
+priv fn item_shadows(parsed: pristine.syntax.ParsedFile, child: u32, name: str, type_or_module: bool) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, child)
+    let ok = if type_or_module {
+        pristine.syntax.contains_str(RUST_TYPE_SHADOW_ITEMS, kind)
+    } else {
+        pristine.syntax.contains_str(RUST_VALUE_SHADOW_ITEMS, kind)
+    }
+    if !ok {
+        return false
+    }
+    match pristine.syntax.ParsedFile.child_by_field(parsed, child, "name") {
+        .Some(n) => strip_raw_ident(pristine.syntax.ParsedFile.text_of(parsed, n)) == name,
+        .None => false,
+    }
+}
+
+priv fn is_rust_shadowed(parsed: pristine.syntax.ParsedFile, target: u32, name: str, type_or_module: bool) -> bool {
+    let target_start = pristine.syntax.ParsedFile.node(parsed, target).start_byte
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, target)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if kind == "block" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, anc)
+            for i in 0..kids.len() {
+                let c = kids[i]
+                if !type_or_module
+                    && pristine.syntax.ParsedFile.kind_of(parsed, c) == "let_declaration"
+                    && pristine.syntax.ParsedFile.node(parsed, c).end_byte <= target_start
+                {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, c, "pattern") is .Some(p) {
+                        if pattern_binds(parsed, p, name) {
+                            return true
+                        }
+                    }
+                }
+                if item_shadows(parsed, c, name, type_or_module) {
+                    return true
+                }
+            }
+        } else if kind == "source_file" || kind == "declaration_list" {
+            let parent_is_mod = if kind == "declaration_list" {
+                match pristine.syntax.ParsedFile.parent_of(parsed, anc) {
+                    .Some(p) => pristine.syntax.ParsedFile.kind_of(parsed, p) == "mod_item",
+                    .None => false,
+                }
+            } else {
+                true
+            }
+            if parent_is_mod {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, anc)
+                for i in 0..kids.len() {
+                    if item_shadows(parsed, kids[i], name, type_or_module) {
+                        return true
+                    }
+                }
+                return false
+            }
+        } else if !type_or_module && (kind == "function_item" || kind == "closure_expression") {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, anc, "parameters") is .Some(params) {
+                let pkids = pristine.syntax.ParsedFile.named_children(parsed, params)
+                for i in 0..pkids.len() {
+                    let pk = pristine.syntax.ParsedFile.kind_of(parsed, pkids[i])
+                    if pk == "parameter" {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, pkids[i], "pattern") is .Some(pat) {
+                            if pattern_binds(parsed, pat, name) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+pub fn resolves_to_let(parsed: pristine.syntax.ParsedFile, ident: u32, target_decl: u32, name: str) -> bool {
+    let ident_start = pristine.syntax.ParsedFile.node(parsed, ident).start_byte
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, ident)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if (kind == "function_item" || kind == "closure_expression") && !node_within(parsed, anc, target_decl) {
+            return false
+        }
+        if kind == "block" {
+            let kids = pristine.syntax.ParsedFile.named_children(parsed, anc)
+            let last_let: Option<u32> = .None
+            let has_item = false
+            for i in 0..kids.len() {
+                let c = kids[i]
+                if pristine.syntax.ParsedFile.kind_of(parsed, c) == "let_declaration"
+                    && pristine.syntax.ParsedFile.node(parsed, c).end_byte <= ident_start
+                {
+                    if pristine.syntax.ParsedFile.child_by_field(parsed, c, "pattern") is .Some(pat) {
+                        if pattern_binds(parsed, pat, name) {
+                            last_let = .Some(c)
+                        }
+                    }
+                } else if !has_item && item_shadows(parsed, c, name, false) {
+                    has_item = true
+                }
+            }
+            if last_let is .Some(found) {
+                return found == target_decl
+            }
+            if has_item || node_within(parsed, anc, target_decl) {
+                return false
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+/// Resolves Rust `use` imports and checks shadowing against local definitions.
+pub struct RustResolver {
+    pub semantics: pristine.syntax.RustFileSemantics
+}
+
+pub fn RustResolver.build(parsed: pristine.syntax.ParsedFile) -> RustResolver {
+    RustResolver {
+        semantics: pristine.syntax.RustFileSemantics.build(parsed),
+    }
+}
+
+pub fn RustResolver.in_test_scope(res: RustResolver, parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    pristine.syntax.RustFileSemantics.in_test_scope(res.semantics, parsed, node)
+}
+
+pub fn RustResolver.resolve_path(
+    res: RustResolver,
+    parsed: pristine.syntax.ParsedFile,
+    node: u32,
+    raw_path: str,
+    is_absolute: bool,
+    type_or_module: bool,
+) -> Option<str> {
+    let norm = strip_leading_colons(raw_path)
+    if norm.is_empty() {
+        return .None
+    }
+    if is_absolute {
+        return .Some(norm)
+    }
+    let (head, rest) = split_first_colons(norm)
+    let resolved = match pristine.syntax.RustFileSemantics.lookup_use(res.semantics, parsed, node, head) {
+        .Some(target) => if rest.is_empty() { target } else { "${target}::${rest}" },
+        .None => norm,
+    }
+    if is_rust_shadowed(parsed, node, head, type_or_module || !rest.is_empty()) {
+        return .None
+    }
+    .Some(resolved)
+}
+
+pub fn RustResolver.resolve_call(res: RustResolver, parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some((raw, is_abs)) = call_path(parsed, call) else {
+        return .None
+    }
+    RustResolver.resolve_path(res, parsed, call, raw, is_abs, false)
+}
+
+pub fn rust_import_bindings(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    let sem = pristine.syntax.RustFileSemantics.build(parsed)
+    sem.root_uses
+}
+
+pub fn is_inside_tokio_timeout(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let res = RustResolver.build(parsed)
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if kind == "function_item" || kind == "closure_expression" {
+            return false
+        }
+        if kind == "call_expression" {
+            if RustResolver.resolve_call(res, parsed, anc) is .Some(resolved) {
+                if resolved == "tokio::time::timeout" || resolved == "tokio::time::timeout_at" {
+                    return true
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}

@@ -1,0 +1,43 @@
+/// Banned Python Match Statements (`STR-26`).
+namespace pristine.checks.rules.str_26_banned_match
+
+priv const CHECK_ID: str = "STR-26"
+priv const TITLE: str = "Banned Python Match Statements"
+priv const SUMMARY: str = "Python match/case statements. Use if/elif/else instead (or a dict literal for 3+ constant values)."
+priv const MATCH_MESSAGE: str = "Python match/case statements are banned; use if/elif/else instead (or a dict literal for 3+ constant values)"
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PYTHON_ONLY,
+        run,
+    )
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language != .Python || !parsed.text.contains("match") {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "match_statement")
+    for i in 0..nodes.len() {
+        out.push(pristine.checks.core.finding_at(parsed, nodes[i], CHECK_ID, .Error, MATCH_MESSAGE))
+    }
+    out
+}
+
+test "str_26 flags python match statements" {
+    provide { pristine.ts_ffi.TsC } {
+        let bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def f(x):\n    match x:\n        case 1:\n            return 2\n", false)
+        let hits = run(bad)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-26")
+        assert(hits[0].line == 2)
+
+        let ok = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def f(x):\n    if x == 1:\n        return 2\n", false)
+        assert(run(ok).len() == 0)
+    }
+}

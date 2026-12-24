@@ -1,0 +1,263 @@
+namespace pristine.files
+
+pub const RESULT_CACHE_DIRECTORY: str = ".pristine_cache"
+pub const JEST_TEST_FOLDER: str = "__tests__"
+pub const PYTEST_CONFTEST: str = "conftest.py"
+
+pub fn is_vendored_dir_name(name: str) -> bool {
+    match name {
+        "node_modules" => true,
+        "bower_components" => true,
+        "vendor" => true,
+        "third_party" => true,
+        ".venv" => true,
+        "venv" => true,
+        "site-packages" => true,
+        ".mistral" => true,
+        _ => false,
+    }
+}
+
+pub fn is_cache_dir_name(name: str) -> bool {
+    name == "__pycache__"
+}
+
+pub fn is_ignored_dir_name(name: str) -> bool {
+    is_vendored_dir_name(name) || is_cache_dir_name(name)
+}
+
+pub fn is_test_support_folder(name: str) -> bool {
+    let low = ascii_lower(name)
+    match low {
+        "__mocks__" => true,
+        "testdata" => true,
+        "fixtures" => true,
+        "__fixtures__" => true,
+        "__snapshots__" => true,
+        _ => false,
+    }
+}
+
+priv fn parent_components(path: str) -> Vec<str> {
+    let parts = pure_posix_parts(path)
+    let out: Vec<str> = []
+    if parts.len() <= 1 {
+        return out
+    }
+    let end = parts.len() - 1
+    for i in 0..end {
+        let part = parts[i]
+        if part != "/" && part != "//" {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+pub fn is_vendored_path(path: str) -> bool {
+    let parents = parent_components(path)
+    for i in 0..parents.len() {
+        if is_vendored_dir_name(parents[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_vendored(path: str) -> bool {
+    is_vendored_path(path)
+}
+
+pub fn is_cache_path(path: str) -> bool {
+    let parents = parent_components(path)
+    for i in 0..parents.len() {
+        if is_cache_dir_name(parents[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_cache(path: str) -> bool {
+    is_cache_path(path)
+}
+
+priv fn ends_with_test_token(s: str) -> bool {
+    let tokens: Vec<str> = ["tests", "test", "e2e"]
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if s == tok {
+            return true
+        }
+        if s.ends_with(tok) && s.len() > tok.len() {
+            let sep = s.byte(s.len() - tok.len() - 1)
+            if sep == '-' || sep == '_' || sep == '.' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Matches `\A(?:(.+[-_.])?(tests?|e2e)|testing|specs?|__tests__|cypress)\z` case-insensitively.
+pub fn is_test_directory(name: str) -> bool {
+    let low = ascii_lower(name)
+    match low {
+        "testing" => true,
+        "spec" => true,
+        "specs" => true,
+        "__tests__" => true,
+        "cypress" => true,
+        _ => ends_with_test_token(low),
+    }
+}
+
+pub fn is_test_folder(name: str) -> bool {
+    is_test_directory(name)
+}
+
+pub fn holds_test_material(name: str) -> bool {
+    is_test_directory(name) || is_test_support_folder(name)
+}
+
+priv fn is_script_ext_no_dot(ext: str) -> bool {
+    match ext {
+        "js" => true,
+        "jsx" => true,
+        "ts" => true,
+        "tsx" => true,
+        "mjs" => true,
+        "mjsx" => true,
+        "mts" => true,
+        "mtsx" => true,
+        "cjs" => true,
+        "cjsx" => true,
+        "cts" => true,
+        "ctsx" => true,
+        _ => false,
+    }
+}
+
+priv fn has_non_empty_stem_suffix(name: str, suffix: str) -> bool {
+    name.len() > suffix.len() && name.ends_with(suffix)
+}
+
+priv fn matches_dotted_script_test(name: str) -> bool {
+    let .Some((stem, ext)) = rsplit_once(name, '.') else {
+        return false
+    }
+    if !is_script_ext_no_dot(ext) {
+        return false
+    }
+    has_non_empty_stem_suffix(stem, ".test")
+        || has_non_empty_stem_suffix(stem, ".spec")
+        || has_non_empty_stem_suffix(stem, ".cy")
+        || has_non_empty_stem_suffix(stem, "_test")
+}
+
+// Matches Rust `TEST_FILE_NAME_PATTERN` plus Blood test conventions:
+// `*_tests.blood`, `*_spec.blood`, `tests.blood`.
+pub fn is_test_file_name(name: str) -> bool {
+    if name == "tests.rs" || name == "tests.blood" {
+        return true
+    }
+    if name.starts_with("test_") && name.len() > 7 {
+        if name.ends_with(".py") || name.ends_with(".rs") {
+            return true
+        }
+    }
+    if has_non_empty_stem_suffix(name, "_test.py")
+        || has_non_empty_stem_suffix(name, "_test.rs")
+        || has_non_empty_stem_suffix(name, "_tests.rs")
+        || has_non_empty_stem_suffix(name, "_tests.blood")
+        || has_non_empty_stem_suffix(name, "_spec.blood")
+    {
+        return true
+    }
+    matches_dotted_script_test(name)
+}
+
+pub fn is_test_file(path: str) -> bool {
+    if is_test_file_name(python_name(path)) {
+        return true
+    }
+    let parents = parent_components(path)
+    for i in 0..parents.len() {
+        if parents[i] == JEST_TEST_FOLDER {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_test_support_path(path: str) -> bool {
+    let name = python_name(path)
+    if name == PYTEST_CONFTEST || is_rust_test_support_target(path) {
+        return true
+    }
+    let parents = parent_components(path)
+    for i in 0..parents.len() {
+        if is_test_support_folder(parents[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_test_path(path: str) -> bool {
+    let parents = parent_components(path)
+    for i in 0..parents.len() {
+        if holds_test_material(parents[i]) {
+            return true
+        }
+    }
+    is_test_file(path) || python_name(path) == PYTEST_CONFTEST
+}
+
+priv fn is_rust_non_production_dir(name: str) -> bool {
+    match name {
+        "benches" => true,
+        "examples" => true,
+        "test_helpers" => true,
+        _ => false,
+    }
+}
+
+priv fn is_rust_non_production_file(name: str) -> bool {
+    match name {
+        "build.rs" => true,
+        "testutil.rs" => true,
+        "test_util.rs" => true,
+        "test_utils.rs" => true,
+        "testing.rs" => true,
+        _ => false,
+    }
+}
+
+pub fn is_rust_test_support_target(path: str) -> bool {
+    let name = python_name(path)
+    match name {
+        "tests.rs" => true,
+        "test_support.rs" => true,
+        "tests_support.rs" => true,
+        _ => name.ends_with("_tests.rs"),
+    }
+}
+
+pub fn is_non_production_rust_target(path: str) -> bool {
+    let name = python_name(path)
+    if is_rust_non_production_file(name) {
+        return true
+    }
+    let parts = pure_posix_parts(path)
+    for i in 0..parts.len() {
+        if is_rust_non_production_dir(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_non_production_rust_or_test_support_target(path: str) -> bool {
+    is_non_production_rust_target(path) || is_rust_test_support_target(path)
+}

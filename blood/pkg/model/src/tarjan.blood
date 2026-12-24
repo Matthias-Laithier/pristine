@@ -1,0 +1,142 @@
+namespace pristine.model
+
+priv struct TarjanState {
+    adjacency: Vec<Vec<u64>>,
+    cursor: Vec<u64>,
+    index: Vec<i64>,
+    lowlink: Vec<i64>,
+    on_stack: Vec<bool>,
+    ranks: Vec<i64>,
+    stack: Vec<u64>,
+    next_index: i64,
+}
+
+priv fn tarjan_new(adjacency: Vec<Vec<u64>>) -> TarjanState {
+    let n = adjacency.len()
+    let cursor: Vec<u64> = []
+    let index: Vec<i64> = []
+    let lowlink: Vec<i64> = []
+    let on_stack: Vec<bool> = []
+    let ranks: Vec<i64> = []
+    for _ in 0..n {
+        cursor.push(0)
+        index.push(-1)
+        lowlink.push(0)
+        on_stack.push(false)
+        ranks.push(-1)
+    }
+    TarjanState {
+        adjacency: adjacency.clone(),
+        cursor: cursor,
+        index: index,
+        lowlink: lowlink,
+        on_stack: on_stack,
+        ranks: ranks,
+        stack: [],
+        next_index: 0,
+    }
+}
+
+priv fn tarjan_open(mut st: TarjanState, node: u64) {
+    let idx = st.next_index
+    st.index[node] = idx
+    st.lowlink[node] = idx
+    st.on_stack[node] = true
+    st.stack.push(node)
+    st.next_index = idx + 1
+}
+
+priv fn tarjan_next_child(mut st: TarjanState, node: u64) -> Option<u64> {
+    let cur = st.cursor[node]
+    if cur >= st.adjacency[node].len() {
+        return .None
+    }
+    let target = st.adjacency[node][cur]
+    st.cursor[node] = cur + 1
+    .Some(target)
+}
+
+priv fn tarjan_visit(mut st: TarjanState, node: u64, target: u64, mut frames: Vec<u64>) {
+    if st.index[target] == -1 {
+        tarjan_open(mut st, target)
+        frames.push(target)
+    } else if st.on_stack[target] && st.index[target] < st.lowlink[node] {
+        st.lowlink[node] = st.index[target]
+    }
+}
+
+priv fn tarjan_drain(mut st: TarjanState, node: u64) -> Vec<u64> {
+    let members: Vec<u64> = []
+    while st.stack.len() > 0 {
+        let member = st.stack.pop() catch { std.NotFound { .. } => break }
+        st.on_stack[member] = false
+        members.push(member)
+        if member == node {
+            break
+        }
+    }
+    members
+}
+
+priv fn tarjan_rank(st: TarjanState, members: Vec<u64>) -> i64 {
+    let best: i64 = 0
+    for i in 0..members.len() {
+        let m = members[i]
+        let adj = st.adjacency[m]
+        for j in 0..adj.len() {
+            let target = adj[j]
+            let tr = st.ranks[target]
+            if tr >= 0 && tr + 1 > best {
+                best = tr + 1
+            }
+        }
+    }
+    best
+}
+
+priv fn tarjan_close(mut st: TarjanState, node: u64, parent: Option<u64>) {
+    if parent is .Some(p) {
+        if st.lowlink[node] < st.lowlink[p] {
+            st.lowlink[p] = st.lowlink[node]
+        }
+    }
+    if st.lowlink[node] != st.index[node] {
+        return
+    }
+    let members = tarjan_drain(mut st, node)
+    let rank = tarjan_rank(st, members)
+    for i in 0..members.len() {
+        st.ranks[members[i]] = rank
+    }
+}
+
+priv fn tarjan_walk(mut st: TarjanState, start: u64) {
+    let frames: Vec<u64> = [start]
+    tarjan_open(mut st, start)
+    while frames.len() > 0 {
+        let node = frames[frames.len() - 1]
+        match tarjan_next_child(mut st, node) {
+            .Some(target) => tarjan_visit(mut st, node, target, mut frames),
+            .None => {
+                let _ = frames.pop() catch { std.NotFound { .. } => 0 }
+                let parent: Option<u64> = if frames.len() > 0 {
+                    .Some(frames[frames.len() - 1])
+                } else {
+                    .None
+                }
+                tarjan_close(mut st, node, parent)
+            },
+        }
+    }
+}
+
+pub fn tarjan_ranks(adjacency: Vec<Vec<u64>>) -> Vec<i64> {
+    let st = tarjan_new(adjacency)
+    let n = st.adjacency.len()
+    for start in 0..n {
+        if st.index[start] == -1 {
+            tarjan_walk(mut st, start)
+        }
+    }
+    st.ranks
+}

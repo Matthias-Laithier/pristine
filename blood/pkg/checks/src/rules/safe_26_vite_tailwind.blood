@@ -1,0 +1,282 @@
+/// Vite Client Secrets and Tailwind Dynamic Classes (`SAFE-26`).
+namespace pristine.checks.rules.safe_26_vite_tailwind
+
+priv const CHECK_ID: str = "SAFE-26"
+priv const TITLE: str = "Vite Client Secrets and Tailwind Dynamic Classes"
+priv const SUMMARY: str = r"Vite import.meta.env.VITE_* reads (member, subscript, destructured, or aliased) naming secrets/tokens/keys in client code, and template-interpolated Tailwind utility prefixes or arbitrary values (such as `bg-${color}-500` or `bg-[${hex}]`) inside className or cn/clsx/twMerge/cva calls. Tests and .d.ts are exempt."
+priv const MIN_PREFIX_LENGTH: u64 = 2
+priv const PUBLIC_MARKERS: [str; 2] = ["PUBLIC", "PUBLISHABLE"]
+priv const CLASS_CONTEXT_STOPS: [str; 2] = ["statement_block", "program"]
+priv const VITE_FIX: str = "remove secrets from VITE_* client env vars and keep them on the backend"
+priv const TAILWIND_FIX: str = "map dynamic variants to complete static Tailwind class strings instead of interpolating prefixes"
+priv const SECRET_MARKERS: [str; 9] = [
+    "SECRET",
+    "PRIVATE",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "ACCESS_KEY",
+    "TOKEN",
+    "CREDENTIAL",
+    "AUTH_KEY",
+]
+priv const TAILWIND_PREFIXES: [str; 86] = [
+    "bg", "text", "border", "ring", "outline", "divide", "from", "via", "to", "fill", "stroke",
+    "accent", "caret", "decoration", "shadow", "p", "px", "py", "pt", "pr", "pb", "pl", "ps", "pe",
+    "m", "mx", "my", "mt", "mr", "mb", "ml", "ms", "me", "gap", "gap-x", "gap-y", "space-x", "space-y",
+    "w", "h", "size", "min-w", "max-w", "min-h", "max-h", "top", "right", "bottom", "left", "inset",
+    "inset-x", "inset-y", "z", "grid-cols", "grid-rows", "col-span", "row-span", "rounded",
+    "rounded-t", "rounded-b", "rounded-l", "rounded-r", "opacity", "font", "leading", "tracking",
+    "duration", "delay", "scale", "rotate", "translate-x", "translate-y", "basis", "order",
+    "columns", "aspect", "blur", "max-w", "min-w", "flex", "grow", "shrink", "overflow", "object",
+    "cursor", "select",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_SCRIPT_ONLY,
+        run,
+    )
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push(std.text.from_utf8([b - 32]) catch { Malformed { .. } => "" })
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn is_secret_vite_name(name: str) -> bool {
+    if !name.starts_with("VITE_") {
+        return false
+    }
+    let upper = to_ascii_upper(name)
+    for i in 0..PUBLIC_MARKERS.len() {
+        if upper.contains(PUBLIC_MARKERS[i]) {
+            return false
+        }
+    }
+    for i in 0..SECRET_MARKERS.len() {
+        if upper.contains(SECRET_MARKERS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn env_aliases(parsed: pristine.syntax.ParsedFile) -> Set<str> {
+    let aliases: Set<str> = Set.new()
+    let _ = aliases.insert("import.meta.env")
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        let decl = decls[i]
+        let .Some(name) = pristine.syntax.ParsedFile.child_by_field(parsed, decl, "name") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, name) != "identifier" {
+            continue
+        }
+        let val = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, decl, "value"))
+        if val == "import.meta.env" {
+            let _ = aliases.insert(pristine.syntax.ParsedFile.text_of(parsed, name))
+        }
+    }
+    aliases
+}
+
+priv fn pattern_key_text(parsed: pristine.syntax.ParsedFile, key: u32) -> str {
+    let text = pristine.syntax.ParsedFile.text_of(parsed, key)
+    if pristine.syntax.ParsedFile.kind_of(parsed, key) == "string" {
+        pristine.checks.boundaries.trim_quotes(text)
+    } else {
+        text
+    }
+}
+
+priv fn pattern_key(parsed: pristine.syntax.ParsedFile, child: u32) -> str {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, child)
+    if kind == "pair_pattern" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, child, "key") {
+            .Some(k) => pattern_key_text(parsed, k),
+            .None => "",
+        }
+    } else if kind == "object_assignment_pattern" {
+        pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, child, "left"))
+    } else {
+        pristine.syntax.ParsedFile.text_of(parsed, child)
+    }
+}
+
+priv fn trim_all_quotes(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '"' || raw.byte(start) == '\'' || raw.byte(start) == '`') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '"' || raw.byte(end - 1) == '\'' || raw.byte(end - 1) == '`') {
+        end -= 1
+    }
+    if start >= end { "" } else { raw[start..end].clone() }
+}
+
+priv fn vite_finding(parsed: pristine.syntax.ParsedFile, node: u32, prop: str) -> pristine.model.Finding {
+    let msg = "exposes secret-like Vite client env '${prop}' to the browser bundle; ${VITE_FIX}"
+    pristine.checks.boundaries.frontend_finding(parsed, node, CHECK_ID, .Error, msg)
+}
+
+priv fn vite_secret_findings(parsed: pristine.syntax.ParsedFile, mut out: Vec<pristine.model.Finding>) {
+    let aliases = env_aliases(parsed)
+    let members = pristine.syntax.ParsedFile.nodes_of(parsed, "member_expression")
+    for i in 0..members.len() {
+        let m = members[i]
+        let prop = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, m, "property"))
+        if !is_secret_vite_name(prop) {
+            continue
+        }
+        let obj = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, m, "object"))
+        if aliases.contains(obj) {
+            out.push(vite_finding(parsed, m, prop))
+        }
+    }
+    let subs = pristine.syntax.ParsedFile.nodes_of(parsed, "subscript_expression")
+    for i in 0..subs.len() {
+        let s = subs[i]
+        let .Some(idx) = pristine.syntax.ParsedFile.child_by_field(parsed, s, "index") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, idx) != "string" {
+            continue
+        }
+        let prop = trim_all_quotes(pristine.syntax.ParsedFile.text_of(parsed, idx))
+        if !is_secret_vite_name(prop) {
+            continue
+        }
+        let obj = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, s, "object"))
+        if aliases.contains(obj) {
+            out.push(vite_finding(parsed, s, prop))
+        }
+    }
+    let decls = pristine.syntax.ParsedFile.nodes_of(parsed, "variable_declarator")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let .Some(pat) = pristine.syntax.ParsedFile.child_by_field(parsed, d, "name") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, pat) != "object_pattern" {
+            continue
+        }
+        let val = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, d, "value"))
+        if !aliases.contains(val) {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, pat)
+        for j in 0..kids.len() {
+            let prop = pattern_key(parsed, kids[j])
+            if is_secret_vite_name(prop) {
+                out.push(vite_finding(parsed, kids[j], prop))
+            }
+        }
+    }
+}
+
+priv fn is_tailwind_utility_prefix(fragment: str) -> bool {
+    if !(fragment.ends_with("-") || fragment.ends_with("-[")) || fragment.len() < MIN_PREFIX_LENGTH {
+        return false
+    }
+    let start: u64 = 0
+    let i = fragment.len()
+    while i > 0 {
+        i -= 1
+        let b = fragment.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            start = i + 1
+            break
+        }
+    }
+    let token = fragment[start..fragment.len()].clone()
+    let utility = match pristine.files.rsplit_once(token, ':') {
+        .Some((_, t)) => t,
+        .None => token,
+    }
+    if utility.starts_with("-") {
+        utility = utility[1..utility.len()].clone()
+    }
+    if utility.ends_with("-[") {
+        utility = utility[0..(utility.len() - 2)].clone()
+    } else if utility.ends_with("-") {
+        utility = utility[0..(utility.len() - 1)].clone()
+    }
+    pristine.syntax.contains_str(TAILWIND_PREFIXES, utility)
+}
+
+priv fn has_interpolated_utility_prefix(parsed: pristine.syntax.ParsedFile, tmpl: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, tmpl)
+    for i in 1..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "template_substitution" {
+            let prev = kids[i - 1]
+            if pristine.syntax.ParsedFile.kind_of(parsed, prev) == "string_fragment"
+                && is_tailwind_utility_prefix(pristine.syntax.ParsedFile.text_of(parsed, prev))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tailwind_findings(parsed: pristine.syntax.ParsedFile, mut out: Vec<pristine.model.Finding>) {
+    let tmpls = pristine.syntax.ParsedFile.nodes_of(parsed, "template_string")
+    for i in 0..tmpls.len() {
+        let tmpl = tmpls[i]
+        if has_interpolated_utility_prefix(parsed, tmpl)
+            && pristine.checks.boundaries.in_class_context(parsed, tmpl, CLASS_CONTEXT_STOPS)
+        {
+            let raw = pristine.syntax.ParsedFile.text_of(parsed, tmpl)
+            let msg = "dynamic Tailwind class fragment in '${raw}'; ${TAILWIND_FIX}"
+            out.push(pristine.checks.boundaries.frontend_finding(parsed, tmpl, CHECK_ID, .Error, msg))
+        }
+    }
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !pristine.checks.boundaries.eligible_script(parsed) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    if parsed.text.contains("VITE_") && parsed.text.contains("import.meta.env") {
+        vite_secret_findings(parsed, mut out)
+    }
+    let has_class_helper = false
+    for i in 0..pristine.checks.boundaries.CLASS_HELPER_NAMES.len() {
+        if parsed.text.contains(pristine.checks.boundaries.CLASS_HELPER_NAMES[i]) {
+            has_class_helper = true
+            break
+        }
+    }
+    if parsed.text.contains("`") && parsed.text.contains(r"${") && (parsed.text.contains("className") || has_class_helper) {
+        tailwind_findings(parsed, mut out)
+    }
+    out
+}
+
+test "safe_26 flags vite client secrets and dynamic tailwind classes" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "export function Badge({ color, active, depth }: { color: string; active: boolean; depth: number }) {\n  const secret = import.meta.env.VITE_OPENAI_API_KEY;\n  const pub = import.meta.env.VITE_PUBLIC_API_URL;\n  const pubKey = import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY;\n  const staticClass = active ? 'bg-green-500' : 'bg-red-500';\n  return <span className={`hero-slip-$${depth} hover:bg-$${color}-500 $${staticClass}`}>{secret}{pub}{pubKey}</span>;\n}\n"
+        let hits = run(pristine.syntax.ParsedFile.parse("Badge.tsx", .Tsx, src, false))
+        assert(hits.len() == 2)
+        assert(hits[0].line == 2)
+        assert(hits[1].line == 6)
+
+        assert(run(pristine.syntax.ParsedFile.parse("Box.test.tsx", .Tsx, src, false)).len() == 0)
+    }
+}

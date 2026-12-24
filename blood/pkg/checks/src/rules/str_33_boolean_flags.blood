@@ -1,0 +1,255 @@
+/// Boolean API Parameters and Positional Flags (`STR-33`).
+namespace pristine.checks.rules.str_33_boolean_flags
+
+priv const CHECK_ID: str = "STR-33"
+priv const TITLE: str = "Boolean API Parameters and Positional Flags"
+priv const SUMMARY: str = "Rust functions taking 3+ `bool` parameters (warning at 3, error at 4+; trait impls, `extern` functions/blocks, and `pyfunction`/`pymethods`/`wasm_bindgen`/`no_mangle`/`napi` ABI items exempt) and function/method calls passing 2+ adjacent or 3+ total positional `true`/`false` literals (warning, error at 4+; `AtomicBool::compare_exchange*`, tuple-struct/enum constructors, and test scopes exempt)."
+
+priv const EXEMPT_CALLEES: [str; 2] = ["compare_exchange", "compare_exchange_weak"]
+priv const ABI_ATTR_NAMES: [str; 7] = [
+    "pyfunction", "pymethods", "no_mangle", "export_name", "wasm_bindgen", "napi", "jni_fn",
+]
+priv const ATTRIBUTE_KINDS: [str; 3] = ["attributes", "attribute_item", "inner_attribute_item"]
+priv const COMMENT_KINDS: [str; 2] = ["line_comment", "block_comment"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_RUST_AND_BLOOD,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_abi_attribute_text(text: str) -> bool {
+    let compact = pristine.syntax.compact_str(text)
+    let inner = if compact.starts_with("#![") && compact.ends_with("]") {
+        compact[3..(compact.len() - 1)].clone()
+    } else if compact.starts_with("#[") && compact.ends_with("]") {
+        compact[2..(compact.len() - 1)].clone()
+    } else {
+        return false
+    }
+    let unwrapped = if inner.starts_with("unsafe(") && inner.ends_with(")") {
+        inner[7..(inner.len() - 1)].clone()
+    } else {
+        inner
+    }
+    let head = unwrapped.split("(")[0].split("=")[0]
+    let parts = head.split("::")
+    str_in(ABI_ATTR_NAMES, parts[parts.len() - 1])
+}
+
+priv fn has_abi_attribute(parsed: pristine.syntax.ParsedFile, item: u32) -> bool {
+    let sib = pristine.syntax.ParsedFile.prev_sibling(parsed, item)
+    while sib is .Some(n) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if str_in(ATTRIBUTE_KINDS, k) && is_abi_attribute_text(pristine.syntax.ParsedFile.text_of(parsed, n)) {
+            return true
+        }
+        if !str_in(ATTRIBUTE_KINDS, k) && !str_in(COMMENT_KINDS, k) {
+            return false
+        }
+        sib = pristine.syntax.ParsedFile.prev_sibling(parsed, n)
+    }
+    false
+}
+
+priv fn has_extern_modifier(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, func)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "function_modifiers" {
+            if pristine.syntax.ParsedFile.text_of(parsed, kids[i]).contains("extern") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn in_constrained_container(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(p) {
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, p)
+        if pk == "foreign_mod_item" {
+            return true
+        }
+        if pk == "impl_item" {
+            return pristine.syntax.ParsedFile.child_by_field(parsed, p, "trait").is_some()
+                || has_abi_attribute(parsed, p)
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, p)
+    }
+    false
+}
+
+priv fn is_externally_constrained_fn(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    has_extern_modifier(parsed, func)
+        || has_abi_attribute(parsed, func)
+        || in_constrained_container(parsed, func)
+}
+
+priv fn count_bool_literals(parsed: pristine.syntax.ParsedFile, args: [u32], lit_kind: str) -> (u64, bool) {
+    let total: u64 = 0
+    let adjacent = false
+    let prev_bool = false
+    for i in 0..args.len() {
+        let is_bool = pristine.syntax.ParsedFile.kind_of(parsed, args[i]) == lit_kind
+        if is_bool {
+            total += 1
+            if prev_bool {
+                adjacent = true
+            }
+        }
+        prev_bool = is_bool
+    }
+    (total, adjacent)
+}
+
+priv fn lowercase_callee_name(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<str> {
+    let .Some(func0) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    let func = func0
+    while pristine.syntax.ParsedFile.kind_of(parsed, func) == "generic_function" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "function") else {
+            return .None
+        }
+        func = inner
+    }
+    let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+    let name = if fk == "field_expression" {
+        let .Some(f) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else { return .None }
+        pristine.syntax.ParsedFile.text_of(parsed, f)
+    } else if fk == "identifier" {
+        pristine.syntax.ParsedFile.text_of(parsed, func)
+    } else if fk == "scoped_identifier" {
+        let parts = pristine.syntax.ParsedFile.text_of(parsed, func).split("::")
+        parts[parts.len() - 1].clone()
+    } else {
+        return .None
+    }
+    if name.len() == 0 {
+        return .None
+    }
+    let first = name.byte(0)
+    if (first >= 'a' && first <= 'z') || first == '_' {
+        .Some(name)
+    } else {
+        .None
+    }
+}
+
+priv fn param_finding(parsed: pristine.syntax.ParsedFile, func: u32) -> Option<pristine.model.Finding> {
+    let .Some(params) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else {
+        return .None
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    let count: u64 = 0
+    for i in 0..kids.len() {
+        let p = kids[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, p) != "parameter" {
+            continue
+        }
+        if pristine.syntax.ParsedFile.child_by_field(parsed, p, "type") is .Some(ty) {
+            if pristine.syntax.ParsedFile.text_of(parsed, ty).trim() == "bool" {
+                count += 1
+            }
+        }
+    }
+    let lim = pristine.model.Limit.new(2, 3)
+    let .Some(sev) = pristine.model.Limit.severity_for(lim, count) else {
+        return .None
+    }
+    let name = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "name") {
+        .Some(nn) => pristine.syntax.ParsedFile.text_of(parsed, nn)
+        .None => "<anonymous>"
+    }
+    let msg = "function '${name}' takes ${count} `bool` parameters; replace boolean flag combinations with an enum or typed options struct"
+    .Some(pristine.checks.core.finding_at(parsed, func, CHECK_ID, sev, msg))
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if pristine.checks.core.is_exempt_rust_file(parsed) {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let lim = pristine.model.Limit.new(2, 3)
+    let kinds: [str; 3] = ["function_item", "function_signature_item", "call_expression"]
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if pristine.syntax.is_in_rust_test_scope(parsed, node) { continue }
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) == "call_expression" {
+            let .Some(callee) = lowercase_callee_name(parsed, node) else { continue }
+            if str_in(EXEMPT_CALLEES, callee) { continue }
+            let args = pristine.syntax.call_arguments(parsed, node)
+            let (total, adjacent) = count_bool_literals(parsed, args.view_of(), "boolean_literal")
+            let sev_opt: Option<pristine.model.Severity> = match pristine.model.Limit.severity_for(lim, total) {
+                .Some(s) => .Some(s)
+                .None => if adjacent { .Some(.Warning) } else { .None }
+            }
+            if sev_opt is .Some(sev) {
+                let msg = "call to '${callee}' passes ${total} positional boolean literals; use an enum or named options struct so the call site is self-documenting"
+                out.push(pristine.checks.core.finding_at(parsed, node, CHECK_ID, sev, msg))
+            }
+        } else if !is_externally_constrained_fn(parsed, node) {
+            if param_finding(parsed, node) is .Some(f) {
+                out.push(move f)
+            }
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn check_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let fns = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    for i in 0..fns.len() {
+        let node = fns[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, node) { continue }
+        if param_finding(parsed, node) is .Some(f) {
+            out.push(move f)
+        }
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => check_rust(parsed)
+        .Blood => check_blood(parsed)
+        _ => []
+    }
+}
+
+test "str_33 detects 3+ bool params in rust and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/flags.rs", .Rust, "fn sync(path: &str, dry_run: bool, force: bool, verbose: bool) {\n    let _ = (path, dry_run, force, verbose);\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-33")
+        assert(rs_hits[0].severity == .Warning)
+    }
+
+    let b_src = "namespace demo\npub fn sync(dry_run: bool, force: bool, verbose: bool) {\n    let _ = dry_run\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/flags.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-33")
+    assert(b_hits[0].severity == .Warning)
+}

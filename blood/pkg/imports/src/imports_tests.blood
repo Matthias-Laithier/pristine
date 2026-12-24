@@ -1,0 +1,271 @@
+namespace pristine.imports
+
+test "paths helpers delegate cleanly" {
+    assert basename("a/b/file.ts") == "file.ts"
+    assert dirname("a/b/file.ts") == "a/b"
+    assert join("a/b", "c.ts") == "a/b/c.ts"
+    assert normpath("a/b/../c.ts") == "a/c.ts"
+    let (stem, ext) = splitext("a/b/file.ts")
+    assert stem == "a/b/file"
+    assert ext == ".ts"
+    assert path_suffix("pkg/mod.py") == ".py"
+    assert parent_dir("a/b") == "a"
+    assert parent_dir("a") == "."
+    assert join_entry(".", "x.py") == "x.py"
+    assert join_entry("/", "x.py") == "/x.py"
+    assert join_entry("a/b", "c.py") == "a/b/c.py"
+}
+
+test "cycle detection matches Tarjan SCC and shortest cycle" {
+    let edges: Vec<ImportEdge> = [
+        ImportEdge.new("a.py", "b.py", 1),
+        ImportEdge.new("b.py", "c.py", 1),
+        ImportEdge.new("c.py", "a.py", 1),
+        ImportEdge.new("c.py", "d.py", 2),
+        ImportEdge.new("d.py", "d.py", 1),
+    ]
+    let cycles = find_cycles(edges.view_of())
+    assert cycles.len() == 1
+    assert cycles[0].component_size == 3
+    assert cycles[0].path.len() == 4
+    assert cycles[0].path[0] == "a.py"
+    assert cycles[0].path[1] == "b.py"
+    assert cycles[0].path[2] == "c.py"
+    assert cycles[0].path[3] == "a.py"
+
+    let acyclic: Vec<ImportEdge> = [
+        ImportEdge.new("a.py", "b.py", 1),
+        ImportEdge.new("b.py", "c.py", 1),
+    ]
+    assert find_cycles(acyclic.view_of()).len() == 0
+}
+
+test "barrels detect script index, python init, and rust mod re-exports" {
+    assert is_script_barrel("src/index.ts")
+    assert is_script_barrel("src/index.tsx")
+    assert is_script_barrel("lib/index.js")
+    assert !is_script_barrel("src/main.ts")
+
+    provide { pristine.ts_ffi.TsC } {
+        assert is_pure_barrel("pkg/__init__.py", "")
+        assert is_pure_barrel("pkg/__init__.py", "\"\"\"pkg docs\"\"\"\nfrom .a import Foo\n__all__ = ['Foo']\n")
+        assert !is_pure_barrel("pkg/__init__.py", "from .a import Foo\nx = 1\n")
+        assert is_rust_barrel("src/mod.rs", "pub mod alpha;\npub use alpha::Item;\n")
+        assert !is_rust_barrel("src/mod.rs", "pub fn helper() {}\n")
+        assert is_barrel_file("src/mod.rs", "pub mod alpha;\n")
+    }
+}
+
+test "python imports extraction and relative/absolute resolution" {
+    let src_a = "from . import b\nfrom pkg.sub.c import run\nimport os\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("pkg/a.py", .Python, src_a, false)
+        let imps = extract_python_imports(parsed)
+        assert imps.len() == 3
+        assert imps[0].level == 1
+        assert imps[0].module == ""
+        assert imps[1].level == 0
+        assert imps[1].module == "pkg.sub.c"
+        assert imps[2].module == "os"
+        assert python_external_imports(src_a).len() == 2
+
+        let files: Vec<SourceFile> = [
+            SourceFile.new("pkg/__init__.py", ""),
+            SourceFile.new("pkg/a.py", "from . import b\nfrom pkg.sub import c\n"),
+            SourceFile.new("pkg/b.py", "from .sub.c import run\n"),
+            SourceFile.new("pkg/sub/__init__.py", ""),
+            SourceFile.new("pkg/sub/c.py", "def run(): pass\n"),
+        ]
+        let edges = read_all_python_edges(files.view_of(), .None)
+        let found_a_b = false
+        let found_a_c = false
+        let found_b_c = false
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if e.source == "pkg/a.py" && e.target == "pkg/b.py" { found_a_b = true }
+            if e.source == "pkg/a.py" && e.target == "pkg/sub/c.py" { found_a_c = true }
+            if e.source == "pkg/b.py" && e.target == "pkg/sub/c.py" { found_b_c = true }
+        }
+        assert found_a_b
+        assert found_a_c
+        assert found_b_c
+    }
+}
+
+test "python candidate imports fallback handles comments and parens" {
+    let text = "from .pkg import (\n    alpha, # comment\n    beta as b,\n)\nimport foo, bar\n"
+    let cands = candidate_imports(text)
+    assert cands.len() == 3
+    assert cands[0].level == 1
+    assert cands[0].module == "pkg"
+    assert cands[0].names.len() == 2
+    assert cands[1].module == "foo"
+    assert cands[2].module == "bar"
+}
+
+test "script specifiers, jsonc tsconfig paths, and target resolution" {
+    let code = "import { a, b as c } from './utils'\nexport * from './sub'\nconst x = require('./cjs')\nimport type { T } from './types'\n// import 'ignored'\n"
+    let specs = raw_script_specifiers(code)
+    assert specs.len() == 4
+    assert specs[0].specifier == "./utils"
+    assert specs[1].specifier == "./sub"
+    assert specs[2].specifier == "./cjs"
+    assert specs[3].specifier == "./types"
+    let ext = script_external_imports("import React from 'react'\nimport type { Foo } from 'types'\nimport './local'\n", true)
+    assert ext.len() == 1
+    assert ext[0].specifier == "react"
+
+    let jsonc = "{\n  // comment\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\",],\n    },\n  },\n}\n"
+    let .Some(raw) = parse_raw_tsconfig(jsonc) else {
+        assert false
+        return
+    }
+    assert raw.base_url == .Some(".")
+    assert raw.has_paths
+    assert raw.paths.contains("@/*")
+
+    let rules: Vec<TsPathRule> = [TsPathRule.new("@/*", "/repo", ["src/*"])]
+    let cfg = TsPathConfig { base_dirs: ["/repo"], rules: move rules }
+    let known: Set<str> = Set.new()
+    known.insert("src/utils.ts")
+    known.insert("src/sub/index.ts")
+    known.insert("src/cjs.js")
+    assert resolve_specifier("src/app.ts", "./utils.js", known, .None, "/repo") == .Some("src/utils.ts")
+    assert resolve_specifier("src/app.ts", "./sub", known, .None, "/repo") == .Some("src/sub/index.ts")
+    assert resolve_specifier("src/app.ts", "@/utils", known, .Some(cfg), "/repo") == .Some("src/utils.ts")
+}
+
+test "rust mod declarations, use trees, and crate/super resolution" {
+    let lib_src = "pub mod alpha;\n#[path = \"extra/gamma.rs\"]\nmod gamma;\npub use crate::alpha::{Foo, Bar};\nuse serde::Serialize;\n#[cfg(test)]\nmod tests {\n    use super::alpha::Foo;\n}\n"
+    let alpha_src = "use super::beta::Helper;\npub struct Foo;\npub struct Bar;\n"
+    let beta_src = "pub struct Helper;\n"
+    let gamma_src = "pub fn g() {}\n"
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = pristine.syntax.ParsedFile.parse("/ws/src/lib.rs", .Rust, lib_src, false)
+        let (imps, is_barrel, dep_facts) = extract_rust_imports(parsed)
+        assert !is_barrel
+        assert dep_facts.has_tests
+        assert dep_facts.crates.len() == 1
+        assert dep_facts.crates[0] == "serde"
+
+        let rs_map: Map<str, Vec<pristine.model.RustImport>> = Map.new()
+        rs_map.insert("/ws/src/lib.rs", imps)
+        let p_alpha = pristine.syntax.ParsedFile.parse("/ws/src/alpha.rs", .Rust, alpha_src, false)
+        let (a_imps, _, _) = extract_rust_imports(p_alpha)
+        rs_map.insert("/ws/src/alpha.rs", a_imps)
+
+        let files: Vec<SourceFile> = [
+            SourceFile.new("/ws/src/lib.rs", lib_src),
+            SourceFile.new("/ws/src/alpha.rs", alpha_src),
+            SourceFile.new("/ws/src/beta.rs", beta_src),
+            SourceFile.new("/ws/src/extra/gamma.rs", gamma_src),
+        ]
+        let (use_edges, mod_edges) = read_rust_split_edges_pure(files.view_of(), rs_map)
+        let has_mod_alpha = false
+        let has_mod_gamma = false
+        for i in 0..mod_edges.len() {
+            if mod_edges[i].source == "/ws/src/lib.rs" && mod_edges[i].target == "/ws/src/alpha.rs" {
+                has_mod_alpha = true
+            }
+            if mod_edges[i].source == "/ws/src/lib.rs" && mod_edges[i].target == "/ws/src/extra/gamma.rs" {
+                has_mod_gamma = true
+            }
+        }
+        assert has_mod_alpha
+        assert has_mod_gamma
+        let has_lib_alpha = false
+        let has_alpha_beta = false
+        for i in 0..use_edges.len() {
+            if use_edges[i].source == "/ws/src/lib.rs" && use_edges[i].target == "/ws/src/alpha.rs" {
+                has_lib_alpha = true
+            }
+            if use_edges[i].source == "/ws/src/alpha.rs" && use_edges[i].target == "/ws/src/beta.rs" {
+                has_alpha_beta = true
+            }
+        }
+        assert has_lib_alpha
+        assert has_alpha_beta
+    }
+    assert is_rust_test_support("src/tests.rs")
+    assert is_rust_test_support("src/foo_tests.rs")
+    assert !is_rust_test_support("src/foo.rs")
+}
+
+test "blood namespace facts and cross-namespace edge resolution" {
+    let f_files = "namespace demo.files\npub fn base(p: str) -> str { p }\n"
+    let f_core = "namespace demo.core\npub fn run(p: str) -> str {\n    let b = demo.files.base(p)\n    let _ = std.text.join([], \",\")\n    b\n}\n"
+    let f_cli = "namespace demo.cli\npub fn entry(p: str) -> str {\n    demo.core.run(p)\n}\n"
+    let parsed_core = pristine.syntax.ParsedFile.parse_blood_pure("pkg/core/src/lib.blood", f_core, false)
+    let core_facts = extract_blood_facts(parsed_core)
+    assert core_facts.ns_name == .Some("demo.core")
+    let saw_files = false
+    let saw_std = false
+    for i in 0..core_facts.imports.len() {
+        if core_facts.imports[i].path.starts_with("demo.files") {
+            saw_files = true
+        }
+        if core_facts.imports[i].path.starts_with("std.") {
+            saw_std = true
+        }
+    }
+    assert saw_files
+    assert !saw_std
+
+    let files: Vec<SourceFile> = [
+        SourceFile.new("pkg/files/src/lib.blood", f_files),
+        SourceFile.new("pkg/core/src/lib.blood", f_core),
+        SourceFile.new("pkg/cli/src/lib.blood", f_cli),
+    ]
+    let edges = extract_and_resolve_blood_edges(files.view_of())
+    assert edges.len() == 2
+    let has_core_files = false
+    let has_cli_core = false
+    for i in 0..edges.len() {
+        if edges[i].source == "pkg/core/src/lib.blood" && edges[i].target == "pkg/files/src/lib.blood" {
+            has_core_files = true
+        }
+        if edges[i].source == "pkg/cli/src/lib.blood" && edges[i].target == "pkg/core/src/lib.blood" {
+            has_cli_core = true
+        }
+    }
+    assert has_core_files
+    assert has_cli_core
+}
+
+test "unified build_import_graph and imported_symbol_names" {
+    let py_a = "from . import b\nfrom .b import helper\n"
+    let py_b = "def helper(): return 1\n"
+    let ts_a = "import { greet, shout } from './greet'\n"
+    let ts_b = "export function greet() {}\nexport function shout() {}\n"
+    let bl_a = "namespace app.main\npub fn go() -> u64 { app.util.val() }\n"
+    let bl_b = "namespace app.util\npub fn val() -> u64 { 42 }\n"
+    let files: Vec<SourceFile> = [
+        SourceFile.new("py/a.py", py_a),
+        SourceFile.new("py/b.py", py_b),
+        SourceFile.new("ts/a.ts", ts_a),
+        SourceFile.new("ts/greet.ts", ts_b),
+        SourceFile.new("bl/main.blood", bl_a),
+        SourceFile.new("bl/util.blood", bl_b),
+    ]
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let session = GraphSession.new(".")
+        let parsed_py_a = pristine.syntax.ParsedFile.parse("py/a.py", .Python, py_a, false)
+        GraphSession.seed_python(mut session, "py/a.py", extract_python_imports(parsed_py_a))
+        GraphSession.seed_source(mut session, SourceFile.new("py/a.py", py_a))
+        GraphSession.seed_source(mut session, SourceFile.new("ts/a.ts", ts_a))
+        let py_syms = imported_symbol_names("py/a.py", "py/b.py", session)
+        assert py_syms.len() == 1
+        assert py_syms[0] == "helper"
+        let ts_syms = imported_symbol_names("ts/a.ts", "ts/greet.ts", session)
+        assert ts_syms.len() == 2
+        assert ts_syms[0] == "greet"
+        assert ts_syms[1] == "shout"
+
+        let graph = build_import_graph(files.view_of(), session)
+        assert graph.files.len() == 6
+        assert graph.forward.contains("py/a.py")
+        assert graph.forward.contains("ts/a.ts")
+        assert graph.forward.contains("bl/main.blood")
+        assert graph.reverse.contains("bl/util.blood")
+    }
+}

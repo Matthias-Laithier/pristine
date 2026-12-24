@@ -1,0 +1,247 @@
+namespace pristine.app
+
+pub const EXIT_CLEAN: u8 = 0
+pub const EXIT_ERRORS_FOUND: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_INCOMPLETE_VERIFICATION: u8 = 3
+
+pub struct RenderOptions {
+    pub only: Vec<str>,
+    pub json: bool,
+    pub max: Option<u64>,
+    pub context: bool,
+    pub triage: str,
+    pub fail_on_warning: bool,
+    pub edges: Option<Vec<pristine.model.DependencyEdge>>,
+}
+
+pub struct CliOutput {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn CliOutput.stdout(code: u8, text: str) -> CliOutput {
+    CliOutput { exit_code: code, stdout: text.clone(), stderr: "" }
+}
+
+pub fn CliOutput.stderr(code: u8, text: str) -> CliOutput {
+    CliOutput { exit_code: code, stdout: "", stderr: text.clone() }
+}
+
+pub fn exit_code(verification_failed: bool, has_errors: bool) -> u8 {
+    if verification_failed {
+        EXIT_INCOMPLETE_VERIFICATION
+    } else if has_errors {
+        EXIT_ERRORS_FOUND
+    } else {
+        EXIT_CLEAN
+    }
+}
+
+pub fn validate_selectors(selectors: Vec<str>) -> bool needs { std.sys.Stdio } {
+    if selectors.is_empty() {
+        return true
+    }
+    match pristine.checks.select_entries(selectors) {
+        .Ok(_) => true,
+        .Err(msg) => {
+            write_err("pristine: $msg\n")
+            false
+        },
+    }
+}
+
+pub fn write_out(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of()) catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+pub fn write_err(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_err_bytes(bytes.view_of()) catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+pub fn emit_cli_output(out: CliOutput) -> u8 needs { std.sys.Stdio } {
+    if !out.stdout.is_empty() {
+        write_out(out.stdout)
+    }
+    if !out.stderr.is_empty() {
+        write_err(out.stderr)
+    }
+    out.exit_code
+}
+
+pub fn filter_by_selectors(
+    report: pristine.model.Report,
+    selectors: Vec<str>,
+) -> pristine.model.Report {
+    if selectors.is_empty() {
+        return report.clone()
+    }
+    let kept: Vec<pristine.model.Finding> = []
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]
+        let keep = f.kind == .Verification
+        if !keep {
+            for j in 0..selectors.len() {
+                if pristine.model.matches_selector(f.check_id, selectors[j]) {
+                    keep = true
+                    break
+                }
+            }
+        }
+        if keep {
+            kept.push(f.clone())
+        }
+    }
+    pristine.model.Report {
+        findings: kept,
+        unchecked: report.unchecked.clone(),
+        skipped: report.skipped.clone(),
+        checked_files: report.checked_files,
+        missing: report.missing.clone(),
+        unsupported: report.unsupported.clone(),
+    }
+}
+
+priv fn function_spans_for(path: str) -> Vec<pristine.syntax.FunctionSpan> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let .Some(lang) = pristine.syntax.Language.from_path(path) else {
+        return []
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let is_test = pristine.files.is_test_path(path)
+    let parsed = pristine.syntax.ParsedFile.parse(path, lang, text, is_test)
+    if pristine.syntax.ParsedFile.has_error(parsed) {
+        return []
+    }
+    let ids = pristine.syntax.ParsedFile.functions(parsed)
+    let spans: Vec<pristine.syntax.FunctionSpan> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        spans.push(pristine.syntax.ParsedFile.function_span_info(parsed, ids[i]))
+    }
+    spans
+}
+
+priv fn span_covers(
+    span: pristine.syntax.FunctionSpan,
+    finding: pristine.model.Finding,
+    anchor: FindingAnchor,
+) -> bool {
+    if anchor == .EnclosingFunction {
+        span.start_line <= finding.line && finding.line <= span.end_line
+    } else {
+        span.start_line == finding.line
+    }
+}
+
+priv fn touches_allowed_line(span: pristine.syntax.FunctionSpan, allowed: Set<u64>) -> bool {
+    let items = allowed.items_view()
+    for i in 0..items.len() {
+        let line = items[i]
+        if span.start_line <= line && line <= span.end_line {
+            return true
+        }
+    }
+    false
+}
+
+pub fn keep_diff_finding(
+    finding: pristine.model.Finding,
+    line_ranges: Map<str, Option<Set<u64>>>,
+    mut spans_cache: Map<str, Vec<pristine.syntax.FunctionSpan>>,
+) -> bool needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if finding.kind == .Verification {
+        return true
+    }
+    let .Some(entry) = line_ranges.get_view(finding.path) else {
+        return false
+    }
+    let .Some(allowed) = entry else {
+        return true
+    }
+    if allowed.contains(finding.line) {
+        return true
+    }
+    let anchor = finding_anchor(finding.check_id)
+    match anchor {
+        .Line => false,
+        .FileOnFirstLine => false,
+        .File => true,
+        .FileWithLine => true,
+        .Function => {
+            if !spans_cache.contains(finding.path) {
+                spans_cache.insert(finding.path.clone(), function_spans_for(finding.path))
+            }
+            let .Some(spans) = spans_cache.get_view(finding.path) else {
+                return false
+            }
+            for i in 0..spans.len() {
+                if span_covers(spans[i], finding, .Function) && touches_allowed_line(spans[i], allowed) {
+                    return true
+                }
+            }
+            false
+        },
+        .EnclosingFunction => {
+            if !spans_cache.contains(finding.path) {
+                spans_cache.insert(finding.path.clone(), function_spans_for(finding.path))
+            }
+            let .Some(spans) = spans_cache.get_view(finding.path) else {
+                return false
+            }
+            for i in 0..spans.len() {
+                if span_covers(spans[i], finding, .EnclosingFunction) && touches_allowed_line(spans[i], allowed) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+pub fn filter_by_diff_lines(
+    report: pristine.model.Report,
+    line_ranges: Map<str, Option<Set<u64>>>,
+) -> pristine.model.Report needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let spans_cache: Map<str, Vec<pristine.syntax.FunctionSpan>> = Map.new()
+    let kept: Vec<pristine.model.Finding> = []
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]
+        if keep_diff_finding(f, line_ranges, mut spans_cache) {
+            kept.push(f.clone())
+        }
+    }
+    pristine.model.Report {
+        findings: kept,
+        unchecked: report.unchecked.clone(),
+        skipped: report.skipped.clone(),
+        checked_files: report.checked_files,
+        missing: report.missing.clone(),
+        unsupported: report.unsupported.clone(),
+    }
+}
+
+pub fn report_exit_code(report: pristine.model.Report, fail_on_warning: bool) -> u8 {
+    let has_error = report.count(.Error) > 0 || (fail_on_warning && report.count(.Warning) > 0)
+    exit_code(report.verification_failed(), has_error)
+}
+
+pub fn print_report(report: pristine.model.Report, options: RenderOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let filtered = filter_by_selectors(report, options.only)
+    if options.json {
+        let rendered = render_json_with_order(filtered, options.max, options.context, options.triage, options.edges)
+        write_out("$rendered\n")
+    } else {
+        let rendered = render_text_with_order(filtered, options.max, options.context, options.triage, options.edges)
+        write_out("$rendered\n")
+    }
+    report_exit_code(filtered, options.fail_on_warning)
+}

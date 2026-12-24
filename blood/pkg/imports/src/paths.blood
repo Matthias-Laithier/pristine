@@ -1,0 +1,72 @@
+namespace pristine.imports
+
+pub fn basename(path: str) -> str {
+    pristine.files.basename(path)
+}
+
+pub fn dirname(path: str) -> str {
+    pristine.files.dirname(path)
+}
+
+pub fn join(dir: str, name: str) -> str {
+    pristine.files.join_path(dir, name)
+}
+
+pub fn normpath(path: str) -> str {
+    pristine.files.normpath(path)
+}
+
+pub fn splitext(path: str) -> (str, str) {
+    pristine.files.splitext(path)
+}
+
+pub fn split(path: str) -> (str, str) {
+    (dirname(path), basename(path))
+}
+
+pub fn path_suffix(path: str) -> str {
+    let (_, ext) = splitext(path)
+    ext
+}
+
+pub fn needs_normalization(path: str) -> bool {
+    path.contains("//")
+        || path.contains("/./")
+        || path.contains("/../")
+        || path.ends_with("/")
+        || path.ends_with("/.")
+        || path.ends_with("/..")
+}
+
+pub fn normalize_dir(directory: str) -> str {
+    if directory.is_empty() || directory == "." {
+        return "."
+    }
+    if needs_normalization(directory) {
+        normpath(directory)
+    } else {
+        directory.clone()
+    }
+}
+
+pub fn parent_dir(directory: str) -> str {
+    if directory.is_empty() || directory == "." || directory == "/" {
+        return directory.clone()
+    }
+    let parent = dirname(directory)
+    if parent.is_empty() {
+        "."
+    } else {
+        parent
+    }
+}
+
+pub fn join_entry(directory: str, name: str) -> str {
+    if directory == "/" {
+        "/${name}"
+    } else if directory.is_empty() || directory == "." {
+        name.clone()
+    } else {
+        "${directory}/${name}"
+    }
+}

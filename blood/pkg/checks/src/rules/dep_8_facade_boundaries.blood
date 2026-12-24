@@ -1,0 +1,261 @@
+namespace pristine.checks.rules.dep_8_facade_boundaries
+
+priv const CHECK_ID: str = "DEP-8"
+priv const TITLE: str = "Public Facade and Private Internal Boundaries"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Cross-directory imports that bypass a directory's public facade (index.{ts,tsx,js,jsx} with exports, Python subpackage __init__.py re-exports in __all__, or Rust mod.rs/lib.rs pub use re-exports of private modules) or import private modules (leading underscore files or internal/_internal directories). Tests are exempt."
+
+priv const ROOT_DIRS: [str; 5] = [".", "src", "app", "packages", "apps"]
+priv const INTERNAL_FOLDERS: [str; 2] = ["internal", "_internal"]
+priv const PRIVATE_MESSAGE: str = "imports private internal module '{}' across directory boundaries; expose a public contract instead"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn stem_of(name: str) -> str {
+    let (stem, _) = pristine.imports.splitext(name)
+    if stem.is_empty() { name.clone() } else { stem }
+}
+
+priv fn is_dunder(stem: str) -> bool {
+    stem.len() >= 4 && stem.starts_with("__") && stem.ends_with("__")
+}
+
+priv fn is_ancestor(parent: str, child: str) -> bool {
+    if parent == child {
+        return false
+    }
+    if parent == "." {
+        return child != "."
+    }
+    child.starts_with("${parent}/")
+}
+
+priv fn owner_dir(prefix: str, parents: [str]) -> str {
+    if parents.len() == 0 && prefix.is_empty() {
+        return "."
+    }
+    "${prefix}${std.text.join(parents.to_vec(), "/")}"
+}
+
+pub fn private_owner(path: str) -> Option<str> {
+    if !path.contains("/_") && !path.contains("internal") && !path.starts_with("_") {
+        return .None
+    }
+    let raw_parts = path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        if !raw_parts[i].is_empty() && raw_parts[i] != "." {
+            parts.push(raw_parts[i].clone())
+        }
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    let name = parts[parts.len() - 1]
+    let parents: Vec<str> = []
+    for i in 0..(parts.len() - 1) {
+        parents.push(parts[i].clone())
+    }
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    let stem = stem_of(name)
+    if stem.starts_with("_") && !is_dunder(stem) && stem != "__root" {
+        return .Some(owner_dir(prefix, parents.view_of()))
+    }
+    if !path.contains("internal") {
+        return .None
+    }
+    let idx: Option<u64> = .None
+    for i in 0..parents.len() {
+        if pristine.syntax.contains_str(INTERNAL_FOLDERS, parents[i]) {
+            idx = .Some(i)
+        }
+    }
+    let .Some(hit) = idx else {
+        return .None
+    }
+    let before: Vec<str> = []
+    for i in 0..hit {
+        before.push(parents[i].clone())
+    }
+    let owner = owner_dir(prefix, before.view_of())
+    if pristine.syntax.contains_str(ROOT_DIRS, owner) {
+        let upto: Vec<str> = []
+        for i in 0..=hit {
+            upto.push(parents[i].clone())
+        }
+        return .Some("${prefix}${std.text.join(upto, "/")}")
+    }
+    .Some(owner)
+}
+
+priv fn has_script_facade(dir: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<str> {
+    let names: [str; 4] = ["index.ts", "index.tsx", "index.js", "index.jsx"]
+    for i in 0..names.len() {
+        let candidate = if dir == "." { names[i].clone() } else { "${dir}/${names[i]}" }
+        if sources.get_view(candidate) is .Some(src) {
+            if src.content.contains("export") {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_rust_facade(dir: str, target: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<str> {
+    let candidates: [str; 2] = ["mod.rs", "lib.rs"]
+    let target_stem = stem_of(pristine.files.basename(target))
+    for i in 0..candidates.len() {
+        let facade = if dir == "." { candidates[i].clone() } else { "${dir}/${candidates[i]}" }
+        if sources.get_view(facade) is .Some(src) {
+            let has_pub_use = src.content.contains("pub use ")
+            let declares_private = src.content.contains("\nmod ${target_stem};")
+                || src.content.starts_with("mod ${target_stem};")
+            if has_pub_use && declares_private {
+                return .Some(facade)
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_py_facade(dir: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<str> {
+    let init = if dir == "." { "__init__.py" } else { "${dir}/__init__.py" }
+    if sources.get_view(init) is .Some(src) {
+        if src.content.contains("__all__") {
+            return .Some(init)
+        }
+    }
+    .None
+}
+
+pub fn detect_from_edges(
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+) -> Vec<pristine.model.Finding> {
+    let checked_dirs: Map<str, str> = Map.new()
+    for i in 0..checked_paths.len() {
+        let p = checked_paths[i]
+        if sources.contains(p) && !pristine.files.is_test_path(p) {
+            checked_dirs.insert(p.clone(), pristine.checks.composition.dir_of(p))
+        }
+    }
+    if checked_dirs.len() == 0 {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let .Some(sdir) = checked_dirs.lookup(e.source) else { continue }
+        if e.source == e.target {
+            continue
+        }
+        let ddir = pristine.checks.composition.dir_of(e.target)
+        if sdir == ddir {
+            continue
+        }
+        let key = "${e.source}\u{0}${e.line}\u{0}${e.target}"
+        if seen.contains(key) {
+            continue
+        }
+        if private_owner(e.target) is .Some(owner) {
+            if sdir != owner && !is_ancestor(owner, sdir) {
+                seen.insert(move key)
+                out.push(pristine.model.Finding.code(
+                    e.source,
+                    e.line,
+                    CHECK_ID,
+                    .Error,
+                    PRIVATE_MESSAGE.replace("{}", e.target),
+                ))
+                continue
+            }
+        }
+        if is_ancestor(ddir, sdir) {
+            continue
+        }
+        let facade: Option<str> = if e.target.ends_with(".rs") {
+            has_rust_facade(ddir, e.target, sources)
+        } else if e.target.ends_with(".py") {
+            has_py_facade(ddir, sources)
+        } else {
+            has_script_facade(ddir, sources)
+        }
+        if facade is .Some(fac) {
+            if e.target != fac {
+                seen.insert(move key)
+                out.push(pristine.model.Finding.code(
+                    e.source,
+                    e.line,
+                    CHECK_ID,
+                    .Error,
+                    "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
+                ))
+            }
+        }
+    }
+    out
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    if ctx.files.len() == 0 {
+        return []
+    }
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked } {
+            outcomes.insert(k.clone(), checked.clone())
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
+    for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
+    detect_from_edges(ctx.files.view_of(), edges.view_of(), graph.sources)
+}
+
+test "dep_8_flags_private_internal_import" {
+    let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+    sources.insert("src/orders/caller.ts", pristine.imports.SourceFile.new("src/orders/caller.ts", ""))
+    sources.insert("src/payments/_secret.ts", pristine.imports.SourceFile.new("src/payments/_secret.ts", "export const x = 1"))
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/orders/caller.ts", target: "src/payments/_secret.ts", line: 1 },
+    ]
+    let checked: [str; 1] = ["src/orders/caller.ts"]
+    let found = detect_from_edges(checked, edges.view_of(), sources)
+    assert found.len() == 1
+    assert found[0].message == "imports private internal module 'src/payments/_secret.ts' across directory boundaries; expose a public contract instead"
+}
+
+test "dep_8_flags_rust_facade_bypass" {
+    let sources: Map<str, pristine.imports.SourceFile> = Map.new()
+    sources.insert("src/orders/caller.rs", pristine.imports.SourceFile.new("src/orders/caller.rs", ""))
+    sources.insert("src/payments/mod.rs", pristine.imports.SourceFile.new("src/payments/mod.rs", "mod secret;\npub use self::secret::charge;\n"))
+    sources.insert("src/payments/secret.rs", pristine.imports.SourceFile.new("src/payments/secret.rs", "pub fn charge() {}"))
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/orders/caller.rs", target: "src/payments/secret.rs", line: 2 },
+    ]
+    let checked: [str; 1] = ["src/orders/caller.rs"]
+    let found = detect_from_edges(checked, edges.view_of(), sources)
+    assert found.len() == 1
+    assert found[0].message.contains("bypasses facade 'src/payments/mod.rs'")
+}

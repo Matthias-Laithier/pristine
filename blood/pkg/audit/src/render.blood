@@ -1,0 +1,229 @@
+namespace pristine.audit
+
+pub const SCOPE: str = "Native-extracted PyPI package/version known-advisory matches only; no installed-dependency, package-origin, full-project, or exploitability assurance. Fixed versions are contextual advisory releases, not upgrade recommendations."
+pub const NEXT_STEP: str = "Assess advisory findings and resolve verification gaps within the stated audit scope."
+
+priv fn push_hex4(mut out: std.bytes.Bytes, unit: u32) {
+    let hex = "0123456789abcdef"
+    out.push_str("\\u")
+    out.push_byte(hex.byte(((unit >> 12) & 0xf).to_u64()))
+    out.push_byte(hex.byte(((unit >> 8) & 0xf).to_u64()))
+    out.push_byte(hex.byte(((unit >> 4) & 0xf).to_u64()))
+    out.push_byte(hex.byte((unit & 0xf).to_u64()))
+}
+
+priv fn push_ascii_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for cp in s.chars() {
+        if (cp == 0x22) {
+            out.push_str("\\\"")
+        } else if (cp == 0x5c) {
+            out.push_str("\\\\")
+        } else if (cp == 0x08) {
+            out.push_str("\\b")
+        } else if (cp == 0x0c) {
+            out.push_str("\\f")
+        } else if (cp == 0x0a) {
+            out.push_str("\\n")
+        } else if (cp == 0x0d) {
+            out.push_str("\\r")
+        } else if (cp == 0x09) {
+            out.push_str("\\t")
+        } else if (cp < 0x20) {
+            push_hex4(mut out, cp)
+        } else if (cp <= 0x7f) {
+            out.push_byte(cp.to_u8())
+        } else if (cp <= 0xffff) {
+            push_hex4(mut out, cp)
+        } else {
+            let v = cp - 0x10000
+            let hi = 0xd800 + (v >> 10)
+            let lo = 0xdc00 + (v & 0x3ff)
+            push_hex4(mut out, hi)
+            push_hex4(mut out, lo)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, items: view Vec<str>, indent: str) {
+    if (items.is_empty()) {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..items.len() {
+        out.push_str(indent)
+        out.push_str("  ")
+        push_ascii_json_str(mut out, items[i])
+        if (i + 1 < items.len()) {
+            out.push_byte(',')
+        }
+        out.push_byte('\n')
+    }
+    out.push_str(indent)
+    out.push_byte(']')
+}
+
+priv fn push_finding_json(mut out: std.bytes.Bytes, f: view DependencyFinding) {
+    out.push_str("    {\n")
+    out.push_str("      \"source_path\": ")
+    push_ascii_json_str(mut out, f.source_path)
+    out.push_str(",\n")
+    out.push_str("      \"source_type\": ")
+    push_ascii_json_str(mut out, f.source_type)
+    out.push_str(",\n")
+    out.push_str("      \"package\": ")
+    push_ascii_json_str(mut out, f.package)
+    out.push_str(",\n")
+    out.push_str("      \"version\": ")
+    push_ascii_json_str(mut out, f.version)
+    out.push_str(",\n")
+    out.push_str("      \"ecosystem\": ")
+    push_ascii_json_str(mut out, f.ecosystem)
+    out.push_str(",\n")
+    out.push_str("      \"advisory_id\": ")
+    push_ascii_json_str(mut out, f.advisory_id)
+    out.push_str(",\n")
+    out.push_str("      \"aliases\": ")
+    push_str_array(mut out, f.aliases, "      ")
+    out.push_str(",\n")
+    out.push_str("      \"fixed_versions\": ")
+    push_str_array(mut out, f.fixed_versions, "      ")
+    out.push_str("\n    }")
+}
+
+priv fn push_source_json(mut out: std.bytes.Bytes, s: view SourceEvidence) {
+    out.push_str("    {\n")
+    out.push_str("      \"path\": ")
+    push_ascii_json_str(mut out, s.path)
+    out.push_str(",\n")
+    out.push_str("      \"source_type\": ")
+    push_ascii_json_str(mut out, s.source_type)
+    out.push_str(",\n")
+    out.push_str("      \"package_count\": ")
+    out.push_u64(s.package_count)
+    out.push_str("\n    }")
+}
+
+pub fn render_json(report: view AuditReport, limit: Option<u64>) -> str {
+    let total = report.findings.len()
+    let stop = match limit {
+        .Some(l) => std.num.min(l, total),
+        .None => total,
+    }
+    let counts = report.counts()
+    let omitted = total - stop
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"scope\": ")
+    push_ascii_json_str(mut out, SCOPE)
+    out.push_str(",\n")
+    out.push_str("  \"verification_status\": ")
+    push_ascii_json_str(mut out, report.verification_status())
+    out.push_str(",\n")
+    out.push_str("  \"summary\": {\n")
+    out.push_str("    \"advisory_records\": ")
+    out.push_u64(counts.advisory_records)
+    out.push_str(",\n")
+    out.push_str("    \"packages\": ")
+    out.push_u64(counts.packages)
+    out.push_str(",\n")
+    out.push_str("    \"sources\": ")
+    out.push_u64(counts.sources)
+    out.push_str(",\n")
+    out.push_str("    \"verification_failures\": ")
+    out.push_u64(counts.verification_failures)
+    out.push_str(",\n")
+    out.push_str("    \"omitted\": ")
+    out.push_u64(omitted)
+    out.push_str("\n  },\n")
+    out.push_str("  \"findings\": ")
+    if (stop == 0) {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..stop {
+            push_finding_json(mut out, report.findings[i])
+            if (i + 1 < stop) {
+                out.push_byte(',')
+            }
+            out.push_byte('\n')
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"sources\": ")
+    if (report.sources.is_empty()) {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..report.sources.len() {
+            push_source_json(mut out, report.sources[i])
+            if (i + 1 < report.sources.len()) {
+                out.push_byte(',')
+            }
+            out.push_byte('\n')
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"problems\": ")
+    push_str_array(mut out, report.problems, "  ")
+    out.push_str(",\n")
+    out.push_str("  \"next_step\": ")
+    push_ascii_json_str(mut out, NEXT_STEP)
+    out.push_str("\n}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn audit_evidence_problems(result: view ScannerResult, report: view AuditReport) -> Vec<str> {
+    let problems: Vec<str> = []
+    for i in 0..report.problems.len() {
+        problems.push(report.problems[i].clone())
+    }
+    let target_matches = match result.target_path {
+        .Some(target) => {
+            report.sources.len() == 1
+                && report.sources[0].path == target
+                && report.sources[0].source_type == "lockfile"
+        },
+        .None => false,
+    }
+    if (!target_matches && (result.target_path.is_some() || result.problem.is_none())) {
+        problems.push("native source evidence does not match the requested lockfile")
+    }
+    let count_matches = match result.extracted_packages {
+        .Some(c) => c == report.counts().packages,
+        .None => false,
+    }
+    if (result.problem.is_none() && !count_matches) {
+        problems.push("native extraction count contradicts its package evidence")
+    }
+    let exit_contradicts = (result.returncode is .Some(0) && !report.findings.is_empty())
+        || (result.returncode is .Some(1) && report.findings.is_empty())
+    if (exit_contradicts) {
+        problems.push("OSV-Scanner exit status contradicts its advisory findings")
+    }
+    problems
+}
+
+pub fn evaluate_scanner(result: view ScannerResult) -> AuditReport {
+    let initial: Vec<str> = []
+    if (result.problem is .Some(p)) {
+        initial.push(p.clone())
+    }
+    let report = parse_osv_json(result.stdout, initial.view_of())
+    let problems = audit_evidence_problems(result, report)
+    AuditReport.new(move report.findings, move report.sources, move problems)
+}
+
+pub fn audit_exit_code(report: view AuditReport) -> i32 {
+    if (report.verification_failed()) {
+        3
+    } else if (report.findings.is_empty()) {
+        0
+    } else {
+        1
+    }
+}

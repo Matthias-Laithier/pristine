@@ -1,0 +1,328 @@
+namespace pristine.project
+
+// String & path helpers mirroring src/project/repository/paths.rs.
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+pub fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1
+    }
+    s[i..n].clone()
+}
+
+pub fn trim_end_char(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ch {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn trim_start_char(s: str, ch: u8) -> str {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && s.byte(i) == ch {
+        i += 1
+    }
+    s[i..n].clone()
+}
+
+pub fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) {
+        .Some(s[0..(s.len() - suffix.len())].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[(i + 1)..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+pub fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() {
+        ""
+    } else {
+        lines[0].clone()
+    }
+}
+
+pub fn contains_word(words: str, word: str) -> bool {
+    let parts = split_ws(words)
+    for i in 0..parts.len() {
+        if parts[i] == word {
+            return true
+        }
+    }
+    false
+}
+
+pub fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn vec_dedup_sorted(mut items: Vec<str>) -> Vec<str> {
+    items.sort()
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if i == 0 || items[i] != items[i - 1] {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+pub fn basename(path: str) -> str {
+    pristine.files.basename(path)
+}
+
+pub fn dirname(path: str) -> str {
+    match pristine.files.rsplit_once(path, '/') {
+        .Some((dir, _)) => dir,
+        .None => "",
+    }
+}
+
+pub fn join(base: str, reference: str) -> str {
+    pristine.files.join_path(base, reference)
+}
+
+pub fn normpath(path: str) -> str {
+    pristine.files.normpath(path)
+}
+
+pub fn relative_display(full: str, current: str) -> str {
+    pristine.files.relative_to(full, current)
+}
+
+pub fn has_wildcard(pattern: str) -> bool {
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '*' || b == '?' || b == '[' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_class_at(ch: u8, pattern: str, start: u64) -> Option<(bool, u64)> {
+    let n = pattern.len()
+    let idx = start + 1
+    let matched = false
+    let first = true
+    let negated = idx < n && pattern.byte(idx) == '!'
+    if negated {
+        idx += 1
+    }
+    while idx < n {
+        let b = pattern.byte(idx)
+        if b == ']' && !first {
+            return .Some((matched != negated, idx + 1 - start))
+        }
+        first = false
+        if idx + 2 < n && pattern.byte(idx + 1) == '-' && pattern.byte(idx + 2) != ']' {
+            let hi = pattern.byte(idx + 2)
+            if ch >= b && ch <= hi {
+                matched = true
+            }
+            idx += 3
+        } else {
+            if ch == b {
+                matched = true
+            }
+            idx += 1
+        }
+    }
+    .None
+}
+
+pub fn component_match(name: str, pattern: str) -> bool {
+    let nlen = name.len()
+    let plen = pattern.len()
+    let ni: u64 = 0
+    let pi: u64 = 0
+    let has_star = false
+    let star_p: u64 = 0
+    let star_n: u64 = 0
+    while ni < nlen {
+        let ch = name.byte(ni)
+        let advanced = false
+        if pi < plen {
+            let pb = pattern.byte(pi)
+            if pb == '*' {
+                has_star = true
+                star_p = pi
+                star_n = ni
+                pi += 1
+                advanced = true
+            } else if pb == '?' {
+                pi += 1
+                ni += 1
+                advanced = true
+            } else if pb == '[' {
+                match match_class_at(ch, pattern, pi) {
+                    .Some((covered, width)) => {
+                        if covered {
+                            pi += width
+                            ni += 1
+                            advanced = true
+                        }
+                    },
+                    .None => {},
+                }
+            } else if pb == ch {
+                pi += 1
+                ni += 1
+                advanced = true
+            }
+        }
+        if !advanced {
+            if !has_star {
+                return false
+            }
+            star_n += 1
+            ni = star_n
+            pi = star_p + 1
+        }
+    }
+    while pi < plen && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv fn split_non_empty(s: str, sep: str) -> Vec<str> {
+    let raw = s.split(sep)
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        if !raw[i].is_empty() {
+            out.push(raw[i].clone())
+        }
+    }
+    out
+}
+
+priv fn match_segments(parts: Vec<str>, pi: u64, pat: Vec<str>, qi: u64) -> bool {
+    if qi == pat.len() {
+        return pi == parts.len()
+    }
+    let seg = pat[qi]
+    if seg == "**" {
+        if qi + 1 == pat.len() {
+            return pi < parts.len()
+        }
+        let k = pi
+        while k <= parts.len() {
+            if match_segments(parts, k, pat, qi + 1) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if pi >= parts.len() {
+        return false
+    }
+    if !component_match(parts[pi], seg) {
+        return false
+    }
+    match_segments(parts, pi + 1, pat, qi + 1)
+}
+
+pub fn full_match(path: str, pattern: str) -> bool {
+    let parts = split_non_empty(path, "/")
+    let pat = split_non_empty(pattern, "/")
+    if pat.len() == 1 && pat[0] == "**" {
+        return true
+    }
+    match_segments(parts, 0, pat, 0)
+}
+
+// Matches `^(?:(?:Dockerfile|Containerfile)(?:\..+)?|.+\.[Dd]ockerfile)$`.
+pub fn is_container_build_file(name: str) -> bool {
+    if name == "Dockerfile" || name == "Containerfile" {
+        return true
+    }
+    if name.starts_with("Dockerfile.") && name.len() > 11 {
+        return true
+    }
+    if name.starts_with("Containerfile.") && name.len() > 14 {
+        return true
+    }
+    if name.len() > 11 && (name.ends_with(".Dockerfile") || name.ends_with(".dockerfile")) {
+        return true
+    }
+    false
+}

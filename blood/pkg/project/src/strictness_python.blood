@@ -1,0 +1,1263 @@
+namespace pristine.project
+
+// Python strictness & annotation enforcement: mypy, pyright/basedpyright, ty, ruff.
+// Mirrors src/project/strictness/{python_strictness/*,linting/ruff/*,annotations/*,mod.rs}.
+
+priv const MYPY_FIX: str = "set strict = true in its configuration or pass --strict in make check"
+priv const TY_CRITICAL_RULES: str = "unresolved-reference invalid-assignment invalid-return-type invalid-argument-type"
+priv const PYRIGHT_CONFIG: str = "pyrightconfig.json"
+priv const MODE_KEY: str = "typeCheckingMode"
+priv const PYRIGHT_FIX: str = "set typeCheckingMode to \"strict\""
+priv const PYRIGHT_CRITICAL_RULES: str = "reportGeneralTypeIssues reportMissingImports reportOptionalMemberAccess reportOptionalSubscript"
+priv const BROAD_PY_EXCLUDES: str = "* ** src src/* src/** app app/* app/**"
+
+priv const RUFF_REQUIRED_RULES: str = "S ASYNC DTZ G T20 FBT BLE ARG ERA B UP RUF PLC0415"
+priv const BROAD_RUFF_EXCLUDES: str = "* ** *.py **/*.py src src/* src/** app app/* app/**"
+priv const RUFF_FIX: str = "select or extend-select the S, ASYNC, DTZ, G, T20, FBT, BLE, ARG, ERA, B, UP, RUF, and PLC0415 rule sets (or \"ALL\")"
+
+priv const ANN_ERROR_CODE: str = "no-untyped-def"
+priv const ANN_FIX: str = "run strict mypy or Ruff with ANN001/002/003/201/202/204/205/206 in make check, without annotation suppressions"
+priv const ANN_RULES: str = "ANN001 ANN002 ANN003 ANN201 ANN202 ANN204 ANN205 ANN206"
+priv const ANN_SUPPRESSIONS: str = "ignore-fully-untyped suppress-dummy-args suppress-none-returning mypy-init-return"
+priv const ANN_SELECTION_OPTS: str = "select extend-select ignore extend-ignore"
+priv const ANN_LEGACY_KEYS: str = "select extend-select ignore extend-ignore per-file-ignores extend-per-file-ignores flake8-annotations"
+priv const ANN_VALUE_OPTS: str = "--select --extend-select --ignore --extend-ignore --output-format --output-file -o --target-version --cache-dir --color --fixable --unfixable --extend-fixable --disable-error-code --enable-error-code --python-version --platform --python-executable --follow-imports --junit-xml --html-report --txt-report --linecount-report"
+priv const ANN_SAFE_FLAGS: str = "--strict --isolated --no-cache -n --quiet -q --verbose -v --silent -s --preview --no-preview --no-fix --ignore-noqa --no-respect-gitignore --respect-gitignore --force-exclude --no-force-exclude --no-incremental --show-error-codes --pretty --no-pretty --show-column-numbers --show-error-context --show-traceback --disallow-untyped-defs --allow-untyped-defs --warn-unused-ignores --non-interactive"
+priv const ANN_SOURCE_OVERRIDES: str = "-c --command -m --module -p --package --stdin-filename"
+
+pub fn boolean_text(val: Option<str>) -> Option<bool> {
+    let .Some(text) = val else { return .None }
+    let low = to_ascii_lower(text)
+    if low == "1" || low == "yes" || low == "true" || low == "on" {
+        .Some(true)
+    } else if low == "0" || low == "no" || low == "false" || low == "off" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+pub fn boolean_doc(val: Option<DocValue>) -> Option<bool> {
+    match val {
+        .Some(.Bool { v }) => .Some(v),
+        .Some(.Str { v }) => boolean_text(.Some(v.clone())),
+        _ => .None,
+    }
+}
+
+pub fn parse_mypy_ini(mut project: Project, path: str) -> Result<Ini, UnverifiedConfigError> needs { std.sys.Fs } {
+    match project.ini_cache.lookup(path) {
+        .Some(cached) => return .Ok(cached),
+        .None => {},
+    }
+    let .Some(text) = project.reader.text(path) else {
+        return .Err(unverified_err(path, "${path} is unreadable"))
+    }
+    let parser = match Ini.parse(text) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(unverified_err(path, "${path} cannot be parsed (${err})")),
+    }
+    project.ini_cache.insert(path.clone(), parser.clone())
+    .Ok(parser)
+}
+
+priv fn ini_strict(mut project: Project, path: str) -> Result<Option<bool>, UnverifiedConfigError> needs { std.sys.Fs } {
+    let parser = match parse_mypy_ini(mut project, path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if !parser.has_section("mypy") {
+        return .Ok(.None)
+    }
+    let sec = parser.section("mypy")
+    .Ok(.Some(boolean_text(sec.lookup("strict")) ?? false))
+}
+
+pub fn mypy_configuration(mut project: Project) -> Result<(str, bool), UnverifiedConfigError> needs { std.sys.Fs } {
+    let ini_files: Vec<str> = ["mypy.ini", ".mypy.ini"]
+    for i in 0..ini_files.len() {
+        let f = ini_files[i]
+        if project.entries.contains(f) {
+            let strict = match ini_strict(mut project, f) {
+                .Ok(s) => s ?? false,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok((f.clone(), strict))
+        }
+    }
+    let manifest = project.root_manifest(.Python)
+    match manifest {
+        .Some(m) => {
+            if obj_contains(m.settings, "mypy") {
+                let strict = obj_get(doc_table(m.settings, "mypy"), "strict") is .Some(.Bool { v: true })
+                return .Ok((m.path.clone(), strict))
+            }
+        },
+        .None => {},
+    }
+    if project.entries.contains("setup.cfg") {
+        match ini_strict(mut project, "setup.cfg") {
+            .Ok(.Some(s)) => return .Ok(("setup.cfg", s)),
+            .Ok(.None) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    let fallback = match manifest {
+        .Some(m) => m.path.clone(),
+        .None => "setup.cfg",
+    }
+    .Ok((fallback, false))
+}
+
+pub fn mypy_shortfall(mut project: Project, calls: Vec<Vec<str>>) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if passes_strict_flag(calls) {
+        return .Ok(.None)
+    }
+    let (path, strict) = match mypy_configuration(mut project) {
+        .Ok(res) => res,
+        .Err(e) => return .Err(e),
+    }
+    if strict {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(Shortfall { path, fix: MYPY_FIX }))
+    }
+}
+
+priv fn has_broad_exclude(section: Vec<DocField>) -> bool {
+    let items = doc_array(section, "exclude")
+    for i in 0..items.len() {
+        if items[i] is .Str { v } {
+            let pat = trim_end_char(v.trim(), '/')
+            if contains_word(BROAD_PY_EXCLUDES, pat) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn ty_shortfall(project: Project, _calls: Vec<Vec<str>>) -> Result<Option<Shortfall>, UnverifiedConfigError> {
+    let .Some(manifest) = project.root_manifest(.Python) else {
+        return .Ok(.None)
+    }
+    let ty_tbl = doc_table(manifest.settings, "ty")
+    let rules = doc_table(ty_tbl, "rules")
+    let crit = split_ws(TY_CRITICAL_RULES)
+    let disabled: Vec<str> = []
+    for i in 0..crit.len() {
+        if obj_get(rules, crit[i]) is .Some(.Str { v: "ignore" }) {
+            disabled.push(crit[i].clone())
+        }
+    }
+    if !disabled.is_empty() {
+        return .Ok(.Some(Shortfall {
+            path: manifest.path.clone(),
+            fix: "do not set critical ty rules (${std.text.join(disabled, ", ")}) to 'ignore'",
+        }))
+    }
+    if has_broad_exclude(doc_table(ty_tbl, "src")) {
+        return .Ok(.Some(Shortfall {
+            path: manifest.path.clone(),
+            fix: "do not exclude source directories in [tool.ty.src]",
+        }))
+    }
+    .Ok(.None)
+}
+
+priv struct PyrightFlavor {
+    sections: Vec<str>,
+    strict_modes: Vec<str>,
+    default_is_strict: bool,
+}
+
+priv fn pyright_shortfall_for(
+    mut project: Project,
+    flavor: PyrightFlavor,
+) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    let path = PYRIGHT_CONFIG
+    let section: Vec<DocField> = []
+    if project.entries.contains(PYRIGHT_CONFIG) {
+        section = match read_json_config(mut project, PYRIGHT_CONFIG) {
+            .Ok(doc) => doc,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let manifest = project.root_manifest(.Python)
+        let settings: Vec<DocField> = match manifest {
+            .Some(m) => {
+                path = m.path.clone()
+                m.settings.clone()
+            },
+            .None => [],
+        }
+        for i in 0..flavor.sections.len() {
+            if obj_contains(settings, flavor.sections[i]) {
+                section = doc_nested_table(settings, flavor.sections[i])
+                break
+            }
+        }
+    }
+    let is_strict = match obj_get(section, MODE_KEY) {
+        .None => flavor.default_is_strict,
+        .Some(.Str { v }) => vec_contains_str(flavor.strict_modes, v),
+        .Some(_) => false,
+    }
+    if !is_strict {
+        return .Ok(.Some(Shortfall { path, fix: PYRIGHT_FIX }))
+    }
+    let crit = split_ws(PYRIGHT_CRITICAL_RULES)
+    let disabled: Vec<str> = []
+    for i in 0..crit.len() {
+        let rule = crit[i]
+        let off = match obj_get(section, rule) {
+            .Some(.Bool { v: false }) => true,
+            .Some(.Str { v: "none" }) => true,
+            _ => false,
+        }
+        if off {
+            disabled.push(rule.clone())
+        }
+    }
+    if !disabled.is_empty() {
+        return .Ok(.Some(Shortfall {
+            path,
+            fix: "do not disable critical Pyright rules (${std.text.join(disabled, ", ")})",
+        }))
+    }
+    if has_broad_exclude(section) {
+        return .Ok(.Some(Shortfall {
+            path,
+            fix: "do not exclude source directories from Pyright type checking",
+        }))
+    }
+    .Ok(.None)
+}
+
+pub fn pyright_shortfall(mut project: Project, _calls: Vec<Vec<str>>) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    pyright_shortfall_for(
+        mut project,
+        PyrightFlavor { sections: ["pyright"], strict_modes: ["strict"], default_is_strict: false },
+    )
+}
+
+pub fn basedpyright_shortfall(mut project: Project, _calls: Vec<Vec<str>>) -> Result<Option<Shortfall>, UnverifiedConfigError> needs { std.sys.Fs } {
+    pyright_shortfall_for(
+        mut project,
+        PyrightFlavor {
+            sections: ["basedpyright", "pyright"],
+            strict_modes: ["strict", "recommended", "all"],
+            default_is_strict: true,
+        },
+    )
+}
+
+// Ruff config reading & rule enforcement.
+pub fn ruff_config_path(project: Project) -> str {
+    let .Some(ruff) = tool_by_name("ruff") else {
+        return "pyproject.toml"
+    }
+    for i in 0..ruff.config_files.len() {
+        if project.entries.contains(ruff.config_files[i]) {
+            return ruff.config_files[i].clone()
+        }
+    }
+    "pyproject.toml"
+}
+
+priv fn read_ruff_table(mut project: Project, path: str) -> Result<Vec<DocField>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if path == "pyproject.toml" {
+        if project.root_manifest(.Python) is .Some(m) {
+            return .Ok(doc_table(m.settings, "ruff"))
+        }
+    }
+    let .Some(text) = project.reader.text(path) else {
+        return .Err(unverified_err(path, "${path} is unreadable"))
+    }
+    let doc = match parse_toml_doc(text) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(unverified_err(path, "${path} is not valid TOML (${err})")),
+    }
+    if basename(path) == "pyproject.toml" {
+        .Ok(doc_nested_table(doc_nested_table(doc, "tool"), "ruff"))
+    } else {
+        .Ok(doc)
+    }
+}
+
+priv fn merge_ruff_per_file(parent: Vec<DocField>, child: Vec<DocField>) -> Vec<DocField> {
+    let acc = parent.clone()
+    for i in 0..child.len() {
+        let k = child[i].key
+        let v = child[i].value.clone()
+        let next: DocValue = match (obj_get(acc, k), v) {
+            (.Some(.Array { items: inherited }), .Array { items: extra }) => {
+                let merged = inherited.clone()
+                for j in 0..extra.len() {
+                    merged.push(extra[j].clone())
+                }
+                .Array { items: merged }
+            },
+            (_, other) => other,
+        }
+        obj_set(mut acc, k, move next)
+    }
+    acc
+}
+
+priv fn merge_ruff_settings(base: Vec<DocField>, child: Vec<DocField>) -> Vec<DocField> {
+    let merged = obj_merge_shallow(base, child)
+    if obj_contains(child, "lint") {
+        let child_lint = doc_table(child, "lint")
+        let parent_lint = doc_table(base, "lint")
+        let inherited = parent_lint.clone()
+        if obj_contains(child_lint, "select") {
+            let filtered: Vec<DocField> = []
+            for i in 0..inherited.len() {
+                let k = inherited[i].key
+                if k != "ignore" && k != "extend-select" && k != "extend-ignore" {
+                    filtered.push(inherited[i].clone())
+                }
+            }
+            inherited = move filtered
+        }
+        let lint = obj_merge_shallow(inherited, child_lint)
+        let ext_keys: Vec<str> = ["extend-select", "extend-ignore"]
+        for i in 0..ext_keys.len() {
+            let ek = ext_keys[i]
+            let vals = doc_array(inherited, ek)
+            let cvals = doc_array(child_lint, ek)
+            for j in 0..cvals.len() {
+                vals.push(cvals[j].clone())
+            }
+            obj_set(mut lint, ek, .Array { items: vals })
+        }
+        let pf = merge_ruff_per_file(
+            doc_table(parent_lint, "extend-per-file-ignores"),
+            doc_table(child_lint, "extend-per-file-ignores"),
+        )
+        obj_set(mut lint, "extend-per-file-ignores", .Object { fields: pf })
+        obj_set(mut merged, "lint", .Object { fields: lint })
+    }
+    merged
+}
+
+pub fn ruff_lint_settings(
+    mut project: Project,
+    path: str,
+    visited: Set<str>,
+) -> Result<Vec<DocField>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if visited.is_empty() {
+        match project.ruff_cache.lookup(path) {
+            .Some(cached) => return .Ok(cached),
+            .None => {},
+        }
+    }
+    if visited.contains(path) {
+        return .Err(unverified_err(path, "the extend chain of ${path} is circular"))
+    }
+    let settings = match read_ruff_table(mut project, path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let result = match obj_get(settings, "extend") {
+        .None => settings,
+        .Some(.Str { v: reference }) => {
+            let next_visited = visited.clone()
+            let _ = next_visited.insert(path.clone())
+            let base = match resolve_local_relative(project, path, reference, [""]) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            let base_settings = match ruff_lint_settings(mut project, base, next_visited) {
+                .Ok(bs) => bs,
+                .Err(e) => return .Err(e),
+            }
+            merge_ruff_settings(base_settings, settings)
+        },
+        .Some(_) => return .Err(unverified_err(path, "the extend setting of ${path} is not a path")),
+    }
+    if visited.is_empty() {
+        project.ruff_cache.insert(path.clone(), result.clone())
+    }
+    .Ok(result)
+}
+
+priv fn ruff_universal_pattern(pattern: str) -> bool {
+    if pattern == "*" || pattern == "**" || pattern == "*.py" || pattern == "**/*.py" {
+        return true
+    }
+    let scope = match strip_prefix_str(pattern, "src/") {
+        .Some(s) => s,
+        .None => match strip_prefix_str(pattern, "app/") {
+            .Some(s) => s,
+            .None => return false,
+        },
+    }
+    scope == "**" || scope == "**/*.py" || scope == "*.py"
+}
+
+priv fn ruff_rule_values(lint: Vec<DocField>, key: str, extended: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let a = doc_array(lint, key)
+    for i in 0..a.len() {
+        if a[i] is .Str { v } { out.push(v.clone()) }
+    }
+    let b = doc_array(lint, extended)
+    for i in 0..b.len() {
+        if b[i] is .Str { v } { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn ruff_ignored_codes(lint: Vec<DocField>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let direct = ruff_rule_values(lint, "ignore", "extend-ignore")
+    for i in 0..direct.len() {
+        let _ = out.insert(direct[i].clone())
+    }
+    let map_keys: Vec<str> = ["per-file-ignores", "extend-per-file-ignores"]
+    for i in 0..map_keys.len() {
+        let tbl = doc_table(lint, map_keys[i])
+        for j in 0..tbl.len() {
+            if ruff_universal_pattern(tbl[j].key) {
+                if tbl[j].value is .Array { items } {
+                    for k in 0..items.len() {
+                        if items[k] is .Str { v } {
+                            let _ = out.insert(v.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn ruff_missing_rules(settings: Vec<DocField>) -> Vec<str> {
+    let lint = doc_table(settings, "lint")
+    let selected: Set<str> = Set.new()
+    let sel_list = ruff_rule_values(lint, "select", "extend-select")
+    for i in 0..sel_list.len() {
+        let _ = selected.insert(sel_list[i].clone())
+    }
+    let ignored = ruff_ignored_codes(lint)
+    let select_all = selected.contains("ALL") && !ignored.contains("ALL")
+    let required = split_ws(RUFF_REQUIRED_RULES)
+    let missing: Vec<str> = []
+    for i in 0..required.len() {
+        let rule = required[i]
+        let ok = if rule == "PLC0415" {
+            let sel = select_all || selected.contains("PLC0415") || selected.contains("PLC") || selected.contains("PL")
+            let ign = ignored.contains("PLC0415") || ignored.contains("PLC") || ignored.contains("PL")
+            sel && !ign
+        } else {
+            (select_all || selected.contains(rule)) && !ignored.contains(rule)
+        }
+        if !ok {
+            missing.push(rule.clone())
+        }
+    }
+    missing
+}
+
+priv fn ruff_has_broad_exclude(settings: Vec<DocField>) -> bool {
+    let vals = ruff_rule_values(settings, "exclude", "extend-exclude")
+    for i in 0..vals.len() {
+        let pat = trim_end_char(vals[i].trim(), '/')
+        if contains_word(BROAD_RUFF_EXCLUDES, pat) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ruff_shortfall(mut project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let .Some(ruff) = tool_by_name("ruff") else {
+        return []
+    }
+    let .Some(manifest) = project.root_manifest(ruff.ecosystem) else {
+        return []
+    }
+    if !is_configured(ruff, [manifest], project.entries) {
+        return []
+    }
+    let path = ruff_config_path(project)
+    let settings = match ruff_lint_settings(mut project, path, Set.new()) {
+        .Ok(s) => s,
+        .Err(err) => {
+            return [unverified_finding(
+                project,
+                err.path,
+                "cannot verify that the Ruff rule sets are configured: ${err.reason}",
+            )]
+        },
+    }
+    let findings: Vec<pristine.model.Finding> = []
+    if ruff_has_broad_exclude(settings) {
+        findings.push(error_finding(
+            project,
+            path,
+            "Ruff excludes source directories broadly; remove broad source patterns from exclude/extend-exclude",
+        ))
+    }
+    let missing = ruff_missing_rules(settings)
+    if !missing.is_empty() {
+        findings.push(error_finding(
+            project,
+            path,
+            "Ruff does not enable the required rule sets (${std.text.join(missing, ", ")}); ${RUFF_FIX}",
+        ))
+    }
+    findings
+}
+
+// Annotation enforcement helpers.
+priv fn split_codes(val: str) -> Vec<str> {
+    let parts = val.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        out.push(parts[i].trim())
+    }
+    out
+}
+
+priv fn doc_codes(val: Option<DocValue>) -> Vec<str> {
+    match val {
+        .Some(.Str { v }) => split_codes(v),
+        .Some(.Array { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i] is .Str { v } {
+                    out.push(v.clone())
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn has_cli_option(arguments: Vec<str>, names: str) -> bool {
+    for i in 0..arguments.len() {
+        let name = match split_once_byte(arguments[i], '=') {
+            .Some((n, _)) => n,
+            .None => arguments[i].clone(),
+        }
+        if contains_word(names, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn option_values(arguments: Vec<str>, name: str) -> Result<Vec<str>, UnverifiedConfigError> {
+    let out: Vec<str> = []
+    let prefix = "${name}="
+    let i: u64 = 0
+    while i < arguments.len() {
+        let arg = arguments[i]
+        match strip_prefix_str(arg, prefix) {
+            .Some(v) => {
+                out.push(v)
+                i += 1
+                continue
+            },
+            .None => {},
+        }
+        if arg != name {
+            i += 1
+            continue
+        }
+        if i + 1 < arguments.len() && !arguments[i + 1].starts_with("--") {
+            out.push(arguments[i + 1].clone())
+            i += 2
+        } else {
+            return .Err(unverified_err("Makefile", "${name} has no statically readable value"))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn code_overrides(arguments: Vec<str>, names: str) -> Result<Map<str, Vec<str>>, UnverifiedConfigError> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let list = split_ws(names)
+    for i in 0..list.len() {
+        let name = list[i]
+        let vals = match option_values(arguments, "--${name}") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if !vals.is_empty() {
+            out.insert(name.clone(), split_codes(std.text.join(vals, ",")))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn python_sources(project: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..project.files.len() {
+        let f = project.files[i]
+        if f.ends_with(".py") || f.ends_with(".pyi") {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn target_paths(arguments: Vec<str>) -> Result<Vec<str>, UnverifiedConfigError> {
+    let targets: Vec<str> = []
+    let skip_value = false
+    for i in 0..arguments.len() {
+        let arg = arguments[i]
+        if skip_value {
+            skip_value = false
+            continue
+        }
+        if !arg.starts_with("-") {
+            targets.push(arg.clone())
+            continue
+        }
+        let opt = match split_once_byte(arg, '=') {
+            .Some((n, _)) => n,
+            .None => arg.clone(),
+        }
+        if !contains_word(ANN_VALUE_OPTS, opt) && !contains_word(ANN_SAFE_FLAGS, opt) {
+            return .Err(unverified_err("Makefile", "annotation source scope for ${opt} needs review"))
+        }
+        skip_value = contains_word(ANN_VALUE_OPTS, opt) && !arg.contains("=")
+    }
+    if skip_value {
+        return .Err(unverified_err("Makefile", "annotation command ends with an option missing its value"))
+    }
+    .Ok(targets)
+}
+
+priv fn normalize_target(target: str, absolute_root: str) -> str {
+    if target == absolute_root {
+        return "."
+    }
+    let stripped = match strip_prefix_str(target, "${absolute_root}/") {
+        .Some(s) => s,
+        .None => target,
+    }
+    normpath(stripped)
+}
+
+priv fn verify_source_scope(project: Project, arguments: Vec<str>, ruff: bool) -> Result<(), UnverifiedConfigError> {
+    let overridden = false
+    for i in 0..arguments.len() {
+        let arg = arguments[i]
+        let name = match split_once_byte(arg, '=') {
+            .Some((n, _)) => n,
+            .None => arg.clone(),
+        }
+        if arg == "-" || contains_word(ANN_SOURCE_OVERRIDES, name) {
+            overridden = true
+            break
+        }
+    }
+    if overridden {
+        return .Err(unverified_err(
+            "Makefile",
+            "annotation command checks stdin, inline code, or a module rather than repository paths",
+        ))
+    }
+    let sources = python_sources(project)
+    if sources.is_empty() {
+        return .Ok(())
+    }
+    let scoped = if ruff {
+        if arguments.is_empty() { [] } else { arguments.slice(1, arguments.len()) }
+    } else {
+        arguments
+    }
+    let targets = match target_paths(scoped) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if ruff && targets.is_empty() {
+        return .Ok(())
+    }
+    let norm_targets: Vec<str> = []
+    let exact: Set<str> = Set.new()
+    let prefixes: Vec<str> = []
+    for i in 0..targets.len() {
+        let nt = normalize_target(targets[i], project.root)
+        if nt == "." {
+            return .Ok(())
+        }
+        let _ = exact.insert(nt.clone())
+        prefixes.push("${trim_end_char(nt, '/')}/")
+        norm_targets.push(nt)
+    }
+    let missing: Vec<str> = []
+    for i in 0..sources.len() {
+        let src = sources[i]
+        let covered = exact.contains(src)
+        if !covered {
+            for j in 0..prefixes.len() {
+                if src.starts_with(prefixes[j]) {
+                    covered = true
+                    break
+                }
+            }
+        }
+        if !covered {
+            missing.push(src.clone())
+        }
+    }
+    if !missing.is_empty() {
+        return .Err(unverified_err(
+            "Makefile",
+            "annotation command does not cover discovered Python source: ${std.text.join(missing, ", ")}",
+        ))
+    }
+    .Ok(())
+}
+
+priv fn readable_error_code(code: str) -> bool {
+    let parts = code.split("-")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() {
+            return false
+        }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if b < 'a' || b > 'z' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn mypy_disabled(settings: Vec<DocField>) -> bool {
+    let ignored: Set<str> = Set.new()
+    let ig_list = doc_codes(obj_get(settings, "disable_error_code"))
+    for i in 0..ig_list.len() {
+        let _ = ignored.insert(ig_list[i].clone())
+    }
+    let enabled: Set<str> = Set.new()
+    let en_list = doc_codes(obj_get(settings, "enable_error_code"))
+    for i in 0..en_list.len() {
+        let _ = enabled.insert(en_list[i].clone())
+    }
+    boolean_doc(obj_get(settings, "disallow_untyped_defs")) == .Some(false)
+        || boolean_doc(obj_get(settings, "ignore_errors")) == .Some(true)
+        || (ignored.contains(ANN_ERROR_CODE) && !enabled.contains(ANN_ERROR_CODE))
+        || obj_get(settings, "follow_imports") is .Some(.Str { v: "skip" })
+}
+
+priv fn map_to_doc_fields(m: Map<str, str>) -> Vec<DocField> {
+    let out: Vec<DocField> = []
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        match m.lookup(k) {
+            .Some(v) => out.push(DocField { key: k.clone(), value: .Str { v } }),
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn mypy_annotations(mut project: Project, arguments: Vec<str>) -> Result<Option<str>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if has_cli_option(arguments, "--help -h --version -V") {
+        return .Ok(.Some("mypy is invoked without checking definitions"))
+    }
+    if has_cli_option(arguments, "--config-file --exclude --exclude-gitignore --shadow-file") {
+        return .Err(unverified_err("Makefile", "mypy configuration or source overrides need review"))
+    }
+    match verify_source_scope(project, arguments, false) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let (path, _strict_flag) = match mypy_configuration(mut project) {
+        .Ok(res) => res,
+        .Err(e) => return .Err(e),
+    }
+    let settings: Vec<DocField> = []
+    let overrides: Vec<Vec<DocField>> = []
+    if path.ends_with(".toml") {
+        let manifest = project.root_manifest(.Python)
+        settings = match manifest {
+            .Some(m) => doc_table(m.settings, "mypy"),
+            .None => [],
+        }
+        match obj_get(settings, "overrides") {
+            .None => {},
+            .Some(.Array { items }) => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Object { fields } => overrides.push(fields.clone()),
+                        _ => return .Err(unverified_err(path, "mypy module overrides cannot be parsed")),
+                    }
+                }
+            },
+            .Some(_) => return .Err(unverified_err(path, "mypy module overrides cannot be parsed")),
+        }
+    } else {
+        let parser = match parse_mypy_ini(mut project, path) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        if parser.has_section("mypy") {
+            settings = map_to_doc_fields(parser.section("mypy"))
+        }
+        let secs = parser.section_pairs()
+        for i in 0..secs.len() {
+            let (name, vals) = secs[i]
+            if name.starts_with("mypy-") {
+                overrides.push(map_to_doc_fields(vals))
+            }
+        }
+    }
+    let err_codes = doc_codes(obj_get(settings, "disable_error_code"))
+    let en_codes = doc_codes(obj_get(settings, "enable_error_code"))
+    for i in 0..en_codes.len() {
+        err_codes.push(en_codes[i].clone())
+    }
+    for i in 0..err_codes.len() {
+        if !readable_error_code(err_codes[i]) {
+            return .Err(unverified_err(path, "mypy error-code settings are not statically readable error codes"))
+        }
+    }
+    for i in 0..overrides.len() {
+        if mypy_disabled(overrides[i]) {
+            return .Err(unverified_err(path, "mypy module overrides disable annotation enforcement"))
+        }
+    }
+    if doc_truthy(obj_get(settings, "exclude")) || boolean_doc(obj_get(settings, "exclude_gitignore")) == .Some(true) {
+        return .Err(unverified_err(path, "mypy file exclusions need review"))
+    }
+    let effective = settings.clone()
+    if vec_contains_str(arguments, "--strict") || vec_contains_str(arguments, "--disallow-untyped-defs") {
+        obj_set(mut effective, "disallow_untyped_defs", .Bool { v: true })
+    }
+    if vec_contains_str(arguments, "--allow-untyped-defs") {
+        obj_set(mut effective, "disallow_untyped_defs", .Bool { v: false })
+    }
+    let cli_codes = match code_overrides(arguments, "disable-error-code enable-error-code") {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let ckeys = cli_codes.keys_view()
+    for i in 0..ckeys.len() {
+        let ck = ckeys[i]
+        let key = ck.replace("-", "_")
+        let merged = doc_codes(obj_get(effective, key))
+        match cli_codes.lookup(ck) {
+            .Some(extra) => {
+                for j in 0..extra.len() {
+                    merged.push(extra[j].clone())
+                }
+            },
+            .None => {},
+        }
+        obj_set(mut effective, key, doc_str_array(merged))
+    }
+    let strict = vec_contains_str(arguments, "--strict") || boolean_doc(obj_get(settings, "strict")) == .Some(true)
+    if mypy_disabled(effective) || !(strict || boolean_doc(obj_get(effective, "disallow_untyped_defs")) == .Some(true)) {
+        return .Ok(.Some("mypy does not enforce untyped definitions (no-untyped-def)"))
+    }
+    .Ok(.None)
+}
+
+pub fn ruff_specificity(rule: str, selectors: Vec<str>) -> i64 {
+    let best: i64 = -1
+    for i in 0..selectors.len() {
+        let sel = selectors[i]
+        if rule.starts_with(sel) || sel == "ALL" {
+            let score: i64 = if sel == "ALL" { 0 } else { sel.len().to_i64() }
+            if score > best {
+                best = score
+            }
+        }
+    }
+    best
+}
+
+priv fn gitignore_patterns(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("!") {
+            continue
+        }
+        let no_end = trim_end_char(line, '/')
+        let cleaned = trim_start_char(no_end, '/')
+        if cleaned.is_empty() {
+            continue
+        }
+        if no_end.contains("/") {
+            out.push("/${cleaned}")
+        } else {
+            out.push(cleaned)
+        }
+    }
+    out
+}
+
+priv fn excluded_python_sources(sources: Vec<str>, patterns: Vec<str>) -> bool {
+    for i in 0..patterns.len() {
+        let pat = patterns[i]
+        let cleaned = trim_start_char(trim_end_char(pat, '/'), '/')
+        if cleaned.is_empty() {
+            continue
+        }
+        let globs: Vec<str> = if trim_end_char(pat, '/').contains("/") {
+            [cleaned.clone(), "${cleaned}/**"]
+        } else {
+            [cleaned.clone(), "${cleaned}/**", "**/${cleaned}", "**/${cleaned}/**"]
+        }
+        for j in 0..globs.len() {
+            for k in 0..sources.len() {
+                if full_match(sources[k], globs[j]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn ruff_annotations(mut project: Project, arguments: Vec<str>) -> Result<Option<str>, UnverifiedConfigError> needs { std.sys.Fs } {
+    if has_cli_option(arguments, "--exit-zero -e --fix-only --diff --show-settings --show-files --add-noqa --add-ignore --help -h") {
+        return .Ok(.Some("Ruff is invoked without enforcing its findings"))
+    }
+    let path = ruff_config_path(project)
+    let settings: Vec<DocField> = if vec_contains_str(arguments, "--isolated") {
+        []
+    } else {
+        match ruff_lint_settings(mut project, path, Set.new()) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let legacy = split_ws(ANN_LEGACY_KEYS)
+    for i in 0..legacy.len() {
+        if obj_contains(settings, legacy[i]) {
+            return .Err(unverified_err(path, "legacy top-level Ruff lint settings need review"))
+        }
+    }
+    let lint = doc_table(settings, "lint")
+    let cli_select = match option_values(arguments, "--select") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !cli_select.is_empty() {
+        let filtered: Vec<DocField> = []
+        for i in 0..lint.len() {
+            if !contains_word(ANN_SELECTION_OPTS, lint[i].key) {
+                filtered.push(lint[i].clone())
+            }
+        }
+        lint = move filtered
+    }
+    let overrides = match code_overrides(arguments, ANN_SELECTION_OPTS) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let okeys = overrides.keys_view()
+    for i in 0..okeys.len() {
+        let ok_name = okeys[i]
+        let extend = ok_name == "extend-select" || ok_name == "extend-ignore"
+        let merged = if extend { doc_codes(obj_get(lint, ok_name)) } else { [] }
+        match overrides.lookup(ok_name) {
+            .Some(extra) => {
+                for j in 0..extra.len() {
+                    merged.push(extra[j].clone())
+                }
+            },
+            .None => {},
+        }
+        obj_set(mut lint, ok_name, doc_str_array(merged))
+    }
+    obj_set(mut settings, "lint", .Object { fields: lint.clone() })
+
+    if has_cli_option(arguments, "--config --per-file-ignores --extend-per-file-ignores --extension") {
+        return .Err(unverified_err("Makefile", "Ruff configuration overrides are not statically supported"))
+    }
+    if has_cli_option(arguments, "--exclude --extend-exclude")
+        || !doc_array(settings, "exclude").is_empty()
+        || !doc_array(settings, "extend-exclude").is_empty()
+    {
+        return .Err(unverified_err(path, "Ruff file exclusions need review"))
+    }
+    if !doc_array(lint, "exclude").is_empty() {
+        return .Err(unverified_err(path, "Ruff lint exclusions need review"))
+    }
+    if !vec_contains_str(arguments, "--isolated") {
+        let nested: Vec<str> = []
+        let nnames: Vec<str> = ["ruff.toml", ".ruff.toml", "pyproject.toml"]
+        for i in 0..project.files.len() {
+            let f = project.files[i]
+            if f.contains("/") && vec_contains_str(nnames, basename(f)) {
+                nested.push(f.clone())
+            }
+        }
+        if !nested.is_empty() {
+            return .Err(unverified_err(path, "nested Python configuration needs review: ${std.text.join(nested, ", ")}"))
+        }
+    }
+    match verify_source_scope(project, arguments, true) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if !vec_contains_str(arguments, "--no-respect-gitignore")
+        && !(obj_get(settings, "respect-gitignore") is .Some(.Bool { v: false }))
+    {
+        let sources = python_sources(project)
+        for i in 0..project.files.len() {
+            let f = project.files[i]
+            if basename(f) == ".gitignore" {
+                let .Some(text) = project.reader.text(f) else {
+                    return .Err(unverified_err(f, "Git ignore rules are unreadable"))
+                }
+                let parent = dirname(f)
+                let prefix = if parent.is_empty() { "" } else { "${parent}/" }
+                let rel_sources: Vec<str> = []
+                for j in 0..sources.len() {
+                    if prefix.is_empty() {
+                        rel_sources.push(sources[j].clone())
+                    } else {
+                        match strip_prefix_str(sources[j], prefix) {
+                            .Some(rs) => rel_sources.push(rs),
+                            .None => {},
+                        }
+                    }
+                }
+                if !rel_sources.is_empty() && excluded_python_sources(rel_sources, gitignore_patterns(text)) {
+                    return .Err(unverified_err(f, "Git ignore rules may exclude discovered Python source from Ruff"))
+                }
+            }
+        }
+    }
+
+    let selected = doc_codes(obj_get(lint, "select"))
+    let ext_sel = doc_codes(obj_get(lint, "extend-select"))
+    for i in 0..ext_sel.len() { selected.push(ext_sel[i].clone()) }
+    let ignored = doc_codes(obj_get(lint, "ignore"))
+    let ext_ign = doc_codes(obj_get(lint, "extend-ignore"))
+    for i in 0..ext_ign.len() { ignored.push(ext_ign[i].clone()) }
+    let ann_rules = split_ws(ANN_RULES)
+    let missing: Vec<str> = []
+    for i in 0..ann_rules.len() {
+        let r = ann_rules[i]
+        if ruff_specificity(r, selected) <= ruff_specificity(r, ignored) {
+            missing.push(r.clone())
+        }
+    }
+    if !missing.is_empty() {
+        return .Ok(.Some("Ruff does not enforce ${std.text.join(missing, ", ")}"))
+    }
+    let suppressions_tbl = doc_table(lint, "flake8-annotations")
+    let sup_names = split_ws(ANN_SUPPRESSIONS)
+    let disabled: Vec<str> = []
+    for i in 0..sup_names.len() {
+        if obj_get(suppressions_tbl, sup_names[i]) is .Some(.Bool { v: true }) {
+            disabled.push(sup_names[i].clone())
+        }
+    }
+    if !disabled.is_empty() {
+        return .Ok(.Some("Ruff suppresses annotations with ${std.text.join(disabled, ", ")}"))
+    }
+    let pf_keys: Vec<str> = ["per-file-ignores", "extend-per-file-ignores"]
+    for i in 0..pf_keys.len() {
+        let mapping = doc_table(lint, pf_keys[i])
+        for j in 0..mapping.len() {
+            let pat = mapping[j].key
+            let ign = doc_codes(.Some(mapping[j].value.clone()))
+            let ann_ign = false
+            for k in 0..ann_rules.len() {
+                if ruff_specificity(ann_rules[k], ign) >= 0 {
+                    ann_ign = true
+                    break
+                }
+            }
+            if !ann_ign {
+                continue
+            }
+            if pat == "*" || pat == "**" || pat == "**/*.py" || pat == "*.py" {
+                return .Ok(.Some("Ruff ignores annotation rules for every Python file"))
+            }
+            return .Err(unverified_err(path, "Ruff excludes annotation rules for ${pat}"))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn shell_annotation_error(command: str) -> Option<str> {
+    let words = words_of(command)
+    let trimmed = trim_start_ws(command)
+    if trimmed.starts_with("-") {
+        return .Some("annotation command shell context may bypass enforcement")
+    }
+    for i in 0..words.len() {
+        let w = words[i]
+        if w == "|" || w == "||" || w == ";" || w == "&" || w == "cd" {
+            return .Some("annotation command shell context may bypass enforcement")
+        }
+    }
+    for i in 0..words.len() {
+        let w = words[i]
+        if w.contains("$") || (w.contains("=") && !w.starts_with("--")) {
+            return .Some("annotation command uses dynamic values or environment overrides")
+        }
+    }
+    for i in 0..words.len() {
+        let name = match split_once_byte(words[i], '=') {
+            .Some((n, _)) => n,
+            .None => words[i].clone(),
+        }
+        if name == "--directory" || name == "-C" {
+            return .Some("annotation command changes its working directory")
+        }
+    }
+    .None
+}
+
+pub fn python_annotations(mut project: Project) -> Vec<pristine.model.Finding> needs { std.sys.Fs } {
+    let .Some(_manifest) = project.root_manifest(.Python) else {
+        return []
+    }
+    let .Some(gate) = fast_gate(project) else {
+        return []
+    }
+    let probe_names: Vec<str> = ["mypy", "ruff"]
+    let cand_cmds: Vec<str> = []
+    let cand_calls: Vec<Vec<ProgramCall>> = []
+    for i in 0..gate.commands.len() {
+        let cmd = gate.commands[i]
+        let raw_calls = program_calls(cmd, probe_names)
+        let eligible: Vec<ProgramCall> = []
+        for j in 0..raw_calls.len() {
+            let c = raw_calls[j]
+            if c.name != "ruff" || c.arguments.get_cloned(0) == .Some("check") {
+                eligible.push(c.clone())
+            }
+        }
+        let mentions = false
+        let ws = words_of(cmd)
+        for j in 0..ws.len() {
+            if ws[j] == "mypy" || ws[j] == "ruff" {
+                mentions = true
+                break
+            }
+        }
+        if !eligible.is_empty() || mentions {
+            cand_cmds.push(cmd.clone())
+            cand_calls.push(eligible)
+        }
+    }
+
+    if cand_cmds.is_empty() {
+        return [pristine.model.Finding.code(
+            project.shown(gate.rule.path),
+            gate.rule.line,
+            PROJ_3_CHECK_ID,
+            .Error,
+            "make check does not enforce explicit Python annotations: no annotation-enforcing invocation; ${ANN_FIX}",
+        )]
+    }
+
+    let ignored: Set<str> = Set.new()
+    match project.makefile {
+        .Some(mk) => {
+            if mk.special_targets.contains(".IGNORE")
+                || mk.special_targets.contains(".ONESHELL")
+                || mk.variables.contains("SHELL")
+            {
+                return [unverified_finding(
+                    project,
+                    mk.path,
+                    "cannot verify that make check enforces explicit Python annotations: Makefile shell or error-handling directives need review; ${ANN_FIX}",
+                )]
+            }
+            for i in 0..mk.rules.len() {
+                for j in 0..mk.rules[i].ignored_error_commands.len() {
+                    let _ = ignored.insert(mk.expand(mk.rules[i].ignored_error_commands[j]))
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let shortfalls: Vec<str> = []
+    let first_err: Option<UnverifiedConfigError> = .None
+    for i in 0..cand_cmds.len() {
+        let cmd = cand_cmds[i]
+        let calls = cand_calls[i]
+        match shell_annotation_error(cmd) {
+            .Some(reason) => {
+                if first_err.is_none() {
+                    first_err = .Some(unverified_err("Makefile", reason))
+                }
+                continue
+            },
+            .None => {},
+        }
+        if ignored.contains(cmd) {
+            if first_err.is_none() {
+                first_err = .Some(unverified_err("Makefile", "annotation recipe ignores errors with the '-' prefix"))
+            }
+            continue
+        }
+        let cmd_shortfalls: Vec<str> = []
+        let cmd_errored = false
+        for j in 0..calls.len() {
+            let c = calls[j]
+            let res = if c.name == "mypy" {
+                mypy_annotations(mut project, c.arguments)
+            } else {
+                ruff_annotations(mut project, c.arguments)
+            }
+            match res {
+                .Ok(.None) => return [],
+                .Ok(.Some(sf)) => cmd_shortfalls.push(sf),
+                .Err(e) => {
+                    if first_err.is_none() {
+                        first_err = .Some(e)
+                    }
+                    cmd_errored = true
+                    break
+                },
+            }
+        }
+        if !cmd_errored {
+            if cmd_shortfalls.is_empty() {
+                shortfalls.push("no annotation-enforcing invocation")
+            } else {
+                shortfalls.push(std.text.join(cmd_shortfalls, "; "))
+            }
+        }
+    }
+
+    match first_err {
+        .Some(err) => [unverified_finding(
+            project,
+            err.path,
+            "cannot verify that make check enforces explicit Python annotations: ${err.reason}; ${ANN_FIX}",
+        )],
+        .None => {
+            let unique: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            for i in 0..shortfalls.len() {
+                if seen.insert(shortfalls[i].clone()) {
+                    unique.push(shortfalls[i].clone())
+                }
+            }
+            [pristine.model.Finding.code(
+                project.shown(gate.rule.path),
+                gate.rule.line,
+                PROJ_3_CHECK_ID,
+                .Error,
+                "make check does not enforce explicit Python annotations: ${std.text.join(unique, "; ")}; ${ANN_FIX}",
+            )]
+        },
+    }
+}

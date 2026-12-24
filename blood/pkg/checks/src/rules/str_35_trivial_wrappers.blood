@@ -1,0 +1,339 @@
+/// Trivial Wrapper Indirection (`STR-35`).
+namespace pristine.checks.rules.str_35_trivial_wrappers
+
+priv const CHECK_ID: str = "STR-35"
+priv const TITLE: str = "Trivial Wrapper Indirection"
+priv const SUMMARY: str = "Private Rust functions and inherent methods whose entire body only forwards every parameter unchanged and in order to another non-generic function or method on `self` without discarding its return value (warning). Public APIs, trait impls, generic/attributed/unsafe/async shims, same-file generic monomorphization wrappers, semicolon return-value drops, field delegation (`self.inner.*`), constructors, and test scopes are exempt."
+
+priv const ATTRIBUTE_KINDS: [str; 4] = ["attributes", "attribute_item", "inner_attribute_item", "attribute"]
+priv const COMMENT_KINDS: [str; 3] = ["line_comment", "block_comment", "doc_comment"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_RUST_AND_BLOOD,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_leading_attribute(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let sib = pristine.syntax.ParsedFile.prev_sibling(parsed, func)
+    while sib is .Some(n) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, n)
+        if str_in(ATTRIBUTE_KINDS, k) {
+            return true
+        }
+        if !str_in(COMMENT_KINDS, k) {
+            return false
+        }
+        sib = pristine.syntax.ParsedFile.prev_sibling(parsed, n)
+    }
+    false
+}
+
+priv fn is_plain_private_rust_fn(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, func)
+    for i in 0..kids.len() {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if k == "visibility_modifier"
+            || k == "function_modifiers"
+            || k == "type_parameters"
+            || k == "where_clause"
+            || str_in(ATTRIBUTE_KINDS, k)
+        {
+            return false
+        }
+    }
+    !has_leading_attribute(parsed, func)
+}
+
+priv fn in_rust_trait_or_trait_impl(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, func)
+    while cur is .Some(p) {
+        let k = pristine.syntax.ParsedFile.kind_of(parsed, p)
+        if k == "trait_item" {
+            return true
+        }
+        if k == "impl_item" {
+            return pristine.syntax.ParsedFile.child_by_field(parsed, p, "trait").is_some()
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, p)
+    }
+    false
+}
+
+priv fn extract_simple_params(parsed: pristine.syntax.ParsedFile, params: u32) -> Option<(bool, Vec<str>)> {
+    let has_recv = false
+    let names: Vec<str> = []
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, params)
+    for i in 0..kids.len() {
+        let child = kids[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+        if ck == "self_parameter" {
+            has_recv = true
+            continue
+        }
+        if ck != "parameter" {
+            return .None
+        }
+        let pat_opt: Option<u32> = match pristine.syntax.ParsedFile.child_by_field(parsed, child, "pattern") {
+            .Some(p) => .Some(p)
+            .None => pristine.syntax.ParsedFile.child_by_field(parsed, child, "name")
+        }
+        let .Some(pat) = pat_opt else { return .None }
+        if pristine.syntax.ParsedFile.kind_of(parsed, pat) != "identifier" {
+            return .None
+        }
+        names.push(pristine.syntax.ParsedFile.text_of(parsed, pat))
+    }
+    .Some((has_recv, names))
+}
+
+priv fn single_body_call(parsed: pristine.syntax.ParsedFile, body: u32) -> Option<u32> {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let only: Option<u32> = .None
+    for i in 0..kids.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, kids[i])
+        if str_in(COMMENT_KINDS, ck) { continue }
+        if only.is_some() { return .None }
+        only = .Some(kids[i])
+    }
+    let .Some(item) = only else { return .None }
+    let ik = pristine.syntax.ParsedFile.kind_of(parsed, item)
+    let expr = if ik == "return_expression" {
+        let .Some(inner) = pristine.syntax.ParsedFile.first_named_child(parsed, item) else { return .None }
+        inner
+    } else if ik == "call_expression" {
+        item
+    } else {
+        return .None
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, expr) == "call_expression" {
+        .Some(expr)
+    } else {
+        .None
+    }
+}
+
+priv fn is_lowercase_ident(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let b = s.byte(0)
+    (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn matching_rust_callee(parsed: pristine.syntax.ParsedFile, call: u32, has_recv: bool, fn_name: str) -> Option<(str, str)> {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else { return .None }
+    let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+    if fk == "generic_function" { return .None }
+    let (display, terminal) = if has_recv {
+        if fk != "field_expression" { return .None }
+        let .Some(val) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "value") else { return .None }
+        if pristine.syntax.ParsedFile.kind_of(parsed, val) != "self" { return .None }
+        let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "field") else { return .None }
+        (pristine.syntax.ParsedFile.text_of(parsed, func), pristine.syntax.ParsedFile.text_of(parsed, field))
+    } else {
+        if fk != "identifier" && fk != "scoped_identifier" { return .None }
+        let text = pristine.syntax.ParsedFile.text_of(parsed, func)
+        let parts = text.split("::")
+        (text, parts[parts.len() - 1].clone())
+    }
+    if terminal != fn_name && is_lowercase_ident(terminal) {
+        .Some((display, terminal))
+    } else {
+        .None
+    }
+}
+
+priv fn args_match_params(parsed: pristine.syntax.ParsedFile, call: u32, params: [str]) -> bool {
+    let args = pristine.syntax.call_arguments(parsed, call)
+    if args.len() != params.len() { return false }
+    for i in 0..params.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, args[i]) != "identifier" {
+            return false
+        }
+        if pristine.syntax.ParsedFile.text_of(parsed, args[i]) != params[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if pristine.checks.core.is_exempt_rust_file(parsed) {
+        return []
+    }
+    let generic_targets: Set<str> = Set.new()
+    let candidates: Vec<u32> = []
+    let kinds: [str; 2] = ["function_item", "function_signature_item"]
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "type_parameters" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") is .Some(nn) {
+                    generic_targets.insert(pristine.syntax.ParsedFile.text_of(parsed, nn))
+                }
+                break
+            }
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, node) == "function_item"
+            && !pristine.syntax.is_in_rust_test_scope(parsed, node)
+        {
+            candidates.push(node)
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..candidates.len() {
+        let func = candidates[i]
+        if !is_plain_private_rust_fn(parsed, func) || in_rust_trait_or_trait_impl(parsed, func) { continue }
+        let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "name") else { continue }
+        let name = pristine.syntax.ParsedFile.text_of(parsed, nn)
+        let .Some(params_node) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else { continue }
+        let .Some((has_recv, param_names)) = extract_simple_params(parsed, params_node) else { continue }
+        if param_names.len() == 0 { continue }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { continue }
+        let .Some(call) = single_body_call(parsed, body) else { continue }
+        let .Some((callee, terminal)) = matching_rust_callee(parsed, call, has_recv, name) else { continue }
+        if generic_targets.contains(terminal) || !args_match_params(parsed, call, param_names.view_of()) { continue }
+        let msg = "private function '${name}' is a trivial pass-through wrapper around '${callee}'; call '${callee}' directly"
+        out.push(pristine.checks.core.finding_at(parsed, func, CHECK_ID, .Warning, msg))
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+priv fn blood_single_body_call(parsed: pristine.syntax.ParsedFile, body: u32) -> Option<(str, u32)> {
+    let raw_kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let items: Vec<u32> = []
+    for i in 0..raw_kids.len() {
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, raw_kids[i])
+        if !str_in(COMMENT_KINDS, ck) {
+            items.push(raw_kids[i])
+        }
+    }
+    let expr_kids = if items.len() == 1 && pristine.syntax.ParsedFile.kind_of(parsed, items[0]) == "expression_statement" {
+        pristine.syntax.ParsedFile.named_children(parsed, items[0])
+    } else {
+        items
+    }
+    if expr_kids.len() == 2 {
+        let first_k = pristine.syntax.ParsedFile.kind_of(parsed, expr_kids[0])
+        let second_k = pristine.syntax.ParsedFile.kind_of(parsed, expr_kids[1])
+        if (first_k == "identifier" || first_k == "qualified_path") && second_k == "call_expression" {
+            return .Some((pristine.syntax.ParsedFile.text_of(parsed, expr_kids[0]), expr_kids[1]))
+        }
+    }
+    .None
+}
+
+priv fn blood_args_match_params(parsed: pristine.syntax.ParsedFile, call: u32, params: [str]) -> bool {
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, call)
+    let args = if kids.len() == 1 && pristine.syntax.ParsedFile.kind_of(parsed, kids[0]) == "arguments" {
+        pristine.syntax.ParsedFile.named_children(parsed, kids[0])
+    } else {
+        kids
+    }
+    if args.len() != params.len() { return false }
+    for i in 0..params.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, args[i]) != "identifier" {
+            return false
+        }
+        if pristine.syntax.ParsedFile.text_of(parsed, args[i]) != params[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn blood_fn_is_public(parsed: pristine.syntax.ParsedFile, func: u32) -> bool {
+    let text = pristine.syntax.ParsedFile.text_of(parsed, func)
+    if text.starts_with("pub ") {
+        return true
+    }
+    let fn_node = pristine.syntax.ParsedFile.node(parsed, func)
+    let sb = fn_node.start_byte.to_u64()
+    let end = sb
+    while end > 0 && (parsed.text.byte(end - 1) == ' ' || parsed.text.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    end >= 3 && parsed.text[(end - 3)..end] == "pub"
+}
+
+priv fn check_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test {
+        return []
+    }
+    let generic_targets: Set<str> = Set.new()
+    let fns = pristine.syntax.ParsedFile.nodes_of(parsed, "function_item")
+    for i in 0..fns.len() {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, fns[i])
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "type_parameters" {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, fns[i], "name") is .Some(nn) {
+                    generic_targets.insert(pristine.syntax.ParsedFile.text_of(parsed, nn))
+                }
+                break
+            }
+        }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..fns.len() {
+        let func = fns[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, func) { continue }
+        if blood_fn_is_public(parsed, func) { continue }
+        if has_leading_attribute(parsed, func) { continue }
+        let .Some(nn) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "name") else { continue }
+        let name = pristine.syntax.ParsedFile.text_of(parsed, nn)
+        let .Some(params_node) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "parameters") else { continue }
+        let .Some((_, param_names)) = extract_simple_params(parsed, params_node) else { continue }
+        if param_names.len() == 0 { continue }
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { continue }
+        let .Some((callee, call)) = blood_single_body_call(parsed, body) else { continue }
+        let parts = callee.split(".")
+        let terminal = parts[parts.len() - 1]
+        if terminal == name || !is_lowercase_ident(terminal) || generic_targets.contains(terminal) { continue }
+        if !blood_args_match_params(parsed, call, param_names.view_of()) { continue }
+        let msg = "private function '${name}' is a trivial pass-through wrapper around '${callee}'; call '${callee}' directly"
+        out.push(pristine.checks.core.finding_at(parsed, func, CHECK_ID, .Warning, msg))
+    }
+    pristine.checks.core.sort_and_dedup(mut out)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => check_rust(parsed)
+        .Blood => check_blood(parsed)
+        _ => []
+    }
+}
+
+test "str_35 detects private trivial forwarding wrappers in rust and blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let rs = pristine.syntax.ParsedFile.parse("src/wrapper.rs", .Rust, "fn wrap_check(id: u64) -> bool {\n    real_check(id)\n}\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 1)
+        assert(rs_hits[0].check_id == "STR-35")
+        assert(rs_hits[0].severity == .Warning)
+
+        let pub_rs = pristine.syntax.ParsedFile.parse("src/wrapper.rs", .Rust, "pub fn wrap_check(id: u64) -> bool {\n    real_check(id)\n}\n", false)
+        assert(run(pub_rs).len() == 0)
+    }
+
+    let b_src = "namespace demo\npriv fn wrap_check(id: u64) -> bool {\n    real_check(id)\n}\npub fn pub_wrap(id: u64) -> bool {\n    real_check(id)\n}\n"
+    let b = pristine.syntax.ParsedFile.parse_blood_pure("src/wrapper.blood", b_src, false)
+    let b_hits = run(b)
+    assert(b_hits.len() == 1)
+    assert(b_hits[0].check_id == "STR-35")
+}

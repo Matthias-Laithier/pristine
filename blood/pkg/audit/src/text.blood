@@ -1,0 +1,154 @@
+namespace pristine.audit
+
+pub const TEXT_SCOPE: str = "Scope: known-advisory matches in native uv.lock/PyPI records; no installed/origin/project/exploitability assurance.\nFixed releases are advisory context, not upgrade recommendations."
+
+priv struct PackageGroup {
+    ecosystem: str,
+    package: str,
+    version: str,
+    records: u64,
+    shown: Vec<u64>,
+}
+
+priv struct SourceGroup {
+    path: str,
+    source_type: str,
+    packages: u64,
+    records: u64,
+    by_package: Vec<PackageGroup>,
+}
+
+priv fn counted(count: u64, noun: str) -> str {
+    let suffix = if (count == 1) { "" } else { "s" }
+    "$count $noun$suffix"
+}
+
+priv fn join_strs(items: view Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if (i > 0) {
+            out.push_str(sep)
+        }
+        out.push_str(items[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn finding_line(finding: view DependencyFinding) -> str {
+    let details: Vec<str> = []
+    details.push(finding.advisory_id.clone())
+    if (!finding.aliases.is_empty()) {
+        let joined = join_strs(finding.aliases, ", ")
+        details.push("aliases: $joined")
+    }
+    let fixed = if (finding.fixed_versions.is_empty()) {
+        "not reported"
+    } else {
+        join_strs(finding.fixed_versions, ", ")
+    }
+    details.push("fixed releases: $fixed")
+    let line = join_strs(details, "; ")
+    "    - $line"
+}
+
+priv fn find_or_add_source(mut groups: Vec<SourceGroup>, path: str, source_type: str) -> u64 {
+    for i in 0..groups.len() {
+        if (groups[i].path == path && groups[i].source_type == source_type) {
+            return i
+        }
+    }
+    let idx = groups.len()
+    groups.push(SourceGroup {
+        path: path.clone(),
+        source_type: source_type.clone(),
+        packages: 0,
+        records: 0,
+        by_package: [],
+    })
+    idx
+}
+
+priv fn find_or_add_package(
+    mut pkgs: Vec<PackageGroup>,
+    ecosystem: str,
+    package: str,
+    version: str,
+) -> u64 {
+    for i in 0..pkgs.len() {
+        if (pkgs[i].ecosystem == ecosystem && pkgs[i].package == package && pkgs[i].version == version) {
+            return i
+        }
+    }
+    let idx = pkgs.len()
+    pkgs.push(PackageGroup {
+        ecosystem: ecosystem.clone(),
+        package: package.clone(),
+        version: version.clone(),
+        records: 0,
+        shown: [],
+    })
+    idx
+}
+
+priv fn build_source_groups(report: view AuditReport, stop: u64) -> Vec<SourceGroup> {
+    let groups: Vec<SourceGroup> = []
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]
+        let s_idx = find_or_add_source(mut groups, f.source_path.clone(), f.source_type.clone())
+        groups[s_idx].records += 1
+        let p_idx = find_or_add_package(mut groups[s_idx].by_package, f.ecosystem.clone(), f.package.clone(), f.version.clone())
+        groups[s_idx].by_package[p_idx].records += 1
+        if (i < stop) {
+            groups[s_idx].by_package[p_idx].shown.push(i)
+        }
+    }
+    for i in 0..report.sources.len() {
+        let s = report.sources[i]
+        let s_idx = find_or_add_source(mut groups, s.path.clone(), s.source_type.clone())
+        groups[s_idx].packages += s.package_count
+    }
+    groups
+}
+
+pub fn render_text(report: view AuditReport, limit: Option<u64>) -> str {
+    let total = report.findings.len()
+    let stop = match limit {
+        .Some(l) => std.num.min(l, total),
+        .None => total,
+    }
+    let lines: Vec<str> = []
+    lines.push("Dependency audit")
+    lines.push(TEXT_SCOPE.clone())
+    let groups = build_source_groups(report, stop)
+    for i in 0..groups.len() {
+        let g = groups[i]
+        lines.push("")
+        lines.push("${g.path} (${g.source_type})")
+        let pkg_text = counted(g.packages, "package")
+        let rec_text = counted(g.records, "advisory record")
+        lines.push("  $pkg_text; $rec_text")
+        for j in 0..g.by_package.len() {
+            let p = g.by_package[j]
+            let prec_text = counted(p.records, "advisory record")
+            lines.push("  ${p.ecosystem} ${p.package}@${p.version}; $prec_text")
+            for k in 0..p.shown.len() {
+                let idx = p.shown[k]
+                lines.push(finding_line(report.findings[idx]))
+            }
+        }
+    }
+    let omitted = total - stop
+    if (omitted > 0) {
+        lines.push("... $omitted findings omitted; raise --max or remove --max to see them all")
+    }
+    for i in 0..report.problems.len() {
+        lines.push("verify: ${report.problems[i]}")
+    }
+    if (!report.verification_failed() && report.findings.is_empty()) {
+        lines.push("No known advisory matches; not proof of security.")
+    }
+    let counts = report.counts()
+    lines.push("summary: ${counts.advisory_records} advisory records, ${counts.packages} packages, ${counts.sources} sources, ${counts.verification_failures} verification failures")
+    lines.push("verification: ${report.verification_status()}")
+    join_strs(lines, "\n")
+}

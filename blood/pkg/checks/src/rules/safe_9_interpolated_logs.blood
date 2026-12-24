@@ -1,0 +1,479 @@
+/// Constant Log Messages (`SAFE-9`).
+namespace pristine.checks.rules.safe_9_interpolated_logs
+
+priv const CHECK_ID: str = "SAFE-9"
+priv const TITLE: str = "Constant Log Messages"
+priv const SUMMARY: str = "Python logging calls whose message is built by an f-string, %-formatting, str.format, or string concatenation, on logger, log, and logging. JS/TS console, logger and log messages built with template interpolation or literal-string concatenation; Rust log/tracing messages built with format! or dynamic string concatenation. Constant messages, format placeholders and structured fields are exempt."
+priv const LOG_METHODS: [str; 8] = ["debug", "info", "warning", "warn", "error", "exception", "critical", "log"]
+priv const NON_MESSAGE_KINDS: [str; 2] = ["comment", "keyword_argument"]
+priv const RUST_LOG_MACROS: [str; 5] = ["trace", "debug", "info", "warn", "error"]
+priv const RUST_IGNORED_TOKENS: [str; 8] = ["(", ")", "[", "]", "{", "}", "line_comment", "block_comment"]
+priv const RUST_STRING_KINDS: [str; 2] = ["string_literal", "raw_string_literal"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL,
+        run,
+    )
+}
+
+priv fn make_finding(parsed: pristine.syntax.ParsedFile, node: u32, builder: str) -> pristine.model.Finding {
+    let msg = "log message is built with ${builder}; log a constant message and pass the values as arguments or structured fields, keeping personal data out"
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, msg)
+}
+
+priv fn is_logger_receiver(receiver: str, script: bool) -> bool {
+    if script && receiver == "console" {
+        return true
+    }
+    if !script && receiver == "logging" {
+        return true
+    }
+    let tail = match pristine.files.rsplit_once(receiver, '.') {
+        .Some((left, right)) => {
+            if left.is_empty() {
+                return false
+            }
+            right
+        }
+        .None => receiver.clone(),
+    }
+    let norm = if tail.starts_with("_") { tail[1..tail.len()].clone() } else { tail }
+    norm == "logger" || norm == "log" || norm == "LOGGER" || norm == "LOG"
+}
+
+priv fn logger_call(parsed: pristine.syntax.ParsedFile, func: u32, field: str, script: bool) -> bool {
+    let .Some(method_node) = pristine.syntax.ParsedFile.child_by_field(parsed, func, field) else {
+        return false
+    }
+    let method = pristine.syntax.ParsedFile.text_of(parsed, method_node)
+    let receiver = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") {
+        .Some(obj) => pristine.syntax.ParsedFile.text_of(parsed, obj),
+        .None => "",
+    }
+    pristine.syntax.contains_str(LOG_METHODS, method) && is_logger_receiver(receiver, script)
+}
+
+priv fn is_py_fstring(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "string" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "interpolation" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_built_string(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "parenthesized_expression" {
+        match pristine.syntax.ParsedFile.first_named_child(parsed, node) {
+            .Some(inner) => return py_built_string(parsed, inner),
+            .None => return .None,
+        }
+    }
+    if is_py_fstring(parsed, node) {
+        return .Some("an f-string")
+    }
+    if kind == "concatenated_string" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        for i in 0..kids.len() {
+            if is_py_fstring(parsed, kids[i]) {
+                return .Some("an f-string")
+            }
+        }
+        return .None
+    }
+    if kind == "binary_operator" {
+        let op = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "operator") {
+            .Some(o) => pristine.syntax.ParsedFile.text_of(parsed, o),
+            .None => "",
+        }
+        let left_is_str = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "left") {
+            .Some(l) => pristine.syntax.ParsedFile.kind_of(parsed, l) == "string" || pristine.syntax.ParsedFile.kind_of(parsed, l) == "concatenated_string",
+            .None => false,
+        }
+        let right_is_str = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "right") {
+            .Some(r) => pristine.syntax.ParsedFile.kind_of(parsed, r) == "string" || pristine.syntax.ParsedFile.kind_of(parsed, r) == "concatenated_string",
+            .None => false,
+        }
+        if op == "%" && left_is_str {
+            return .Some("%-formatting")
+        }
+        if op == "+" && (left_is_str || right_is_str) {
+            return .Some("string concatenation")
+        }
+        return .None
+    }
+    if kind == "call" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") is .Some(func) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, func) == "attribute" {
+                let attr = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute") {
+                    .Some(a) => pristine.syntax.ParsedFile.text_of(parsed, a),
+                    .None => "",
+                }
+                let obj_is_str = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "object") {
+                    .Some(o) => pristine.syntax.ParsedFile.kind_of(parsed, o) == "string" || pristine.syntax.ParsedFile.kind_of(parsed, o) == "concatenated_string",
+                    .None => false,
+                }
+                if attr == "format" && obj_is_str {
+                    return .Some("str.format")
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if !((text.contains("log") || text.contains("LOG"))
+        && (text.contains("{") || text.contains("%") || text.contains("format") || text.contains("+")))
+    {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "attribute" || !logger_call(parsed, func, "attribute", false) {
+            continue
+        }
+        let method = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute") {
+            .Some(a) => pristine.syntax.ParsedFile.text_of(parsed, a),
+            .None => continue,
+        }
+        let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+            continue
+        }
+        let pos: u64 = if method == "log" { 1 } else { 0 }
+        let kids = pristine.checks.boundaries.py_non_comment_children(parsed, args)
+        let seen: u64 = 0
+        let msg_opt: Option<u32> = .None
+        for j in 0..kids.len() {
+            if !pristine.syntax.contains_str(NON_MESSAGE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, kids[j])) {
+                if seen == pos {
+                    msg_opt = .Some(kids[j])
+                    break
+                }
+                seen += 1
+            }
+        }
+        if msg_opt is .Some(msg_node) {
+            if py_built_string(parsed, msg_node) is .Some(builder) {
+                out.push(make_finding(parsed, call, builder))
+            }
+        }
+    }
+    out
+}
+
+priv fn script_interpolation(parsed: pristine.syntax.ParsedFile, message: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, message)
+    if kind == "template_string" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, message)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "template_substitution" {
+                return .Some("template interpolation")
+            }
+        }
+        return .None
+    }
+    if kind != "binary_expression" {
+        return .None
+    }
+    let op = match pristine.syntax.ParsedFile.child_by_field(parsed, message, "operator") {
+        .Some(o) => pristine.syntax.ParsedFile.text_of(parsed, o),
+        .None => "",
+    }
+    if op != "+" {
+        return .None
+    }
+    let left_str = match pristine.syntax.ParsedFile.child_by_field(parsed, message, "left") {
+        .Some(l) => pristine.syntax.ParsedFile.kind_of(parsed, l) == "string" || pristine.syntax.ParsedFile.kind_of(parsed, l) == "template_string",
+        .None => false,
+    }
+    let right_str = match pristine.syntax.ParsedFile.child_by_field(parsed, message, "right") {
+        .Some(r) => pristine.syntax.ParsedFile.kind_of(parsed, r) == "string" || pristine.syntax.ParsedFile.kind_of(parsed, r) == "template_string",
+        .None => false,
+    }
+    if left_str || right_str { .Some("string concatenation") } else { .None }
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if !((text.contains("log") || text.contains("LOG") || text.contains("console"))
+        && (text.contains(r"${") || text.contains("+")))
+    {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) != "member_expression" || !logger_call(parsed, func, "property", true) {
+            continue
+        }
+        let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, args)
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) != "comment" {
+                if script_interpolation(parsed, kids[j]) is .Some(builder) {
+                    out.push(make_finding(parsed, call, builder))
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn rust_import_entry(entry: str, macro_name: str) -> bool {
+    entry == "*"
+        || entry == macro_name
+        || (entry.starts_with(macro_name) && entry.ends_with(macro_name) && entry == "${macro_name}as${macro_name}")
+}
+
+priv fn rust_clause_imports(clause: str, crate_name: str, macro_name: str) -> bool {
+    let prefix = "${crate_name}::"
+    if !clause.starts_with(prefix) {
+        return false
+    }
+    let rest = clause[prefix.len()..clause.len()].clone()
+    if rust_import_entry(rest, macro_name) {
+        return true
+    }
+    if rest.starts_with("{") && rest.ends_with("}") && rest.len() >= 2 {
+        let inner = rest[1..(rest.len() - 1)].clone()
+        let parts = inner.split(",")
+        for i in 0..parts.len() {
+            if rust_import_entry(parts[i], macro_name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_log_flavor(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<bool> {
+    let .Some(mac) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "macro") else {
+        return .None
+    }
+    let name = pristine.syntax.compact_str(pristine.syntax.ParsedFile.text_of(parsed, mac))
+    let trimmed = if name.starts_with("::") { name[2..name.len()].clone() } else { name.clone() }
+    if trimmed.contains("::") {
+        let parts = trimmed.split("::")
+        if parts.len() == 2 && pristine.syntax.contains_str(RUST_LOG_MACROS, parts[1]) {
+            if parts[0] == "log" {
+                return .Some(false)
+            }
+            if parts[0] == "tracing" {
+                return .Some(true)
+            }
+        }
+        return .None
+    }
+    if !pristine.syntax.contains_str(RUST_LOG_MACROS, name) {
+        return .None
+    }
+    let uses = pristine.syntax.ParsedFile.nodes_of(parsed, "use_declaration")
+    for i in 0..uses.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, uses[i], "argument") is .Some(arg) {
+            let clause = pristine.syntax.compact_str(pristine.syntax.ParsedFile.text_of(parsed, arg))
+            if rust_clause_imports(clause, "log", name) {
+                return .Some(false)
+            }
+            if rust_clause_imports(clause, "tracing", name) {
+                return .Some(true)
+            }
+        }
+    }
+    .None
+}
+
+priv fn rust_argument_builder(parsed: pristine.syntax.ParsedFile, is_tracing: bool, arg: [u32]) -> Option<str> {
+    if is_tracing {
+        for i in 0..arg.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, arg[i]) == "=" {
+                return .None
+            }
+        }
+    }
+    if arg.len() >= 3 {
+        for i in 0..(arg.len() - 2) {
+            let unqual = i == 0 || pristine.syntax.ParsedFile.kind_of(parsed, arg[i - 1]) != "::"
+            if unqual
+                && pristine.syntax.ParsedFile.kind_of(parsed, arg[i]) == "identifier"
+                && pristine.syntax.ParsedFile.text_of(parsed, arg[i]) == "format"
+                && pristine.syntax.ParsedFile.kind_of(parsed, arg[i + 1]) == "!"
+                && pristine.syntax.ParsedFile.kind_of(parsed, arg[i + 2]) == "token_tree"
+            {
+                return .Some("a format! macro")
+            }
+        }
+    }
+    if arg.len() >= 3 {
+        for i in 1..(arg.len() - 1) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, arg[i]) == "+" {
+                let ls = pristine.syntax.contains_str(RUST_STRING_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, arg[i - 1]))
+                let rs = pristine.syntax.contains_str(RUST_STRING_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, arg[i + 1]))
+                if (ls || rs) && !(ls && rs) {
+                    return .Some("string concatenation")
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let text = parsed.text
+    if parsed.is_test
+        || !(text.contains("log") || text.contains("tracing"))
+        || !(text.contains("format") || text.contains("+"))
+    {
+        return []
+    }
+    let has_macro = false
+    for i in 0..RUST_LOG_MACROS.len() {
+        if text.contains(RUST_LOG_MACROS[i]) {
+            has_macro = true
+            break
+        }
+    }
+    if !has_macro {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let macros = pristine.syntax.ParsedFile.nodes_of(parsed, "macro_invocation")
+    for i in 0..macros.len() {
+        let node = macros[i]
+        let .Some(is_tracing) = rust_log_flavor(parsed, node) else {
+            continue
+        }
+        if pristine.syntax.is_in_rust_test_scope(parsed, node) {
+            continue
+        }
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, node)
+        let tokens_opt: Option<u32> = .None
+        for j in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "token_tree" {
+                tokens_opt = .Some(kids[j])
+                break
+            }
+        }
+        let .Some(tokens) = tokens_opt else {
+            continue
+        }
+        let raw_kids = pristine.syntax.ParsedFile.children(parsed, tokens)
+        let current: Vec<u32> = []
+        let found: Option<str> = .None
+        for j in 0..raw_kids.len() {
+            let cid = raw_kids[j]
+            let ck = pristine.syntax.ParsedFile.kind_of(parsed, cid)
+            if ck == "," {
+                if rust_argument_builder(parsed, is_tracing, current.view_of()) is .Some(b) {
+                    found = .Some(b)
+                    break
+                }
+                current.clear()
+            } else if !pristine.syntax.contains_str(RUST_IGNORED_TOKENS, ck) {
+                current.push(cid)
+            }
+        }
+        if found.is_none() {
+            found = rust_argument_builder(parsed, is_tracing, current.view_of())
+        }
+        if found is .Some(builder) {
+            out.push(make_finding(parsed, node, builder))
+        }
+    }
+    out
+}
+
+priv fn check_blood(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.is_test || !parsed.text.contains("std.Log.") || !parsed.text.contains("$") {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let interps = pristine.syntax.ParsedFile.nodes_of(parsed, "interpolated_string")
+    for i in 0..interps.len() {
+        let interp = interps[i]
+        if pristine.syntax.is_in_blood_test_scope(parsed, interp) {
+            continue
+        }
+        let cur = pristine.syntax.ParsedFile.parent_of(parsed, interp)
+        let reported = false
+        while cur is .Some(anc) {
+            let ak = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+            if ak == "call_expression" || ak == "dot_call_expression" {
+                let callee = pristine.syntax.callee_of(parsed, anc)
+                if callee.starts_with("std.Log.") {
+                    out.push(make_finding(parsed, anc, "string interpolation"))
+                    reported = true
+                }
+                break
+            }
+            if ak == "block" || ak == "function_item" || ak == "source_file" {
+                break
+            }
+            cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+        }
+        if !reported {
+            let line_idx = pristine.syntax.ParsedFile.line_of(parsed, interp)
+            let line_txt = pristine.syntax.ParsedFile.line_str(parsed, line_idx)
+            if line_txt.contains("std.Log.") {
+                out.push(make_finding(parsed, interp, "string interpolation"))
+            }
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .Blood => check_blood(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+    }
+}
+
+test "safe_9 detects interpolated log messages across languages including blood" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/l.py", .Python, "logger.info(f\"user {uid}\")\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/l.py", .Python, "logger.info(\"user %s\", uid)\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/l.ts", .TypeScript, "console.log(`user $${uid}`)\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/l.rs", .Rust, "fn emit(id: u64) {\n    tracing::info!(\"{}\", format!(\"order {id}\"));\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+    }
+
+    let b_bad = pristine.syntax.ParsedFile.parse_blood_pure("src/l.blood", "namespace demo\npub fn emit(id: u64) {\n    std.Log.info(\"order $$id\")\n}\n", false)
+    assert(run(b_bad).len() == 1)
+
+    let b_ok = pristine.syntax.ParsedFile.parse_blood_pure("src/l.blood", "namespace demo\npub fn emit() {\n    std.Log.info(\"order placed\")\n}\n", false)
+    assert(run(b_ok).len() == 0)
+}

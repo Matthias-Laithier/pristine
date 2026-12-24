@@ -1,0 +1,232 @@
+/// Shared CST, callee, and Python import helpers for client recognition.
+namespace pristine.clients
+
+pub const FUNCTION_KIND: str = "function_definition"
+pub const CLASS_KIND: str = "class_definition"
+pub const DECORATED_KIND: str = "decorated_definition"
+pub const SPLATS: [str; 2] = ["list_splat_pattern", "dictionary_splat_pattern"]
+pub const IMPORT_KINDS: [str; 2] = ["import_statement", "import_from_statement"]
+
+/// Raw source text covered by `node`.
+pub fn node_text(parsed: pristine.syntax.ParsedFile, node: u32) -> str {
+    pristine.syntax.ParsedFile.text_of(parsed, node)
+}
+
+/// Source text of `node` with ASCII whitespace stripped, or `""` for `None`.
+pub fn compact_text(parsed: pristine.syntax.ParsedFile, node: Option<u32>) -> str {
+    match node {
+        .Some(id) => pristine.syntax.ParsedFile.compact_text(parsed, id),
+        .None => "",
+    }
+}
+
+/// All named nodes matching any kind in `kinds` in preorder.
+pub fn typed_nodes(parsed: pristine.syntax.ParsedFile, kinds: [str]) -> Vec<u32> {
+    pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+}
+
+/// All named nodes in `parsed` in preorder.
+pub fn all_nodes(parsed: pristine.syntax.ParsedFile) -> Vec<u32> {
+    pristine.syntax.ParsedFile.subtree_nodes(parsed, pristine.syntax.ParsedFile.root(parsed))
+}
+
+/// Named direct children of `node` in source order.
+pub fn named_children(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<u32> {
+    pristine.syntax.ParsedFile.named_children(parsed, node)
+}
+
+/// Direct children of `node` attached via `field`.
+pub fn field_children(parsed: pristine.syntax.ParsedFile, node: u32, field: str) -> Vec<u32> {
+    pristine.syntax.ParsedFile.children_by_field(parsed, node, field)
+}
+
+/// Ancestor node IDs walking upward from `node`'s parent to the root.
+pub fn ancestors(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    while cur is .Some(id) {
+        out.push(id)
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, id)
+    }
+    out
+}
+
+/// Enclosing Python `function_definition` ancestors of `node` from innermost to outermost.
+pub fn enclosing_functions(parsed: pristine.syntax.ParsedFile, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let list = ancestors(parsed, node)
+    for i in 0..list.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, list[i]) == FUNCTION_KIND {
+            out.push(list[i])
+        }
+    }
+    out
+}
+
+/// Whether a Python `function_definition` is directly inside a `class_definition` body.
+pub fn is_method(parsed: pristine.syntax.ParsedFile, function: u32) -> bool {
+    let definition = match pristine.syntax.ParsedFile.parent_of(parsed, function) {
+        .Some(parent) => if pristine.syntax.ParsedFile.kind_of(parsed, parent) == DECORATED_KIND {
+            parent
+        } else {
+            function
+        },
+        .None => function,
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.parent_of(parsed, definition) else {
+        return false
+    }
+    let .Some(owner) = pristine.syntax.ParsedFile.parent_of(parsed, body) else {
+        return false
+    }
+    pristine.syntax.ParsedFile.kind_of(parsed, owner) == CLASS_KIND
+}
+
+/// Whether a Python parameter node is a `*args` or `**kwargs` splat.
+pub fn is_variadic(parsed: pristine.syntax.ParsedFile, parameter: u32) -> bool {
+    if pristine.syntax.contains_str(SPLATS, pristine.syntax.ParsedFile.kind_of(parsed, parameter)) {
+        return true
+    }
+    let kids = named_children(parsed, parameter)
+    for i in 0..kids.len() {
+        if pristine.syntax.contains_str(SPLATS, pristine.syntax.ParsedFile.kind_of(parsed, kids[i])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_identifier(parsed: pristine.syntax.ParsedFile, group: u32) -> Option<u32> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, group) == "identifier" {
+        return .Some(group)
+    }
+    if pristine.syntax.ParsedFile.first_named_child(parsed, group) is .Some(first) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, first) == "identifier" {
+            return .Some(first)
+        }
+    }
+    let pending: Vec<u32> = [group]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => pristine.syntax.NONE_NODE }
+        if cur == pristine.syntax.NONE_NODE {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, cur) == "identifier" {
+            return .Some(cur)
+        }
+        let kids = named_children(parsed, cur)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            pending.push(kids[i])
+        }
+    }
+    .None
+}
+
+/// Maps Python parameter names of `function` to their parameter group node IDs.
+pub fn parameters_in(parsed: pristine.syntax.ParsedFile, function: u32) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    if pristine.syntax.ParsedFile.kind_of(parsed, function) != FUNCTION_KIND {
+        return out
+    }
+    let .Some(declared) = pristine.syntax.ParsedFile.child_by_field(parsed, function, "parameters") else {
+        return out
+    }
+    let groups = named_children(parsed, declared)
+    for i in 0..groups.len() {
+        let group = groups[i]
+        if first_identifier(parsed, group) is .Some(name_node) {
+            out.insert(node_text(parsed, name_node), group)
+        }
+    }
+    out
+}
+
+/// Name of the first non-variadic parameter of a Python method (e.g. `self`, `cls`).
+pub fn receiver_name(parsed: pristine.syntax.ParsedFile, function: u32) -> Option<str> {
+    if pristine.syntax.ParsedFile.kind_of(parsed, function) != FUNCTION_KIND || !is_method(parsed, function) {
+        return .None
+    }
+    let .Some(declared) = pristine.syntax.ParsedFile.child_by_field(parsed, function, "parameters") else {
+        return .None
+    }
+    let groups = named_children(parsed, declared)
+    for i in 0..groups.len() {
+        let group = groups[i]
+        if is_variadic(parsed, group) {
+            continue
+        }
+        if first_identifier(parsed, group) is .Some(name_node) {
+            return .Some(node_text(parsed, name_node))
+        }
+    }
+    .None
+}
+
+/// Named descendant nodes inside `scope`, stopping descent at any kind in `boundaries`.
+pub fn own_nodes(parsed: pristine.syntax.ParsedFile, scope: u32, boundaries: [str]) -> Vec<u32> {
+    pristine.syntax.own_nodes_in_scope(parsed, scope, boundaries, .None)
+}
+
+/// All cumulative dot-separated prefixes of `text` (e.g. `a.b.c` -> `{a, a.b, a.b.c}`).
+pub fn dotted_prefixes(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let parts = text.split(".")
+    let prefix = ""
+    for i in 0..parts.len() {
+        if !prefix.is_empty() {
+            prefix.push(".")
+        }
+        prefix.push(parts[i])
+        out.insert(prefix.clone())
+    }
+    out
+}
+
+/// Qualifies a Python callee name using import bindings.
+pub fn qualified_callee(callee: str, bindings: Map<str, str>) -> Option<str> {
+    pristine.syntax.python_qualified_callee(callee, bindings)
+}
+
+/// Extracts local-name -> resolved-module-path bindings for all Python imports in `parsed`.
+pub fn import_bindings(parsed: pristine.syntax.ParsedFile) -> Map<str, str> {
+    pristine.syntax.python_import_bindings(parsed)
+}
+
+/// Original imported name for a Python import item node (ignoring any `as` alias).
+pub fn imported_name(parsed: pristine.syntax.ParsedFile, name: u32) -> str {
+    match pristine.syntax.ParsedFile.child_by_field(parsed, name, "name") {
+        .Some(inner) => node_text(parsed, inner),
+        .None => node_text(parsed, name),
+    }
+}
+
+/// Local bound name for a Python import item node (the `as` alias if present, else `imported_name`).
+pub fn bound_name(parsed: pristine.syntax.ParsedFile, name: u32) -> str {
+    match pristine.syntax.ParsedFile.child_by_field(parsed, name, "alias") {
+        .Some(alias) => node_text(parsed, alias),
+        .None => imported_name(parsed, name),
+    }
+}
+
+/// Joins `module` and `name` with `.` (returns `module` if `name` is empty).
+pub fn qualified(module: str, name: str) -> str {
+    if name.is_empty() {
+        return module.clone()
+    }
+    let out = module.clone()
+    out.push(".")
+    out.push(name)
+    out
+}
+
+/// All local bound names introduced by a Python import statement.
+pub fn imported_locals(parsed: pristine.syntax.ParsedFile, statement: u32) -> Vec<str> {
+    let names = field_children(parsed, statement, "name")
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        out.push(bound_name(parsed, names[i]))
+    }
+    out
+}

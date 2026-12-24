@@ -1,0 +1,554 @@
+namespace pristine.project
+
+// Makefile parser, variable expander, include loader, and transitive reach.
+// Mirrors src/project/repository/{makefile,makefile_syntax,rules}.rs.
+
+pub const FAST_GATE: str = "check"
+pub const COMPLETE_GATE: str = "check-all"
+priv const EXPANSION_DEPTH_LIMIT: u64 = 10
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub path: str,
+    pub line: u64,
+    pub prerequisites: Vec<str>,
+    pub recipe: Vec<str>,
+    pub ignored_error_commands: Vec<str>,
+}
+
+pub struct LogicalLine {
+    pub number: u64,
+    pub text: str,
+}
+
+pub struct MakefileSyntax {
+    pub path: str,
+    pub rules: Map<str, Rule>,
+    pub order: Vec<str>,
+    pub variables: Map<str, str>,
+    pub includes: Vec<str>,
+    pub special_targets: Vec<str>,
+    priv current_rules: Vec<str>,
+    priv inside_define: bool,
+}
+
+pub struct Makefile {
+    pub path: str,
+    pub rules: Vec<Rule>,
+    pub names: Vec<str>,
+    priv index: Map<str, u64>,
+    pub variables: Map<str, str>,
+    pub special_targets: Set<str>,
+}
+
+pub struct Reach {
+    pub targets: Set<str>,
+    pub commands: Vec<str>,
+}
+
+pub fn is_plain_target(name: str) -> bool {
+    !name.starts_with(".") && !name.contains("$") && !name.contains("%")
+}
+
+pub fn logical_lines(text: str) -> Vec<LogicalLine> {
+    let raw_lines = text.lines()
+    if !text.contains("\\") {
+        let out: Vec<LogicalLine> = []
+        for i in 0..raw_lines.len() {
+            out.push(LogicalLine { number: i + 1, text: raw_lines[i].clone() })
+        }
+        return out
+    }
+    let joined: Vec<LogicalLine> = []
+    let start: u64 = 0
+    let parts: Vec<str> = []
+    for i in 0..raw_lines.len() {
+        let raw = raw_lines[i]
+        let number = i + 1
+        if start == 0 {
+            start = number
+        }
+        match strip_suffix_str(raw, "\\") {
+            .Some(stripped) => {
+                parts.push(stripped)
+            },
+            .None => {
+                parts.push(raw.clone())
+                joined.push(LogicalLine { number: start, text: std.text.join(parts, " ") })
+                start = 0
+                parts.clear()
+            },
+        }
+    }
+    if !parts.is_empty() {
+        joined.push(LogicalLine { number: start, text: std.text.join(parts, " ") })
+    }
+    joined
+}
+
+priv fn is_recipe_flag(b: u8) -> bool {
+    b == '@' || b == '-' || b == '+' || b == ' ' || b == '\t'
+}
+
+priv fn is_make_assign_name_char(b: u8) -> bool {
+    is_word_byte(b) || b == '.' || b == '-' || b == '/'
+}
+
+priv fn skip_make_modifiers(s: str) -> str {
+    let rest = s.clone()
+    loop {
+        let trimmed = trim_start_ws(rest)
+        let matched = false
+        let mods: Vec<str> = ["export", "override", "private"]
+        for i in 0..mods.len() {
+            let m = mods[i]
+            if trimmed.starts_with(m) && trimmed.len() > m.len() && is_ascii_ws(trimmed.byte(m.len())) {
+                rest = trimmed[m.len()..trimmed.len()].clone()
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return trimmed
+        }
+    }
+}
+
+priv fn match_define(statement: str) -> bool {
+    let s = skip_make_modifiers(statement)
+    if !s.starts_with("define") {
+        return false
+    }
+    s.len() == 6 || !is_word_byte(s.byte(6))
+}
+
+priv fn match_include(statement: str) -> Option<str> {
+    let s = statement.clone()
+    if s.starts_with("-") {
+        s = s[1..s.len()].clone()
+    }
+    if s.starts_with("s") {
+        s = s[1..s.len()].clone()
+    }
+    if !s.starts_with("include") || s.len() <= 7 || !is_ascii_ws(s.byte(7)) {
+        return .None
+    }
+    let rest = trim_start_ws(s[7..s.len()])
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+priv fn match_assignment(statement: str) -> Option<(str, str, str)> {
+    let s = skip_make_modifiers(statement)
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_make_assign_name_char(s.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        return .None
+    }
+    let name = s[0..i].clone()
+    while i < n && is_ascii_ws(s.byte(i)) {
+        i += 1
+    }
+    let op = ""
+    let rest_start = i
+    if i + 4 <= n && s[i..(i + 4)] == ":::=" {
+        op = ":::="
+        rest_start = i + 4
+    } else if i + 3 <= n && s[i..(i + 3)] == "::=" {
+        op = "::="
+        rest_start = i + 3
+    } else if i + 2 <= n {
+        let two = s[i..(i + 2)]
+        if two == ":=" || two == "?=" || two == "+=" || two == "!=" {
+            op = two.clone()
+            rest_start = i + 2
+        }
+    }
+    if op.is_empty() {
+        if i < n && s.byte(i) == '=' {
+            op = "="
+            rest_start = i + 1
+        } else {
+            return .None
+        }
+    }
+    let val = trim_start_ws(s[rest_start..n])
+    .Some((name, op, val))
+}
+
+priv fn parse_rule_header(statement: str) -> Option<(Vec<str>, str)> {
+    let .Some((name_part, after)) = split_once_byte(statement, ':') else {
+        return .None
+    }
+    if name_part.contains("=") || name_part.trim().is_empty() {
+        return .None
+    }
+    let rest = match strip_prefix_str(after, ":") {
+        .Some(s) => s,
+        .None => after,
+    }
+    if rest.starts_with("=") {
+        return .None
+    }
+    let names = split_ws(name_part)
+    if names.is_empty() {
+        return .None
+    }
+    .Some((names, trim_start_ws(rest)))
+}
+
+priv fn is_make_directive(statement: str) -> bool {
+    if statement.is_empty() {
+        return true
+    }
+    let words = split_ws(statement)
+    if words.is_empty() {
+        return true
+    }
+    let w = words[0]
+    w == "ifeq" || w == "ifneq" || w == "ifdef" || w == "ifndef" || w == "else" || w == "endif"
+}
+
+priv fn MakefileSyntax.assign(mut syn: MakefileSyntax, name: str, op: str, val: str) {
+    let stripped = val.trim()
+    if op == "+=" {
+        let next = match syn.variables.lookup(name) {
+            .Some(cur) => {
+                if cur.is_empty() { stripped } else { "${cur} ${stripped}" }
+            },
+            .None => stripped,
+        }
+        syn.variables.insert(name.clone(), next.trim())
+        return
+    }
+    if op != "?=" || !syn.variables.contains(name) {
+        syn.variables.insert(name.clone(), stripped)
+    }
+}
+
+priv fn MakefileSyntax.register_rule(mut syn: MakefileSyntax, name: str, line_number: u64) {
+    if syn.rules.contains(name) {
+        return
+    }
+    syn.rules.insert(
+        name.clone(),
+        Rule {
+            path: syn.path.clone(),
+            line: line_number,
+            prerequisites: [],
+            recipe: [],
+            ignored_error_commands: [],
+        },
+    )
+    syn.order.push(name.clone())
+}
+
+priv fn MakefileSyntax.add_recipe_line(mut syn: MakefileSyntax, line: str) {
+    let pfx: u64 = 0
+    let ignores = false
+    while pfx < line.len() && is_recipe_flag(line.byte(pfx)) {
+        if line.byte(pfx) == '-' {
+            ignores = true
+        }
+        pfx += 1
+    }
+    let command = line[pfx..line.len()].clone()
+    for i in 0..syn.current_rules.len() {
+        let name = syn.current_rules[i]
+        match syn.rules.lookup(name) {
+            .Some(rule) => {
+                rule.recipe.push(command.clone())
+                if ignores {
+                    rule.ignored_error_commands.push(command.clone())
+                }
+                syn.rules.insert(name.clone(), rule)
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn MakefileSyntax.add_rule(mut syn: MakefileSyntax, line_number: u64, names: Vec<str>, body: str) {
+    if match_assignment(body).is_some() {
+        return
+    }
+    let (prereq_part, inline_recipe): (str, Option<str>) = match split_once_byte(body, ';') {
+        .Some((p, r)) => (p, .Some(r)),
+        .None => (body.clone(), .None),
+    }
+    let normal_part = match split_once_byte(prereq_part, '|') {
+        .Some((left, _)) => left,
+        .None => prereq_part,
+    }
+    let normal = split_ws(normal_part)
+    for i in 0..names.len() {
+        if names[i].starts_with(".") && !vec_contains_str(syn.special_targets, names[i]) {
+            syn.special_targets.push(names[i].clone())
+        }
+    }
+    for i in 0..names.len() {
+        let name = names[i]
+        if is_plain_target(name) {
+            syn.register_rule(name, line_number)
+            match syn.rules.lookup(name) {
+                .Some(rule) => {
+                    for j in 0..normal.len() {
+                        rule.prerequisites.push(normal[j].clone())
+                    }
+                    syn.rules.insert(name.clone(), rule)
+                },
+                .None => {},
+            }
+            syn.current_rules.push(name.clone())
+        }
+    }
+    match inline_recipe {
+        .Some(recipe) => {
+            if !recipe.trim().is_empty() {
+                syn.add_recipe_line(recipe)
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn parse_makefile(text: str, path: str) -> MakefileSyntax {
+    let syn = MakefileSyntax {
+        path: path.clone(),
+        rules: Map.new(),
+        order: [],
+        variables: Map.new(),
+        includes: [],
+        special_targets: [],
+        current_rules: [],
+        inside_define: false,
+    }
+    let lines = logical_lines(text)
+    for i in 0..lines.len() {
+        let line = lines[i].text
+        let line_number = lines[i].number
+        if syn.inside_define {
+            syn.inside_define = line.trim() != "endef"
+            continue
+        }
+        if line.starts_with("\t") {
+            syn.add_recipe_line(line)
+            continue
+        }
+        let statement = match split_once_byte(line, '#') {
+            .Some((left, _)) => left.trim(),
+            .None => line.trim(),
+        }
+        if is_make_directive(statement) {
+            continue
+        }
+        syn.current_rules.clear()
+        if match_define(statement) {
+            syn.inside_define = true
+            continue
+        }
+        match match_include(statement) {
+            .Some(inc_rest) => {
+                let inc_parts = split_ws(inc_rest)
+                for j in 0..inc_parts.len() {
+                    syn.includes.push(inc_parts[j].clone())
+                }
+                continue
+            },
+            .None => {},
+        }
+        match match_assignment(statement) {
+            .Some((name, op, val)) => {
+                syn.assign(name, op, val)
+                continue
+            },
+            .None => {},
+        }
+        match parse_rule_header(statement) {
+            .Some((names, body)) => {
+                syn.add_rule(line_number, names, body)
+            },
+            .None => {},
+        }
+    }
+    syn
+}
+
+pub fn Makefile.rule(m: Makefile, name: str) -> Option<Rule> {
+    match m.index.lookup(name) {
+        .Some(idx) => m.rules.get_cloned(idx),
+        .None => .None,
+    }
+}
+
+pub fn Makefile.has_rule(m: Makefile, name: str) -> bool {
+    m.index.contains(name)
+}
+
+priv fn is_var_name_char(b: u8) -> bool {
+    is_word_byte(b) || b == '.' || b == '-'
+}
+
+priv fn expand_vars_once(text: str, vars: Map<str, str>) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '$' && i + 1 < n {
+            let open = text.byte(i + 1)
+            if open == '(' || open == '{' {
+                let close: u8 = if open == '(' { ')' } else { '}' }
+                let j = i + 2
+                while j < n && is_var_name_char(text.byte(j)) {
+                    j += 1
+                }
+                if j > i + 2 && j < n && text.byte(j) == close {
+                    let var_name = text[(i + 2)..j]
+                    match vars.lookup(var_name) {
+                        .Some(val) => out.push_str(val),
+                        .None => out.push_str(text[i..(j + 1)]),
+                    }
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn Makefile.expand(m: Makefile, text: str) -> str {
+    if !text.contains("$") {
+        return text.clone()
+    }
+    let current = text.clone()
+    for _step in 0..EXPANSION_DEPTH_LIMIT {
+        let expanded = expand_vars_once(current, m.variables)
+        if expanded == current {
+            return expanded
+        }
+        current = expanded
+    }
+    current
+}
+
+pub fn reach(makefile: Makefile, target: str) -> Reach {
+    let reached: Set<str> = Set.new()
+    let commands: Vec<str> = []
+    let pending: Vec<str> = [target.clone()]
+    while !pending.is_empty() {
+        let name = pending.pop() catch { NotFound => break }
+        if reached.contains(name) {
+            continue
+        }
+        let .Some(rule) = makefile.rule(name) else {
+            continue
+        }
+        let _ = reached.insert(name)
+        let recipe: Vec<str> = []
+        for i in 0..rule.recipe.len() {
+            let expanded = makefile.expand(rule.recipe[i])
+            commands.push(expanded.clone())
+            recipe.push(expanded)
+        }
+        let prereqs = split_ws(makefile.expand(std.text.join(rule.prerequisites, " ")))
+        for i in 0..prereqs.len() {
+            pending.push(prereqs[i].clone())
+        }
+        for i in 0..recipe.len() {
+            let targets = invoked_make_targets(recipe[i])
+            for j in 0..targets.len() {
+                pending.push(targets[j].clone())
+            }
+        }
+    }
+    Reach { targets: reached, commands }
+}
+
+priv fn followable_include(reader: SourceReader, name: str) -> bool needs { std.sys.Fs } {
+    if name.contains("$") || name.contains("*") || name.contains("?") || name.contains("[") {
+        return false
+    }
+    reader.is_local_file(name)
+}
+
+pub fn load_makefile(mut reader: SourceReader, path: str) -> Option<Makefile> needs { std.sys.Fs } {
+    let rules: Vec<Rule> = []
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let variables: Map<str, str> = Map.new()
+    variables.insert("MAKE", "make")
+    let special_targets: Set<str> = Set.new()
+    let pending: Vec<str> = [path.clone()]
+    let visited: Set<str> = Set.new()
+    let head: u64 = 0
+
+    while head < pending.len() {
+        let current = pending[head].clone()
+        head += 1
+        if !visited.insert(current.clone()) {
+            continue
+        }
+        let .Some(text) = reader.text(current) else {
+            continue
+        }
+        let syn = parse_makefile(text, current)
+        for i in 0..syn.includes.len() {
+            if followable_include(reader, syn.includes[i]) {
+                pending.push(syn.includes[i].clone())
+            }
+        }
+        for i in 0..syn.order.len() {
+            let rname = syn.order[i]
+            let .Some(addition) = syn.rules.lookup(rname) else {
+                continue
+            }
+            match index.lookup(rname) {
+                .Some(pos) => {
+                    for j in 0..addition.prerequisites.len() {
+                        rules[pos].prerequisites.push(addition.prerequisites[j].clone())
+                    }
+                    for j in 0..addition.recipe.len() {
+                        rules[pos].recipe.push(addition.recipe[j].clone())
+                    }
+                    for j in 0..addition.ignored_error_commands.len() {
+                        rules[pos].ignored_error_commands.push(addition.ignored_error_commands[j].clone())
+                    }
+                },
+                .None => {
+                    index.insert(rname.clone(), rules.len())
+                    names.push(rname.clone())
+                    rules.push(addition)
+                },
+            }
+        }
+        let vkeys = syn.variables.keys_view()
+        for i in 0..vkeys.len() {
+            let vk = vkeys[i]
+            match syn.variables.lookup(vk) {
+                .Some(vv) => variables.insert(vk.clone(), vv),
+                .None => {},
+            }
+        }
+        for i in 0..syn.special_targets.len() {
+            let _ = special_targets.insert(syn.special_targets[i].clone())
+        }
+    }
+
+    if !reader.checked.contains(path) {
+        return .None
+    }
+    .Some(Makefile {
+        path: path.clone(),
+        rules,
+        names,
+        index,
+        variables,
+        special_targets,
+    })
+}

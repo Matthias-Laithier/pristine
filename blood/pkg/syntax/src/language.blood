@@ -1,0 +1,151 @@
+/// Supported source languages and path classification.
+namespace pristine.syntax
+
+/// Source language recognized by pristine.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Language {
+    Python
+    TypeScript
+    Tsx
+    JavaScript
+    Rust
+    Blood
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn path_extension_lower(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0 {
+        return .None
+    }
+    let last_sep: u64 = 0
+    let has_sep: bool = false
+    let last_dot: u64 = 0
+    let has_dot: bool = false
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i
+            has_sep = true
+        } else if b == '.' {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot {
+        return .None
+    }
+    if has_sep && last_dot <= last_sep + 1 {
+        return .None
+    }
+    if !has_sep && last_dot == 0 {
+        return .None
+    }
+    let ext_start = last_dot + 1
+    if ext_start >= n {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(n - ext_start)
+    for i in ext_start..n {
+        buf.push_byte(ascii_lower_byte(path.byte(i)))
+    }
+    let out = try { buf.to_str()? } catch { std.Malformed { .. } => return .None }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+/// Classifies a file path by its extension (case-insensitive).
+pub fn Language.from_path(path: str) -> Option<Language> {
+    let .Some(ext) = path_extension_lower(path) else {
+        return .None
+    }
+    if ext == "py" || ext == "pyi" {
+        .Some(.Python)
+    } else if ext == "ts" || ext == "mts" || ext == "cts" {
+        .Some(.TypeScript)
+    } else if ext == "tsx" {
+        .Some(.Tsx)
+    } else if ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" {
+        .Some(.JavaScript)
+    } else if ext == "rs" {
+        .Some(.Rust)
+    } else if ext == "blood" {
+        .Some(.Blood)
+    } else {
+        .None
+    }
+}
+
+/// Canonical lowercase language name.
+pub fn Language.name(lang: Language) -> str {
+    match lang {
+        .Python => "python",
+        .TypeScript => "typescript",
+        .Tsx => "tsx",
+        .JavaScript => "javascript",
+        .Rust => "rust",
+        .Blood => "blood",
+    }
+}
+
+/// Catalog language name (maps `Tsx` to `"typescript"`).
+pub fn Language.catalog_name(lang: Language) -> str {
+    match lang {
+        .Tsx => "typescript",
+        other => Language.name(other),
+    }
+}
+
+/// Whether `lang` is a JavaScript/TypeScript family language.
+pub fn Language.is_script(lang: Language) -> bool {
+    match lang {
+        .TypeScript => true,
+        .Tsx => true,
+        .JavaScript => true,
+        _ => false,
+    }
+}
+
+/// Whether `lang` is Rust.
+pub fn Language.is_rust(lang: Language) -> bool {
+    lang == .Rust
+}
+
+/// Whether `lang` is Blood.
+pub fn Language.is_blood(lang: Language) -> bool {
+    lang == .Blood
+}
+
+/// Dense zero-based language index in `0..6`.
+pub fn Language.index(lang: Language) -> u64 {
+    match lang {
+        .Python => 0,
+        .TypeScript => 1,
+        .Tsx => 2,
+        .JavaScript => 3,
+        .Rust => 4,
+        .Blood => 5,
+    }
+}
+
+/// Tree-sitter FFI language ID for languages parsed via C grammars, or `None` for Blood.
+pub fn Language.ts_lang_id(lang: Language) -> Option<u32> {
+    match lang {
+        .Python => .Some(pristine.ts_ffi.LANG_PYTHON),
+        .TypeScript => .Some(pristine.ts_ffi.LANG_TYPESCRIPT),
+        .Tsx => .Some(pristine.ts_ffi.LANG_TSX),
+        .JavaScript => .Some(pristine.ts_ffi.LANG_JAVASCRIPT),
+        .Rust => .Some(pristine.ts_ffi.LANG_RUST),
+        .Blood => .None,
+    }
+}

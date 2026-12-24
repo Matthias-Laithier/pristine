@@ -1,0 +1,184 @@
+namespace pristine.model
+
+pub const FACT_IMPORTS: u64 = 1
+pub const FACT_GRAPH: u64 = 2
+pub const FACT_CLONES: u64 = 4
+pub const FACT_STRUCTURAL: u64 = 8
+pub const FACT_COHESION: u64 = 16
+pub const FACT_CONTRACTS: u64 = 32
+pub const FACT_TYPES: u64 = 64
+pub const FACT_SINGLETONS: u64 = 128
+pub const FACT_RUST_BACKEND: u64 = 256
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FileSignature {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+@derive(Eq, Show)
+pub struct CloneBlockRecord {
+    pub line: u64,
+    pub fingerprint: str,
+}
+
+@derive(Eq, Show)
+pub struct PythonImportRecord {
+    pub line: u64,
+    pub level: u64,
+    pub module: str,
+    pub names: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct ScriptSpecifierRecord {
+    pub specifier: str,
+    pub line: u64,
+}
+
+@derive(Eq, Show)
+pub struct ContractHit {
+    pub kind: str,
+    pub symbol: str,
+    pub line: u64,
+}
+
+@derive(Eq, Show)
+pub struct CohesionFacts {
+    pub path: str,
+    pub cluster: str,
+}
+
+@derive(Eq, Show)
+pub struct SingletonFacts {
+    pub items: Vec<ScriptSpecifierRecord>,
+}
+
+@derive(Eq, Show)
+pub struct TypeRecordFact {
+    pub name: str,
+    pub line: u64,
+    pub fields: Vec<str>,
+    pub methods: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct RustDepFacts {
+    pub has_tests: bool,
+    pub crates: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BranchSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Eq, Show)
+pub struct BackendRoute {
+    pub path: str,
+    pub method: Option<str>,
+    pub line: u64,
+    pub router_key: Option<str>,
+    pub branch_path: Vec<BranchSpan>,
+}
+
+@derive(Eq, Show)
+pub struct BackendEnvEntry {
+    pub key: str,
+    pub line: u64,
+    pub source: str,
+}
+
+@derive(Eq, Show)
+pub struct RustBackendFacts {
+    pub routes: Vec<BackendRoute>,
+    pub env_keys: Vec<BackendEnvEntry>,
+    pub has_unresolved_mount: bool,
+}
+
+@derive(Eq, Show)
+pub struct RustImport {
+    pub line: u64,
+    pub path: str,
+    pub is_mod_decl: bool,
+    pub in_test: bool,
+}
+
+@derive(Eq, Show)
+pub struct BloodImport {
+    pub line: u64,
+    pub path: str,
+    pub in_test: bool,
+}
+
+@derive(Eq, Show)
+pub struct BloodNamespaceFacts {
+    pub ns_name: Option<str>,
+    pub imports: Vec<BloodImport>,
+}
+
+@derive(Eq, Show)
+pub struct FileRead {
+    pub listed: bool,
+    pub digest: str,
+    pub signature: Option<FileSignature>,
+}
+
+@derive(Eq, Show)
+pub struct CheckedOutcome {
+    pub findings: Vec<Finding>,
+    pub clone_blocks: Vec<CloneBlockRecord>,
+    pub py_imports: Vec<PythonImportRecord>,
+    pub rust_imports: Vec<RustImport>,
+    pub rust_backend: Option<RustBackendFacts>,
+    pub script_specs: Vec<ScriptSpecifierRecord>,
+    pub py_blocks: Vec<CloneBlockRecord>,
+    pub structural_blocks: Vec<CloneBlockRecord>,
+    pub singleton_facts: Option<SingletonFacts>,
+    pub cohesion_facts: Option<CohesionFacts>,
+    pub contract_hits: Option<Vec<ContractHit>>,
+    pub type_records: Option<Vec<TypeRecordFact>>,
+    pub rust_pure_barrel: Option<bool>,
+    pub rust_inline_tests: Option<bool>,
+    pub rust_dep_facts: Option<RustDepFacts>,
+    pub blood_facts: Option<BloodNamespaceFacts>,
+    pub source_signature: Option<FileSignature>,
+}
+
+pub fn CheckedOutcome.new(findings: Vec<Finding>) -> CheckedOutcome {
+    CheckedOutcome {
+        findings: findings.clone(),
+        clone_blocks: [],
+        py_imports: [],
+        rust_imports: [],
+        rust_backend: .None,
+        script_specs: [],
+        py_blocks: [],
+        structural_blocks: [],
+        singleton_facts: .None,
+        cohesion_facts: .None,
+        contract_hits: .None,
+        type_records: .None,
+        rust_pure_barrel: .None,
+        rust_inline_tests: .None,
+        rust_dep_facts: .None,
+        blood_facts: .None,
+        source_signature: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Checked { checked: CheckedOutcome },
+    Unchecked { reason: str },
+    Unsupported { reason: str },
+    Skipped { reason: str },
+}
+
+pub fn Outcome.checked(checked: CheckedOutcome) -> Outcome {
+    .Checked { checked: checked.clone() }
+}

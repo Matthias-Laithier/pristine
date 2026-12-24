@@ -11,4 +11,5 @@ target/
 perf.data*
 flamegraph.svg
 .pristine_cache/
+.blood/
 .DS_Store

@@ -1,0 +1,323 @@
+/// Unit tests for `pristine.clients`.
+namespace pristine.clients
+
+priv fn parse_py(path: str, text: str) -> pristine.syntax.ParsedFile needs { pristine.ts_ffi.TsC } {
+    pristine.syntax.ParsedFile.parse(path, .Python, text, false)
+}
+
+priv fn parse_ts(path: str, text: str) -> pristine.syntax.ParsedFile needs { pristine.ts_ffi.TsC } {
+    pristine.syntax.ParsedFile.parse(path, .TypeScript, text, false)
+}
+
+priv fn has_client(clients: [ClientImport], name: str, line: u64) -> bool {
+    for i in 0..clients.len() {
+        if clients[i].client == name && clients[i].line == line {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_client_name(clients: [ClientImport], name: str) -> bool {
+    for i in 0..clients.len() {
+        if clients[i].client == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pair_names(pairs: [(str, u64)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..pairs.len() {
+        let (name, _) = pairs[i]
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn has_pair(pairs: [(str, u64)], name: str, line: u64) -> bool {
+    for i in 0..pairs.len() {
+        let (n, l) = pairs[i]
+        if n == name && l == line {
+            return true
+        }
+    }
+    false
+}
+
+test "client_sets_include_model_clients" {
+    let py = python_client_set()
+    let sc = script_client_set()
+    assert(py.contains("httpx"))
+    assert(py.contains("openai"))
+    assert(sc.contains("axios"))
+    assert(sc.contains("openai"))
+}
+
+test "entry_points_build_dotted_prefixes" {
+    let prefixes = python_entry_prefixes()
+    assert(prefixes.contains("httpx"))
+    assert(prefixes.contains("httpx.AsyncClient"))
+    assert(prefixes.contains("mistralai.client"))
+    assert(prefixes.contains("mistralai.client.Mistral"))
+    let script = script_entry_prefixes()
+    assert(script.contains("axios"))
+    assert(script.contains("@aws-sdk/client-s3/S3Client"))
+}
+
+test "model_client_sets_are_subsets" {
+    let py = python_client_set()
+    for i in 0..PYTHON_MODEL_CLIENTS.len() {
+        assert(py.contains(PYTHON_MODEL_CLIENTS[i]))
+    }
+    let sc = script_client_set()
+    for i in 0..SCRIPT_MODEL_CLIENTS.len() {
+        assert(sc.contains(SCRIPT_MODEL_CLIENTS[i]))
+    }
+    assert(python_model_client_set().contains("openai"))
+}
+
+test "string_literals_extract_and_reject_non_strings" {
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = parse_ts("a.ts", "import a from 'pkg-a';\nimport b from \"pkg-b\";\nconst x = 1;\n")
+        let strings = parsed.nodes_of("string")
+        let found_a = false
+        let found_b = false
+        for i in 0..strings.len() {
+            if string_content(parsed, .Some(strings[i])) == .Some("pkg-a") {
+                found_a = true
+            }
+            if string_content(parsed, .Some(strings[i])) == .Some("pkg-b") {
+                found_b = true
+            }
+        }
+        assert(found_a)
+        assert(found_b)
+        let nums = parsed.nodes_of("number")
+        assert(nums.len() > 0)
+        assert(string_content(parsed, .Some(nums[0])) == .None)
+        assert(string_content(parsed, .None) == .None)
+    }
+}
+
+test "python_syntax_bindings_and_callee" {
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = parse_py("a.py", "import os.path as path\nimport pkg.mod\nfrom pkg.sub import thing as renamed\n")
+        let bindings = import_bindings(parsed)
+        assert(bindings.lookup("path") == .Some("os.path"))
+        assert(bindings.lookup("pkg") == .Some("pkg"))
+        assert(bindings.lookup("renamed") == .Some("pkg.sub.thing"))
+
+        let call_bindings: Map<str, str> = Map.new()
+        call_bindings.insert("httpx", "httpx")
+        call_bindings.insert("client", "httpx.Client")
+        assert(qualified_callee("httpx.AsyncClient", call_bindings) == .Some("httpx.AsyncClient"))
+        assert(qualified_callee("client", call_bindings) == .Some("httpx.Client"))
+        assert(qualified_callee("client.get", call_bindings) == .Some("httpx.Client.get"))
+        assert(qualified_callee("unknown.thing", call_bindings) == .None)
+    }
+}
+
+test "python_receiver_and_parameters" {
+    provide { pristine.ts_ffi.TsC } {
+        let parsed = parse_py("a.py", "class A:\n    def run(self, value: int, *args) -> None:\n        pass\n")
+        let funcs = parsed.nodes_of("function_definition")
+        assert(funcs.len() == 1)
+        assert(is_method(parsed, funcs[0]))
+        assert(receiver_name(parsed, funcs[0]) == .Some("self"))
+        let params = parameters_in(parsed, funcs[0])
+        assert(params.contains("value"))
+        let typed = parsed.nodes_of("typed_parameter")
+        assert(typed.len() > 0)
+        assert(!is_variadic(parsed, typed[0]))
+    }
+}
+
+test "python_imports_plain_from_type_checking_and_raise" {
+    provide { pristine.ts_ffi.TsC } {
+        let p1 = parse_py("a.py", "import httpx\nhttpx.get('/x')\n")
+        assert(pair_names(python_import_targets(p1, .None).view_of()) == ["httpx.get"])
+
+        let p2 = parse_py("a.py", "import httpx\nvalue = 1\n")
+        assert(python_import_targets(p2, .None).len() == 0)
+
+        let p3 = parse_py("a.py", "import urllib.request\nurllib.request.urlopen('/x')\n")
+        assert(pair_names(python_import_targets(p3, .None).view_of()).contains("urllib.request.urlopen"))
+
+        let p4 = parse_py("a.py", "from httpx import AsyncClient\nclient = AsyncClient()\n")
+        assert(pair_names(python_import_targets(p4, .None).view_of()) == ["httpx.AsyncClient"])
+
+        let p5 = parse_py("a.py", "from httpx import AsyncClient\nvalue = AsyncClient\n")
+        assert(python_import_targets(p5, .None).len() == 0)
+
+        let p6 = parse_py("a.py", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import httpx\n")
+        assert(python_import_targets(p6, .None).len() == 0)
+
+        let p7 = parse_py("a.py", "import typing\nif typing.TYPE_CHECKING:\n    import httpx\n")
+        assert(python_import_targets(p7, .None).len() == 0)
+
+        let p8 = parse_py("a.py", "import httpx\nraise httpx.HTTPError('x')\n")
+        assert(python_import_targets(p8, .None).len() == 0)
+
+        let p9 = parse_py("a.py", "import httpx\nhttpx.get('/x')\nimport requests\nrequests.get('/y')\n")
+        let pkgs: Set<str> = Set.new()
+        pkgs.insert("httpx")
+        let filtered = python_import_targets(p9, .Some(pkgs))
+        assert(filtered.len() == 1)
+        assert(has_pair(filtered.view_of(), "httpx.get", 1))
+    }
+}
+
+test "script_imports_named_default_namespace_and_loads" {
+    provide { pristine.ts_ffi.TsC } {
+        let p1 = parse_ts("a.ts", "import { Client } from 'httpx';\nnew Client();\n")
+        assert(pair_names(script_import_modules(p1, .None).view_of()) == ["httpx/Client"])
+
+        let p2 = parse_ts("a.ts", "import axios from 'axios';\naxios.get('/x');\n")
+        assert(pair_names(script_import_modules(p2, .None).view_of()) == ["axios"])
+
+        let p3 = parse_ts("a.ts", "import * as undici from 'undici';\nundici.request('/x');\n")
+        assert(pair_names(script_import_modules(p3, .None).view_of()) == ["undici"])
+
+        let p4 = parse_ts("a.ts", "import { Client } from 'httpx';\n")
+        assert(script_import_modules(p4, .None).len() == 0)
+
+        let p5 = parse_ts("a.ts", "import type { Client } from 'httpx';\nnew Client();\n")
+        assert(script_import_modules(p5, .None).len() == 0)
+
+        let p6 = parse_ts("a.ts", "const axios = require('axios');\naxios.get('/x');\n")
+        assert(pair_names(script_import_modules(p6, .None).view_of()) == ["axios"])
+
+        let p7 = parse_ts("a.ts", "const { Client } = require('undici');\nnew Client();\n")
+        assert(pair_names(script_import_modules(p7, .None).view_of()) == ["undici"])
+
+        let p8 = parse_ts("a.ts", "const unused = require('undici');\n")
+        assert(script_import_modules(p8, .None).len() == 0)
+
+        let p9 = parse_ts("a.ts", "import { Error } from 'httpx';\nthrow new Error('x');\n")
+        assert(script_import_modules(p9, .None).len() == 0)
+
+        let p10 = parse_ts("a.ts", "import { S3Client } from '@aws-sdk/client-s3';\nnew S3Client({});\n")
+        let pkgs: Set<str> = Set.new()
+        pkgs.insert("@aws-sdk")
+        let found = script_import_modules(p10, .Some(pkgs))
+        assert(found.len() == 1)
+        assert(has_pair(found.view_of(), "@aws-sdk/client-s3/S3Client", 1))
+    }
+}
+
+test "script_calls_shadowing_and_bound_names" {
+    provide { pristine.ts_ffi.TsC } {
+        let p1 = parse_ts("a.ts", "import fs from 'node:fs';\nimport type { T } from 'types';\n")
+        let b1 = script_bindings(p1)
+        assert(b1.lookup("fs") == .Some("node:fs/default"))
+        assert(!b1.contains("T"))
+
+        let p2 = parse_ts("a.ts", "import fs from 'node:fs';\nexport function demo() {\n  class fs {\n    static readFileSync(p: string) { return p; }\n  }\n  return fs.readFileSync('x');\n}\n")
+        let b2 = script_bindings(p2)
+        let call2 = p2.nodes_of("call_expression")[0]
+        let scopes2 = ScriptScopes.new()
+        assert(qualified_script_call(p2, call2, b2, mut scopes2) == .None)
+
+        let p3 = parse_ts("a.ts", "import fs from 'node:fs';\nfs.readFileSync('x');\n")
+        let b3 = script_bindings(p3)
+        let call3 = p3.nodes_of("call_expression")[0]
+        let scopes3 = ScriptScopes.new()
+        assert(qualified_script_call(p3, call3, b3, mut scopes3) == .Some("node:fs/default/readFileSync"))
+
+        let p4 = parse_ts("a.ts", "const [[x]] = source;\n")
+        let decl4 = p4.nodes_of("variable_declarator")[0]
+        let names4 = bound_names(p4, pristine.syntax.ParsedFile.child_by_field(p4, decl4, "name"))
+        assert(names4.len() == 1)
+        assert(names4.contains("x"))
+
+        let p5 = parse_ts("a.ts", "function outer() {\n  const a = 1;\n  function inner() { const b = 2; }\n}\n")
+        let outer = p5.nodes_of("function_declaration")[0]
+        let nodes = local_nodes(p5, outer, false)
+        let has_block = false
+        let has_decl = false
+        for i in 0..nodes.len() {
+            let k = pristine.syntax.ParsedFile.kind_of(p5, nodes[i])
+            if k == "statement_block" {
+                has_block = true
+            }
+            if k == "variable_declarator" {
+                has_decl = true
+            }
+        }
+        assert(has_block)
+        assert(!has_decl)
+    }
+}
+
+test "python_and_script_injection_recognition" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_attr = parse_py("a.py", "import httpx\nclass Client:\n    session: httpx.Client\n    def run(self) -> None:\n        self.session.get('/x')\n")
+        let found_attr = python_injected_clients(py_attr)
+        assert(found_attr.len() == 1)
+        assert(has_pair(found_attr.view_of(), "httpx.Client", 3))
+
+        let py_store = parse_py("a.py", "import httpx\nclass Client:\n    def __init__(self, client: httpx.Client) -> None:\n        self.client = client\n    def run(self) -> None:\n        self.client.get('/x')\n")
+        assert(has_pair(python_injected_clients(py_store).view_of(), "httpx.Client", 3))
+
+        let py_nested = parse_py("a.py", "import httpx\nclass Outer:\n    def __init__(self, c: httpx.AsyncClient) -> None:\n        def nested() -> None:\n            self.c = c\n        class Inner:\n            def run(self) -> None:\n                self.c.get('/inner')\n")
+        assert(python_injected_clients(py_nested).len() == 0)
+
+        let ts_src = "import type { RedisClientType } from 'redis';\nexport function run(client: RedisClientType<Modules>) {\n  return client.get('k');\n}\nexport class Outer {\n  private client!: RedisClientType<Modules>;\n  makeInner() {\n    return class Inner {\n      run() { return this.client.get('k'); }\n    };\n  }\n}\n"
+        let ts_parsed = parse_ts("redis.ts", ts_src)
+        let ts_found = script_injected_clients(ts_parsed)
+        assert(ts_found.len() == 1)
+        assert(has_pair(ts_found.view_of(), "redis/RedisClientType", 2))
+
+        let ts_field = parse_ts("redis.ts", "import type { RedisClientType } from 'redis';\nexport class Outer {\n  private client!: RedisClientType<Modules>;\n  run() { return this.client.get('k'); }\n}\n")
+        let ts_field_found = script_injected_clients(ts_field)
+        assert(ts_field_found.len() == 1)
+        assert(has_pair(ts_field_found.view_of(), "redis/RedisClientType", 3))
+
+        let ts_prop = parse_ts("redis.ts", "import type { RedisClientType } from 'redis';\nexport class Outer {\n  constructor(private readonly client: RedisClientType<Modules>) {}\n  run() { return this.client.get('k'); }\n}\n")
+        assert(has_pair(script_injected_clients(ts_prop).view_of(), "redis/RedisClientType", 3))
+
+        let ts_ns = parse_ts("redis.ts", "import * as redis from 'redis';\nexport function run(client: redis.RedisClientType) {\n  return client.get('k');\n}\n")
+        let ts_ns_found = script_injected_clients(ts_ns)
+        assert(ts_ns_found.len() == 1)
+        assert(has_pair(ts_ns_found.view_of(), "redis/RedisClientType", 2))
+    }
+}
+
+test "client_tables_and_library_names" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = parse_py("a.py", "import httpx\nhttpx.get('/x')\nasync def run(client: httpx.AsyncClient) -> None:\n    await client.get('/y')\n")
+        let .Some(py_table) = client_table("python") else {
+            assert(false)
+            return
+        }
+        let clients = ClientTable.clients(py_table, py)
+        assert(has_client(clients.view_of(), "httpx", 1))
+        assert(has_client(clients.view_of(), "httpx", 3))
+
+        let models_file = parse_py("a.py", "from openai import OpenAI\nfrom httpx import Client\nOpenAI()\nClient()\n")
+        let models = ClientTable.model_clients(py_table, models_file)
+        assert(models.len() == 1)
+        assert(models[0].client == "openai")
+
+        let ts = parse_ts("a.ts", "import { S3Client } from '@aws-sdk/client-s3';\nnew S3Client({});\nimport axios from 'axios';\naxios.get('/x');\n")
+        let .Some(ts_table) = client_table("typescript") else {
+            assert(false)
+            return
+        }
+        let ts_clients = ClientTable.clients(ts_table, ts)
+        assert(has_client_name(ts_clients.view_of(), "@aws-sdk"))
+        assert(has_client_name(ts_clients.view_of(), "axios"))
+        assert(client_table("tsx").is_some())
+        assert(client_table("javascript").is_some())
+        assert(client_table("rust").is_none())
+
+        let list: Vec<ClientImport> = [
+            ClientImport { line: 1, client: "httpx" },
+            ClientImport { line: 2, client: "openai" },
+            ClientImport { line: 3, client: "httpx" },
+        ]
+        assert(library_names(list.view_of()) == "httpx, openai")
+    }
+}

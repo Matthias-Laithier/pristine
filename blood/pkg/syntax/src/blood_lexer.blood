@@ -1,0 +1,612 @@
+namespace pristine.syntax.blood_lang
+
+@derive(Copy, Eq)
+pub enum TokKind {
+    Ident
+    Number
+    String
+    InterpString
+    RawString
+    ByteString
+    CString
+    Char
+    LineComment
+    DocComment
+    Shebang
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Colon
+    Semicolon
+    Dot
+    DotDot
+    DotDotEq
+    DotDotDot
+    At
+    Arrow
+    FatArrow
+    Question
+    DoubleQuestion
+    Dollar
+    Pipe
+    PipePipe
+    Amp
+    AmpAmp
+    Bang
+    Tilde
+    Caret
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Eq
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Shl
+    Shr
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    PipeEq
+    AmpEq
+    CaretEq
+    ShlEq
+    ShrEq
+    Hash
+    Error
+    Eof
+}
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokKind
+    pub start_byte: u32
+    pub end_byte: u32
+    pub start_row: u32
+    pub start_col: u32
+    pub end_row: u32
+    pub end_col: u32
+    pub newline_before: bool
+}
+
+priv struct Lexer {
+    src: str
+    len: u64
+    pos: u64
+    row: u32
+    col: u32
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_bin_digit(b: u8) -> bool {
+    b == '0' || b == '1'
+}
+
+priv fn is_oct_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+priv fn Lexer.peek(l: Lexer) -> u8 {
+    if l.pos < l.len { l.src.byte(l.pos) } else { 0 }
+}
+
+priv fn Lexer.peek_at(l: Lexer, offset: u64) -> u8 {
+    let idx = l.pos + offset
+    if idx < l.len { l.src.byte(idx) } else { 0 }
+}
+
+priv fn Lexer.advance(mut l: Lexer) -> u8 {
+    let b = l.src.byte(l.pos)
+    l.pos += 1
+    if b == '\n' {
+        l.row += 1
+        l.col = 0
+    } else {
+        l.col += 1
+    }
+    b
+}
+
+priv fn Lexer.skip_ws(mut l: Lexer) -> bool {
+    let saw_newline: bool = false
+    while l.pos < l.len {
+        let b = l.src.byte(l.pos)
+        if b == ' ' || b == '\t' || b == '\r' {
+            l.advance()
+        } else if b == '\n' {
+            saw_newline = true
+            l.advance()
+        } else {
+            break
+        }
+    }
+    saw_newline
+}
+
+priv fn Lexer.lex_line_comment(mut l: Lexer) -> TokKind {
+    let is_doc = l.peek_at(2) == '/' && l.peek_at(3) != '/'
+    while l.pos < l.len && l.peek() != '\n' {
+        l.advance()
+    }
+    if is_doc { .DocComment } else { .LineComment }
+}
+
+priv fn Lexer.lex_block_comment_error(mut l: Lexer) -> TokKind {
+    l.advance()
+    l.advance()
+    let depth: u64 = 1
+    while l.pos < l.len && depth > 0 {
+        if l.peek() == '/' && l.peek_at(1) == '*' {
+            l.advance()
+            l.advance()
+            depth += 1
+        } else if l.peek() == '*' && l.peek_at(1) == '/' {
+            l.advance()
+            l.advance()
+            depth -= 1
+        } else {
+            l.advance()
+        }
+    }
+    .Error
+}
+
+priv fn Lexer.scan_interp_braces(mut l: Lexer) -> bool {
+    let depth: u64 = 1
+    while l.pos < l.len && depth > 0 {
+        let b = l.advance()
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+        } else if b == '"' {
+            while l.pos < l.len {
+                let sb = l.advance()
+                if sb == '\\' && l.pos < l.len {
+                    l.advance()
+                } else if sb == '"' {
+                    break
+                }
+            }
+        } else if b == '\'' {
+            while l.pos < l.len {
+                let cb = l.advance()
+                if cb == '\\' && l.pos < l.len {
+                    l.advance()
+                } else if cb == '\'' {
+                    break
+                }
+            }
+        }
+    }
+    depth == 0
+}
+
+priv fn Lexer.lex_quoted_string(mut l: Lexer, allow_interp: bool, is_block: bool, byte_or_c: TokKind) -> TokKind {
+    let has_interp: bool = false
+    if is_block {
+        l.advance()
+        l.advance()
+        l.advance()
+        while l.pos < l.len {
+            let b = l.peek()
+            if b == '"' && l.peek_at(1) == '"' && l.peek_at(2) == '"' {
+                l.advance()
+                l.advance()
+                l.advance()
+                return if allow_interp && has_interp { .InterpString } else { .String }
+            } else if b == '\\' && l.pos + 1 < l.len {
+                l.advance()
+                l.advance()
+            } else if allow_interp && b == '$' {
+                l.advance()
+                if l.pos < l.len && l.peek() == '$' {
+                    l.advance()
+                } else if l.pos < l.len && l.peek() == '{' {
+                    has_interp = true
+                    l.advance()
+                    if !l.scan_interp_braces() { return .Error }
+                } else if l.pos < l.len && is_ident_start(l.peek()) {
+                    has_interp = true
+                    while l.pos < l.len && is_ident_cont(l.peek()) {
+                        l.advance()
+                    }
+                }
+            } else {
+                l.advance()
+            }
+        }
+        return .Error
+    }
+    l.advance()
+    while l.pos < l.len {
+        let b = l.peek()
+        if b == '"' {
+            l.advance()
+            if allow_interp {
+                return if has_interp { .InterpString } else { .String }
+            }
+            return byte_or_c
+        } else if b == '\\' && l.pos + 1 < l.len {
+            l.advance()
+            l.advance()
+        } else if allow_interp && b == '$' {
+            l.advance()
+            if l.pos < l.len && l.peek() == '$' {
+                l.advance()
+            } else if l.pos < l.len && l.peek() == '{' {
+                has_interp = true
+                l.advance()
+                if !l.scan_interp_braces() { return .Error }
+            } else if l.pos < l.len && is_ident_start(l.peek()) {
+                has_interp = true
+                while l.pos < l.len && is_ident_cont(l.peek()) {
+                    l.advance()
+                }
+            }
+        } else {
+            l.advance()
+        }
+    }
+    .Error
+}
+
+priv fn Lexer.lex_raw_string(mut l: Lexer) -> TokKind {
+    // Assumes current char is 'r' followed by '#' or '"'.
+    l.advance()
+    let hashes: u64 = 0
+    while l.pos < l.len && l.peek() == '#' {
+        hashes += 1
+        l.advance()
+    }
+    if l.pos >= l.len || l.peek() != '"' {
+        return .Error
+    }
+    l.advance()
+    while l.pos < l.len {
+        let b = l.advance()
+        if b == '"' {
+            let matched: u64 = 0
+            while matched < hashes && l.pos < l.len && l.peek() == '#' {
+                matched += 1
+                l.advance()
+            }
+            if matched == hashes {
+                return .RawString
+            }
+        }
+    }
+    .Error
+}
+
+priv fn Lexer.lex_char(mut l: Lexer) -> TokKind {
+    l.advance()
+    if l.pos >= l.len || l.peek() == '\n' { return .Error }
+    let b = l.advance()
+    if b == '\\' {
+        if l.pos >= l.len { return .Error }
+        let esc = l.advance()
+        if esc == 'x' {
+            if l.pos + 2 <= l.len && is_hex_digit(l.peek()) && is_hex_digit(l.peek_at(1)) {
+                l.advance()
+                l.advance()
+            } else {
+                return .Error
+            }
+        } else if esc == 'u' && l.pos < l.len && l.peek() == '{' {
+            l.advance()
+            while l.pos < l.len && l.peek() != '}' && l.peek() != '\n' {
+                l.advance()
+            }
+            if l.pos < l.len && l.peek() == '}' { l.advance() } else { return .Error }
+        }
+    }
+    if l.pos < l.len && l.peek() == '\'' {
+        l.advance()
+        .Char
+    } else {
+        while l.pos < l.len && l.peek() != '\'' && l.peek() != '\n' {
+            l.advance()
+        }
+        if l.pos < l.len && l.peek() == '\'' { l.advance() }
+        .Error
+    }
+}
+
+priv fn Lexer.lex_number_suffix(mut l: Lexer) {
+    if l.pos >= l.len { return }
+    let b = l.peek()
+    if b == 'u' || b == 'i' || b == 'f' {
+        l.advance()
+        while l.pos < l.len && is_ascii_digit(l.peek()) {
+            l.advance()
+        }
+    }
+}
+
+priv fn Lexer.lex_number(mut l: Lexer) -> TokKind {
+    let first = l.advance()
+    if first == '0' && l.pos < l.len {
+        let next = l.peek()
+        if next == 'x' || next == 'X' {
+            l.advance()
+            while l.pos < l.len && (is_hex_digit(l.peek()) || l.peek() == '_') {
+                l.advance()
+            }
+            l.lex_number_suffix()
+            return .Number
+        } else if next == 'b' || next == 'B' {
+            l.advance()
+            while l.pos < l.len && (is_bin_digit(l.peek()) || l.peek() == '_') {
+                l.advance()
+            }
+            l.lex_number_suffix()
+            return .Number
+        } else if next == 'o' || next == 'O' {
+            l.advance()
+            while l.pos < l.len && (is_oct_digit(l.peek()) || l.peek() == '_') {
+                l.advance()
+            }
+            l.lex_number_suffix()
+            return .Number
+        }
+    }
+    while l.pos < l.len && (is_ascii_digit(l.peek()) || l.peek() == '_') {
+        l.advance()
+    }
+    if l.pos < l.len && l.peek() == '.' && is_ascii_digit(l.peek_at(1)) {
+        l.advance()
+        while l.pos < l.len && (is_ascii_digit(l.peek()) || l.peek() == '_') {
+            l.advance()
+        }
+    }
+    if l.pos < l.len && (l.peek() == 'e' || l.peek() == 'E') {
+        l.advance()
+        if l.pos < l.len && (l.peek() == '+' || l.peek() == '-') {
+            l.advance()
+        }
+        while l.pos < l.len && (is_ascii_digit(l.peek()) || l.peek() == '_') {
+            l.advance()
+        }
+    }
+    l.lex_number_suffix()
+    .Number
+}
+
+priv fn Lexer.lex_punct(mut l: Lexer, b: u8) -> TokKind {
+    l.advance()
+    let p = l.peek()
+    if b == '(' { return .LParen }
+    if b == ')' { return .RParen }
+    if b == '{' { return .LBrace }
+    if b == '}' { return .RBrace }
+    if b == '[' { return .LBracket }
+    if b == ']' { return .RBracket }
+    if b == ',' { return .Comma }
+    if b == ':' { return .Colon }
+    if b == ';' { return .Semicolon }
+    if b == '@' { return .At }
+    if b == '$' { return .Dollar }
+    if b == '~' { return .Tilde }
+    if b == '#' { return .Hash }
+    if b == '.' {
+        if p == '.' {
+            l.advance()
+            if l.peek() == '=' { l.advance(); return .DotDotEq }
+            if l.peek() == '.' { l.advance(); return .DotDotDot }
+            return .DotDot
+        }
+        return .Dot
+    }
+    if b == '-' {
+        if p == '>' { l.advance(); return .Arrow }
+        if p == '=' { l.advance(); return .MinusEq }
+        return .Minus
+    }
+    if b == '=' {
+        if p == '=' { l.advance(); return .EqEq }
+        if p == '>' { l.advance(); return .FatArrow }
+        return .Eq
+    }
+    if b == '!' {
+        if p == '=' { l.advance(); return .BangEq }
+        return .Bang
+    }
+    if b == '<' {
+        if p == '<' {
+            l.advance()
+            if l.peek() == '=' { l.advance(); return .ShlEq }
+            return .Shl
+        }
+        if p == '=' { l.advance(); return .LtEq }
+        return .Lt
+    }
+    if b == '>' {
+        if p == '>' {
+            l.advance()
+            if l.peek() == '=' { l.advance(); return .ShrEq }
+            return .Shr
+        }
+        if p == '=' { l.advance(); return .GtEq }
+        return .Gt
+    }
+    if b == '?' {
+        if p == '?' { l.advance(); return .DoubleQuestion }
+        return .Question
+    }
+    if b == '|' {
+        if p == '|' { l.advance(); return .PipePipe }
+        if p == '=' { l.advance(); return .PipeEq }
+        return .Pipe
+    }
+    if b == '&' {
+        if p == '&' { l.advance(); return .AmpAmp }
+        if p == '=' { l.advance(); return .AmpEq }
+        return .Amp
+    }
+    if b == '+' {
+        if p == '=' { l.advance(); return .PlusEq }
+        return .Plus
+    }
+    if b == '*' {
+        if p == '=' { l.advance(); return .StarEq }
+        return .Star
+    }
+    if b == '/' {
+        if p == '=' { l.advance(); return .SlashEq }
+        return .Slash
+    }
+    if b == '%' {
+        if p == '=' { l.advance(); return .PercentEq }
+        return .Percent
+    }
+    if b == '^' {
+        if p == '=' { l.advance(); return .CaretEq }
+        return .Caret
+    }
+    .Error
+}
+
+pub fn tokenize(src: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let l = Lexer { src: src.clone(), len: src.len(), pos: 0, row: 0, col: 0 }
+
+    if l.len >= 2 && l.src.byte(0) == '#' && l.src.byte(1) == '!' {
+        let start_b = l.pos.to_u32()
+        let start_r = l.row
+        let start_c = l.col
+        while l.pos < l.len && l.peek() != '\n' {
+            l.advance()
+        }
+        tokens.push(Token {
+            kind: .Shebang,
+            start_byte: start_b,
+            end_byte: l.pos.to_u32(),
+            start_row: start_r,
+            start_col: start_c,
+            end_row: l.row,
+            end_col: l.col,
+            newline_before: false,
+        })
+    }
+
+    while l.pos < l.len {
+        let nl = l.skip_ws()
+        if l.pos >= l.len { break }
+        let start_b = l.pos.to_u32()
+        let start_r = l.row
+        let start_c = l.col
+        let b = l.peek()
+        let kind: TokKind = .Error
+
+        if b == '/' && l.peek_at(1) == '/' {
+            kind = l.lex_line_comment()
+        } else if b == '/' && l.peek_at(1) == '*' {
+            kind = l.lex_block_comment_error()
+        } else if b == '"' {
+            let is_block = l.peek_at(1) == '"' && l.peek_at(2) == '"'
+            kind = l.lex_quoted_string(true, is_block, .String)
+        } else if b == '\'' {
+            kind = l.lex_char()
+        } else if b == 'r' && l.peek_at(1) == '"' {
+            kind = l.lex_raw_string()
+        } else if b == 'r' && l.peek_at(1) == '#' {
+            let k: u64 = 1
+            while l.pos + k < l.len && l.src.byte(l.pos + k) == '#' {
+                k += 1
+            }
+            if l.pos + k < l.len && l.src.byte(l.pos + k) == '"' {
+                kind = l.lex_raw_string()
+            } else if k == 1 && l.pos + 2 < l.len && is_ident_start(l.src.byte(l.pos + 2)) {
+                l.advance()
+                l.advance()
+                while l.pos < l.len && is_ident_cont(l.peek()) {
+                    l.advance()
+                }
+                kind = .Ident
+            } else {
+                l.advance()
+                while l.pos < l.len && is_ident_cont(l.peek()) {
+                    l.advance()
+                }
+                kind = .Ident
+            }
+        } else if b == 'b' && l.peek_at(1) == '"' {
+            l.advance()
+            kind = l.lex_quoted_string(false, false, .ByteString)
+        } else if b == 'c' && l.peek_at(1) == '"' {
+            l.advance()
+            kind = l.lex_quoted_string(false, false, .CString)
+        } else if is_ascii_digit(b) {
+            kind = l.lex_number()
+        } else if is_ident_start(b) {
+            l.advance()
+            while l.pos < l.len && is_ident_cont(l.peek()) {
+                l.advance()
+            }
+            kind = .Ident
+        } else if b >= 128 {
+            l.advance()
+            kind = .Error
+        } else {
+            kind = l.lex_punct(b)
+        }
+
+        tokens.push(Token {
+            kind,
+            start_byte: start_b,
+            end_byte: l.pos.to_u32(),
+            start_row: start_r,
+            start_col: start_c,
+            end_row: l.row,
+            end_col: l.col,
+            newline_before: nl,
+        })
+    }
+
+    tokens.push(Token {
+        kind: .Eof,
+        start_byte: l.pos.to_u32(),
+        end_byte: l.pos.to_u32(),
+        start_row: l.row,
+        start_col: l.col,
+        end_row: l.row,
+        end_col: l.col,
+        newline_before: false,
+    })
+    tokens
+}
+
+pub fn token_text(src: str, tok: Token) -> str {
+    src[tok.start_byte.to_u64()..tok.end_byte.to_u64()].clone()
+}

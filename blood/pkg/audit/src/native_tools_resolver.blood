@@ -1,0 +1,165 @@
+namespace pristine.audit
+
+pub const VERSION_TIMEOUT_IN_SECONDS: u64 = 5
+pub const VERSION_OUTPUT_LIMIT_IN_BYTES: u64 = 4096
+pub const OSV_RELEASE_URL: str = "https://github.com/google/osv-scanner/releases/download/v2.7.0/"
+
+priv const ARTIFACT_ROWS: [str; 4] = [
+    "Darwin x86_64 osv-scanner_darwin_amd64 e82c5df7ab0a42dff29a1cd0660711447b56b4c0483ff66ad8634df10fd81a45",
+    "Darwin arm64 osv-scanner_darwin_arm64 d4926ef8da134332543be276dff157e4c170f99ad91fc48e89448a8816bdf70b",
+    "Linux x86_64 osv-scanner_linux_amd64 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b",
+    "Linux arm64 osv-scanner_linux_arm64 4061ef4c021ed3c47f203b818f337e351336cc5cd67c0274fc36bd1dfc728dd7",
+]
+
+@derive(Eq, Show)
+pub struct ToolRelease {
+    pub name: str,
+    pub version: str,
+    pub artifacts: Vec<ReleaseArtifact>,
+}
+
+pub fn ToolRelease.new(name: str, version: str, move artifacts: Vec<ReleaseArtifact>) -> ToolRelease {
+    ToolRelease {
+        name: name.clone(),
+        version: version.clone(),
+        artifacts: move artifacts,
+    }
+}
+
+pub fn default_releases() -> Vec<ToolRelease> {
+    let artifacts: Vec<ReleaseArtifact> = []
+    for i in 0..ARTIFACT_ROWS.len() {
+        let parts = ARTIFACT_ROWS[i].split(" ")
+        if (parts.len() == 4) {
+            artifacts.push(ReleaseArtifact.new(
+                parts[0].clone(),
+                parts[1].clone(),
+                "$OSV_RELEASE_URL${parts[2]}",
+                parts[3].clone(),
+            ))
+        }
+    }
+    [ToolRelease.new("osv-scanner", "2.7.0", move artifacts)]
+}
+
+priv fn platform_unsupported() -> NativeToolUnavailable {
+    unavailable("native tool platform is unsupported; use macOS or Linux on arm64 or x86_64")
+}
+
+priv fn normalize_machine(machine: str) -> str {
+    if (machine == "aarch64") {
+        "arm64"
+    } else {
+        machine.clone()
+    }
+}
+
+priv fn first_line_bytes(stdout: [u8]) -> str {
+    let end = stdout.len()
+    for i in 0..stdout.len() {
+        if (stdout[i] == '\n') {
+            end = i
+            break
+        }
+    }
+    if (end > 0 && stdout[end - 1] == '\r') {
+        end -= 1
+    }
+    std.text.from_utf8_slice(stdout[0..end]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn path_is_inside_cache(executable: str, cache_dir: str) -> bool {
+    let norm_exec = std.path.normalize(executable)
+    let norm_cache = std.path.normalize(cache_dir)
+    if (norm_exec == norm_cache) {
+        return true
+    }
+    norm_exec.starts_with("$norm_cache/")
+}
+
+pub fn compatible_installed_with(
+    release: view ToolRelease,
+    cache_dir: str,
+    finder: |str| -> Option<str>,
+    runner: |[str], str, u64, u64| -> ProcessResult,
+) -> Option<str> {
+    let .Some(executable) = finder(release.name) else {
+        return .None
+    }
+    if (path_is_inside_cache(executable, cache_dir)) {
+        return .None
+    }
+    let cmd: Vec<str> = [executable.clone(), "--version"]
+    let cwd = std.path.parent(cache_dir) catch { NotFound => "/" }
+    let timeout_ns = VERSION_TIMEOUT_IN_SECONDS * 1_000_000_000
+    let result = runner(cmd.view_of(), cwd, timeout_ns, VERSION_OUTPUT_LIMIT_IN_BYTES)
+    let expected = "${release.name} version: ${release.version}"
+    let first = first_line_bytes(result.stdout.view_of())
+    if (result.problem.is_none() && result.returncode is .Some(0) && first == expected) {
+        .Some(move executable)
+    } else {
+        .None
+    }
+}
+
+pub fn resolve_tool_with(
+    name: str,
+    cache_dir: str,
+    system: str,
+    machine: str,
+    releases: view Vec<ToolRelease>,
+    finder: |str| -> Option<str>,
+    runner: |[str], str, u64, u64| -> ProcessResult,
+    download_fn: |str| -> Result<Vec<u8>, NativeToolUnavailable>,
+) -> str needs { std.sys.Fs } fails { NativeToolUnavailable } {
+    let norm_machine = normalize_machine(machine)
+    let found_rel: Option<view ToolRelease> = .None
+    for i in 0..releases.len() {
+        if (releases[i].name == name) {
+            found_rel = .Some(releases[i])
+            break
+        }
+    }
+    let .Some(release) = found_rel else {
+        fail unavailable("native tool is not supported")
+    }
+    let found_art: Option<view ReleaseArtifact> = .None
+    for i in 0..release.artifacts.len() {
+        if (release.artifacts[i].system == system && release.artifacts[i].machine == norm_machine) {
+            found_art = .Some(release.artifacts[i])
+            break
+        }
+    }
+    let .Some(artifact) = found_art else {
+        fail platform_unsupported()
+    }
+    match compatible_installed_with(release, cache_dir, finder, runner) {
+        .Some(installed) => installed,
+        .None => cached_executable_with(artifact, cache_dir, download_fn)?,
+    }
+}
+
+pub fn find_installed(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if (name.contains("/")) {
+        let stat = std.sys.Fs.lstat(name) catch { _ => return .None }
+        if (stat.kind is .File && (stat.mode & 0o111) != 0) {
+            return .Some(name.clone())
+        }
+        return .None
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else {
+        return .None
+    }
+    let dirs = path_env.split(":")
+    for i in 0..dirs.len() {
+        if (dirs[i].is_empty()) {
+            continue
+        }
+        let candidate = std.path.join(dirs[i], name)
+        let stat = std.sys.Fs.lstat(candidate) catch { _ => continue }
+        if (stat.kind is .File && (stat.mode & 0o111) != 0) {
+            return .Some(move candidate)
+        }
+    }
+    .None
+}

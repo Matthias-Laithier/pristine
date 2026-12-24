@@ -1,0 +1,35 @@
+namespace pristine.audit
+
+pub const PRIVATE_MODE: u16 = 0o700
+pub const NATIVE_CACHE_DIRECTORY: str = ".pristine-native-tools"
+priv const CACHE_FAILURE: str = "native tool lookup or cache failed; repair PATH or remove private cache and retry"
+
+pub fn cache_failure() -> NativeToolUnavailable {
+    unavailable(CACHE_FAILURE)
+}
+
+pub fn native_cache_directory(home: str) -> str {
+    std.path.join(home, NATIVE_CACHE_DIRECTORY)
+}
+
+pub fn owned_directory(path: str, private: bool) needs { std.sys.Fs } fails { NativeToolUnavailable } {
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail cache_failure() }
+    if (!(stat.kind is .Dir)) {
+        fail cache_failure()
+    }
+    let mode = stat.mode & 0o777
+    let private_ok = !private || mode == PRIVATE_MODE
+    if ((mode & 0o022) != 0 || !private_ok) {
+        fail unavailable("native tool cache must be owned and private; repair its permissions and retry")
+    }
+}
+
+pub fn cache_directory(root: str) needs { std.sys.Fs } fails { NativeToolUnavailable } {
+    let parent = std.path.parent(root) catch { NotFound => fail cache_failure() }
+    owned_directory(parent, false)?
+    let exists = std.sys.Fs.exists(root) catch { _ => false }
+    if (!exists) {
+        std.sys.Fs.create_dir(root) catch { _ => {} }
+    }
+    owned_directory(root, true)?
+}

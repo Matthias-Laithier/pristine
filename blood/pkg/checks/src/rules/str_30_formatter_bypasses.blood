@@ -1,0 +1,316 @@
+/// Formatter and Linter Bypasses (`STR-30`).
+namespace pristine.checks.rules.str_30_formatter_bypasses
+
+priv const CHECK_ID: str = "STR-30"
+priv const TITLE: str = "Formatter and Linter Bypasses"
+priv const SUMMARY: str = "Python fmt: off, fmt: skip, yapf: disable, blanket noqa and E501 suppressions (Ruff/Flake8), and Rust #[rustfmt::skip], blanket #[allow(...)]/#![allow(...)] on broad lint groups (warnings, clippy::all, clippy::pedantic, etc.), and broad conditional #[cfg_attr(..., allow(...))]/#[cfg_attr(..., rustfmt::skip)]."
+
+priv const RUSTFMT_BYPASS_MSG: str = "remove the rustfmt bypass and format the code"
+priv const BLANKET_ALLOW_MSG: str = "replace the blanket lint allowance with a targeted lint scope or fix the violation"
+priv const BLANKET_NOQA_MSG: str = "replace blanket noqa with a targeted rule code or fix the violation"
+priv const FORMATTER_BYPASS_MSG: str = "remove the formatter bypass and format the code"
+priv const E501_MSG: str = "split the line instead of suppressing E501"
+priv const MAX_CFG_ATTR_DEPTH: u64 = 8
+
+priv const BROAD_RUST_LINTS: [str; 11] = [
+    "warnings",
+    "clippy::all",
+    "clippy::pedantic",
+    "clippy::nursery",
+    "clippy::restriction",
+    "clippy::cargo",
+    "clippy::complexity",
+    "clippy::correctness",
+    "clippy::perf",
+    "clippy::style",
+    "clippy::suspicious",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PY_AND_RUST,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn match_lit(s: str, pos: u64, lit: str) -> Option<u64> {
+    if pos + lit.len() > s.len() {
+        return .None
+    }
+    for i in 0..lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return .None
+        }
+    }
+    .Some(pos + lit.len())
+}
+
+priv fn is_format_directive_at(low: str, pos: u64) -> bool {
+    let i = skip_ws(low, pos + 1)
+    if match_lit(low, i, "fmt") is .Some(after_fmt) {
+        let c = skip_ws(low, after_fmt)
+        if c < low.len() && low.byte(c) == ':' {
+            let v = skip_ws(low, c + 1)
+            if match_lit(low, v, "off") is .Some(end) {
+                return end >= low.len() || !is_word_char(low.byte(end))
+            }
+            if match_lit(low, v, "skip") is .Some(end) {
+                return end >= low.len() || !is_word_char(low.byte(end))
+            }
+        }
+    }
+    if match_lit(low, i, "yapf") is .Some(after_yapf) {
+        let c = skip_ws(low, after_yapf)
+        if c < low.len() && low.byte(c) == ':' {
+            let v = skip_ws(low, c + 1)
+            if match_lit(low, v, "disable") is .Some(end) {
+                return end >= low.len() || !is_word_char(low.byte(end))
+            }
+        }
+    }
+    false
+}
+
+priv fn starts_with_rule_code(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= 'a' && s.byte(i) <= 'z' {
+        i += 1
+    }
+    if i == 0 {
+        return false
+    }
+    let d = i
+    while d < s.len() && s.byte(d) >= '0' && s.byte(d) <= '9' {
+        d += 1
+    }
+    d > i && (d >= s.len() || !is_word_char(s.byte(d)))
+}
+
+priv fn contains_e501_code(s: str) -> bool {
+    let i: u64 = 0
+    while i + 4 <= s.len() {
+        if s.byte(i) == 'e' && s.byte(i + 1) == '5' && s.byte(i + 2) == '0' && s.byte(i + 3) == '1' {
+            let prev_ok = i == 0 || !is_word_char(s.byte(i - 1))
+            let next_ok = i + 4 >= s.len() || !is_word_char(s.byte(i + 4))
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn noqa_message(suffix: str) -> Option<str> {
+    if !suffix.starts_with(":") {
+        return .Some(BLANKET_NOQA_MSG)
+    }
+    let rest = suffix[1..suffix.len()].trim()
+    if !starts_with_rule_code(rest) {
+        return .Some(BLANKET_NOQA_MSG)
+    }
+    if contains_e501_code(suffix) {
+        .Some(E501_MSG)
+    } else {
+        .None
+    }
+}
+
+priv fn python_bypass(comment: str) -> Option<str> {
+    let low = ascii_lower_str(comment)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b == '#' || b == ';') && is_format_directive_at(low, i) {
+            return .Some(FORMATTER_BYPASS_MSG)
+        }
+    }
+    let i: u64 = 0
+    while i < low.len() {
+        if low.byte(i) == '#' {
+            let p = skip_ws(low, i + 1)
+            if match_lit(low, p, "ruff") is .Some(after) {
+                let c = skip_ws(low, after)
+                if c < low.len() && low.byte(c) == ':' {
+                    p = skip_ws(low, c + 1)
+                }
+            } else if match_lit(low, p, "flake8") is .Some(after) {
+                let c = skip_ws(low, after)
+                if c < low.len() && low.byte(c) == ':' {
+                    p = skip_ws(low, c + 1)
+                }
+            }
+            if match_lit(low, p, "noqa") is .Some(end) {
+                if end >= low.len() || !is_word_char(low.byte(end)) {
+                    let s_end = end
+                    while s_end < low.len() && low.byte(s_end) != '#' && low.byte(s_end) != ';' {
+                        s_end += 1
+                    }
+                    let suffix = low[end..s_end].trim()
+                    if noqa_message(suffix) is .Some(msg) {
+                        return .Some(msg)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_top_level_args(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_string = true
+        } else if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' && depth == 0 {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start <= text.len() {
+        parts.push(text[start..text.len()].clone())
+    }
+    parts
+}
+
+priv fn rust_inner_bypass(inner: str, depth: u64) -> Option<str> {
+    if depth >= MAX_CFG_ATTR_DEPTH {
+        return .None
+    }
+    if inner == "rustfmt::skip" {
+        return .Some(RUSTFMT_BYPASS_MSG)
+    }
+    if (inner.starts_with("allow(") || inner.starts_with("expect(")) && inner.ends_with(")") {
+        let start: u64 = if inner.starts_with("allow(") { 6 } else { 7 }
+        let args = split_top_level_args(inner[start..(inner.len() - 1)])
+        for i in 0..args.len() {
+            if str_in(BROAD_RUST_LINTS, args[i]) {
+                return .Some(BLANKET_ALLOW_MSG)
+            }
+        }
+        return .None
+    }
+    if inner.starts_with("cfg_attr(") && inner.ends_with(")") {
+        let args = split_top_level_args(inner[9..(inner.len() - 1)])
+        for i in 1..args.len() {
+            if rust_inner_bypass(args[i], depth + 1) is .Some(msg) {
+                return .Some(msg)
+            }
+        }
+    }
+    .None
+}
+
+priv fn rust_attribute_bypass(raw: str) -> Option<str> {
+    let compact = pristine.syntax.compact_str(raw)
+    let inner = if compact.starts_with("#![") && compact.ends_with("]") {
+        compact[3..(compact.len() - 1)].clone()
+    } else if compact.starts_with("#[") && compact.ends_with("]") {
+        compact[2..(compact.len() - 1)].clone()
+    } else {
+        return .None
+    }
+    rust_inner_bypass(inner, 0)
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    match parsed.language {
+        .Python => {
+            let nodes = pristine.syntax.ParsedFile.nodes_of(parsed, "comment")
+            for i in 0..nodes.len() {
+                let text = pristine.syntax.ParsedFile.text_of(parsed, nodes[i])
+                if python_bypass(text) is .Some(msg) {
+                    out.push(pristine.checks.core.finding_at(parsed, nodes[i], CHECK_ID, .Error, msg))
+                }
+            }
+        }
+        .Rust => {
+            let kinds: [str; 2] = ["attribute_item", "inner_attribute_item"]
+            let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+            for i in 0..nodes.len() {
+                let text = pristine.syntax.ParsedFile.text_of(parsed, nodes[i])
+                if rust_attribute_bypass(text) is .Some(msg) {
+                    out.push(pristine.checks.core.finding_at(parsed, nodes[i], CHECK_ID, .Error, msg))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+test "str_30 flags python noqa/fmt and rust allow/rustfmt bypasses" {
+    provide { pristine.ts_ffi.TsC } {
+        let py = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "x = 1  # noqa\ny = 2  # fmt: skip\nz = 3  # noqa: E501\nw = 4  # noqa: F401\n", false)
+        let py_hits = run(py)
+        assert(py_hits.len() == 3)
+        assert(py_hits[0].check_id == "STR-30")
+
+        let rs = pristine.syntax.ParsedFile.parse("src/bypass.rs", .Rust, "#[allow(warnings)]\n#[rustfmt::skip]\nfn run() -> u8 { 1 }\n", false)
+        let rs_hits = run(rs)
+        assert(rs_hits.len() == 2)
+        assert(rs_hits[0].check_id == "STR-30")
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/ok.rs", .Rust, "#[allow(dead_code)]\nfn run() -> u8 { 1 }\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

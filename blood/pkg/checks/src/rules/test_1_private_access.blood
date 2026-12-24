@@ -1,0 +1,583 @@
+/// TEST-1: Private State in Tests (Python, JS/TS, Rust).
+namespace pristine.checks.rules.test_1_private_access
+
+priv const CHECK_ID: str = "TEST-1"
+priv const OWN_RECEIVERS: [str; 3] = ["self", "cls", "super()"]
+priv const EFFECTIVELY_PUBLIC: [str; 6] = ["_meta", "_asdict", "_replace", "_fields", "_make", "_field_defaults"]
+priv const PUBLIC_MODULE_PRIVATES: [str; 2] = ["sys._getframe", "os._exit"]
+priv const SPIES: [str; 4] = ["vi.spyOn", "jest.spyOn", "vitest.vi.spyOn", "@jest/globals.jest.spyOn"]
+priv const PATCH_NAMES: [str; 7] = ["patch", "patch.object", "patch.multiple", "patch.dict", "setattr", "delattr", "spy"]
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn starts_with_mock_or_fake(text: str) -> bool {
+    if text.len() < 4 {
+        return false
+    }
+    let b0 = ascii_lower_byte(text.byte(0))
+    let b1 = ascii_lower_byte(text.byte(1))
+    let b2 = ascii_lower_byte(text.byte(2))
+    let b3 = ascii_lower_byte(text.byte(3))
+    (b0 == 'm' && b1 == 'o' && b2 == 'c' && b3 == 'k')
+        || (b0 == 'f' && b1 == 'a' && b2 == 'k' && b3 == 'e')
+}
+
+priv fn is_private_name(name: str) -> bool {
+    if name.len() < 2 || name.byte(0) != '_' {
+        return false
+    }
+    let first = name.byte(1)
+    if !is_ascii_alnum(first) {
+        return false
+    }
+    if name.byte(name.len() - 1) == '_' {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if b != '_' && !is_ascii_alnum(b) && b < 128 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rust_private_name(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() && name.byte(i) == '_' {
+        i += 1
+    }
+    if i == 0 || i >= name.len() {
+        return false
+    }
+    let rest = name[i..name.len()].clone()
+    if !is_ascii_alnum(rest.byte(0)) || rest.byte(rest.len() - 1) == '_' {
+        return false
+    }
+    for j in 0..rest.len() {
+        let b = rest.byte(j)
+        if b != '_' && !is_ascii_alnum(b) && b < 128 {
+            return false
+        }
+    }
+    !str_in(EFFECTIVELY_PUBLIC, name)
+}
+
+priv fn trim_leading_stars(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '*' {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn trim_leading_colons(s: str) -> str {
+    let cur = s.clone()
+    while cur.starts_with("::") {
+        cur = cur[2..cur.len()].clone()
+    }
+    cur
+}
+
+priv fn format_msg(target: str) -> str {
+    "test reaches into private attribute '${target}'; assert on the public outcome instead: return values, persisted state, emitted events, or calls to fakes"
+}
+
+priv fn warn_at(parsed: pristine.syntax.ParsedFile, node: u32, target: str) -> pristine.model.Finding {
+    pristine.checks.core.finding_at(parsed, node, CHECK_ID, .Warning, format_msg(target))
+}
+
+priv fn is_private_node(parsed: pristine.syntax.ParsedFile, node: u32, kind: str, field: str) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != kind {
+        return false
+    }
+    let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, field) else {
+        return false
+    }
+    is_private_name(pristine.syntax.ParsedFile.text_of(parsed, name_node))
+}
+
+priv fn is_patch_callee(callee: str) -> bool {
+    for i in 0..PATCH_NAMES.len() {
+        let pat = PATCH_NAMES[i]
+        if callee == pat {
+            return true
+        }
+        if callee.ends_with(pat) && callee.len() > pat.len() && callee.byte(callee.len() - pat.len() - 1) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_patched(parsed: pristine.syntax.ParsedFile, access: u32) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, access)
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) == "call" {
+            return is_patch_callee(pristine.syntax.callee_of(parsed, nid))
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    false
+}
+
+priv fn py_own_members(parsed: pristine.syntax.ParsedFile) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let funcs = pristine.syntax.ParsedFile.nodes_of(parsed, "function_definition")
+    for i in 0..funcs.len() {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, funcs[i], "name") is .Some(n) {
+            out.insert(pristine.syntax.ParsedFile.text_of(parsed, n))
+        }
+    }
+    let attrs = pristine.syntax.ParsedFile.nodes_of(parsed, "attribute")
+    for i in 0..attrs.len() {
+        let a = attrs[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, a, "object") is .Some(recv) {
+            if str_in(OWN_RECEIVERS, pristine.syntax.ParsedFile.text_of(parsed, recv)) {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, a, "attribute") is .Some(name_node) {
+                    out.insert(pristine.syntax.ParsedFile.text_of(parsed, name_node))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn py_name_exempt(parsed: pristine.syntax.ParsedFile, access: u32, recv: u32, own: Set<str>) -> bool {
+    let name = match pristine.syntax.ParsedFile.child_by_field(parsed, access, "attribute") {
+        .Some(n) => pristine.syntax.ParsedFile.text_of(parsed, n),
+        .None => "",
+    }
+    if own.contains(name) || str_in(EFFECTIVELY_PUBLIC, name) {
+        return true
+    }
+    let recv_text = pristine.syntax.ParsedFile.text_of(parsed, recv)
+    let full = "${recv_text}.${name}"
+    str_in(PUBLIC_MODULE_PRIVATES, full)
+}
+
+priv fn py_exempt(parsed: pristine.syntax.ParsedFile, access: u32, recv: u32, own: Set<str>) -> bool {
+    let node = if pristine.syntax.ParsedFile.kind_of(parsed, recv) == "attribute" {
+        pristine.syntax.ParsedFile.child_by_field(parsed, recv, "attribute") ?? recv
+    } else {
+        recv
+    }
+    let text = trim_leading_stars(pristine.syntax.ParsedFile.text_of(parsed, node))
+    if str_in(OWN_RECEIVERS, text) || starts_with_mock_or_fake(text) {
+        return true
+    }
+    if is_private_node(parsed, recv, "attribute", "attribute") {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, recv, "object") is .Some(inner) {
+            if !py_exempt(parsed, recv, inner, own) {
+                return true
+            }
+        }
+    }
+    py_name_exempt(parsed, access, recv, own) || is_patched(parsed, access)
+}
+
+priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test || !parsed.text.contains("_") || !parsed.text.contains(".") {
+        return []
+    }
+    if !pristine.syntax.is_python_test_module(parsed) {
+        return []
+    }
+    let attrs = pristine.syntax.ParsedFile.nodes_of(parsed, "attribute")
+    let candidates: Vec<u32> = []
+    for i in 0..attrs.len() {
+        if is_private_node(parsed, attrs[i], "attribute", "attribute") {
+            candidates.push(attrs[i])
+        }
+    }
+    if candidates.len() == 0 {
+        return []
+    }
+    let own = py_own_members(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..candidates.len() {
+        let node = candidates[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "object") is .Some(recv) {
+            if !py_exempt(parsed, node, recv, own) {
+                let target = trim_leading_stars(pristine.syntax.ParsedFile.text_of(parsed, node))
+                out.push(warn_at(parsed, node, target))
+            }
+        }
+    }
+    out
+}
+
+// --- Script ---
+
+priv fn script_spy_covers(
+    parsed: pristine.syntax.ParsedFile,
+    mut resolution: pristine.checks.testing.ScriptResolution,
+    node: u32,
+) -> bool {
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
+    let call_opt: Option<u32> = .None
+    while cur is .Some(nid) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, nid) == "call_expression" {
+            call_opt = .Some(nid)
+            break
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
+    }
+    let .Some(call) = call_opt else {
+        return false
+    }
+    let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return false
+    }
+    let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, args) else {
+        return false
+    }
+    let q = pristine.checks.testing.ScriptResolution.qualified(mut resolution, parsed, call)
+    if !str_in(SPIES, q) {
+        return false
+    }
+    let fn_node = pristine.syntax.ParsedFile.node(parsed, first)
+    let n = pristine.syntax.ParsedFile.node(parsed, node)
+    fn_node.start_byte <= n.start_byte && n.end_byte <= fn_node.end_byte
+}
+
+priv fn script_exempt(
+    parsed: pristine.syntax.ParsedFile,
+    mut resolution: pristine.checks.testing.ScriptResolution,
+    node: u32,
+) -> bool {
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "object") else {
+        return true
+    }
+    let prop = match pristine.syntax.ParsedFile.child_by_field(parsed, node, "property") {
+        .Some(p) => pristine.syntax.ParsedFile.text_of(parsed, p),
+        .None => "",
+    }
+    if str_in(EFFECTIVELY_PUBLIC, prop) {
+        return true
+    }
+    let head = recv
+    while pristine.syntax.ParsedFile.kind_of(parsed, head) == "member_expression" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, head, "object") else {
+            break
+        }
+        head = inner
+    }
+    let head_text = pristine.syntax.ParsedFile.text_of(parsed, head)
+    if head_text == "this" || starts_with_mock_or_fake(head_text) {
+        return true
+    }
+    if is_private_node(parsed, recv, "member_expression", "property")
+        && !script_exempt(parsed, mut resolution, recv)
+    {
+        return true
+    }
+    script_spy_covers(parsed, mut resolution, node)
+}
+
+priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.is_test
+        || !parsed.text.contains("_")
+        || !parsed.text.contains(".")
+        || !pristine.checks.testing.has_script_test_suffix(parsed.path)
+    {
+        return []
+    }
+    let members = pristine.syntax.ParsedFile.nodes_of(parsed, "member_expression")
+    let candidates: Vec<u32> = []
+    for i in 0..members.len() {
+        if is_private_node(parsed, members[i], "member_expression", "property") {
+            candidates.push(members[i])
+        }
+    }
+    if candidates.len() == 0 {
+        return []
+    }
+    let tests = pristine.checks.testing.script_tests(parsed)
+    let resolution = tests.resolution
+    let scoped = pristine.checks.testing.nodes_in_spans(parsed, candidates.view_of(), tests.callbacks.view_of())
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..scoped.len() {
+        let node = scoped[i]
+        if !script_exempt(parsed, mut resolution, node) {
+            let target = trim_leading_stars(pristine.syntax.ParsedFile.text_of(parsed, node))
+            out.push(warn_at(parsed, node, target))
+        }
+    }
+    out
+}
+
+// --- Rust ---
+
+priv fn rust_private_field(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "field_expression" {
+        return false
+    }
+    let .Some(field) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "field") else {
+        return false
+    }
+    rust_private_name(pristine.syntax.ParsedFile.text_of(parsed, field))
+}
+
+priv fn rust_field_exempt(parsed: pristine.syntax.ParsedFile, access: u32) -> bool {
+    let .Some(recv) = pristine.syntax.ParsedFile.child_by_field(parsed, access, "value") else {
+        return true
+    }
+    let head = recv
+    while pristine.syntax.ParsedFile.kind_of(parsed, head) == "field_expression" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, head, "value") else {
+            break
+        }
+        head = inner
+    }
+    let head_text = pristine.syntax.ParsedFile.text_of(parsed, head)
+    if head_text == "self" || starts_with_mock_or_fake(head_text) {
+        return true
+    }
+    rust_private_field(parsed, recv) && !rust_field_exempt(parsed, recv)
+}
+
+priv fn rust_imports_mem(parsed: pristine.syntax.ParsedFile, member: Option<str>) -> bool {
+    let uses = pristine.syntax.ParsedFile.nodes_of(parsed, "use_declaration")
+    for i in 0..uses.len() {
+        let text = pristine.syntax.ParsedFile.compact_text(parsed, uses[i])
+        if text.contains("std::mem") {
+            match member {
+                .Some(m) => {
+                    if text.contains(m) {
+                        return true
+                    }
+                }
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+priv fn rust_transmute_fn(parsed: pristine.syntax.ParsedFile, call: u32) -> Option<u32> {
+    let .Some(func_raw) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return .None
+    }
+    let func = func_raw
+    while pristine.syntax.ParsedFile.kind_of(parsed, func) == "generic_function" {
+        let .Some(inner) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "function") else {
+            return .None
+        }
+        func = inner
+    }
+    if !pristine.syntax.ParsedFile.text_of(parsed, func).contains("transmute") {
+        return .None
+    }
+    let name = trim_leading_colons(pristine.syntax.ParsedFile.compact_text(parsed, func))
+    if name == "std::mem::transmute" {
+        return .Some(func)
+    }
+    let imported = if name == "mem::transmute" {
+        rust_imports_mem(parsed, .None)
+    } else {
+        name == "transmute" && rust_imports_mem(parsed, .Some("transmute"))
+    }
+    if imported { .Some(func) } else { .None }
+}
+
+priv fn has_dot_underscore(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '.' {
+            let next = i + 1
+            while next < text.len() {
+                let b = text.byte(next)
+                if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+                    break
+                }
+                next += 1
+            }
+            if next < text.len() {
+                let nb = text.byte(next)
+                if nb == '_' || nb == '/' {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn collect_macro_tokens(
+    parsed: pristine.syntax.ParsedFile,
+    tree: u32,
+    mut found: Vec<(u32, u64, str)>,
+) {
+    let text = pristine.syntax.ParsedFile.text_of(parsed, tree)
+    if !text.contains(".") || !text.contains("_") {
+        return
+    }
+    let tokens = pristine.syntax.ParsedFile.children(parsed, tree)
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if pristine.syntax.ParsedFile.kind_of(parsed, tok) == "token_tree" {
+            collect_macro_tokens(parsed, tok, mut found)
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, tok) == "." && i > 0 && i + 1 < tokens.len() {
+            let recv = tokens[i - 1]
+            let field = tokens[i + 1]
+            let rk = pristine.syntax.ParsedFile.kind_of(parsed, recv)
+            if (rk == "identifier" || rk == "self")
+                && rust_private_name(pristine.syntax.ParsedFile.text_of(parsed, field))
+            {
+                let nested = i >= 3
+                    && pristine.syntax.ParsedFile.kind_of(parsed, tokens[i - 2]) == "."
+                    && rust_private_name(pristine.syntax.ParsedFile.text_of(parsed, recv))
+                if !nested {
+                    let start_idx = i - 1
+                    while start_idx >= 2 && pristine.syntax.ParsedFile.kind_of(parsed, tokens[start_idx - 1]) == "." {
+                        start_idx -= 2
+                    }
+                    let head_text = pristine.syntax.ParsedFile.text_of(parsed, tokens[start_idx])
+                    if head_text != "self" && !starts_with_mock_or_fake(head_text) {
+                        let sb = pristine.syntax.ParsedFile.node(parsed, tokens[start_idx]).start_byte.to_u64()
+                        let eb = pristine.syntax.ParsedFile.node(parsed, field).end_byte.to_u64()
+                        if sb <= eb && eb <= parsed.text.len() {
+                            let line = pristine.syntax.ParsedFile.line_of(parsed, tokens[start_idx])
+                            found.push((tokens[start_idx], line, parsed.text[sb..eb].clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    let has_transmute = parsed.text.contains("transmute")
+    let has_field = has_dot_underscore(parsed.text)
+    if (!has_field && !has_transmute)
+        || (!parsed.is_test && !parsed.text.contains("test") && !parsed.text.contains("quickcheck"))
+    {
+        return []
+    }
+    let scope = pristine.checks.testing.rust_test_scope_ranges(parsed, true)
+    if pristine.checks.testing.RustTestRanges.is_empty(scope) {
+        return []
+    }
+    let found: Vec<(u32, u64, str)> = []
+    if has_field {
+        let fields = pristine.syntax.ParsedFile.nodes_of(parsed, "field_expression")
+        for i in 0..fields.len() {
+            let f = fields[i]
+            if rust_private_field(parsed, f)
+                && pristine.checks.testing.in_rust_test_context(parsed, f)
+                && !rust_field_exempt(parsed, f)
+            {
+                let sb = pristine.syntax.ParsedFile.node(parsed, f).start_byte
+                let line = pristine.syntax.ParsedFile.line_of(parsed, f)
+                found.push((sb, line, pristine.syntax.ParsedFile.text_of(parsed, f)))
+            }
+        }
+        let invs = pristine.syntax.ParsedFile.nodes_of(parsed, "macro_invocation")
+        for i in 0..invs.len() {
+            let inv = invs[i]
+            if has_dot_underscore(pristine.syntax.ParsedFile.text_of(parsed, inv))
+                && pristine.checks.testing.in_rust_test_context(parsed, inv)
+            {
+                let kids = pristine.syntax.ParsedFile.named_children(parsed, inv)
+                for j in 0..kids.len() {
+                    if pristine.syntax.ParsedFile.kind_of(parsed, kids[j]) == "token_tree" {
+                        let tmp: Vec<(u32, u64, str)> = []
+                        collect_macro_tokens(parsed, kids[j], mut tmp)
+                        for k in 0..tmp.len() {
+                            let (nid, line, txt) = tmp[k]
+                            let sb = pristine.syntax.ParsedFile.node(parsed, nid).start_byte
+                            found.push((sb, line, txt.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if has_transmute {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let c = calls[i]
+            if pristine.syntax.ParsedFile.text_of(parsed, c).contains("transmute")
+                && pristine.checks.testing.in_rust_test_context(parsed, c)
+            {
+                if rust_transmute_fn(parsed, c) is .Some(fn_node) {
+                    let sb = pristine.syntax.ParsedFile.node(parsed, fn_node).start_byte
+                    let line = pristine.syntax.ParsedFile.line_of(parsed, fn_node)
+                    found.push((sb, line, pristine.syntax.ParsedFile.text_of(parsed, fn_node)))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        let (sa, _, _) = a
+        let (sb, _, _) = b
+        if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+    }
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..found.len() {
+        let (_, line, txt) = found[i]
+        out.push(pristine.checks.core.finding(parsed, line, CHECK_ID, .Warning, format_msg(txt)))
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Rust => run_rust(parsed),
+        .Python => run_python(parsed),
+        .JavaScript => run_script(parsed),
+        .TypeScript => run_script(parsed),
+        .Tsx => run_script(parsed),
+        .Blood => [],
+    }
+}
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        "Private State in Tests",
+        "check",
+        "Python test modules (test paths that define test functions or classes, and conftest.py) reading or writing a single-underscore private attribute of an object other than self or cls. Mock and monkeypatch targets, mock* and fake* variables, and framework privates such as _meta, _asdict, _replace, _fields, sys._getframe, and os._exit are exempt. JS/TS/TSX .test/.spec callbacks also check single-underscore members, exempting this, mock/fake receivers, framework privates and Jest/Vitest spyOn targets. Rust test contexts check underscore-prefixed fields and methods on values and std::mem::transmute, while allowing ordinary module-private helper calls.",
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+test "test_1 flags rust private field access in tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn reads_private(obj: &Object) {\n    assert_eq!(obj._internal, 1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 1)
+        assert(found[0].severity == .Warning)
+        assert(found[0].message.contains("obj._internal"))
+    }
+}
+
+test "test_1 exempts fake receiver in rust tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "#[test]\nfn ok(fake_obj: &Object) {\n    assert_eq!(fake_obj._internal, 1);\n}\n"
+        let parsed = pristine.syntax.ParsedFile.parse("tests/orders_test.rs", .Rust, src, true)
+        let found = run(parsed)
+        assert(found.len() == 0)
+    }
+}

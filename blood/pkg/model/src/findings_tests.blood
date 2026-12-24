@@ -1,0 +1,27 @@
+namespace pristine.model
+
+test "finding constructors and severity" {
+    let e = Finding.error("src/a.rs", 10, "STR-1", "too long")
+    assert(e.severity == .Error)
+    assert(e.kind == .Code)
+    assert(e.severity.as_str() == "error")
+    assert(e.kind.as_str() == "code")
+
+    let w = Finding.warning("src/b.rs", 4, "STR-2", "close")
+    assert(w.severity == .Warning)
+    assert(w.kind == .Code)
+    assert(w.severity.as_str() == "warning")
+
+    let v = Finding.verification("src/c.rs", 1, "DEP-9", .Error, "unchecked")
+    assert(v.kind == .Verification)
+    assert(v.kind.as_str() == "verification")
+}
+
+test "limit thresholds and describe" {
+    let lim = Limit.new(10, 20)
+    assert(lim.severity_for(10) == .None)
+    assert(lim.severity_for(11) == .Some(.Warning))
+    assert(lim.severity_for(20) == .Some(.Warning))
+    assert(lim.severity_for(21) == .Some(.Error))
+    assert(lim.describe() == "target 10, hard limit 20")
+}

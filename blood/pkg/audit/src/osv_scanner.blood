@@ -1,0 +1,319 @@
+namespace pristine.audit
+
+pub const SCAN_TIMEOUT_IN_SECONDS: u64 = 300
+pub const SCAN_OUTPUT_LIMIT_IN_BYTES: u64 = 8 * 1024 * 1024
+pub const LOCKFILE_LIMIT_IN_BYTES: u64 = 8 * 1024 * 1024
+pub const PATH_LIMIT_IN_BYTES: u64 = 4096
+pub const EXPECTED_DIAGNOSTIC_LINES: u64 = 3
+
+pub const SCAN_OPTIONS: [str; 11] = [
+    "scan",
+    "source",
+    "--format=json",
+    "--all-packages",
+    "--all-vulns",
+    "--no-ignore",
+    "--no-resolve",
+    "--no-call-analysis=all",
+    "--x-no-default-plugins",
+    "--x-plugins=python/uvlock",
+    "--verbosity=info",
+]
+
+priv const DIAGNOSTIC_PROBLEM: str = "osv-scanner reported an incomplete or unrecognized scan diagnostic"
+priv const WALK_START: str = "Starting filesystem walk for root: /"
+priv const WALK_END_PATTERN: str = r"^End status: 0 dirs visited, 1 inodes visited, 1 Extract calls, (?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+ elapsed, (?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+ wall time$"
+
+@derive(Eq, Show)
+pub struct ScannerResult {
+    pub stdout: str,
+    pub returncode: Option<i32>,
+    pub problem: Option<str>,
+    pub target_path: Option<str>,
+    pub extracted_packages: Option<u64>,
+}
+
+pub fn ScannerResult.failure(problem: str) -> ScannerResult {
+    ScannerResult {
+        stdout: "",
+        returncode: .None,
+        problem: .Some(problem.clone()),
+        target_path: .None,
+        extracted_packages: .None,
+    }
+}
+
+pub struct ScanEvidence {
+    pub problem: Option<str>,
+    pub extracted_packages: Option<u64>,
+}
+
+priv fn regex_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '\\' || b == '.' || b == '+' || b == '*'
+            || b == '?' || b == '(' || b == ')' || b == '['
+            || b == ']' || b == '{' || b == '}' || b == '^'
+            || b == '$' || b == '|') {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_scanned_line(line: str, lockfile: str) -> Option<u64> {
+    let prefix = "Scanned $lockfile file and found "
+    if (!line.starts_with(prefix)) {
+        return .None
+    }
+    let rest = line[prefix.len()..line.len()].clone()
+    let suffix = if (rest.ends_with(" packages")) {
+        " packages"
+    } else if (rest.ends_with(" package")) {
+        " package"
+    } else {
+        return .None
+    }
+    let num_str = rest[0..rest.len() - suffix.len()].clone()
+    if (num_str.is_empty() || num_str.len() > 9) {
+        return .None
+    }
+    let first = num_str.byte(0)
+    if (first < '1' || first > '9') {
+        return .None
+    }
+    for i in 1..num_str.len() {
+        let b = num_str.byte(i)
+        if (b < '0' || b > '9') {
+            return .None
+        }
+    }
+    let n = std.num.parse_u64(num_str) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn consume_duration(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let pos = start
+    let segments: u64 = 0
+    while (pos < n) {
+        let d_start = pos
+        while (pos < n && s.byte(pos) >= '0' && s.byte(pos) <= '9') {
+            pos += 1
+        }
+        if (pos == d_start) {
+            break
+        }
+        if (pos < n && s.byte(pos) == '.') {
+            pos += 1
+            let f_start = pos
+            while (pos < n && s.byte(pos) >= '0' && s.byte(pos) <= '9') {
+                pos += 1
+            }
+            if (pos == f_start) {
+                return .None
+            }
+        }
+        if (pos + 2 <= n && s[pos..pos + 2] == "ns") {
+            pos += 2
+        } else if (pos + 2 <= n && s[pos..pos + 2] == "ms") {
+            pos += 2
+        } else if (pos + 3 <= n && s[pos..pos + 3] == "µs") {
+            pos += 3
+        } else if (pos < n && (s.byte(pos) == 's' || s.byte(pos) == 'm' || s.byte(pos) == 'h')) {
+            pos += 1
+        } else {
+            return .None
+        }
+        segments += 1
+    }
+    if (segments > 0) {
+        .Some(pos)
+    } else {
+        .None
+    }
+}
+
+priv fn matches_walk_end(line: str) -> bool {
+    let prefix = "End status: 0 dirs visited, 1 inodes visited, 1 Extract calls, "
+    if (!line.starts_with(prefix)) {
+        return false
+    }
+    let .Some(after_elapsed) = consume_duration(line, prefix.len()) else {
+        return false
+    }
+    let mid = " elapsed, "
+    if (after_elapsed + mid.len() > line.len() || line[after_elapsed..after_elapsed + mid.len()] != mid) {
+        return false
+    }
+    let .Some(after_wall) = consume_duration(line, after_elapsed + mid.len()) else {
+        return false
+    }
+    let suffix = " wall time"
+    after_wall + suffix.len() == line.len() && line[after_wall..line.len()] == suffix
+}
+
+pub fn scan_evidence(returncode: Option<i32>, stderr: str, lockfile: str) -> ScanEvidence {
+    let ok_code = (returncode is .Some(0)) || (returncode is .Some(1))
+    if (!ok_code) {
+        let code_text = match returncode {
+            .Some(c) => "$c",
+            .None => "None",
+        }
+        return ScanEvidence {
+            problem: .Some("osv-scanner exited with code $code_text"),
+            extracted_packages: .None,
+        }
+    }
+    let lines = stderr.lines()
+    if (lines.len() != EXPECTED_DIAGNOSTIC_LINES || lines[0] != WALK_START) {
+        return ScanEvidence {
+            problem: .Some(DIAGNOSTIC_PROBLEM),
+            extracted_packages: .None,
+        }
+    }
+    let extracted = parse_scanned_line(lines[1], lockfile)
+    match extracted {
+        .Some(pkgs) if matches_walk_end(lines[2]) => ScanEvidence {
+            problem: .None,
+            extracted_packages: .Some(pkgs),
+        },
+        _ => ScanEvidence {
+            problem: .Some(DIAGNOSTIC_PROBLEM),
+            extracted_packages: .None,
+        },
+    }
+}
+
+pub fn scanner_result(result: view ProcessResult, lockfile: str) -> ScannerResult {
+    let problem: Option<str> = match result.problem {
+        .Some(p) => .Some(p.replace("native tool", "osv-scanner")),
+        .None => .None,
+    }
+    let out_res: Result<str, ()> = try {
+        .Ok(std.text.from_utf8_slice(result.stdout.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err(()),
+    }
+    let err_res: Result<str, ()> = try {
+        .Ok(std.text.from_utf8_slice(result.stderr.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err(()),
+    }
+    let valid_utf8 = out_res.is_ok() && err_res.is_ok()
+    if (!valid_utf8 && problem.is_none()) {
+        problem = .Some("osv-scanner output is not UTF-8")
+    }
+    let stdout = match out_res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let stderr = match err_res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let evidence = scan_evidence(result.returncode, stderr, lockfile)
+    if (problem.is_none()) {
+        problem = evidence.problem
+    }
+    ScannerResult {
+        stdout: move stdout,
+        returncode: result.returncode,
+        problem: move problem,
+        target_path: .Some(lockfile.clone()),
+        extracted_packages: evidence.extracted_packages,
+    }
+}
+
+priv fn printable_path(path: str) -> bool {
+    for cp in path.chars() {
+        if (cp != 0x20 && (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f))) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn path_basename(path: str) -> str {
+    let i = path.len()
+    while (i > 0) {
+        i -= 1
+        if (path.byte(i) == '/') {
+            return path[i + 1..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn input_failure() -> ScannerResult {
+    ScannerResult.failure("the scanner could not read uv.lock or prepare its input")
+}
+
+pub fn validated_lockfile(path: str) -> str needs { std.sys.Fs } fails { ScannerResult } {
+    let orig_stat = std.sys.Fs.lstat(path) catch { _ => fail input_failure() }
+    if (orig_stat.kind is .Symlink) {
+        fail ScannerResult.failure("symlink audit paths are not supported")
+    }
+    let lockfile = if (orig_stat.kind is .Dir) {
+        std.path.join(path, "uv.lock")
+    } else {
+        path.clone()
+    }
+    if (path_basename(lockfile) != "uv.lock") {
+        fail ScannerResult.failure("only a root uv.lock file is supported")
+    }
+    let lock_stat = std.sys.Fs.lstat(lockfile) catch { _ => fail input_failure() }
+    if (lock_stat.kind is .Symlink) {
+        fail ScannerResult.failure("symlink uv.lock files are not supported")
+    }
+    let resolved = std.path.normalize(lockfile)
+    if (resolved.len() > PATH_LIMIT_IN_BYTES || !printable_path(resolved)) {
+        fail ScannerResult.failure("the lockfile path exceeds supported bounds")
+    }
+    if (!(lock_stat.kind is .File)) {
+        fail ScannerResult.failure("uv.lock must be a regular file")
+    }
+    if (lock_stat.len > LOCKFILE_LIMIT_IN_BYTES) {
+        fail ScannerResult.failure("uv.lock exceeds the scanner input limit")
+    }
+    resolved
+}
+
+pub fn build_scan_command(executable: str, config_path: str, lockfile: str) -> Vec<str> {
+    let cmd: Vec<str> = []
+    cmd.push(executable.clone())
+    for i in 0..SCAN_OPTIONS.len() {
+        cmd.push(SCAN_OPTIONS[i].clone())
+    }
+    cmd.push("--config")
+    cmd.push(config_path.clone())
+    cmd.push("--lockfile")
+    cmd.push(":$lockfile")
+    cmd
+}
+
+pub fn scan_lockfile_with(
+    path: str,
+    resolver: |str| -> Result<str, NativeToolUnavailable>,
+    runner: |[str], str, u64, u64| -> ProcessResult,
+) -> ScannerResult needs { std.sys.Fs } {
+    let lockfile = validated_lockfile(path) catch { err => return err }
+    let executable = match resolver("osv-scanner") {
+        .Ok(exe) => exe,
+        .Err(err) => return ScannerResult.failure(err.message),
+    }
+    let pid = std.os.current_pid()
+    let tmp_dir = "/tmp/pristine-osv-$pid"
+    let exists = std.sys.Fs.exists(tmp_dir) catch { _ => false }
+    if (!exists) {
+        std.sys.Fs.create_dir(tmp_dir) catch { _ => return input_failure() }
+    }
+    let config = std.path.join(tmp_dir, "empty.toml")
+    std.sys.Fs.write_atomic(config, []) catch { _ => return input_failure() }
+    let cmd = build_scan_command(executable, config, lockfile)
+    let timeout_ns = SCAN_TIMEOUT_IN_SECONDS * 1_000_000_000
+    let result = runner(cmd.view_of(), tmp_dir, timeout_ns, SCAN_OUTPUT_LIMIT_IN_BYTES)
+    scanner_result(result, lockfile)
+}

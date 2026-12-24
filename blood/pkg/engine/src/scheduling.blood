@@ -1,0 +1,55 @@
+namespace pristine.engine
+
+pub const LPT_MINIMUM: u64 = 16
+
+priv struct SizedPath {
+    size: u64
+    path: str
+}
+
+priv fn lookup_size(path: str, stats: Map<str, pristine.files.FileStat>, cwd_prefix: str) -> u64 {
+    match stats.lookup(path) {
+        .Some(st) => st.size,
+        .None => {
+            if path.starts_with("/") || cwd_prefix.is_empty() {
+                0
+            } else {
+                let abs = "${cwd_prefix}${path}"
+                match stats.lookup(abs) {
+                    .Some(st) => st.size,
+                    .None => 0,
+                }
+            }
+        },
+    }
+}
+
+pub fn sort_lpt_with_prefix(files: Vec<str>, stats: Map<str, pristine.files.FileStat>, cwd_prefix: str) -> Vec<str> {
+    if files.len() < LPT_MINIMUM {
+        return files.clone()
+    }
+    let sized: Vec<SizedPath> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let p = files[i].clone()
+        let sz = lookup_size(p, stats, cwd_prefix)
+        sized.push(SizedPath { size: sz, path: p })
+    }
+    sized.sort_by { a, b =>
+        if a.size > b.size {
+            .Less
+        } else if a.size < b.size {
+            .Greater
+        } else {
+            pristine.model.cmp_str(a.path, b.path)
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(sized.len())
+    for i in 0..sized.len() {
+        out.push(sized[i].path.clone())
+    }
+    out
+}
+
+pub fn sort_lpt(files: Vec<str>, stats: Map<str, pristine.files.FileStat>) -> Vec<str> {
+    sort_lpt_with_prefix(files, stats, "")
+}

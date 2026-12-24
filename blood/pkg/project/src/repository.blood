@@ -1,0 +1,270 @@
+namespace pristine.project
+
+// Project loading and file discovery.
+// Mirrors src/project/repository/{loading,discovery}.rs.
+
+pub fn makefile_names() -> Vec<str> {
+    ["GNUmakefile", "makefile", "Makefile"]
+}
+
+pub struct Project {
+    pub root: str,
+    pub entries: Set<str>,
+    pub files: Vec<str>,
+    pub makefile_path: Option<str>,
+    pub makefile: Option<Makefile>,
+    pub python_manifests: Vec<Manifest>,
+    pub javascript_manifests: Vec<Manifest>,
+    pub rust_manifests: Vec<Manifest>,
+    pub blood_manifests: Vec<Manifest>,
+    pub reader: SourceReader,
+    pub json_cache: Map<str, Vec<DocField>>,
+    pub ini_cache: Map<str, Ini>,
+    pub ruff_cache: Map<str, Vec<DocField>>,
+}
+
+pub fn Project.manifests(p: Project, eco: Ecosystem) -> Vec<Manifest> {
+    match eco {
+        .Python => p.python_manifests.clone(),
+        .JavaScript => p.javascript_manifests.clone(),
+        .Rust => p.rust_manifests.clone(),
+        .Blood => p.blood_manifests.clone(),
+    }
+}
+
+pub fn Project.root_manifest(p: Project, eco: Ecosystem) -> Option<Manifest> {
+    let filename = eco.manifest_filename()
+    let list = p.manifests(eco)
+    for i in 0..list.len() {
+        if list[i].path == filename {
+            return .Some(list[i].clone())
+        }
+    }
+    if eco == .Blood {
+        for i in 0..list.len() {
+            if list[i].path == "workspace.blood" {
+                return .Some(list[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn Project.has_blood_project(p: Project) -> bool {
+    p.entries.contains("package.blood") || p.entries.contains("workspace.blood")
+}
+
+pub fn Project.shown(p: Project, relative: str) -> str needs { std.sys.Fs } {
+    let cleaned = match strip_prefix_str(relative, "./") {
+        .Some(s) => s,
+        .None => relative.clone(),
+    }
+    let full = if relative == "." {
+        p.root.clone()
+    } else {
+        join(p.root, cleaned)
+    }
+    let current = pristine.files.current_dir()
+    relative_display(full, current)
+}
+
+pub fn Project.file_names(p: Project) -> Set<str> {
+    let names = p.entries.clone()
+    for i in 0..p.files.len() {
+        let _ = names.insert(basename(p.files[i]))
+    }
+    names
+}
+
+pub fn Project.files_named(p: Project, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.files.len() {
+        if vec_contains_str(names, basename(p.files[i])) {
+            out.push(p.files[i].clone())
+        }
+    }
+    out
+}
+
+pub fn Project.container_build_files(p: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.files.len() {
+        if is_container_build_file(basename(p.files[i])) {
+            out.push(p.files[i].clone())
+        }
+    }
+    out
+}
+
+priv const TEMPLATE_DIRS: str = "template templates"
+priv const VENDORED_DIRS: str = "node_modules bower_components vendor third_party .venv venv site-packages .mistral"
+priv const CACHE_DIRS: str = "__pycache__"
+
+priv fn is_ignored_dir(name: str) -> bool {
+    contains_word(VENDORED_DIRS, name) || contains_word(CACHE_DIRS, name)
+}
+
+priv fn kept_project_file(root: str, name: str) -> bool needs { std.sys.Fs } {
+    let parts = name.split("/")
+    for i in 0..parts.len() {
+        if contains_word(TEMPLATE_DIRS, parts[i]) {
+            return false
+        }
+    }
+    if parts.len() > 1 {
+        for i in 0..(parts.len() - 1) {
+            if is_ignored_dir(parts[i]) {
+                return false
+            }
+        }
+    }
+    pristine.files.is_file(join(root, name))
+}
+
+priv fn walk_project_dir(root: str, rel_dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let abs_dir = if rel_dir.is_empty() { root.clone() } else { join(root, rel_dir) }
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let subdirs: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let name = entry.name
+        if name.starts_with(".") || contains_word(TEMPLATE_DIRS, name) {
+            continue
+        }
+        let rel = if rel_dir.is_empty() { name.clone() } else { join(rel_dir, name) }
+        match entry.kind {
+            .Dir => {
+                if !is_ignored_dir(name) {
+                    subdirs.push(rel)
+                }
+            },
+            .File => {
+                out.push(rel)
+            },
+            .Symlink => {
+                if pristine.files.is_file(join(root, rel)) {
+                    out.push(rel)
+                }
+            },
+            .Other => {},
+        }
+    }
+    for i in 0..subdirs.len() {
+        walk_project_dir(root, subdirs[i], mut out)
+    }
+}
+
+pub fn project_files(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let files: Vec<str> = []
+    match pristine.files.git_unignored_files(root) {
+        .Some(listed) => {
+            for i in 0..listed.len() {
+                if kept_project_file(root, listed[i]) {
+                    files.push(listed[i].clone())
+                }
+            }
+        },
+        .None => {
+            walk_project_dir(root, "", mut files)
+        },
+    }
+    files.sort()
+    files
+}
+
+priv fn directory_entries(root: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let entries = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0..entries.len() {
+        let _ = out.insert(entries[i].name.clone())
+    }
+    out
+}
+
+priv fn manifest_paths(eco: Ecosystem, entries: Set<str>, files: Vec<str>) -> Vec<str> {
+    let filename = eco.manifest_filename()
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..files.len() {
+        let b = basename(files[i])
+        let match_name = b == filename || (eco == .Blood && b == "workspace.blood")
+        if match_name && seen.insert(files[i].clone()) {
+            out.push(files[i].clone())
+        }
+    }
+    if entries.contains(filename) && seen.insert(filename.clone()) {
+        out.push(filename.clone())
+    }
+    if eco == .Blood && entries.contains("workspace.blood") && seen.insert("workspace.blood") {
+        out.push("workspace.blood")
+    }
+    out.sort()
+    out
+}
+
+priv fn read_manifests(
+    mut reader: SourceReader,
+    eco: Ecosystem,
+    entries: Set<str>,
+    files: Vec<str>,
+) -> Vec<Manifest> needs { std.sys.Fs } {
+    let paths = manifest_paths(eco, entries, files)
+    let out: Vec<Manifest> = []
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let .Some(text) = reader.text(p) else {
+            continue
+        }
+        match read_manifest_for(eco, p, text) {
+            .Ok(m) => out.push(m),
+            .Err(err) => reader.reject(p, "invalid ${p}: ${err}"),
+        }
+    }
+    out
+}
+
+pub fn load_project(directory: str) -> Project needs { std.sys.Fs, std.sys.Process } {
+    let root = pristine.files.realpath(directory)
+    let reader = SourceReader.new(root)
+    let entries = directory_entries(root)
+    let files = project_files(root)
+    let mk_names = makefile_names()
+    let makefile_path: Option<str> = .None
+    for i in 0..mk_names.len() {
+        if entries.contains(mk_names[i]) {
+            makefile_path = .Some(mk_names[i].clone())
+            break
+        }
+    }
+    let makefile: Option<Makefile> = match makefile_path {
+        .Some(mp) => load_makefile(mut reader, mp),
+        .None => .None,
+    }
+    let python_manifests = read_manifests(mut reader, .Python, entries, files)
+    let javascript_manifests = read_manifests(mut reader, .JavaScript, entries, files)
+    let rust_manifests = read_manifests(mut reader, .Rust, entries, files)
+    let blood_manifests = read_manifests(mut reader, .Blood, entries, files)
+    Project {
+        root,
+        entries,
+        files,
+        makefile_path,
+        makefile,
+        python_manifests,
+        javascript_manifests,
+        rust_manifests,
+        blood_manifests,
+        reader,
+        json_cache: Map.new(),
+        ini_cache: Map.new(),
+        ruff_cache: Map.new(),
+    }
+}

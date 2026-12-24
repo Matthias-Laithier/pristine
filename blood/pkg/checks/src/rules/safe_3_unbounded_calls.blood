@@ -1,0 +1,662 @@
+/// Missing External Deadlines (`SAFE-3`).
+namespace pristine.checks.rules.safe_3_unbounded_calls
+
+priv const CHECK_ID: str = "SAFE-3"
+priv const TITLE: str = "Missing External Deadlines"
+priv const SUMMARY: str = "Known external calls without a timeout: Python requests, subprocess, urlopen, socket, smtplib, aiohttp.ClientSession, openai/anthropic/mistralai clients, redis (socket_timeout), asyncpg (timeout/command_timeout), and explicit timeout=None on httpx or HTTP client methods; server-side JS/TS/JSX/TSX fetch without signal and axios without timeout; Rust reqwest/ureq clients, builder chains, and one-shot requests without a timeout, and std/tokio TcpStream::connect without a deadline (including imported aliases, respecting shadowing; tokio::time::timeout wrappers and test/support scopes are exempt)."
+
+priv const HTTP_METHODS: [str; 7] = ["get", "post", "put", "patch", "delete", "head", "request"]
+priv const HTTP_IMPORT_ROOTS: [str; 3] = ["httpx", "requests", "aiohttp"]
+priv const HTTP_RECEIVERS: [str; 7] = ["client", "http_client", "session", "http", "httpx", "requests", "aiohttp"]
+priv const HTTP_RECEIVER_SUFFIXES: [str; 2] = ["_client", "_session"]
+priv const OUTPUT_CAPTURE_KEYWORDS: [str; 3] = ["capture_output", "stdout", "stderr"]
+priv const REDIS_URL_CALLS: [str; 4] = [
+    "redis.from_url", "redis.Redis.from_url",
+    "redis.asyncio.from_url", "redis.asyncio.Redis.from_url",
+]
+priv const INTERACTIVE_NAMES: [str; 7] = ["vi", "vim", "nvim", "nano", "emacs", "less", "more"]
+priv const INTERACTIVE_ENV: [str; 3] = ["EDITOR", "VISUAL", "PAGER"]
+
+priv const KEYWORD_FIX: str = "pass timeout=<seconds> sized to the operation's latency budget"
+priv const REDIS_FIX: str = "pass socket_timeout=<seconds> sized to the operation's latency budget"
+priv const ASYNCPG_FIX: str = "pass timeout=<seconds> or command_timeout=<seconds> sized to the operation's latency budget"
+priv const SOCKET_FIX: str = "pass timeout=<seconds> to socket.create_connection"
+priv const SUBPROCESS_FIX: str = "pass timeout=<seconds> sized to the operation's latency budget"
+
+priv const BROWSER_FRAMEWORKS: [str; 7] = [
+    "react", "react-dom", "preact", "vue", "svelte", "solid-js", "@angular/core",
+]
+priv const BROWSER_ONLY_KEYS: [str; 3] = ["credentials", "keepalive", "mode"]
+priv const AXIOS_FIX: str = "set timeout in the config, or call an axios.create({ timeout }) instance"
+priv const AXIOS_DEFAULT_TIMEOUT: str = "axios.defaults.timeout"
+priv const FETCH_FIX: str = "pass signal: AbortSignal.timeout(<ms>) in the options"
+
+priv const REQWEST_FIX: str = "use reqwest::Client::builder().timeout(...) and reuse the configured client"
+priv const UREQ_FIX: str = "configure a timeout with ureq::AgentBuilder::new().timeout(...) or .timeout(...) on the request"
+priv const STD_TCP_FIX: str = "use std::net::TcpStream::connect_timeout(&addr, timeout) instead of an unbounded connect"
+priv const TOKIO_TCP_FIX: str = "wrap tokio::net::TcpStream::connect(...) in tokio::time::timeout(...)"
+priv const REQWEST_NO_TIMEOUT: [str; 5] = [
+    "reqwest::Client::new", "reqwest::Client::default",
+    "reqwest::blocking::Client::new", "reqwest::blocking::Client::default",
+    "reqwest::blocking::get",
+]
+priv const REQWEST_BUILDERS: [str; 4] = [
+    "reqwest::Client::builder", "reqwest::ClientBuilder::new",
+    "reqwest::blocking::Client::builder", "reqwest::blocking::ClientBuilder::new",
+]
+priv const UREQ_ONE_SHOTS: [str; 7] = [
+    "ureq::get", "ureq::post", "ureq::put", "ureq::patch",
+    "ureq::delete", "ureq::head", "ureq::request",
+]
+priv const REQWEST_TIMEOUT_METHODS: [str; 3] = ["timeout", "read_timeout", "connect_timeout"]
+priv const UREQ_TIMEOUT_METHODS: [str; 4] = ["timeout", "timeout_read", "timeout_connect", "timeout_global"]
+priv const BUILDER_TERMINALS: [str; 1] = ["build"]
+priv const UREQ_TERMINALS: [str; 6] = ["call", "send_string", "send_json", "send_bytes", "send_form", "send"]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_ALL_CORE,
+        run,
+    )
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn first_dot_segment(s: str) -> str {
+    let idx = s.find(".") catch { NotFound { .. } => s.len() }
+    if idx >= s.len() { s.clone() } else { s[0..idx].clone() }
+}
+
+priv fn trim_quotes(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '\'' || raw.byte(start) == '"' || raw.byte(start) == '`') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '\'' || raw.byte(end - 1) == '"' || raw.byte(end - 1) == '`') {
+        end -= 1
+    }
+    if start >= end { "" } else { raw[start..end].clone() }
+}
+
+priv fn py_external_spec(qualified: str) -> Option<(str, Option<u64>, pristine.model.Severity, str)> {
+    if qualified == "requests.get" || qualified == "requests.post" || qualified == "requests.put"
+        || qualified == "requests.patch" || qualified == "requests.delete" || qualified == "requests.head"
+        || qualified == "requests.options" || qualified == "requests.request"
+    {
+        return .Some(("timeout", .None, .Error, KEYWORD_FIX))
+    }
+    if qualified == "subprocess.run" || qualified == "subprocess.call"
+        || qualified == "subprocess.check_call" || qualified == "subprocess.check_output"
+    {
+        return .Some(("timeout", .None, .Error, SUBPROCESS_FIX))
+    }
+    if qualified == "urllib.request.urlopen" {
+        return .Some(("timeout", .Some(2), .Error, KEYWORD_FIX))
+    }
+    if qualified == "socket.create_connection" {
+        return .Some(("timeout", .Some(1), .Error, SOCKET_FIX))
+    }
+    if qualified == "smtplib.SMTP" || qualified == "smtplib.SMTP_SSL" {
+        return .Some(("timeout", .Some(3), .Error, KEYWORD_FIX))
+    }
+    .None
+}
+
+priv fn py_client_spec(qualified: str) -> Option<(Vec<str>, pristine.model.Severity, str)> {
+    if qualified == "aiohttp.ClientSession"
+        || qualified == "openai.OpenAI" || qualified == "openai.AsyncOpenAI"
+        || qualified == "anthropic.Anthropic" || qualified == "anthropic.AsyncAnthropic"
+    {
+        return .Some((["timeout"], .Error, KEYWORD_FIX))
+    }
+    if qualified == "mistralai.Mistral" || qualified == "mistralai.client.Mistral" {
+        return .Some((["timeout", "timeout_ms"], .Error, KEYWORD_FIX))
+    }
+    if qualified == "redis.Redis" || qualified == "redis.asyncio.Redis" {
+        return .Some((["socket_timeout", "connection_pool"], .Error, REDIS_FIX))
+    }
+    if qualified == "redis.from_url" || qualified == "redis.Redis.from_url"
+        || qualified == "redis.asyncio.from_url" || qualified == "redis.asyncio.Redis.from_url"
+    {
+        return .Some((["socket_timeout"], .Error, REDIS_FIX))
+    }
+    if qualified == "asyncpg.create_pool" || qualified == "asyncpg.connect" {
+        return .Some((["timeout", "command_timeout"], .Error, ASYNCPG_FIX))
+    }
+    .None
+}
+
+priv fn is_py_known_root(root: str) -> bool {
+    root == "requests" || root == "subprocess" || root == "urllib" || root == "socket"
+        || root == "smtplib" || root == "aiohttp" || root == "openai" || root == "anthropic"
+        || root == "mistralai" || root == "redis" || root == "asyncpg"
+}
+
+priv fn is_httpx_call(qualified: str) -> bool {
+    if qualified == "httpx.Client" || qualified == "httpx.AsyncClient" {
+        return true
+    }
+    if qualified.starts_with("httpx.") {
+        return pristine.syntax.contains_str(HTTP_METHODS, qualified[6..qualified.len()].clone())
+    }
+    false
+}
+
+priv fn is_http_receiver(callee: str) -> bool {
+    let parts = callee.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let recv = ascii_lower_str(parts[parts.len() - 2])
+    if pristine.syntax.contains_str(HTTP_RECEIVERS, recv) {
+        return true
+    }
+    for i in 0..HTTP_RECEIVER_SUFFIXES.len() {
+        if recv.ends_with(HTTP_RECEIVER_SUFFIXES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn contains_word(haystack: str, word: str) -> bool {
+    let start: u64 = 0
+    while start + word.len() <= haystack.len() {
+        let rel = haystack[start..haystack.len()].find(word) catch { NotFound { .. } => break }
+        let pos = start + rel
+        let left_ok = pos == 0 || !is_word_byte(haystack.byte(pos - 1))
+        let end = pos + word.len()
+        let right_ok = end >= haystack.len() || !is_word_byte(haystack.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        start = pos + 1
+    }
+    false
+}
+
+priv fn is_interactive_launch(parsed: pristine.syntax.ParsedFile, qualified: str, arguments: [u32]) -> bool {
+    if !qualified.starts_with("subprocess.") {
+        return false
+    }
+    let pos_args = pristine.checks.boundaries.positional_arguments(parsed, arguments)
+    if pos_args.len() == 0 {
+        return false
+    }
+    let cmd = pos_args[0]
+    if pristine.syntax.ParsedFile.kind_of(parsed, cmd) != "list" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, cmd)
+    if kids.len() == 0 {
+        return false
+    }
+    let program = pristine.syntax.ParsedFile.text_of(parsed, kids[0])
+    let kw = pristine.checks.boundaries.keyword_values(parsed, arguments)
+    for i in 0..OUTPUT_CAPTURE_KEYWORDS.len() {
+        if kw.contains(OUTPUT_CAPTURE_KEYWORDS[i]) {
+            return false
+        }
+    }
+    let unquoted = trim_quotes(program)
+    if pristine.syntax.contains_str(INTERACTIVE_NAMES, unquoted) {
+        return true
+    }
+    for i in 0..INTERACTIVE_ENV.len() {
+        if contains_word(program, INTERACTIVE_ENV[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_external_bound(parsed: pristine.syntax.ParsedFile, arguments: [u32], bound: str, position: Option<u64>) -> bool {
+    let kw = pristine.checks.boundaries.keyword_values(parsed, arguments)
+    if kw.lookup(bound) is .Some(val) {
+        return !pristine.checks.boundaries.is_none_node(parsed, val)
+    }
+    let pos_args = pristine.checks.boundaries.positional_arguments(parsed, arguments)
+    if position is .Some(pos) && pos_args.len() > pos {
+        return !pristine.checks.boundaries.is_none_node(parsed, pos_args[pos])
+    }
+    pristine.syntax.has_unknown_argument(parsed, arguments)
+}
+
+priv fn has_redis_url_timeout(parsed: pristine.syntax.ParsedFile, qualified: str, arguments: [u32]) -> bool {
+    if !pristine.syntax.contains_str(REDIS_URL_CALLS, qualified) {
+        return false
+    }
+    let pos_args = pristine.checks.boundaries.positional_arguments(parsed, arguments)
+    let kw = pristine.checks.boundaries.keyword_values(parsed, arguments)
+    let url_opt: Option<u32> = if pos_args.len() > 0 { .Some(pos_args[0]) } else { kw.lookup("url") }
+    let .Some(url) = url_opt else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, url) != "string" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, url)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "interpolation" {
+            return false
+        }
+    }
+    let txt = pristine.syntax.ParsedFile.text_of(parsed, url)
+    txt.contains("?socket_timeout=") || txt.contains("&socket_timeout=")
+}
+
+priv fn has_any_bound(parsed: pristine.syntax.ParsedFile, qualified: str, arguments: [u32], bounds: [str]) -> bool {
+    let kw = pristine.checks.boundaries.keyword_values(parsed, arguments)
+    let saw_any = false
+    for i in 0..bounds.len() {
+        if kw.lookup(bounds[i]) is .Some(val) {
+            saw_any = true
+            if pristine.checks.boundaries.is_none_node(parsed, val) {
+                return false
+            }
+        }
+    }
+    if saw_any {
+        return true
+    }
+    has_redis_url_timeout(parsed, qualified, arguments) || pristine.syntax.has_unknown_argument(parsed, arguments)
+}
+
+priv fn check_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if !parsed.text.contains("import") && !parsed.text.contains("timeout") {
+        return []
+    }
+    let bindings = pristine.checks.boundaries.python_bindings(parsed)
+    let check_none = parsed.text.contains("timeout") && parsed.text.contains("None")
+    let has_known = false
+    let has_http_import = false
+    let known: Map<str, str> = Map.new()
+    let keys = bindings.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(target) = bindings.lookup(k) else {
+            continue
+        }
+        let root = first_dot_segment(target)
+        if pristine.syntax.contains_str(HTTP_IMPORT_ROOTS, root) {
+            has_http_import = true
+        }
+        if is_py_known_root(root) {
+            has_known = true
+            known.insert(k.clone(), target)
+        } else if check_none && root == "httpx" {
+            known.insert(k.clone(), target)
+        }
+    }
+    if !check_none && !has_known {
+        return []
+    }
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee_name = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+        let qualified = pristine.checks.boundaries.qualified(callee_name, known) ?? ""
+        let none_cand = check_none
+            && (is_httpx_call(qualified) || (callee_name.contains(".") && pristine.syntax.contains_str(HTTP_METHODS, pristine.checks.boundaries.tail(callee_name))))
+        let ext = py_external_spec(qualified)
+        let cli = py_client_spec(qualified)
+        if ext.is_none() && cli.is_none() && !none_cand {
+            continue
+        }
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        let hit: Option<(pristine.model.Severity, str)> = .None
+        if ext is .Some((bound, pos, sev, fix)) {
+            if !has_external_bound(parsed, args.view_of(), bound, pos) && !is_interactive_launch(parsed, qualified, args.view_of()) {
+                hit = .Some((sev, fix))
+            }
+        } else if cli is .Some((bounds, sev, fix)) {
+            if !has_any_bound(parsed, qualified, args.view_of(), bounds.view_of()) {
+                hit = .Some((sev, fix))
+            }
+        } else if none_cand && args.len() > 0 {
+            let is_httpx = is_httpx_call(qualified)
+            let is_client_method = callee_name.contains(".")
+                && pristine.syntax.contains_str(HTTP_METHODS, pristine.checks.boundaries.tail(callee_name))
+                && (has_http_import || is_http_receiver(callee_name))
+            if is_httpx || is_client_method {
+                let kw = pristine.checks.boundaries.keyword_values(parsed, args.view_of())
+                if kw.lookup("timeout") is .Some(val) {
+                    if pristine.checks.boundaries.is_none_node(parsed, val) {
+                        hit = .Some((.Error, KEYWORD_FIX))
+                    }
+                }
+            }
+        }
+        if hit is .Some((sev, fix)) {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            let msg = "'${callee_name}' runs without a timeout or deadline; ${fix}"
+            out.push(pristine.checks.boundaries.exec_finding(parsed, CHECK_ID, line, sev, msg))
+        }
+    }
+    out
+}
+
+priv fn is_browser_module(module: str) -> bool {
+    for i in 0..BROWSER_FRAMEWORKS.len() {
+        let fw = BROWSER_FRAMEWORKS[i]
+        if module == fw || (module.starts_with(fw) && module.len() > fw.len() && module.byte(fw.len()) == '/') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_browser_code(parsed: pristine.syntax.ParsedFile) -> bool {
+    let top = pristine.syntax.ParsedFile.named_children(parsed, pristine.syntax.ParsedFile.root(parsed))
+    for i in 0..top.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, top[i]) != "comment" {
+            let first = top[i]
+            if pristine.syntax.ParsedFile.kind_of(parsed, first) == "expression_statement" {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, first) is .Some(inner) {
+                    if pristine.clients.string_content(parsed, .Some(inner)) is .Some("use client") {
+                        return true
+                    }
+                }
+            }
+            break
+        }
+    }
+    let jsx_kinds: [str; 3] = ["jsx_element", "jsx_self_closing_element", "jsx_fragment"]
+    if pristine.syntax.ParsedFile.nodes_of_any(parsed, jsx_kinds).len() > 0 {
+        return true
+    }
+    let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_statement")
+    for i in 0..imports.len() {
+        if pristine.clients.string_content(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, imports[i], "source")) is .Some(m) {
+            if is_browser_module(m) {
+                return true
+            }
+        }
+    }
+    if parsed.text.contains("require") {
+        let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+        for i in 0..calls.len() {
+            let f = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, calls[i], "function"))
+            if f == "require" {
+                let args = pristine.checks.boundaries.call_arguments(parsed, calls[i])
+                if args.len() > 0 {
+                    if pristine.clients.string_content(parsed, .Some(args[0])) is .Some(m) {
+                        if is_browser_module(m) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn script_call_spec(callee_name: str, args: [u32], parsed: pristine.syntax.ParsedFile) -> Option<(str, u64, str)> {
+    if callee_name == "fetch" { return .Some(("signal", 1, FETCH_FIX)) }
+    if callee_name == "axios" {
+        let pos: u64 = if args.len() > 0 && pristine.syntax.ParsedFile.kind_of(parsed, args[0]) != "object" { 1 } else { 0 }
+        return .Some(("timeout", pos, AXIOS_FIX))
+    }
+    if callee_name == "axios.get" || callee_name == "axios.delete" || callee_name == "axios.head" || callee_name == "axios.options" {
+        return .Some(("timeout", 1, AXIOS_FIX))
+    }
+    if callee_name == "axios.post" || callee_name == "axios.put" || callee_name == "axios.patch" {
+        return .Some(("timeout", 2, AXIOS_FIX))
+    }
+    if callee_name == "axios.request" {
+        return .Some(("timeout", 0, AXIOS_FIX))
+    }
+    .None
+}
+
+priv fn check_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if (!parsed.text.contains("fetch") && !parsed.text.contains("axios")) || is_browser_code(parsed) {
+        return []
+    }
+    let has_axios_default = parsed.text.contains(AXIOS_DEFAULT_TIMEOUT)
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let callee_node = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") ?? call
+        let callee_name = pristine.checks.boundaries.compact_node(parsed, callee_node)
+        if has_axios_default && (callee_name == "axios" || callee_name.starts_with("axios.")) {
+            continue
+        }
+        let args = pristine.checks.boundaries.call_arguments(parsed, call)
+        let .Some((bound, pos, fix)) = script_call_spec(callee_name, args.view_of(), parsed) else {
+            continue
+        }
+        if args.len() == 0 || pristine.syntax.has_unknown_argument(parsed, args.view_of()) {
+            continue
+        }
+        if trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, args[0])).starts_with("/") {
+            continue
+        }
+        let lacks = if args.len() <= pos {
+            true
+        } else {
+            let cfg = args[pos]
+            if pristine.syntax.ParsedFile.kind_of(parsed, cfg) != "object" {
+                false
+            } else {
+                let kids = pristine.checks.boundaries.non_comment_children(parsed, cfg)
+                let ok = false
+                for j in 0..kids.len() {
+                    let holder = pristine.syntax.ParsedFile.child_by_field(parsed, kids[j], "key") ?? kids[j]
+                    let key = trim_quotes(pristine.syntax.ParsedFile.text_of(parsed, holder))
+                    if key == bound || pristine.syntax.contains_str(BROWSER_ONLY_KEYS, key) || key.starts_with("...") {
+                        ok = true
+                        break
+                    }
+                }
+                !ok
+            }
+        }
+        if lacks {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            let msg = "'${callee_name}' runs without a timeout or deadline; ${fix}"
+            out.push(pristine.checks.boundaries.exec_warning(parsed, CHECK_ID, line, msg))
+        }
+    }
+    out
+}
+
+priv fn rust_chain_lacks_timeout(parsed: pristine.syntax.ParsedFile, call: u32, terminals: [str], timeout_methods: [str]) -> bool {
+    let methods: Vec<str> = []
+    let cur = call
+    loop {
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, cur) else {
+            break
+        }
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if pk == "parenthesized_expression" || pk == "await_expression" || pk == "try_expression" || pk == "reference_expression" {
+            cur = parent
+            continue
+        }
+        if pk == "field_expression" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, parent, "value") is .Some(v) && v == cur {
+                if pristine.syntax.ParsedFile.child_by_field(parsed, parent, "field") is .Some(f) {
+                    if pristine.syntax.ParsedFile.parent_of(parsed, parent) is .Some(gp) {
+                        if pristine.syntax.ParsedFile.kind_of(parsed, gp) == "call_expression" {
+                            methods.push(pristine.syntax.ParsedFile.text_of(parsed, f))
+                            cur = gp
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        break
+    }
+    let pos: Option<u64> = .None
+    for i in 0..methods.len() {
+        if pristine.syntax.contains_str(terminals, methods[i]) {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(end_pos) = pos else {
+        return false
+    }
+    for i in 0..end_pos {
+        if pristine.syntax.contains_str(timeout_methods, methods[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rust_bounded_by_timeout(res: pristine.checks.boundaries.RustResolver, parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    if !parsed.text.contains("timeout") {
+        return false
+    }
+    if pristine.checks.boundaries.is_inside_tokio_timeout(parsed, call) {
+        return true
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(anc) {
+        let kind = pristine.syntax.ParsedFile.kind_of(parsed, anc)
+        if kind == "function_item" || kind == "closure_expression" {
+            break
+        }
+        if kind == "let_declaration" {
+            if pristine.syntax.ParsedFile.parent_of(parsed, anc) is .Some(block) {
+                if pristine.syntax.ParsedFile.kind_of(parsed, block) == "block" {
+                    let pat = pristine.checks.boundaries.node_text(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, anc, "pattern"))
+                    let name = if pat.starts_with("mut ") { pat[4..pat.len()].trim() } else { pat.trim() }
+                    if !name.is_empty() && name != "_" {
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, anc, "value") is .Some(val) {
+                            let uval = pristine.checks.boundaries.unwrap_parens(parsed, val)
+                            if uval == call || pristine.syntax.ParsedFile.kind_of(parsed, uval) == "async_block" {
+                                let decl_end = pristine.syntax.ParsedFile.node(parsed, anc).end_byte
+                                let sub_kinds: [str; 1] = ["call_expression"]
+                                let sub = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, block, sub_kinds)
+                                for i in 0..sub.len() {
+                                    let sc = sub[i]
+                                    if pristine.syntax.ParsedFile.node(parsed, sc).start_byte >= decl_end {
+                                        if pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, sc) is .Some(resolved) {
+                                            if resolved == "tokio::time::timeout" || resolved == "tokio::time::timeout_at" {
+                                                if pristine.checks.boundaries.rust_nth_argument(parsed, sc, 1) is .Some(second) {
+                                                    if pristine.syntax.ParsedFile.kind_of(parsed, second) == "identifier"
+                                                        && pristine.syntax.ParsedFile.text_of(parsed, second) == name
+                                                        && pristine.checks.boundaries.resolves_to_let(parsed, second, anc, name)
+                                                    {
+                                                        return true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
+priv fn check_rust(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if (!parsed.text.contains("reqwest") && !parsed.text.contains("ureq") && !parsed.text.contains("TcpStream"))
+        || pristine.checks.boundaries.is_non_production_rust(parsed)
+    {
+        return []
+    }
+    let res = pristine.checks.boundaries.RustResolver.build(parsed)
+    let out: Vec<pristine.model.Finding> = []
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let .Some(func) = pristine.checks.boundaries.call_function_node(parsed, call) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, func) == "field_expression" {
+            continue
+        }
+        let .Some(resolved) = pristine.checks.boundaries.RustResolver.resolve_call(res, parsed, call) else {
+            continue
+        }
+        if pristine.checks.boundaries.RustResolver.in_test_scope(res, parsed, call) {
+            continue
+        }
+        let fix: Option<str> = if pristine.syntax.contains_str(REQWEST_NO_TIMEOUT, resolved) {
+            .Some(REQWEST_FIX)
+        } else if resolved == "reqwest::get" {
+            if !rust_bounded_by_timeout(res, parsed, call) { .Some(REQWEST_FIX) } else { .None }
+        } else if resolved == "ureq::Agent::new" || resolved == "ureq::Agent::new_with_defaults" {
+            .Some(UREQ_FIX)
+        } else if resolved == "std::net::TcpStream::connect" {
+            .Some(STD_TCP_FIX)
+        } else if resolved == "tokio::net::TcpStream::connect" {
+            if !rust_bounded_by_timeout(res, parsed, call) { .Some(TOKIO_TCP_FIX) } else { .None }
+        } else if pristine.syntax.contains_str(REQWEST_BUILDERS, resolved) {
+            if rust_chain_lacks_timeout(parsed, call, BUILDER_TERMINALS, REQWEST_TIMEOUT_METHODS) { .Some(REQWEST_FIX) } else { .None }
+        } else if resolved == "ureq::AgentBuilder::new" {
+            if rust_chain_lacks_timeout(parsed, call, BUILDER_TERMINALS, UREQ_TIMEOUT_METHODS) { .Some(UREQ_FIX) } else { .None }
+        } else if pristine.syntax.contains_str(UREQ_ONE_SHOTS, resolved) {
+            if rust_chain_lacks_timeout(parsed, call, UREQ_TERMINALS, UREQ_TIMEOUT_METHODS) { .Some(UREQ_FIX) } else { .None }
+        } else {
+            .None
+        }
+        if fix is .Some(f) {
+            let line = pristine.syntax.ParsedFile.line_of(parsed, call)
+            let callee_txt = pristine.checks.boundaries.compact_node_opt(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, call, "function"))
+            let msg = "'${callee_txt}' runs without a timeout or deadline; ${f}"
+            out.push(pristine.checks.boundaries.exec_error(parsed, CHECK_ID, line, msg))
+        }
+    }
+    out
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    match parsed.language {
+        .Python => check_python(parsed)
+        .Rust => check_rust(parsed)
+        .JavaScript => check_script(parsed)
+        .TypeScript => check_script(parsed)
+        .Tsx => check_script(parsed)
+        .Blood => []
+    }
+}
+
+test "safe_3 flags unbounded external calls across python, script, and rust" {
+    provide { pristine.ts_ffi.TsC } {
+        let py_bad = pristine.syntax.ParsedFile.parse("src/c.py", .Python, "import requests\nrequests.get(\"https://example.com\")\n", false)
+        assert(run(py_bad).len() == 1)
+
+        let py_ok = pristine.syntax.ParsedFile.parse("src/c.py", .Python, "import requests\nrequests.get(\"https://example.com\", timeout=5)\n", false)
+        assert(run(py_ok).len() == 0)
+
+        let ts_bad = pristine.syntax.ParsedFile.parse("src/c.ts", .TypeScript, "fetch(\"https://example.com\")\n", false)
+        assert(run(ts_bad).len() == 1)
+
+        let rs_bad = pristine.syntax.ParsedFile.parse("src/client.rs", .Rust, "async fn fetch(url: &str) {\n    let _ = reqwest::get(url).await;\n}\n", false)
+        assert(run(rs_bad).len() == 1)
+
+        let rs_ok = pristine.syntax.ParsedFile.parse("src/client.rs", .Rust, "fn client() -> reqwest::Client {\n    reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().unwrap()\n}\n", false)
+        assert(run(rs_ok).len() == 0)
+    }
+}

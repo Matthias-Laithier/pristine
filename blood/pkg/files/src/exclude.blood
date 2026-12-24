@@ -1,0 +1,220 @@
+namespace pristine.files
+
+pub struct ExcludeMatcher {
+    priv patterns: Vec<str>,
+}
+
+pub fn exclude_matcher(patterns: Vec<str>) -> ExcludeMatcher {
+    let cleaned: Vec<str> = []
+    for i in 0..patterns.len() {
+        let trimmed = trim_end_slashes(patterns[i])
+        if !trimmed.is_empty() {
+            cleaned.push(trimmed)
+        }
+    }
+    ExcludeMatcher { patterns: cleaned }
+}
+
+pub fn ExcludeMatcher.is_empty(m: ExcludeMatcher) -> bool {
+    m.patterns.is_empty()
+}
+
+pub fn ExcludeMatcher.is_match(m: ExcludeMatcher, path: str) -> bool {
+    for i in 0..m.patterns.len() {
+        if glob_match(path, m.patterns[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_excluded(shown_path: str, patterns: Vec<str>) -> bool {
+    exclude_matcher(patterns).is_match(shown_path)
+}
+
+// Find the closing `]` of a glob character class starting right after `[`.
+// Mirrors `translate_class` in `src/files/discovery/segment.rs`.
+priv fn find_class_end(pat: str, start: u64) -> Option<u64> {
+    let n = pat.len()
+    let end = start
+    if end < n && pat.byte(end) == '!' {
+        end += 1
+    }
+    if end < n && pat.byte(end) == ']' {
+        end += 1
+    }
+    while end < n && pat.byte(end) != ']' {
+        end += 1
+    }
+    if end >= n { .None } else { .Some(end) }
+}
+
+priv fn match_char_class_at(pat: str, start: u64, end: u64, ch: std.text.Char) -> bool {
+    let i = start
+    let negated = false
+    if i < end && pat.byte(i) == '!' {
+        negated = true
+        i += 1
+    }
+    // Empty `[]` never matches; `[!]` matches any character.
+    if i == end {
+        return negated
+    }
+    let matched = false
+    let chars_end = end
+    let content = pat[i..chars_end]
+    let decoded: Vec<std.text.Char> = []
+    let pos: u64 = 0
+    while pos < content.len() {
+        let d = std.text.decode_char(content, pos)
+        decoded.push(d.c)
+        let step = if d.len > 0 { d.len } else { 1 }
+        pos += step
+    }
+    let dlen = decoded.len()
+    let k: u64 = 0
+    while k < dlen {
+        if k + 2 < dlen && decoded[k + 1] == '-' {
+            let lo = decoded[k]
+            let hi = decoded[k + 2]
+            if lo <= hi && ch >= lo && ch <= hi {
+                matched = true
+            }
+            k += 3
+        } else {
+            if ch == decoded[k] {
+                matched = true
+            }
+            k += 1
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+// Match a single path segment (no `/`) against a single glob segment pattern.
+priv fn match_segment(pat: str, pi: u64, seg: str, si: u64) -> bool {
+    let plen = pat.len()
+    let slen = seg.len()
+    let p = pi
+    let s = si
+    while p < plen {
+        let pb = pat.byte(p)
+        if pb == '*' {
+            let np = p + 1
+            while np < plen && pat.byte(np) == '*' {
+                np += 1
+            }
+            let cur = s
+            while cur <= slen {
+                if match_segment(pat, np, seg, cur) {
+                    return true
+                }
+                if cur == slen {
+                    break
+                }
+                let d = std.text.decode_char(seg, cur)
+                let step = if d.len > 0 { d.len } else { 1 }
+                cur += step
+            }
+            return false
+        }
+        if s >= slen {
+            return false
+        }
+        let d = std.text.decode_char(seg, s)
+        let step = if d.len > 0 { d.len } else { 1 }
+        if pb == '?' {
+            p += 1
+            s += step
+        } else if pb == '[' {
+            match find_class_end(pat, p + 1) {
+                .Some(end) => {
+                    if !match_char_class_at(pat, p + 1, end, d.c) {
+                        return false
+                    }
+                    p = end + 1
+                    s += step
+                },
+                .None => {
+                    if seg.byte(s) != '[' {
+                        return false
+                    }
+                    p += 1
+                    s += 1
+                },
+            }
+        } else {
+            if seg.byte(s) != pb {
+                return false
+            }
+            p += 1
+            s += 1
+        }
+    }
+    s == slen
+}
+
+// Match slash-split pattern parts against slash-split path parts,
+// mirroring `translate_part` in `src/files/discovery/segment.rs`.
+priv fn match_parts(pat_parts: Vec<str>, pi: u64, path_parts: Vec<str>, si: u64) -> bool {
+    let plen = pat_parts.len()
+    let slen = path_parts.len()
+    if pi == plen {
+        return si == slen
+    }
+    let part = pat_parts[pi]
+    let last = plen - 1
+    if part == "**" {
+        if pi == last {
+            return true
+        }
+        if pat_parts[pi + 1] == "**" {
+            return match_parts(pat_parts, pi + 1, path_parts, si)
+        }
+        // `(?:.+/)?` matches zero or more non-empty leading segments.
+        let cur = si
+        while cur <= slen {
+            if match_parts(pat_parts, pi + 1, path_parts, cur) {
+                return true
+            }
+            if cur == slen || path_parts[cur].is_empty() {
+                break
+            }
+            cur += 1
+        }
+        return false
+    }
+    if si >= slen {
+        return false
+    }
+    let seg = path_parts[si]
+    if part == "*" {
+        if seg.is_empty() {
+            return false
+        }
+        return match_parts(pat_parts, pi + 1, path_parts, si + 1)
+    }
+    if !match_segment(part, 0, seg, 0) {
+        return false
+    }
+    match_parts(pat_parts, pi + 1, path_parts, si + 1)
+}
+
+pub fn glob_match_exact(path: str, pattern: str) -> bool {
+    let pat_parts = pattern.split("/")
+    let path_parts = path.split("/")
+    match_parts(pat_parts, 0, path_parts, 0)
+}
+
+// Matches `pattern` or any descendant `pattern/**`, after stripping trailing `/`.
+// Identical to `exclude_matcher(&[pattern]).is_match(path)` in `src/files/discovery/glob.rs`.
+pub fn glob_match(path: str, pattern: str) -> bool {
+    let cleaned = trim_end_slashes(pattern)
+    if cleaned.is_empty() {
+        return false
+    }
+    if glob_match_exact(path, cleaned) {
+        return true
+    }
+    glob_match_exact(path, "${cleaned}/**")
+}

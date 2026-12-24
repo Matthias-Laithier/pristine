@@ -1,0 +1,270 @@
+namespace pristine.model
+
+priv fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_start_slashes(s: str) -> str {
+    let start: u64 = 0
+    let n = s.len()
+    while start < n && s.byte(start) == '/' {
+        start += 1
+    }
+    s[start..n].clone()
+}
+
+pub fn normalize_path(path: str) -> str {
+    let prefix = if path.starts_with("//") && !path.starts_with("///") {
+        "//"
+    } else if path.starts_with("/") {
+        "/"
+    } else {
+        ""
+    }
+    let raw_parts = path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        let p = raw_parts[i]
+        if p.len() > 0 && p != "." {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() == 0 {
+        return prefix.clone()
+    }
+    "${prefix}${std.text.join(parts, "/")}"
+}
+
+pub fn relative_to(resolved: str, current: str) -> str {
+    if resolved == current { return "." }
+    let base = trim_end_slashes(current)
+    let prefix = "${base}/"
+    if resolved.starts_with(prefix) {
+        resolved[prefix.len()..resolved.len()].clone()
+    } else {
+        resolved.clone()
+    }
+}
+
+priv fn root_candidate_matches(candidate: str, pattern: str) -> bool {
+    if (candidate.is_empty() && pattern.starts_with("/")) || (candidate == "/" && pattern.starts_with("//")) {
+        return false
+    }
+    let parts = pattern.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.len() > 0 && p != "**" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_char_class(pat: str, start: u64, ch: u8) -> (bool, u64) {
+    let n = pat.len()
+    let i = start + 1
+    let negated = false
+    if i < n && (pat.byte(i) == '!' || pat.byte(i) == '^') {
+        negated = true
+        i += 1
+    }
+    let first = true
+    let matched = false
+    while i < n {
+        let c = pat.byte(i)
+        if c == ']' && !first {
+            if ch == '/' {
+                return (false, i + 1)
+            }
+            let ok = if negated { !matched } else { matched }
+            return (ok, i + 1)
+        }
+        first = false
+        let lo = c
+        if c == '\\' && i + 1 < n {
+            i += 1
+            lo = pat.byte(i)
+        }
+        if i + 2 < n && pat.byte(i + 1) == '-' && pat.byte(i + 2) != ']' {
+            let hi = pat.byte(i + 2)
+            i += 3
+            if hi == '\\' && i < n {
+                hi = pat.byte(i)
+                i += 1
+            }
+            if ch >= lo && ch <= hi {
+                matched = true
+            }
+        } else {
+            if ch == lo {
+                matched = true
+            }
+            i += 1
+        }
+    }
+    // Unclosed '[' matches literal '['.
+    (ch == '[', start + 1)
+}
+
+priv fn find_class_end(pat: str, start: u64) -> Option<u64> {
+    let n = pat.len()
+    let i = start + 1
+    if i < n && pat.byte(i) == '!' { i += 1 }
+    if i < n && pat.byte(i) == ']' { i += 1 }
+    while i < n && pat.byte(i) != ']' {
+        if pat.byte(i) == '\\' && i + 1 < n {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if i < n { .Some(i) } else { .None }
+}
+
+priv fn glob_match_segments(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    let plen = pat.len()
+    let tlen = text.len()
+    let p = pi
+    let t = ti
+
+    while p < plen {
+        let pb = pat.byte(p)
+        if pb == '*' {
+            // Double star '**' matches across '/'.
+            if p + 1 < plen && pat.byte(p + 1) == '*' {
+                let np = p + 2
+                while np < plen && pat.byte(np) == '*' {
+                    np += 1
+                }
+                let at_seg_start = p == 0 || pat.byte(p - 1) == '/'
+                let at_seg_end = np == plen || pat.byte(np) == '/'
+                if at_seg_start && at_seg_end {
+                    let after_slash = if np < plen && pat.byte(np) == '/' { np + 1 } else { np }
+                    if np == plen { return true }
+                    let cur = t
+                    while cur <= tlen {
+                        if glob_match_segments(pat, after_slash, text, cur) {
+                            return true
+                        }
+                        while cur < tlen && text.byte(cur) != '/' {
+                            cur += 1
+                        }
+                        if cur < tlen {
+                            cur += 1
+                        } else {
+                            break
+                        }
+                    }
+                    return glob_match_segments(pat, after_slash, text, tlen)
+                }
+                let cur = t
+                while cur <= tlen {
+                    if glob_match_segments(pat, np, text, cur) {
+                        return true
+                    }
+                    if cur == tlen { break }
+                    cur += 1
+                }
+                return false
+            }
+            // Single star '*' matches zero or more non-'/' bytes.
+            let np = p + 1
+            let cur = t
+            while cur <= tlen {
+                if glob_match_segments(pat, np, text, cur) {
+                    return true
+                }
+                if cur == tlen || text.byte(cur) == '/' {
+                    break
+                }
+                cur += 1
+            }
+            return false
+        }
+        if t >= tlen { return false }
+        let tb = text.byte(t)
+        if pb == '?' {
+            if tb == '/' { return false }
+            p += 1
+            t += 1
+        } else if pb == '[' {
+            match find_class_end(pat, p) {
+                .Some(_) => {
+                    let (ok, next_p) = match_char_class(pat, p, tb)
+                    if !ok { return false }
+                    p = next_p
+                    t += 1
+                },
+                .None => {
+                    if tb != '[' { return false }
+                    p += 1
+                    t += 1
+                },
+            }
+        } else if pb == '\\' && p + 1 < plen {
+            let lit = pat.byte(p + 1)
+            if tb != lit { return false }
+            p += 2
+            t += 1
+        } else {
+            if tb != pb { return false }
+            p += 1
+            t += 1
+        }
+    }
+    t == tlen
+}
+
+pub fn matches_glob(path: str, pattern: str) -> bool {
+    let cleaned = trim_end_slashes(pattern)
+    if cleaned.is_empty() { return false }
+    let normalized = normalize_path(cleaned)
+    if normalized.is_empty() { return true }
+    let candidate = normalize_path(path)
+    if candidate.is_empty() || candidate == "/" || candidate == "//" {
+        return root_candidate_matches(candidate, normalized)
+    }
+    if glob_match_segments(normalized, 0, candidate, 0) {
+        return true
+    }
+    let desc = "${normalized}/**"
+    glob_match_segments(desc, 0, candidate, 0)
+}
+
+pub fn cwd_exclude_patterns_at(
+    patterns: Vec<str>,
+    root_dir: Option<str>,
+    cwd: str,
+) -> Vec<str> {
+    let .Some(root) = root_dir else {
+        return patterns.clone()
+    }
+    if patterns.is_empty() || cwd == root {
+        return patterns.clone()
+    }
+    let root_prefix = "${trim_end_slashes(root)}/"
+    if cwd.starts_with(root_prefix) {
+        let out = patterns.clone()
+        let sub_prefix = "${cwd[root_prefix.len()..cwd.len()]}/"
+        for i in 0..patterns.len() {
+            let pat = patterns[i]
+            if pat.starts_with(sub_prefix) {
+                out.push(pat[sub_prefix.len()..pat.len()].clone())
+            }
+        }
+        return out
+    }
+    let rel_root = trim_end_slashes(relative_to(root, cwd))
+    let out: Vec<str> = []
+    for i in 0..patterns.len() {
+        let cleaned = trim_start_slashes(patterns[i])
+        if !cleaned.is_empty() {
+            out.push("${rel_root}/${cleaned}")
+        }
+    }
+    out
+}

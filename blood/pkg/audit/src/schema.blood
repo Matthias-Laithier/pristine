@@ -1,0 +1,257 @@
+namespace pristine.audit
+
+priv const RANGE_TYPES: [str; 3] = ["SEMVER", "ECOSYSTEM", "GIT"]
+priv const EVENT_FIELDS: [str; 4] = ["introduced", "fixed", "last_affected", "limit"]
+priv const ROOT_FIELDS: [str; 2] = ["results", "experimental_config"]
+priv const CONFIG_FIELDS: [str; 1] = ["licenses"]
+priv const LICENSE_FIELDS: [str; 2] = ["summary", "allowlist"]
+priv const SOURCE_RESULT_FIELDS: [str; 2] = ["source", "packages"]
+priv const SOURCE_FIELDS: [str; 2] = ["path", "type"]
+priv const PACKAGE_RESULT_FIELDS: [str; 4] = ["package", "vulnerabilities", "groups", "dependency_groups"]
+priv const PACKAGE_FIELDS: [str; 4] = ["name", "version", "ecosystem", "purl"]
+priv const GROUP_FIELDS: [str; 3] = ["ids", "aliases", "max_severity"]
+priv const ADVISORY_FIELDS: [str; 15] = [
+    "schema_version",
+    "id",
+    "modified",
+    "published",
+    "withdrawn",
+    "aliases",
+    "related",
+    "upstream",
+    "summary",
+    "details",
+    "affected",
+    "references",
+    "severity",
+    "database_specific",
+    "credits",
+]
+
+@derive(Eq, Show)
+pub struct PackageIdentity {
+    pub package: str,
+    pub version: str,
+    pub ecosystem: str,
+}
+
+pub fn unique_strs(values: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        let v = values[i].clone()
+        if (seen.insert(v.clone())) {
+            out.push(move v)
+        }
+    }
+    out
+}
+
+pub fn allowed_fields(key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match key {
+        "root" => {
+            for i in 0..ROOT_FIELDS.len() { out.push(ROOT_FIELDS[i].clone()) }
+        },
+        "config" => {
+            for i in 0..CONFIG_FIELDS.len() { out.push(CONFIG_FIELDS[i].clone()) }
+        },
+        "licenses" => {
+            for i in 0..LICENSE_FIELDS.len() { out.push(LICENSE_FIELDS[i].clone()) }
+        },
+        "source_result" => {
+            for i in 0..SOURCE_RESULT_FIELDS.len() { out.push(SOURCE_RESULT_FIELDS[i].clone()) }
+        },
+        "source" => {
+            for i in 0..SOURCE_FIELDS.len() { out.push(SOURCE_FIELDS[i].clone()) }
+        },
+        "package_result" => {
+            for i in 0..PACKAGE_RESULT_FIELDS.len() { out.push(PACKAGE_RESULT_FIELDS[i].clone()) }
+        },
+        "package" => {
+            for i in 0..PACKAGE_FIELDS.len() { out.push(PACKAGE_FIELDS[i].clone()) }
+        },
+        "group" => {
+            for i in 0..GROUP_FIELDS.len() { out.push(GROUP_FIELDS[i].clone()) }
+        },
+        "advisory" => {
+            for i in 0..ADVISORY_FIELDS.len() { out.push(ADVISORY_FIELDS[i].clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if (list[i] == needle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn object_record(value: Option<view StrictValue>, context: str) -> view Vec<JsonField> fails { MalformedNativeRecord } {
+    let .Some(v) = value else {
+        fail malformed("$context is not an object")
+    }
+    let .Some(fields) = v.as_object() else {
+        fail malformed("$context is not an object")
+    }
+    fields
+}
+
+pub fn array(value: Option<view StrictValue>, context: str) -> view Vec<StrictValue> fails { MalformedNativeRecord } {
+    let .Some(v) = value else {
+        fail malformed("$context is not an array")
+    }
+    let .Some(items) = v.as_array() else {
+        fail malformed("$context is not an array")
+    }
+    items
+}
+
+priv fn is_unicode_whitespace(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0a || cp == 0x0b || cp == 0x0c || cp == 0x0d || cp == 0x20
+        || cp == 0x85 || cp == 0xa0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200a)
+        || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+}
+
+priv fn is_control(cp: u32) -> bool {
+    cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)
+}
+
+pub fn is_printable(cp: u32) -> bool {
+    if (cp != 0x20 && (is_control(cp) || is_unicode_whitespace(cp))) {
+        return false
+    }
+    if (cp == 0x00ad || cp == 0x061c || cp == 0x180e || cp == 0xfeff || cp == 0xfffe || cp == 0xffff) {
+        return false
+    }
+    if ((cp >= 0x200b && cp <= 0x200f)
+        || (cp >= 0x2028 && cp <= 0x202e)
+        || (cp >= 0x2060 && cp <= 0x2064)
+        || (cp >= 0x2066 && cp <= 0x206f)
+        || (cp >= 0xfff9 && cp <= 0xfffb)) {
+        return false
+    }
+    true
+}
+
+priv fn is_nonempty_printable(s: str) -> bool {
+    if (s.is_empty()) {
+        return false
+    }
+    let all_ws = true
+    for cp in s.chars() {
+        if (!is_unicode_whitespace(cp)) {
+            all_ws = false
+        }
+        if (!is_printable(cp)) {
+            return false
+        }
+    }
+    !all_ws
+}
+
+pub fn text(value: Option<view StrictValue>, context: str) -> str fails { MalformedNativeRecord } {
+    let .Some(v) = value else {
+        fail malformed("$context is not nonempty printable text")
+    }
+    let .Some(s) = v.as_str() else {
+        fail malformed("$context is not nonempty printable text")
+    }
+    if (!is_nonempty_printable(s)) {
+        fail malformed("$context is not nonempty printable text")
+    }
+    s
+}
+
+pub fn texts(value: Option<view StrictValue>, context: str) -> Vec<str> fails { MalformedNativeRecord } {
+    let items = array(value, context)?
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(text(.Some(items[i]), context)?)
+    }
+    out
+}
+
+pub fn fields(document: view Vec<JsonField>, allowed: [str], context: str) fails { MalformedNativeRecord } {
+    for i in 0..document.len() {
+        if (!contains_str(allowed, document[i].key)) {
+            fail malformed("$context has unsupported fields")
+        }
+    }
+}
+
+priv fn event_releases(interval: view Vec<JsonField>, allow_fixed: bool) -> Vec<str> fails { MalformedNativeRecord } {
+    let allowed: Vec<str> = []
+    for i in 0..EVENT_FIELDS.len() {
+        allowed.push(EVENT_FIELDS[i].clone())
+    }
+    let releases: Vec<str> = []
+    let events = array(obj_get(interval, "events"), "range events")?
+    for i in 0..events.len() {
+        let ev = object_record(.Some(events[i]), "range event")?
+        fields(ev, allowed.view_of(), "range event")?
+        if (ev.len() != 1) {
+            fail malformed("range event must have exactly one boundary")
+        }
+        let boundary = text(.Some(ev[0].value), "range boundary")?
+        if (allow_fixed && obj_contains(ev, "fixed")) {
+            releases.push(move boundary)
+        }
+    }
+    releases
+}
+
+priv fn range_releases(value: view StrictValue) -> Vec<str> fails { MalformedNativeRecord } {
+    let allowed_ranges: Vec<str> = []
+    for i in 0..RANGE_TYPES.len() {
+        allowed_ranges.push(RANGE_TYPES[i].clone())
+    }
+    let releases: Vec<str> = []
+    let ranges = array(.Some(value), "affected ranges")?
+    for i in 0..ranges.len() {
+        let interval = object_record(.Some(ranges[i]), "affected range")?
+        let range_type = text(obj_get(interval, "type"), "range type")?
+        if (!contains_str(allowed_ranges.view_of(), range_type)) {
+            fail malformed("unsupported affected range type")
+        }
+        let found = event_releases(interval, range_type != "GIT")?
+        for j in 0..found.len() {
+            releases.push(found[j].clone())
+        }
+    }
+    releases
+}
+
+priv fn affected_releases(value: view StrictValue, package: PackageIdentity) -> Vec<str> fails { MalformedNativeRecord } {
+    let entry = object_record(.Some(value), "affected entry")?
+    let identity = object_record(obj_get(entry, "package"), "affected package")?
+    let name = text(obj_get(identity, "name"), "affected package name")?
+    let ecosystem = text(obj_get(identity, "ecosystem"), "affected ecosystem")?
+    if (name != package.package || ecosystem != package.ecosystem) {
+        return []
+    }
+    match obj_get(entry, "ranges") {
+        .Some(r) => range_releases(r)?,
+        .None => [],
+    }
+}
+
+pub fn fixed_versions(advisory: view Vec<JsonField>, package: PackageIdentity) -> Vec<str> fails { MalformedNativeRecord } {
+    let .Some(affected) = obj_get(advisory, "affected") else {
+        return []
+    }
+    let entries = array(.Some(affected), "advisory affected")?
+    let releases: Vec<str> = []
+    for i in 0..entries.len() {
+        let found = affected_releases(entries[i], package)?
+        for j in 0..found.len() {
+            releases.push(found[j].clone())
+        }
+    }
+    unique_strs(releases)
+}

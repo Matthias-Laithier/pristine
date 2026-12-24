@@ -1,0 +1,428 @@
+namespace pristine.checks.rules.dep_7_contract_boundaries
+
+priv const CHECK_ID: str = "DEP-7"
+priv const TITLE: str = "Repository Architecture Contract"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Enforces optional pristine.toml or [tool.pristine] layers (direct and transitive one-way top-down flow), cross-boundary import restrictions, isolated sibling feature directories, forbidden module imports, and declarative ownership rules."
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        pristine.model.FACT_GRAPH,
+    )
+}
+
+priv fn reason_suffix(reason: str) -> str {
+    if reason.is_empty() { "" } else { "; ${reason}" }
+}
+
+priv fn matches_glob(path: str, pattern: str) -> bool {
+    let p = path.replace("\\", "/")
+    let pat = pattern.replace("\\", "/")
+    if pat == p || pat == "**" || pat == "**/*" {
+        return true
+    }
+    if !pat.contains("*") && !pat.contains("?") {
+        return p == pat || p.starts_with("${pat}/")
+    }
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_s: u64 = 0
+    while si < p.len() {
+        if pi < pat.len() && (pat.byte(pi) == p.byte(si) || (pat.byte(pi) == '?' && p.byte(si) != '/')) {
+            pi += 1
+            si += 1
+        } else if pi < pat.len() && pat.byte(pi) == '*' {
+            if pi + 1 < pat.len() && pat.byte(pi + 1) == '*' {
+                pi += 2
+                if pi < pat.len() && pat.byte(pi) == '/' {
+                    pi += 1
+                }
+                star_p = .Some(pi)
+                star_s = si
+            } else {
+                pi += 1
+                star_p = .Some(pi)
+                star_s = si
+            }
+        } else if star_p is .Some(sp) {
+            star_s += 1
+            si = star_s
+            pi = sp
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && (pat.byte(pi) == '*' || pat.byte(pi) == '/') {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+priv fn layer_index(path: str, layers: [str]) -> Option<u64> {
+    let parent = pristine.imports.dirname(path)
+    let target = if parent.is_empty() { "." } else { parent }
+    let parts = pristine.files.pure_posix_parts(target)
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        let hit = if layer.contains("/") || layer.contains("*") {
+            matches_glob(path, layer)
+        } else {
+            pristine.syntax.contains_str(parts.view_of(), layer)
+        }
+        if hit {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn isolated_group(path: str, pattern: str) -> Option<str> {
+    let parts = pristine.files.pure_posix_parts(path)
+    let cleaned = if pattern.ends_with("/") { pattern[0..(pattern.len() - 1)].clone() } else { pattern.clone() }
+    let pat_parts = pristine.files.pure_posix_parts(cleaned)
+    if parts.len() <= pat_parts.len() {
+        return .None
+    }
+    let slice: Vec<str> = []
+    for i in 0..pat_parts.len() {
+        slice.push(parts[i].clone())
+    }
+    let prefix = std.text.join(slice, "/")
+    if matches_glob(prefix, cleaned) {
+        .Some(prefix)
+    } else {
+        .None
+    }
+}
+
+priv fn push_str_adj(mut map: Map<str, Vec<str>>, key: str, value: str) {
+    let list: Vec<str> = match map.get_view(key) {
+        .Some(existing) => {
+            let v: Vec<str> = Vec.with_capacity(existing.len() + 1)
+            for i in 0..existing.len() {
+                v.push(existing[i].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    if !list.contains(value) {
+        list.push(value.clone())
+        map.insert(key.clone(), move list)
+    }
+}
+
+priv fn reconstruct_chain(parents: Map<str, str>, start: str, end: str) -> Vec<str> {
+    let rev: Vec<str> = [end.clone()]
+    let cur = end.clone()
+    while cur != start {
+        let .Some(p) = parents.lookup(cur) else {
+            break
+        }
+        rev.push(p.clone())
+        cur = p
+    }
+    let out: Vec<str> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i].clone())
+    }
+    out
+}
+
+pub fn layer_findings(
+    edges: [pristine.imports.ImportEdge],
+    checked: Set<str>,
+    layers: [str],
+    rel_paths: Map<str, str>,
+) -> Vec<pristine.model.Finding> {
+    if layers.len() == 0 {
+        return []
+    }
+    let test_nodes: Set<str> = Set.new()
+    let nodes: Set<str> = Set.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        nodes.insert(e.source.clone())
+        nodes.insert(e.target.clone())
+        if pristine.files.is_test_path(e.source) { test_nodes.insert(e.source.clone()) }
+        if pristine.files.is_test_path(e.target) { test_nodes.insert(e.target.clone()) }
+    }
+    let node_layer: Map<str, u64> = Map.new()
+    let n_items = nodes.items_view()
+    for i in 0..n_items.len() {
+        let n = n_items[i]
+        let rel = rel_paths.lookup(n) ?? n.clone()
+        if layer_index(rel, layers) is .Some(idx) {
+            node_layer.insert(n.clone(), idx)
+        }
+    }
+    let outgoing: Map<str, Vec<str>> = Map.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !test_nodes.contains(e.source) && !test_nodes.contains(e.target) {
+            push_str_adj(mut outgoing, e.source, e.target)
+        }
+    }
+    let flow = std.text.join(layers.to_vec(), " -> ")
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !checked.contains(e.source) || test_nodes.contains(e.source) || test_nodes.contains(e.target) {
+            continue
+        }
+        let .Some(sl) = node_layer.lookup(e.source) else { continue }
+        if node_layer.lookup(e.target) is .Some(tl) {
+            if sl > tl {
+                out.push(pristine.model.Finding.code(
+                    e.source,
+                    e.line,
+                    CHECK_ID,
+                    .Error,
+                    "layer '${layers[sl]}' imports broader layer '${layers[tl]}' (${e.target}); keep imports flowing one way down (${flow})",
+                ))
+            }
+            continue
+        }
+        // BFS for transitive violation
+        let seen: Set<str> = Set.new()
+        let parents: Map<str, str> = Map.new()
+        let queue: Vec<str> = [e.target.clone()]
+        seen.insert(e.target.clone())
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur = queue[head].clone()
+            head += 1
+            if outgoing.get_view(cur) is .Some(nexts) {
+                let hit = false
+                for j in 0..nexts.len() {
+                    let nx = nexts[j].clone()
+                    if !seen.insert(nx.clone()) {
+                        continue
+                    }
+                    parents.insert(nx.clone(), cur.clone())
+                    if node_layer.lookup(nx) is .Some(nl) {
+                        if sl > nl {
+                            let chain = reconstruct_chain(parents, e.target, nx)
+                            let full: Vec<str> = [e.source.clone()]
+                            for c in 0..chain.len() {
+                                full.push(chain[c].clone())
+                            }
+                            out.push(pristine.model.Finding.code(
+                                e.source,
+                                e.line,
+                                CHECK_ID,
+                                .Error,
+                                "layer '${layers[sl]}' transitively imports broader layer '${layers[nl]}' (${std.text.join(full, " -> ")}); keep imports flowing one way down (${flow})",
+                            ))
+                            hit = true
+                            break
+                        }
+                    } else {
+                        queue.push(nx.clone())
+                    }
+                }
+                if hit {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn boundary_findings(
+    edges: [pristine.imports.ImportEdge],
+    checked: Set<str>,
+    boundaries: [pristine.project.BoundaryRule],
+    rel_paths: Map<str, str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !checked.contains(e.source) {
+            continue
+        }
+        let src = rel_paths.lookup(e.source) ?? e.source.clone()
+        let dst = rel_paths.lookup(e.target) ?? e.target.clone()
+        for j in 0..boundaries.len() {
+            let rule = boundaries[j]
+            if !matches_glob(src, rule.source) {
+                continue
+            }
+            for k in 0..rule.forbid.len() {
+                if matches_glob(dst, rule.forbid[k]) {
+                    out.push(pristine.model.Finding.code(
+                        e.source,
+                        e.line,
+                        CHECK_ID,
+                        .Error,
+                        "forbidden cross-boundary import of '${e.target}'${reason_suffix("")}",
+                    ))
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn isolated_findings(
+    edges: [pristine.imports.ImportEdge],
+    checked: Set<str>,
+    patterns: [str],
+    rel_paths: Map<str, str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !checked.contains(e.source) {
+            continue
+        }
+        let src = rel_paths.lookup(e.source) ?? e.source.clone()
+        let dst = rel_paths.lookup(e.target) ?? e.target.clone()
+        for j in 0..patterns.len() {
+            let .Some(sf) = isolated_group(src, patterns[j]) else { continue }
+            let .Some(tf) = isolated_group(dst, patterns[j]) else { continue }
+            if sf != tf {
+                out.push(pristine.model.Finding.code(
+                    e.source,
+                    e.line,
+                    CHECK_ID,
+                    .Error,
+                    "isolated feature '${sf}' imports sibling feature '${tf}' (${e.target}); extract shared contracts to a lower shared module",
+                ))
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_toml_layers(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("layers") {
+            let eq = line.find("=") catch { NotFound { .. } => continue }
+            let rhs = line[(eq + 1)..line.len()].clone().trim()
+            if rhs.starts_with("[") && rhs.ends_with("]") {
+                let inner = rhs[1..(rhs.len() - 1)].clone()
+                let parts = inner.split(",")
+                let out: Vec<str> = []
+                for j in 0..parts.len() {
+                    let item = pristine.checks.boundaries.trim_quotes(parts[j].trim())
+                    if !item.is_empty() {
+                        out.push(move item)
+                    }
+                }
+                return out
+            }
+        }
+    }
+    []
+}
+
+priv fn contract_relative(path: str, root_dir: Option<str>) -> str {
+    let .Some(root) = root_dir else {
+        return path.clone()
+    }
+    let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if path.starts_with(prefix) {
+        path[prefix.len()..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let anchor = if ctx.files.len() > 0 { ctx.files[0] } else { "." }
+    let contract = match pristine.project.load_contract(anchor) {
+        .Ok(c) => c,
+        .Err(err) => {
+            return [pristine.model.Finding.verification(err.path, 1, CHECK_ID, .Error, err.message)]
+        },
+    }
+    let .Some(src_path) = contract.source_path else {
+        return []
+    }
+    let layers = parse_toml_layers(src_path)
+    if layers.len() == 0 && contract.boundaries.len() == 0 && contract.isolated.len() == 0 {
+        return []
+    }
+    let checked: Set<str> = Set.new()
+    let sources: Vec<pristine.imports.SourceFile> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        checked.insert(p.clone())
+        let content = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    ctx.outcomes.for_each { k, v =>
+        if v is .Checked { checked: co } {
+            outcomes.insert(k.clone(), co.clone())
+        }
+    }
+    let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
+    let edges: Vec<pristine.imports.ImportEdge> = []
+    for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
+    for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
+    let rel_paths: Map<str, str> = Map.new()
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        rel_paths.insert(p.clone(), contract_relative(p, contract.root_dir))
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !rel_paths.contains(e.source) { rel_paths.insert(e.source.clone(), contract_relative(e.source, contract.root_dir)) }
+        if !rel_paths.contains(e.target) { rel_paths.insert(e.target.clone(), contract_relative(e.target, contract.root_dir)) }
+    }
+    let out = layer_findings(edges.view_of(), checked, layers.view_of(), rel_paths)
+    let bf = boundary_findings(edges.view_of(), checked, contract.boundaries.view_of(), rel_paths)
+    for i in 0..bf.len() { out.push(bf[i].clone()) }
+    let isf = isolated_findings(edges.view_of(), checked, contract.isolated.view_of(), rel_paths)
+    for i in 0..isf.len() { out.push(isf[i].clone()) }
+    out
+}
+
+test "dep_7_flags_direct_and_transitive_layer_violations" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/domain/model.rs", target: "src/api/handler.rs", line: 1 },
+        pristine.imports.ImportEdge { source: "src/domain/svc.rs", target: "src/util/bridge.rs", line: 2 },
+        pristine.imports.ImportEdge { source: "src/util/bridge.rs", target: "src/api/http.rs", line: 3 },
+    ]
+    let checked: Set<str> = Set.new()
+    checked.insert("src/domain/model.rs")
+    checked.insert("src/domain/svc.rs")
+    let layers: [str; 2] = ["api", "domain"]
+    let found = layer_findings(edges.view_of(), checked, layers, Map.new())
+    assert found.len() == 2
+    assert found[0].message.contains("layer 'domain' imports broader layer 'api'")
+    assert found[1].message.contains("layer 'domain' transitively imports broader layer 'api'")
+}
+
+test "dep_7_flags_isolated_sibling_feature_import" {
+    let edges: Vec<pristine.imports.ImportEdge> = [
+        pristine.imports.ImportEdge { source: "src/features/billing/invoice.ts", target: "src/features/auth/session.ts", line: 4 },
+    ]
+    let checked: Set<str> = Set.new()
+    checked.insert("src/features/billing/invoice.ts")
+    let patterns: [str; 1] = ["src/features/*"]
+    let found = isolated_findings(edges.view_of(), checked, patterns, Map.new())
+    assert found.len() == 1
+    assert found[0].message.contains("isolated feature 'src/features/billing' imports sibling feature 'src/features/auth'")
+}

@@ -1,0 +1,265 @@
+namespace pristine.checks.rules.str_9_directory_layout
+
+priv const CHECK_ID: str = "STR-9"
+priv const TITLE: str = "Directory Layout"
+priv const CHECKED_BY: str = "check"
+priv const SUMMARY: str = "Directories holding more than 8 code files directly (error above 15), folders holding a single code file, and vague bucket directories (common/, misc/, helpers/, utils/, util/). Empty __init__.py files, file-based routes, migrations, generated, vendored, and test paths are exempt."
+priv const TARGET_FILES: u64 = 8
+priv const HARD_LIMIT_FILES: u64 = 15
+priv const SCRIPT_SUFFIXES: [str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+priv const CODE_SUFFIXES: [str; 12] = [
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi", ".rs", ".blood",
+]
+priv const VAGUE_NAMES: [str; 5] = ["common", "misc", "helpers", "utils", "util"]
+priv const VAGUE_SPLIT_WORDS: [str; 6] = ["part", "chunk", "slice", "helper", "helpers", "util"]
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.make_path_spec(
+        CHECK_ID,
+        TITLE,
+        CHECKED_BY,
+        SUMMARY,
+        pristine.checks.source_languages(),
+        0,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_code_name(name: str) -> bool {
+    let dot: Option<u64> = .None
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(d) = dot else {
+        return false
+    }
+    if d == 0 || name.ends_with(".d.ts") || name.contains(".stories.") {
+        return false
+    }
+    let suffix = ascii_lower(name[d..name.len()].clone())
+    str_in(CODE_SUFFIXES, suffix)
+}
+
+priv fn is_vague_split_name(name: str) -> bool {
+    if !is_code_name(name) || !name.contains("_") {
+        return false
+    }
+    let (stem, _) = pristine.imports.splitext(name)
+    let low = ascii_lower(stem)
+    let end = low.len()
+    let digits_start = end
+    while digits_start > 0 {
+        let b = low.byte(digits_start - 1)
+        if b < '0' || b > '9' {
+            break
+        }
+        digits_start -= 1
+    }
+    if digits_start == end {
+        return false
+    }
+    let prefix = low[0..digits_start]
+    for i in 0..VAGUE_SPLIT_WORDS.len() {
+        if prefix.ends_with("_${VAGUE_SPLIT_WORDS[i]}") {
+            return true
+        }
+    }
+    prefix.ends_with("_utils")
+}
+
+priv fn bucket_for(directory: str) -> Option<str> {
+    let parts = directory.split("/")
+    for i in 0..parts.len() {
+        if str_in(VAGUE_NAMES, ascii_lower(parts[i])) {
+            let kept: Vec<str> = []
+            for j in 0..=i {
+                kept.push(parts[j].clone())
+            }
+            return .Some(std.text.join(kept, "/"))
+        }
+    }
+    .None
+}
+
+priv fn is_empty_module_root(path: str) -> bool needs { std.sys.Fs } {
+    if !(path == "__init__.py" || path.ends_with("/__init__.py") || path == "mod.rs" || path.ends_with("/mod.rs")) {
+        return false
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    text.trim().is_empty()
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    let by_dir: Map<str, Vec<str>> = Map.new()
+    let eligible: Vec<str> = []
+    for i in 0..ctx.files.len() {
+        let raw = ctx.files[i]
+        let norm = pristine.checks.core.normalized(raw)
+        let name = pristine.checks.core.base_name(norm)
+        if !is_code_name(name) || pristine.checks.core.is_fast_test_name(name) {
+            continue
+        }
+        let dir = pristine.checks.core.dir_of(norm)
+        let (_, sample) = pristine.checks.core.directory_status(dir)
+        if !sample {
+            continue
+        }
+        eligible.push(raw.clone())
+        let list = by_dir.lookup(dir) ?? []
+        list.push(norm)
+        by_dir.insert(dir, move list)
+    }
+
+    let out: Vec<pristine.model.Finding> = []
+    let dkeys = by_dir.keys_view()
+    let buckets: Map<str, Vec<str>> = Map.new()
+    for i in 0..dkeys.len() {
+        let dir = dkeys[i]
+        let .Some(files) = by_dir.lookup(dir) else {
+            continue
+        }
+        files.sort()
+        let dir_base = ascii_lower(pristine.checks.core.base_name(dir))
+        let routing = dir_base == "pages" || dir_base == "routes"
+        let counted: u64 = 0
+        let first = ""
+        for j in 0..files.len() {
+            let p = files[j]
+            let (_, ext) = pristine.imports.splitext(p)
+            let script_route = routing && str_in(SCRIPT_SUFFIXES, ascii_lower(ext))
+            if script_route || is_empty_module_root(p) {
+                continue
+            }
+            if counted == 0 {
+                first = p.clone()
+            }
+            counted += 1
+        }
+        if counted > TARGET_FILES {
+            let sev: pristine.model.Severity = if counted > HARD_LIMIT_FILES { .Error } else { .Warning }
+            out.push(pristine.model.Finding.code(
+                first,
+                1,
+                CHECK_ID,
+                sev,
+                "directory holds ${counted} code files, over the target of 8 (hard limit 15); move each set of files that share a responsibility into a subdirectory named after it",
+            ))
+        }
+        if bucket_for(dir) is .Some(bucket) {
+            let blist = buckets.lookup(bucket) ?? []
+            for j in 0..files.len() {
+                blist.push(files[j].clone())
+            }
+            buckets.insert(bucket, move blist)
+        }
+    }
+
+    let bkeys = buckets.keys_view()
+    for i in 0..bkeys.len() {
+        let bucket = bkeys[i]
+        if buckets.lookup(bucket) is .Some(bfiles) {
+            if bfiles.len() > 0 {
+                bfiles.sort()
+                let bname = pristine.checks.core.base_name(bucket)
+                out.push(pristine.model.Finding.code(
+                    bfiles[0],
+                    1,
+                    CHECK_ID,
+                    .Warning,
+                    "vague bucket directory '${bname}/'; name the directory after the responsibility its files share, or move each file beside the code that uses it",
+                ))
+            }
+        }
+    }
+
+    for i in 0..eligible.len() {
+        let p = eligible[i]
+        let name = pristine.checks.core.base_name(p)
+        if is_vague_split_name(name) {
+            out.push(pristine.model.Finding.code(
+                p,
+                1,
+                CHECK_ID,
+                .Warning,
+                "vague split filename '${name}'; name modules after a real domain responsibility instead of slicing mechanically into '_part2'/'_helpers'/'_extra' files",
+            ))
+        }
+    }
+    out
+}
+
+priv fn make_ctx(move paths: Vec<str>) -> pristine.checks.PathCheckContext {
+    pristine.checks.PathCheckContext {
+        files: move paths,
+        outcomes: Map.new(),
+        graph_files: .None,
+    }
+}
+
+test "str_9_flags_vague_bucket_and_split_filename" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let found = run_path(make_ctx(move [
+            "src/utils/helper.rs",
+            "src/billing/parser_part2.blood",
+        ]))
+        assert found.len() == 2
+        let saw_bucket = false
+        let saw_split = false
+        for i in 0..found.len() {
+            assert found[i].check_id == "STR-9"
+            assert found[i].severity == .Warning
+            if found[i].message.contains("vague bucket directory 'utils/'") {
+                saw_bucket = true
+            }
+            if found[i].message.contains("vague split filename 'parser_part2.blood'") {
+                saw_split = true
+            }
+        }
+        assert saw_bucket
+        assert saw_split
+    }
+}
+
+test "str_9_flags_overcrowded_directory" {
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let files: Vec<str> = []
+        for i in 0..10 {
+            files.push("src/domain/item_${i}.blood")
+        }
+        let found = run_path(pristine.checks.PathCheckContext {
+            files: move files,
+            outcomes: Map.new(),
+            graph_files: .None,
+        })
+        assert found.len() == 1
+        assert found[0].severity == .Warning
+        assert found[0].message.contains("directory holds 10 code files")
+    }
+}

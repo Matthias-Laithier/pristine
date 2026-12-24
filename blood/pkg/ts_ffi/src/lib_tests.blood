@@ -1,0 +1,168 @@
+namespace pristine.ts_ffi
+
+priv fn find_first_kind(nodes: [RawNode], kind_id: u16) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].kind_id == kind_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn field_name_of(fields: [str], node: RawNode) -> str {
+    let id = node.field_id.to_u64()
+    if id < fields.len() { fields[id].clone() } else { "" }
+}
+
+priv fn has_child_field(nodes: [RawNode], fields: [str], parent_idx: u64, want: str) -> bool {
+    loop (cur: u32 = nodes[parent_idx].first_child) {
+        if cur == NONE_NODE {
+            break false
+        }
+        let idx = cur.to_u64()
+        if field_name_of(fields, nodes[idx]) == want {
+            break true
+        }
+        continue(nodes[idx].next_sibling)
+    }
+}
+
+test "python parse root fields links and spans" {
+    provide { TsC } {
+        let src = std.bytes.of_str("def add(x, y):\n    return x + y\n")
+        let nodes = parse_raw(LANG_PYTHON, src.view_of())
+        let syms = symbol_names(LANG_PYTHON)
+        let fields = field_names(LANG_PYTHON)
+
+        assert(nodes.len() > 0)
+        assert(syms[nodes[0].kind_id.to_u64()] == "module")
+        assert(nodes[0].parent == NONE_NODE)
+        assert(nodes[0].named_child_count == 1)
+        assert((nodes[0].flags & FLAG_NAMED) != 0)
+        assert((nodes[0].flags & FLAG_HAS_ERROR) == 0)
+
+        let .Some(fn_kind) = id_for_kind(LANG_PYTHON, "function_definition", true) else {
+            assert(false)
+            return
+        }
+        let .Some(fn_idx) = find_first_kind(nodes.view_of(), fn_kind) else {
+            assert(false)
+            return
+        }
+        let fn_node = nodes[fn_idx]
+        assert(fn_node.parent == 0)
+        assert(fn_node.start_row == 0)
+        assert(fn_node.start_col == 0)
+        assert(fn_node.end_row == 1)
+        assert(fn_node.end_col == 16)
+        assert(has_child_field(nodes.view_of(), fields.view_of(), fn_idx, "name"))
+        assert(has_child_field(nodes.view_of(), fields.view_of(), fn_idx, "parameters"))
+        assert(has_child_field(nodes.view_of(), fields.view_of(), fn_idx, "body"))
+
+        // Check prev/next sibling roundtrip on function_definition children.
+        let child_u32 = fn_node.first_child
+        assert(child_u32 != NONE_NODE)
+        let first_idx = child_u32.to_u64()
+        assert(nodes[first_idx].prev_sibling == NONE_NODE)
+        assert(nodes[first_idx].parent == fn_idx.to_u32())
+        let second_u32 = nodes[first_idx].next_sibling
+        assert(second_u32 != NONE_NODE)
+        assert(nodes[second_u32.to_u64()].prev_sibling == child_u32)
+    }
+}
+
+test "python named sibling links and error flag" {
+    provide { TsC } {
+        let src = std.bytes.of_str("a = 1\nb = 2\n")
+        let nodes = parse_raw(LANG_PYTHON, src.view_of())
+        assert(nodes[0].named_child_count == 2)
+        let c1 = nodes[0].first_child
+        assert(c1 != NONE_NODE)
+        let c2 = nodes[c1.to_u64()].next_named_sibling
+        assert(c2 != NONE_NODE)
+        assert(nodes[c2.to_u64()].prev_named_sibling == c1)
+        assert(nodes[c2.to_u64()].next_named_sibling == NONE_NODE)
+
+        let bad = std.bytes.of_str("def broken(:\n    pass\n")
+        let bad_nodes = parse_raw(LANG_PYTHON, bad.view_of())
+        assert(bad_nodes.len() > 0)
+        assert((bad_nodes[0].flags & FLAG_HAS_ERROR) != 0)
+    }
+}
+
+test "empty source produces root node" {
+    provide { TsC } {
+        let empty: Vec<u8> = []
+        let nodes = parse_raw(LANG_PYTHON, empty.view_of())
+        let syms = symbol_names(LANG_PYTHON)
+        assert(nodes.len() == 1)
+        assert(syms[nodes[0].kind_id.to_u64()] == "module")
+        assert(nodes[0].child_count == 0)
+        assert(nodes[0].first_child == NONE_NODE)
+    }
+}
+
+test "typescript and tsx parsing" {
+    provide { TsC } {
+        let ts_src = std.bytes.of_str("export function greet(name: string): string { return name; }\n")
+        let ts_nodes = parse_raw(LANG_TYPESCRIPT, ts_src.view_of())
+        let ts_syms = symbol_names(LANG_TYPESCRIPT)
+        let ts_fields = field_names(LANG_TYPESCRIPT)
+        assert(ts_nodes.len() > 0)
+        assert(ts_syms[ts_nodes[0].kind_id.to_u64()] == "program")
+        assert((ts_nodes[0].flags & FLAG_HAS_ERROR) == 0)
+
+        let .Some(ts_fn_kind) = id_for_kind(LANG_TYPESCRIPT, "function_declaration", true) else {
+            assert(false)
+            return
+        }
+        let .Some(ts_fn_idx) = find_first_kind(ts_nodes.view_of(), ts_fn_kind) else {
+            assert(false)
+            return
+        }
+        assert(has_child_field(ts_nodes.view_of(), ts_fields.view_of(), ts_fn_idx, "name"))
+        assert(has_child_field(ts_nodes.view_of(), ts_fields.view_of(), ts_fn_idx, "body"))
+
+        let tsx_src = std.bytes.of_str("const el = <div className=\"x\">hi</div>;\n")
+        let tsx_nodes = parse_raw(LANG_TSX, tsx_src.view_of())
+        let tsx_syms = symbol_names(LANG_TSX)
+        assert(tsx_nodes.len() > 0)
+        assert(tsx_syms[tsx_nodes[0].kind_id.to_u64()] == "program")
+        assert((tsx_nodes[0].flags & FLAG_HAS_ERROR) == 0)
+    }
+}
+
+test "javascript and rust parsing" {
+    provide { TsC } {
+        let js_src = std.bytes.of_str("function f(a) { return a + 1; }\n")
+        let js_nodes = parse_raw(LANG_JAVASCRIPT, js_src.view_of())
+        let js_syms = symbol_names(LANG_JAVASCRIPT)
+        assert(js_nodes.len() > 0)
+        assert(js_syms[js_nodes[0].kind_id.to_u64()] == "program")
+        assert((js_nodes[0].flags & FLAG_HAS_ERROR) == 0)
+
+        let rs_src = std.bytes.of_str("pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n")
+        let rs_nodes = parse_raw(LANG_RUST, rs_src.view_of())
+        let rs_syms = symbol_names(LANG_RUST)
+        let rs_fields = field_names(LANG_RUST)
+        assert(rs_nodes.len() > 0)
+        assert(rs_syms[rs_nodes[0].kind_id.to_u64()] == "source_file")
+        assert((rs_nodes[0].flags & FLAG_HAS_ERROR) == 0)
+
+        let .Some(rs_fn_kind) = id_for_kind(LANG_RUST, "function_item", true) else {
+            assert(false)
+            return
+        }
+        let .Some(rs_fn_idx) = find_first_kind(rs_nodes.view_of(), rs_fn_kind) else {
+            assert(false)
+            return
+        }
+        assert(rs_nodes[rs_fn_idx].start_row == 0)
+        assert(rs_nodes[rs_fn_idx].end_row == 2)
+        assert(has_child_field(rs_nodes.view_of(), rs_fields.view_of(), rs_fn_idx, "name"))
+        assert(has_child_field(rs_nodes.view_of(), rs_fields.view_of(), rs_fn_idx, "parameters"))
+        assert(has_child_field(rs_nodes.view_of(), rs_fields.view_of(), rs_fn_idx, "body"))
+
+        assert(id_for_kind(LANG_RUST, "definitely_not_a_node_kind", true) is .None)
+    }
+}

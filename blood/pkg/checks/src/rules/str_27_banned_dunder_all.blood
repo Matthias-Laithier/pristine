@@ -1,0 +1,248 @@
+/// Banned Python __all__ (`STR-27`).
+namespace pristine.checks.rules.str_27_banned_dunder_all
+
+priv const CHECK_ID: str = "STR-27"
+priv const TITLE: str = "Banned Python __all__"
+priv const SUMMARY: str = "Python __all__ definitions, mutations, deletions, and imports. Import directly from the owning module and use a leading underscore for private names."
+priv const DUNDER_ALL: str = "__all__"
+priv const DUNDER_MESSAGE: str = "Python __all__ is banned; import directly from the owning module and use a leading underscore for private names"
+
+priv const CONTAINERS: [str; 5] = [
+    "pattern_list",
+    "tuple_pattern",
+    "list_pattern",
+    "list_splat_pattern",
+    "parenthesized_expression",
+]
+priv const NAMESPACE_CALLS: [str; 3] = ["globals", "locals", "vars"]
+priv const ATTR_MUTATION_CALLS: [str; 2] = ["setattr", "delattr"]
+priv const LIST_METHODS: [str; 8] = [
+    "append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse",
+]
+
+pub fn file_check() -> pristine.checks.FileCheck {
+    pristine.checks.make_file_check(
+        CHECK_ID,
+        TITLE,
+        "check",
+        SUMMARY,
+        pristine.checks.LANGS_PYTHON_ONLY,
+        run,
+    )
+}
+
+priv fn str_in(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_dunder_all_string(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> bool {
+    let .Some(node) = node_opt else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, node) != "string" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.children(parsed, node)
+    if kids.len() != 3 {
+        return false
+    }
+    pristine.syntax.ParsedFile.text_of(parsed, kids[1]) == DUNDER_ALL
+}
+
+priv fn is_namespace_dict(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> bool {
+    let .Some(node) = node_opt else {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "call" {
+        let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+            return false
+        }
+        return pristine.syntax.ParsedFile.kind_of(parsed, func) == "identifier"
+            && str_in(NAMESPACE_CALLS, pristine.syntax.ParsedFile.text_of(parsed, func))
+    }
+    if kind == "attribute" {
+        let .Some(attr) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") else {
+            return false
+        }
+        return pristine.syntax.ParsedFile.text_of(parsed, attr) == "__dict__"
+    }
+    false
+}
+
+priv fn writes_dunder_all(parsed: pristine.syntax.ParsedFile, target_opt: Option<u32>) -> bool {
+    let .Some(target) = target_opt else {
+        return false
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, target)
+    if kind == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(parsed, target) == DUNDER_ALL
+    }
+    if kind == "attribute" {
+        let .Some(attr) = pristine.syntax.ParsedFile.child_by_field(parsed, target, "attribute") else {
+            return false
+        }
+        return pristine.syntax.ParsedFile.text_of(parsed, attr) == DUNDER_ALL
+    }
+    if kind == "subscript" {
+        let value = pristine.syntax.ParsedFile.child_by_field(parsed, target, "value")
+        if writes_dunder_all(parsed, value) {
+            return true
+        }
+        return is_namespace_dict(parsed, value)
+            && is_dunder_all_string(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, target, "subscript"))
+    }
+    if str_in(CONTAINERS, kind) {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, target)
+        for i in 0..kids.len() {
+            if writes_dunder_all(parsed, .Some(kids[i])) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn positional_args(parsed: pristine.syntax.ParsedFile, call: u32) -> Vec<u32> {
+    let .Some(args_node) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "arguments") else {
+        return []
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, args_node)
+    let out: Vec<u32> = []
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "keyword_argument" {
+            out.push(kids[i])
+        }
+    }
+    out
+}
+
+priv fn attribute_mutation_call(parsed: pristine.syntax.ParsedFile, call: u32, func: u32) -> bool {
+    let obj = pristine.syntax.ParsedFile.child_by_field(parsed, func, "object")
+    let attr = match pristine.syntax.ParsedFile.child_by_field(parsed, func, "attribute") {
+        .Some(a) => pristine.syntax.ParsedFile.text_of(parsed, a)
+        .None => ""
+    }
+    if str_in(LIST_METHODS, attr) && writes_dunder_all(parsed, obj) {
+        return true
+    }
+    if attr == "setdefault" && is_namespace_dict(parsed, obj) {
+        let args = positional_args(parsed, call)
+        if args.len() > 0 && is_dunder_all_string(parsed, .Some(args[0])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_dunder_all_mutation_call(parsed: pristine.syntax.ParsedFile, call: u32) -> bool {
+    let .Some(func) = pristine.syntax.ParsedFile.child_by_field(parsed, call, "function") else {
+        return false
+    }
+    let fk = pristine.syntax.ParsedFile.kind_of(parsed, func)
+    if fk == "attribute" {
+        return attribute_mutation_call(parsed, call, func)
+    }
+    if fk == "identifier" && str_in(ATTR_MUTATION_CALLS, pristine.syntax.ParsedFile.text_of(parsed, func)) {
+        let args = positional_args(parsed, call)
+        return args.len() > 1 && is_dunder_all_string(parsed, .Some(args[1]))
+    }
+    false
+}
+
+priv fn binds_dunder_all_import(parsed: pristine.syntax.ParsedFile, stmt: u32) -> bool {
+    let names = pristine.syntax.ParsedFile.children_by_field(parsed, stmt, "name")
+    for i in 0..names.len() {
+        let imp = names[i]
+        let bound = if pristine.syntax.ParsedFile.kind_of(parsed, imp) == "aliased_import" {
+            pristine.syntax.ParsedFile.child_by_field(parsed, imp, "alias") ?? imp
+        } else {
+            imp
+        }
+        if pristine.syntax.ParsedFile.text_of(parsed, bound) == DUNDER_ALL {
+            return true
+        }
+    }
+    false
+}
+
+pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
+    if parsed.language != .Python || !parsed.text.contains(DUNDER_ALL) {
+        return []
+    }
+    let matched: Vec<u32> = []
+    let assign_kinds: [str; 2] = ["assignment", "augmented_assignment"]
+    let assigns = pristine.syntax.ParsedFile.nodes_of_any(parsed, assign_kinds)
+    for i in 0..assigns.len() {
+        let n = assigns[i]
+        if writes_dunder_all(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, n, "left")) {
+            matched.push(n)
+        }
+    }
+    let named = pristine.syntax.ParsedFile.nodes_of(parsed, "named_expression")
+    for i in 0..named.len() {
+        let n = named[i]
+        if pristine.syntax.ParsedFile.child_by_field(parsed, n, "name") is .Some(nn) {
+            if pristine.syntax.ParsedFile.text_of(parsed, nn) == DUNDER_ALL {
+                matched.push(n)
+            }
+        }
+    }
+    let dels = pristine.syntax.ParsedFile.nodes_of(parsed, "delete_statement")
+    for i in 0..dels.len() {
+        let n = dels[i]
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, n)
+        for j in 0..kids.len() {
+            if writes_dunder_all(parsed, .Some(pristine.checks.core.unwrap_expression(parsed, kids[j]))) {
+                matched.push(n)
+                break
+            }
+        }
+    }
+    let imports = pristine.syntax.ParsedFile.nodes_of(parsed, "import_from_statement")
+    for i in 0..imports.len() {
+        if binds_dunder_all_import(parsed, imports[i]) {
+            matched.push(imports[i])
+        }
+    }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call")
+    for i in 0..calls.len() {
+        if is_dunder_all_mutation_call(parsed, calls[i]) {
+            matched.push(calls[i])
+        }
+    }
+    matched.sort_by { a, b =>
+        let na = pristine.syntax.ParsedFile.node(parsed, a)
+        let nb = pristine.syntax.ParsedFile.node(parsed, b)
+        if na.start_byte != nb.start_byte {
+            if na.start_byte < nb.start_byte { .Less } else { .Greater }
+        } else if na.end_byte != nb.end_byte {
+            if na.end_byte < nb.end_byte { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<pristine.model.Finding> = Vec.with_capacity(matched.len())
+    for i in 0..matched.len() {
+        out.push(pristine.checks.core.finding_at(parsed, matched[i], CHECK_ID, .Error, DUNDER_MESSAGE))
+    }
+    out
+}
+
+test "str_27 flags __all__ definitions, mutations, deletions, and imports" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "__all__ = ['foo']\n__all__.append('bar')\ndel __all__\nfrom m import __all__\n"
+        let bad = pristine.syntax.ParsedFile.parse("src/m.py", .Python, src, false)
+        let hits = run(bad)
+        assert(hits.len() == 4)
+        assert(hits[0].check_id == "STR-27")
+
+        let ok = pristine.syntax.ParsedFile.parse("src/m.py", .Python, "def foo():\n    return 1\n", false)
+        assert(run(ok).len() == 0)
+    }
+}

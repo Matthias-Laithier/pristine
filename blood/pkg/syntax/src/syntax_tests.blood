@@ -1,0 +1,212 @@
+namespace pristine.syntax
+
+test "Language path classification and metadata" {
+    assert Language.from_path("a/b/main.py") == .Some(.Python)
+    assert Language.from_path("stubs.PYI") == .Some(.Python)
+    assert Language.from_path("app.ts") == .Some(.TypeScript)
+    assert Language.from_path("mod.MTS") == .Some(.TypeScript)
+    assert Language.from_path("mod.cts") == .Some(.TypeScript)
+    assert Language.from_path("view.tsx") == .Some(.Tsx)
+    assert Language.from_path("util.js") == .Some(.JavaScript)
+    assert Language.from_path("comp.JSX") == .Some(.JavaScript)
+    assert Language.from_path("esm.mjs") == .Some(.JavaScript)
+    assert Language.from_path("cjs.cjs") == .Some(.JavaScript)
+    assert Language.from_path("lib.rs") == .Some(.Rust)
+    assert Language.from_path("rule.blood") == .Some(.Blood)
+    assert Language.from_path("README.md") == .None
+    assert Language.from_path(".gitignore") == .None
+    assert Language.from_path("noext") == .None
+
+    assert Language.name(.Python) == "python"
+    assert Language.name(.TypeScript) == "typescript"
+    assert Language.name(.Tsx) == "tsx"
+    assert Language.name(.JavaScript) == "javascript"
+    assert Language.name(.Rust) == "rust"
+    assert Language.name(.Blood) == "blood"
+
+    assert Language.catalog_name(.Tsx) == "typescript"
+    assert Language.catalog_name(.Rust) == "rust"
+    assert Language.catalog_name(.Blood) == "blood"
+
+    assert !Language.is_script(.Python)
+    assert Language.is_script(.TypeScript)
+    assert Language.is_script(.Tsx)
+    assert Language.is_script(.JavaScript)
+    assert !Language.is_script(.Rust)
+    assert !Language.is_script(.Blood)
+
+    assert Language.index(.Python) == 0
+    assert Language.index(.TypeScript) == 1
+    assert Language.index(.Tsx) == 2
+    assert Language.index(.JavaScript) == 3
+    assert Language.index(.Rust) == 4
+    assert Language.index(.Blood) == 5
+}
+
+test "Blood pure parse navigation, comments, and test scope" {
+    let src = "/// doc\n// note\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\ntest \"adds\" {\n    let x = add(1, 2)\n    assert x == 3\n}\n"
+    let f = ParsedFile.parse_blood_pure("sample.blood", src, false)
+    assert f.language == .Blood
+    assert !ParsedFile.has_error(f)
+    assert ParsedFile.kind_of(f, ParsedFile.root(f)) == "source_file"
+    assert ParsedFile.line_count(f) == 10
+    assert ParsedFile.line_str(f, 1) == "/// doc"
+    assert ParsedFile.line_str(f, 3) == "pub fn add(a: i64, b: i64) -> i64 {"
+    assert ParsedFile.line_str(f, 99) == ""
+
+    let funcs = ParsedFile.functions(f)
+    assert funcs.len() == 1
+    assert ParsedFile.function_name(f, funcs[0]) == .Some("add")
+    assert ParsedFile.function_span(f, funcs[0]) == (3, 5)
+    assert !is_in_blood_test_scope(f, funcs[0])
+
+    let comments = ParsedFile.comments(f)
+    assert comments.len() == 2
+
+    let calls = ParsedFile.nodes_of(f, "call_expression")
+    assert calls.len() == 1
+    assert callee_of(f, calls[0]) == "add"
+    assert is_in_blood_test_scope(f, calls[0])
+}
+
+test "Python parsing, CSR, docstrings, imports, params, strings, and tests" {
+    provide { pristine.ts_ffi.TsC } {
+        let src = "\"\"\"Module doc.\"\"\"\nimport os\nimport requests as req\nfrom pathlib import Path as P\n\ndef test_fetch(url: str, *args, limit: int = 10):\n    \"\"\"Func doc.\"\"\"\n    return req.get(url, timeout=5)\n"
+        let f = ParsedFile.parse("test_sample.py", .Python, src, true)
+        assert !ParsedFile.has_error(f)
+        assert ParsedFile.has_kind(f, "function_definition")
+        assert !ParsedFile.has_kind(f, "class_definition")
+
+        let funcs = ParsedFile.functions(f)
+        assert funcs.len() == 1
+        assert ParsedFile.function_name(f, funcs[0]) == .Some("test_fetch")
+        assert is_python_test_function(f, funcs[0])
+        assert defines_python_tests(f)
+        assert is_python_test_module(f)
+
+        let params = python_parameter_names(f, funcs[0])
+        assert params.len() == 2
+        assert params[0] == "url"
+        assert params[1] == "limit"
+
+        let bindings = python_import_bindings(f)
+        assert bindings.lookup("os") == .Some("os")
+        assert bindings.lookup("req") == .Some("requests")
+        assert bindings.lookup("P") == .Some("pathlib.Path")
+        assert python_qualified_callee("req.get", bindings) == .Some("requests.get")
+
+        let imported = python_imported_names(f)
+        assert imported.contains("os")
+        assert imported.contains("req")
+        assert imported.contains("P")
+
+        let strings = ParsedFile.nodes_of(f, "string")
+        assert strings.len() == 2
+        assert ParsedFile.is_docstring(f, strings[0])
+        assert ParsedFile.is_docstring(f, strings[1])
+
+        let calls = ParsedFile.nodes_of(f, "call")
+        assert calls.len() == 1
+        assert callee_of(f, calls[0]) == "req.get"
+        let args = call_arguments(f, calls[0])
+        assert positional_arguments(f, args).len() == 1
+        assert keyword_values(f, args).contains("timeout")
+        assert has_keyword_or_positional_bound(f, args, "timeout", .None)
+    }
+
+    assert python_string_value("'hello\\nworld'") == .Some("hello\nworld")
+    assert python_string_value("r'raw\\nval'") == .Some("raw\\nval")
+    assert python_string_value("\"\"\"triple\"\"\"") == .Some("triple")
+    assert python_string_value("f\"hi\"") == .Some("hi")
+    assert python_string_value("b'bytes'") == .Some("bytes")
+    assert python_string_value("u'uni'") == .Some("uni")
+    assert python_string_value("not_a_string") == .None
+}
+
+test "TypeScript, TSX, and JavaScript parsing and script semantics" {
+    provide { pristine.ts_ffi.TsC } {
+        let ts_src = "import { test as t, describe } from 'vitest'\nexport type * from './types'\nfunction run() { t('ok', () => {}) }\n"
+        let ts_f = ParsedFile.parse("run.ts", .TypeScript, ts_src, false)
+        assert ts_f.language == .TypeScript
+        assert ParsedFile.has_kind(ts_f, "function_declaration")
+
+        let sem = ScriptTestSemantics.build(ts_f)
+        assert sem.imports.lookup("t") == .Some("vitest.test")
+        assert sem.imports.lookup("describe") == .Some("vitest.describe")
+        let ts_calls = ParsedFile.nodes_of(ts_f, "call_expression")
+        assert ts_calls.len() == 1
+        assert ScriptTestSemantics.qualified(sem, ts_f, ts_calls[0]) == "vitest.test"
+
+        let tsx_src = "export function Card() { return <div title=\"a & b\">ok</div> }\n"
+        let tsx_f = ParsedFile.parse("Card.tsx", .Tsx, tsx_src, false)
+        assert tsx_f.language == .Tsx
+        let tsx_funcs = ParsedFile.functions(tsx_f)
+        assert tsx_funcs.len() == 1
+        assert ParsedFile.script_function_name(tsx_f, tsx_funcs[0]) == .Some("Card")
+        assert ParsedFile.returns_jsx(tsx_f, tsx_funcs[0])
+
+        let js_src = "const greet = async (name) => { return name }\n"
+        let js_f = ParsedFile.parse("greet.js", .JavaScript, js_src, false)
+        assert !ParsedFile.has_error(js_f)
+        let js_funcs = ParsedFile.functions(js_f)
+        assert js_funcs.len() == 1
+        assert ParsedFile.script_function_name(js_f, js_funcs[0]) == .Some("greet")
+        assert ParsedFile.is_async(js_f, js_funcs[0])
+    }
+}
+
+test "Rust parsing, test scope, attributes, and use semantics" {
+    assert is_rust_cfg_test_attribute("#[cfg(test)]")
+    assert is_rust_cfg_test_attribute("#[cfg(all(test, unix))]")
+    assert is_rust_cfg_test_attribute("#[core::cfg(test)]")
+    assert !is_rust_cfg_test_attribute("#[cfg(any(test, unix))]")
+    assert !is_rust_cfg_test_attribute("#[cfg(not(test))]")
+    assert is_rust_test_attribute("#[test]")
+    assert is_rust_test_attribute("#[tokio::test]")
+    assert is_rust_test_attribute("#[cfg(all(test, feature = \"a\"))]")
+    assert has_rust_inline_tests("#[cfg(test)] mod tests {}")
+    assert has_rust_inline_tests("#[test] fn works() {}")
+    assert !has_rust_inline_tests("fn prod() { let s = \"#[test]\"; }")
+
+    provide { pristine.ts_ffi.TsC } {
+        let src = "use std::collections::{HashMap, BTreeSet as Set};\n\nfn prod() {\n    let x = 1;\n}\n\n#[cfg(all(test, unix))]\nmod tests {\n    use super::*;\n    #[test]\n    fn it_works() {\n        let y = 2;\n    }\n}\n"
+        let f = ParsedFile.parse("lib.rs", .Rust, src, false)
+        assert !ParsedFile.has_error(f)
+        let funcs = ParsedFile.functions(f)
+        assert funcs.len() == 2
+        assert ParsedFile.function_name(f, funcs[0]) == .Some("prod")
+        assert ParsedFile.function_name(f, funcs[1]) == .Some("it_works")
+        assert !is_in_rust_test_scope(f, funcs[0])
+        assert is_in_rust_test_scope(f, funcs[1])
+
+        let ranges = rust_test_scope_ranges(f)
+        assert ranges.len() >= 1
+
+        let sem = RustFileSemantics.build(f)
+        assert sem.has_mod_item
+        assert sem.has_use_as_clause
+        assert sem.root_uses.lookup("HashMap") == .Some("std::collections::HashMap")
+        assert sem.root_uses.lookup("Set") == .Some("std::collections::BTreeSet")
+        assert RustFileSemantics.lookup_use(sem, f, funcs[0], "HashMap") == .Some("std::collections::HashMap")
+        assert !RustFileSemantics.in_test_scope(sem, f, funcs[0])
+        assert RustFileSemantics.in_test_scope(sem, f, funcs[1])
+    }
+}
+
+test "line starts and script/python normalization helpers" {
+    let starts = compute_line_starts("a\nb\nc\n")
+    assert starts.len() == 3
+    assert starts[0] == 0
+    assert starts[1] == 2
+    assert starts[2] == 4
+
+    assert compute_line_starts("").len() == 0
+
+    let lazy_pos = lazy_keyword_positions("lazy import os\n")
+    assert lazy_pos.len() == 1
+    assert lazy_pos[0] == 0
+
+    assert normalized_script_bytes("export type * from './a';\n", .TypeScript).is_some()
+    assert normalized_script_bytes("const x = 1;\n", .TypeScript).is_none()
+    assert normalized_python_splat_bytes(std.bytes.of_str("f(*(a + b))").view_of()).is_some()
+}

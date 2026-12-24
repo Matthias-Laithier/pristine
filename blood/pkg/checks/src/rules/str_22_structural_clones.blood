@@ -1,0 +1,194 @@
+/// Structural Function Clones (`STR-22`).
+namespace pristine.checks.rules.str_22_structural_clones
+
+priv const CHECK_ID: str = "STR-22"
+priv const TITLE: str = "Structural Function Clones"
+priv const SUMMARY: str = "Functions, methods and block-bodied arrows with at least 6 statements and control flow (Rust counts top-level statements), or 8+ flat statements, whose logic is identical after normalizing local and parameter names while keeping free names, callees, attributes, object/destructuring keys, operators, literals, and explicit types intact. Exact clones already covered by STR-10 are not double-reported; test, generated, vendored, migration, and template files, overloads, abstract methods, and protocol stubs are exempt."
+priv const DEFAULT_ADVICE: str = "parameterize and extract the shared logic into one function or method that every caller uses"
+priv const ISOLATED_ADVICE: str = "extract the shared logic into a lower shared module if these isolated features share the same domain"
+
+pub fn path_spec() -> pristine.checks.PathCheckSpec {
+    pristine.checks.PathCheckSpec {
+        entry: pristine.model.CheckEntry {
+            check_id: CHECK_ID,
+            title: TITLE,
+            checked_by: "check",
+            scope: .Path,
+            summary: SUMMARY,
+            languages: pristine.checks.source_languages(),
+        },
+        facts: pristine.model.FACT_STRUCTURAL,
+    }
+}
+
+priv fn is_skipped(outcomes: Map<str, pristine.model.Outcome>, path: str) -> bool {
+    match outcomes.lookup(path) {
+        .Some(.Skipped { .. }) => true
+        _ => false
+    }
+}
+
+priv fn load_bodies(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.checks.core.StructuralBody> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let all: Vec<pristine.checks.core.StructuralBody> = []
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for i in 0..ctx.files.len() {
+        let p = ctx.files[i]
+        if seen.insert(p.clone()) {
+            paths.push(p.clone())
+        }
+    }
+    if ctx.graph_files is .Some(gf) {
+        for i in 0..gf.len() {
+            let p = gf[i]
+            if seen.insert(p.clone()) {
+                paths.push(p.clone())
+            }
+        }
+    }
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if is_skipped(ctx.outcomes, p) {
+            continue
+        }
+        if ctx.outcomes.lookup(p) is .Some(.Checked { checked }) {
+            let decoded = pristine.checks.core.decode_records(p, checked.structural_blocks.view_of())
+            for j in 0..decoded.len() {
+                all.push(decoded[j].clone())
+            }
+            continue
+        }
+        // Fallback: read and parse directly for comparison files not in outcomes.
+        let .Some(text) = pristine.imports.read_source_text(p) else { continue }
+        if pristine.files.is_generated(text) { continue }
+        let lang_opt: Option<pristine.syntax.Language> = if p.ends_with(".py") {
+            .Some(.Python)
+        } else if p.ends_with(".rs") {
+            .Some(.Rust)
+        } else if p.ends_with(".blood") {
+            .Some(.Blood)
+        } else if p.ends_with(".ts") {
+            .Some(.TypeScript)
+        } else if p.ends_with(".tsx") {
+            .Some(.Tsx)
+        } else if p.ends_with(".js") || p.ends_with(".jsx") || p.ends_with(".mjs") || p.ends_with(".cjs") {
+            .Some(.JavaScript)
+        } else {
+            .None
+        }
+        let .Some(lang) = lang_opt else { continue }
+        let parsed = if lang == .Blood {
+            pristine.syntax.ParsedFile.parse_blood_pure(p, text, false)
+        } else {
+            pristine.syntax.ParsedFile.parse(p, lang, text, false)
+        }
+        let records = pristine.checks.core.extract_structural_blocks(parsed)
+        let decoded = pristine.checks.core.decode_records(p, records.view_of())
+        for j in 0..decoded.len() {
+            all.push(decoded[j].clone())
+        }
+    }
+    all
+}
+
+priv fn format_counterparts(
+    reported: pristine.checks.core.StructuralBody,
+    counterparts: [pristine.checks.core.StructuralBody],
+) -> str {
+    let parts: Vec<str> = Vec.with_capacity(counterparts.len())
+    for i in 0..counterparts.len() {
+        let other = counterparts[i]
+        let witness = pristine.checks.core.format_witness(reported.bindings.view_of(), other.bindings.view_of())
+        parts.push("${other.name} at ${other.path}:${other.line}${witness}")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn spans_isolated(
+    reported: pristine.checks.core.StructuralBody,
+    counterparts: [pristine.checks.core.StructuralBody],
+    contract: Option<pristine.model.Contract>,
+) -> bool {
+    let .Some(origin) = pristine.checks.core.isolated_feature(reported.path, contract) else {
+        return false
+    }
+    for i in 0..counterparts.len() {
+        let other_feat = pristine.checks.core.isolated_feature(counterparts[i].path, contract)
+        match other_feat {
+            .Some(f) => if f == origin { return false }
+            .None => return false
+        }
+    }
+    true
+}
+
+pub fn run_path(
+    ctx: pristine.checks.PathCheckContext,
+) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
+    if ctx.files.len() == 0 {
+        return []
+    }
+    let checked: Set<str> = Set.new()
+    for i in 0..ctx.files.len() {
+        checked.insert(ctx.files[i].clone())
+    }
+    let bodies = load_bodies(ctx)
+    let groups = pristine.checks.core.group_structural_clones(bodies)
+    if groups.len() == 0 {
+        return []
+    }
+    let contract: Option<pristine.model.Contract> = .None
+    let out: Vec<pristine.model.Finding> = []
+    for i in 0..groups.len() {
+        let group = groups[i]
+        let reported_opt: Option<pristine.checks.core.StructuralBody> = .None
+        for j in 0..group.len() {
+            if checked.contains(group[j].path) {
+                reported_opt = .Some(group[j].clone())
+                break
+            }
+        }
+        let .Some(reported) = reported_opt else { continue }
+        let counterparts = pristine.checks.core.distinct_counterparts(reported, group.view_of())
+        if counterparts.len() == 0 { continue }
+        let others = format_counterparts(reported, counterparts.view_of())
+        let advice = if spans_isolated(reported, counterparts.view_of(), contract) {
+            ISOLATED_ADVICE
+        } else {
+            DEFAULT_ADVICE
+        }
+        let msg = "function ${reported.name} duplicates the logic of ${others}; ${advice}"
+        out.push(pristine.model.Finding.code(reported.path, reported.line, CHECK_ID, .Warning, msg))
+    }
+    out
+}
+
+test "str_22 detects structural clones from precomputed facts including blood" {
+    let spec = path_spec()
+    assert(spec.entry.check_id == "STR-22")
+    assert(spec.facts == pristine.model.FACT_STRUCTURAL)
+
+    let r1 = pristine.checks.core.encode_record(1, "hash_s", "hash_e1", "settle_copy", ["active", "base"])
+    let r2 = pristine.checks.core.encode_record(1, "hash_s", "hash_e2", "settle_order", ["enabled", "amount"])
+    let c1 = pristine.model.CheckedOutcome.new([])
+    c1.structural_blocks = [r1]
+    let c2 = pristine.model.CheckedOutcome.new([])
+    c2.structural_blocks = [r2]
+
+    let outcomes: Map<str, pristine.model.Outcome> = Map.new()
+    outcomes.insert("src/a.blood", .Checked { checked: c1 })
+    outcomes.insert("src/b.blood", .Checked { checked: c2 })
+
+    provide { std.sys.Host, pristine.ts_ffi.TsC } {
+        let ctx = pristine.checks.PathCheckContext {
+            files: ["src/a.blood", "src/b.blood"],
+            outcomes: outcomes,
+            graph_files: .None,
+        }
+        let hits = run_path(ctx)
+        assert(hits.len() == 1)
+        assert(hits[0].check_id == "STR-22")
+        assert(hits[0].severity == .Warning)
+        assert(hits[0].message.contains("renamed: active->enabled"))
+    }
+}
