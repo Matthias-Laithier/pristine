@@ -202,6 +202,234 @@ priv fn longest_matching_namespace(ref_path: str, ns_map: Map<str, Vec<str>>) ->
     .None
 }
 
+priv fn is_blood_test_file(path: str) -> bool {
+    path.ends_with("_tests.blood")
+        || path.ends_with("_spec.blood")
+        || path == "tests.blood"
+        || path.ends_with("/tests.blood")
+}
+
+priv fn blood_package_dir(path: str) -> str {
+    try {
+        let pos = path.find("/src/")?
+        return path[0..(pos + 4)].clone()
+    } catch {
+        _ => {},
+    }
+    match pristine.files.rsplit_once(path, '/') {
+        .Some((dir, _)) => dir,
+        .None => ".",
+    }
+}
+
+priv fn extract_blood_top_level_decls(parsed: pristine.syntax.ParsedFile) -> Set<str> {
+    let decls: Set<str> = Set.new()
+    let kinds: [str; 9] = [
+        "function_item",
+        "struct_item",
+        "enum_item",
+        "type_item",
+        "const_item",
+        "trait_item",
+        "service_item",
+        "bundle_item",
+        "layer_item",
+    ]
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, kinds)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+            continue
+        }
+        if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "source_file" {
+            continue
+        }
+        let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "name") else {
+            continue
+        }
+        let raw_name = pristine.syntax.ParsedFile.text_of(parsed, name_node).trim()
+        if !raw_name.is_empty() && !raw_name.contains(".") {
+            decls.insert(raw_name)
+        }
+    }
+    decls
+}
+
+priv fn is_non_reference_parent(parent_kind: str) -> bool {
+    parent_kind == "namespace_decl"
+        || parent_kind == "field_expression"
+        || parent_kind == "dot_call_expression"
+        || parent_kind == "field_declaration"
+        || parent_kind == "parameter"
+        || parent_kind == "attribute"
+        || parent_kind == "function_item"
+        || parent_kind == "struct_item"
+        || parent_kind == "enum_item"
+        || parent_kind == "type_item"
+        || parent_kind == "const_item"
+        || parent_kind == "trait_item"
+        || parent_kind == "service_item"
+        || parent_kind == "bundle_item"
+        || parent_kind == "layer_item"
+}
+
+priv fn extract_blood_symbol_refs(
+    parsed: pristine.syntax.ParsedFile,
+    include_tests: bool,
+) -> Vec<(str, u64)> {
+    let refs: Vec<(str, u64)> = []
+    let seen: Set<str> = Set.new()
+    let idents = pristine.syntax.ParsedFile.nodes_of(parsed, "identifier")
+    for i in 0..idents.len() {
+        let node = idents[i]
+        if !include_tests && blood_node_in_test(parsed, node) {
+            continue
+        }
+        let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, node) else {
+            continue
+        }
+        let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+        if is_non_reference_parent(pk) {
+            continue
+        }
+        if pk == "qualified_path" {
+            if pristine.syntax.ParsedFile.parent_of(parsed, parent) is .Some(gp) {
+                let gpk = pristine.syntax.ParsedFile.kind_of(parsed, gp)
+                if is_non_reference_parent(gpk) {
+                    continue
+                }
+            }
+            // Only the leading identifier of a qualified path can name a same-namespace symbol.
+            if pristine.syntax.ParsedFile.prev_named_sibling(parsed, node) is .Some(_) {
+                continue
+            }
+        }
+        let name = pristine.syntax.ParsedFile.text_of(parsed, node).trim()
+        if name.is_empty() || name == "_" {
+            continue
+        }
+        if seen.insert(name.clone()) {
+            let line = pristine.syntax.ParsedFile.node(parsed, node).start_row.to_u64() + 1
+            refs.push((name, line))
+        }
+    }
+    refs
+}
+
+priv fn collect_blood_file_symbols(
+    path: str,
+    content: str,
+    is_test: bool,
+) -> (Set<str>, Vec<(str, u64)>) {
+    let parsed = pristine.syntax.ParsedFile.parse_blood_pure(path, content, is_test)
+    let decls = if !is_test {
+        extract_blood_top_level_decls(parsed)
+    } else {
+        Set.new()
+    }
+    let refs = extract_blood_symbol_refs(parsed, is_test)
+    (decls, refs)
+}
+
+priv fn push_sibling_map_entry(mut map: Map<str, Vec<str>>, key: str, value: str) {
+    let list: Vec<str> = match map.get_view(key) {
+        .Some(existing) => {
+            let v: Vec<str> = Vec.with_capacity(existing.len() + 1)
+            for j in 0..existing.len() {
+                v.push(existing[j].clone())
+            }
+            v
+        },
+        .None => [],
+    }
+    list.push(value.clone())
+    map.insert(key.clone(), move list)
+}
+
+priv fn emit_same_namespace_edges(
+    files: [SourceFile],
+    facts_by_path: Map<str, pristine.model.BloodNamespaceFacts>,
+    mut edges: Vec<ImportEdge>,
+) {
+    let content_by_path: Map<str, str> = Map.new()
+    let group_to_paths: Map<str, Vec<str>> = Map.new()
+    for i in 0..files.len() {
+        let p = files[i].path
+        if !p.ends_with(".blood") {
+            continue
+        }
+        content_by_path.insert(p.clone(), files[i].content.clone())
+        let .Some(facts) = facts_by_path.get_view(p) else {
+            continue
+        }
+        if facts.ns_name is .Some(ns) {
+            let group_key = "${blood_package_dir(p)}\0${ns}"
+            push_sibling_map_entry(mut group_to_paths, group_key, p)
+        }
+    }
+    let group_keys = group_to_paths.keys()
+    for gi in 0..group_keys.len() {
+        let gkey = group_keys[gi]
+        let .Some(paths) = group_to_paths.get_view(gkey) else {
+            continue
+        }
+        if paths.len() < 2 {
+            continue
+        }
+        let decls_by_path: Map<str, Set<str>> = Map.new()
+        let refs_by_path: Map<str, Vec<(str, u64)>> = Map.new()
+        let prod_paths: Vec<str> = []
+        for pi in 0..paths.len() {
+            let p = paths[pi].clone()
+            let .Some(content) = content_by_path.get_view(p) else {
+                continue
+            }
+            let is_test = is_blood_test_file(p)
+            let (decls, refs) = collect_blood_file_symbols(p, content, is_test)
+            if !is_test {
+                prod_paths.push(p.clone())
+                decls_by_path.insert(p.clone(), decls)
+            }
+            refs_by_path.insert(p.clone(), refs)
+        }
+        if prod_paths.is_empty() {
+            continue
+        }
+        for si in 0..paths.len() {
+            let src_path = paths[si]
+            let .Some(refs) = refs_by_path.get_view(src_path) else {
+                continue
+            }
+            let own_decls = decls_by_path.get_view(src_path)
+            for ti in 0..prod_paths.len() {
+                let target_path = prod_paths[ti]
+                if target_path == src_path {
+                    continue
+                }
+                let .Some(target_decls) = decls_by_path.get_view(target_path) else {
+                    continue
+                }
+                let matched_line: u64 = 0
+                for ri in 0..refs.len() {
+                    let (sym, line) = refs[ri]
+                    if own_decls is .Some(od) {
+                        if od.contains(sym) {
+                            continue
+                        }
+                    }
+                    if target_decls.contains(sym) {
+                        matched_line = line
+                        break
+                    }
+                }
+                if matched_line > 0 {
+                    edges.push(ImportEdge.new(src_path.clone(), target_path.clone(), matched_line))
+                }
+            }
+        }
+    }
+}
+
 // Resolves Blood import edges between `.blood` files using declared namespaces.
 pub fn read_blood_edges(
     files: [SourceFile],
@@ -219,18 +447,7 @@ pub fn read_blood_edges(
             continue
         }
         if facts.ns_name is .Some(ns) {
-            let list: Vec<str> = match ns_to_paths.get_view(ns) {
-                .Some(existing) => {
-                    let v: Vec<str> = Vec.with_capacity(existing.len() + 1)
-                    for j in 0..existing.len() {
-                        v.push(existing[j].clone())
-                    }
-                    v
-                },
-                .None => [],
-            }
-            list.push(p.clone())
-            ns_to_paths.insert(ns.clone(), move list)
+            push_sibling_map_entry(mut ns_to_paths, ns.clone(), p.clone())
         }
     }
     let edges: Vec<ImportEdge> = []
@@ -255,7 +472,7 @@ pub fn read_blood_edges(
             if ns_to_paths.get_view(matched_ns) is .Some(targets) {
                 for k in 0..targets.len() {
                     let t = targets[k].clone()
-                    if t == src_path || t.ends_with("_tests.blood") {
+                    if t == src_path || is_blood_test_file(t) {
                         continue
                     }
                     edges.push(ImportEdge.new(src_path, t, imp.line))
@@ -263,6 +480,7 @@ pub fn read_blood_edges(
             }
         }
     }
+    emit_same_namespace_edges(files, facts_by_path, mut edges)
     sort_and_dedup_edges(mut edges)
     edges
 }
@@ -272,7 +490,7 @@ pub fn extract_and_resolve_blood_edges(files: [SourceFile]) -> Vec<ImportEdge> {
     for i in 0..files.len() {
         let f = files[i]
         if f.path.ends_with(".blood") {
-            let parsed = pristine.syntax.ParsedFile.parse_blood_pure(f.path, f.content, f.path.ends_with("_tests.blood"))
+            let parsed = pristine.syntax.ParsedFile.parse_blood_pure(f.path, f.content, is_blood_test_file(f.path))
             facts_by_path.insert(f.path.clone(), extract_blood_facts(parsed))
         }
     }

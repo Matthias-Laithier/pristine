@@ -110,17 +110,224 @@ priv fn has_script_facade(dir: str, sources: Map<str, pristine.imports.SourceFil
     .None
 }
 
-priv fn has_rust_facade(dir: str, target: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<str> {
+priv fn collect_rust_reexports_from_arg(arg: str, mut exports: Set<str>) {
+    let n = arg.len()
+    let i: u64 = 0
+    while i < n {
+        let b = arg.byte(i)
+        if b == '/' && i + 1 < n && arg.byte(i + 1) == '/' {
+            while i < n && arg.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && arg.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(arg.byte(i) == '*' && arg.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && (arg.byte(i) == '_' || (arg.byte(i) >= 'a' && arg.byte(i) <= 'z') || (arg.byte(i) >= 'A' && arg.byte(i) <= 'Z') || (arg.byte(i) >= '0' && arg.byte(i) <= '9')) {
+                i += 1
+            }
+            let ident = arg[start..i].clone()
+            let k = i
+            while k < n && (arg.byte(k) == ' ' || arg.byte(k) == '\t' || arg.byte(k) == '\n' || arg.byte(k) == '\r') {
+                k += 1
+            }
+            // Followed by `::` means path prefix, not exported leaf.
+            if k + 1 < n && arg.byte(k) == ':' && arg.byte(k + 1) == ':' {
+                continue
+            }
+            // `foo as bar`: skip `foo` and `as`, collect `bar`.
+            if ident == "as" {
+                continue
+            }
+            if k + 2 <= n && arg[k..(if k + 2 <= n { k + 2 } else { n })] == "as" {
+                let after_as = k + 2
+                if after_as >= n || arg.byte(after_as) == ' ' || arg.byte(after_as) == '\t' || arg.byte(after_as) == '\n' {
+                    continue
+                }
+            }
+            if ident != "self" && ident != "super" && ident != "crate" {
+                exports.insert(ident)
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn rust_facade_exports(text: str) -> Option<Set<str>> {
+    if !text.contains("pub") || !text.contains("use") {
+        return .None
+    }
+    let n = text.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    let exports: Set<str> = Set.new()
+    let found_pub_use = false
+    while i < n {
+        let b = text.byte(i)
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if b == '"' {
+            i += 1
+            while i < n {
+                if text.byte(i) == '\\' && i + 1 < n { i += 2 }
+                else if text.byte(i) == '"' { i += 1; break }
+                else { i += 1 }
+            }
+            continue
+        }
+        if b == '{' || b == '(' || b == '[' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' || b == ')' || b == ']' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 && (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && (text.byte(i) == '_' || (text.byte(i) >= 'a' && text.byte(i) <= 'z') || (text.byte(i) >= 'A' && text.byte(i) <= 'Z') || (text.byte(i) >= '0' && text.byte(i) <= '9')) {
+                i += 1
+            }
+            if depth == 0 && text[start..i] == "pub" {
+                let k = i
+                while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t' || text.byte(k) == '\n' || text.byte(k) == '\r') {
+                    k += 1
+                }
+                if k < n && text.byte(k) == '(' {
+                    let pd: u64 = 1
+                    k += 1
+                    while k < n && pd > 0 {
+                        if text.byte(k) == '(' { pd += 1 }
+                        else if text.byte(k) == ')' { pd -= 1 }
+                        k += 1
+                    }
+                    while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t' || text.byte(k) == '\n' || text.byte(k) == '\r') {
+                        k += 1
+                    }
+                }
+                let kw_start = k
+                while k < n && (text.byte(k) == '_' || (text.byte(k) >= 'a' && text.byte(k) <= 'z') || (text.byte(k) >= 'A' && text.byte(k) <= 'Z') || (text.byte(k) >= '0' && text.byte(k) <= '9')) {
+                    k += 1
+                }
+                let kw = text[kw_start..k].clone()
+                if kw == "mod" {
+                    return .None
+                }
+                if kw == "use" {
+                    found_pub_use = true
+                    let arg_start = k
+                    let semi = k
+                    while semi < n && text.byte(semi) != ';' {
+                        semi += 1
+                    }
+                    collect_rust_reexports_from_arg(text[arg_start..semi].clone(), mut exports)
+                    i = if semi < n { semi + 1 } else { n }
+                    continue
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    if found_pub_use { .Some(exports) } else { .None }
+}
+
+priv fn rust_module_path(directory: str) -> Option<str> {
+    if directory == "." || directory == "src" || directory.ends_with("/src") {
+        return .Some("crate")
+    }
+    let rel: Option<str> = if directory.starts_with("src/") {
+        .Some(directory[4..directory.len()].clone())
+    } else {
+        try { .Some(directory[(directory.find("/src/")? + 5)..directory.len()].clone()) } catch { NotFound { .. } => .None }
+    }
+    let .Some(relative) = rel else {
+        return .None
+    }
+    let parts = relative.split("/")
+    let module = "crate"
+    for i in 0..parts.len() {
+        module.push("::")
+        module.push(parts[i])
+    }
+    .Some(module)
+}
+
+priv fn uses_rust_facade(
+    source_path: str,
+    edge_line: u64,
+    facade_dir: str,
+    exports: Set<str>,
+    sources: Map<str, pristine.imports.SourceFile>,
+    rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>>,
+) -> bool {
+    if !source_path.ends_with(".rs") || exports.len() == 0 {
+        return false
+    }
+    let .Some(module) = rust_module_path(facade_dir) else {
+        return false
+    }
+    let prefix = "${module}::"
+    if rust_imports_by_file.get_view(source_path) is .Some(imps) {
+        for i in 0..imps.len() {
+            let imp = imps[i]
+            if imp.line == edge_line && !imp.is_mod_decl && imp.path.starts_with(prefix) {
+                let rest = imp.path[prefix.len()..imp.path.len()].clone()
+                if !rest.contains("::") && exports.contains(rest) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let .Some(src) = sources.get_view(source_path) else {
+        return false
+    }
+    let lines = src.content.lines()
+    if edge_line == 0 || edge_line > lines.len() {
+        return false
+    }
+    let line_text = lines[edge_line - 1].trim()
+    if !line_text.contains(prefix) {
+        return false
+    }
+    let idx = line_text.find(prefix) catch { NotFound { .. } => return false }
+    let rest = line_text[(idx + prefix.len())..line_text.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && (rest.byte(end) == '_' || (rest.byte(end) >= 'a' && rest.byte(end) <= 'z') || (rest.byte(end) >= 'A' && rest.byte(end) <= 'Z') || (rest.byte(end) >= '0' && rest.byte(end) <= '9')) {
+        end += 1
+    }
+    if end == 0 {
+        return false
+    }
+    if end + 1 < rest.len() && rest.byte(end) == ':' && rest.byte(end + 1) == ':' {
+        return false
+    }
+    exports.contains(rest[0..end].clone())
+}
+
+priv fn has_rust_facade(dir: str, _target: str, sources: Map<str, pristine.imports.SourceFile>) -> Option<(str, Set<str>)> {
     let candidates: [str; 2] = ["mod.rs", "lib.rs"]
-    let target_stem = stem_of(pristine.files.basename(target))
     for i in 0..candidates.len() {
         let facade = if dir == "." { candidates[i].clone() } else { "${dir}/${candidates[i]}" }
         if sources.get_view(facade) is .Some(src) {
-            let has_pub_use = src.content.contains("pub use ")
-            let declares_private = src.content.contains("\nmod ${target_stem};")
-                || src.content.starts_with("mod ${target_stem};")
-            if has_pub_use && declares_private {
-                return .Some(facade)
+            if rust_facade_exports(src.content) is .Some(exports) {
+                return .Some((facade, exports))
             }
         }
     }
@@ -137,10 +344,11 @@ priv fn has_py_facade(dir: str, sources: Map<str, pristine.imports.SourceFile>) 
     .None
 }
 
-pub fn detect_from_edges(
+pub fn detect_from_edges_with_rust_imports(
     checked_paths: [str],
     edges: [pristine.imports.ImportEdge],
     sources: Map<str, pristine.imports.SourceFile>,
+    rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>>,
 ) -> Vec<pristine.model.Finding> {
     let checked_dirs: Map<str, str> = Map.new()
     for i in 0..checked_paths.len() {
@@ -184,27 +392,49 @@ pub fn detect_from_edges(
         if is_ancestor(ddir, sdir) {
             continue
         }
-        let facade: Option<str> = if e.target.ends_with(".rs") {
-            has_rust_facade(ddir, e.target, sources)
-        } else if e.target.ends_with(".py") {
-            has_py_facade(ddir, sources)
+        if e.target.ends_with(".rs") {
+            if has_rust_facade(ddir, e.target, sources) is .Some((fac, exports)) {
+                if e.target != fac && !uses_rust_facade(e.source, e.line, ddir, exports, sources, rust_imports_by_file) {
+                    seen.insert(move key)
+                    out.push(pristine.model.Finding.code(
+                        e.source,
+                        e.line,
+                        CHECK_ID,
+                        .Error,
+                        "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
+                    ))
+                }
+            }
         } else {
-            has_script_facade(ddir, sources)
-        }
-        if facade is .Some(fac) {
-            if e.target != fac {
-                seen.insert(move key)
-                out.push(pristine.model.Finding.code(
-                    e.source,
-                    e.line,
-                    CHECK_ID,
-                    .Error,
-                    "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
-                ))
+            let facade: Option<str> = if e.target.ends_with(".py") {
+                has_py_facade(ddir, sources)
+            } else {
+                has_script_facade(ddir, sources)
+            }
+            if facade is .Some(fac) {
+                if e.target != fac {
+                    seen.insert(move key)
+                    out.push(pristine.model.Finding.code(
+                        e.source,
+                        e.line,
+                        CHECK_ID,
+                        .Error,
+                        "bypasses facade '${fac}' by importing internal module '${e.target}'; import from the directory facade instead",
+                    ))
+                }
             }
         }
     }
     out
+}
+
+pub fn detect_from_edges(
+    checked_paths: [str],
+    edges: [pristine.imports.ImportEdge],
+    sources: Map<str, pristine.imports.SourceFile>,
+) -> Vec<pristine.model.Finding> {
+    let empty_rust: Map<str, Vec<pristine.model.RustImport>> = Map.new()
+    detect_from_edges_with_rust_imports(checked_paths, edges, sources, empty_rust)
 }
 
 pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
@@ -221,16 +451,20 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
         sources.push(pristine.imports.SourceFile.new(p, content))
     }
     let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
+    let rust_imports_by_file: Map<str, Vec<pristine.model.RustImport>> = Map.new()
     ctx.outcomes.for_each { k, v =>
         if v is .Checked { checked } {
             outcomes.insert(k.clone(), checked.clone())
+            if !checked.rust_imports.is_empty() {
+                rust_imports_by_file.insert(k.clone(), checked.rust_imports.clone())
+            }
         }
     }
     let graph = pristine.imports.repository_import_graph(sources.view_of(), outcomes)
     let edges: Vec<pristine.imports.ImportEdge> = []
     for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
     for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
-    detect_from_edges(ctx.files.view_of(), edges.view_of(), graph.sources)
+    detect_from_edges_with_rust_imports(ctx.files.view_of(), edges.view_of(), graph.sources, rust_imports_by_file)
 }
 
 test "dep_8_flags_private_internal_import" {

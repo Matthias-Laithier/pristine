@@ -132,6 +132,11 @@ test "dep_13_flags_duplicate_route_literal_across_files" {
     let checked: Set<str> = Set.new()
     checked.insert("src/client_a.rs")
     checked.insert("src/client_b.rs")
+    let rfound = duplicate_findings(occ, checked)
+    assert rfound.len() == 2
+    assert rfound[0].severity == .Warning
+    assert rfound[0].path == "src/client_a.rs"
+    assert rfound[0].message == "contract literal '/api/v1/orders' is hardcoded in 2 files; define once in a shared contract module and import it"
     // Verify extract_contract_hits behavior for fetch('/api/v1/orders')
     let s1 = pristine.checks.composition.extract_contract_hits("src/a.ts", "fetch('/api/v1/orders')\n")
     let s2 = pristine.checks.composition.extract_contract_hits("src/b.ts", "fetch('/api/v1/orders')\n")

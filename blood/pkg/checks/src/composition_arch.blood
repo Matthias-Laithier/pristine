@@ -736,6 +736,19 @@ priv fn read_quoted_arg(text: str, pos: u64) -> Option<(str, u64)> {
     .Some((text[start..j].clone(), j + 1))
 }
 
+priv fn starts_with_at(text: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > text.len() {
+        return false
+    }
+    for k in 0..nlen {
+        if text.byte(pos + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.model.ContractHit> {
     let found: Vec<pristine.model.ContractHit> = []
     let i: u64 = 0
@@ -748,22 +761,24 @@ priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.mo
             i += 1
             continue
         }
-        let rest = cleaned[i..n].clone()
+        if b >= 128 {
+            i += 1
+            continue
+        }
         // Storage keys: localStorage/sessionStorage.(getItem|setItem|removeItem)('key')
-        if !is_python && (rest.starts_with("localStorage.") || rest.starts_with("sessionStorage.")) {
+        if !is_python && (b == 'l' || b == 's') && (starts_with_at(cleaned, i, "localStorage.") || starts_with_at(cleaned, i, "sessionStorage.")) {
             let is_prev_word = i > 0 && is_word_byte(cleaned.byte(i - 1))
             if !is_prev_word {
-                let dot = rest.find(".") catch { NotFound { .. } => rest.len() }
-                let after_dot = rest[(dot + 1)..rest.len()].clone()
-                let mlen: u64 = if after_dot.starts_with("getItem") || after_dot.starts_with("setItem") {
+                let prefix_len: u64 = if b == 'l' { 13 } else { 15 }
+                let mlen: u64 = if starts_with_at(cleaned, i + prefix_len, "getItem") || starts_with_at(cleaned, i + prefix_len, "setItem") {
                     7
-                } else if after_dot.starts_with("removeItem") {
+                } else if starts_with_at(cleaned, i + prefix_len, "removeItem") {
                     10
                 } else {
                     0
                 }
                 if mlen > 0 {
-                    if read_quoted_arg(cleaned, i + dot + 1 + mlen) is .Some((val, next_pos)) {
+                    if read_quoted_arg(cleaned, i + prefix_len + mlen) is .Some((val, next_pos)) {
                         record_contract_hit(mut found, "storage", val, line)
                         i = next_pos
                         continue
@@ -772,7 +787,7 @@ priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.mo
             }
         }
         // queryKey: ['key']
-        if !is_python && rest.starts_with("queryKey") {
+        if !is_python && b == 'q' && starts_with_at(cleaned, i, "queryKey") {
             let is_prev_word = i > 0 && is_word_byte(cleaned.byte(i - 1))
             if !is_prev_word {
                 let k = i + 8
@@ -799,7 +814,7 @@ priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.mo
             }
         }
         // fetch('/api/...')
-        if rest.starts_with("fetch") && (i == 0 || !is_word_byte(cleaned.byte(i - 1))) {
+        if b == 'f' && starts_with_at(cleaned, i, "fetch") && (i == 0 || !is_word_byte(cleaned.byte(i - 1))) {
             if read_quoted_arg(cleaned, i + 5) is .Some((val, _)) {
                 if is_route_value(val) {
                     record_contract_hit(mut found, "route", val, line)
@@ -827,11 +842,11 @@ priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.mo
             }
         }
         // emit/publish/subscribe('event.name')
-        let ev_len: u64 = if rest.starts_with("emit") {
+        let ev_len: u64 = if b == 'e' && starts_with_at(cleaned, i, "emit") {
             4
-        } else if rest.starts_with("publish") {
+        } else if b == 'p' && starts_with_at(cleaned, i, "publish") {
             7
-        } else if rest.starts_with("subscribe") {
+        } else if b == 's' && starts_with_at(cleaned, i, "subscribe") {
             9
         } else {
             0
@@ -848,9 +863,307 @@ priv fn scan_contract_literals(cleaned: str, is_python: bool) -> Vec<pristine.mo
     found
 }
 
+priv fn rust_contract_has_marker(text: str) -> bool {
+    text.contains("/api/")
+        || text.contains("/v")
+        || text.contains("emit")
+        || text.contains("publish")
+        || text.contains("subscribe")
+}
+
+priv fn read_rust_string_at(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    let i = pos
+    if i >= n {
+        return .None
+    }
+    if text.byte(i) == '"' {
+        let start = i + 1
+        let j = start
+        while j < n {
+            let c = text.byte(j)
+            if c == '\\' && j + 1 < n {
+                return .None
+            }
+            if c == '"' {
+                return .Some((text[start..j].clone(), j + 1))
+            }
+            j += 1
+        }
+        return .None
+    }
+    if text.byte(i) == 'r' {
+        let hashes: u64 = 0
+        let j = i + 1
+        while j < n && text.byte(j) == '#' {
+            hashes += 1
+            j += 1
+        }
+        if j >= n || text.byte(j) != '"' {
+            return .None
+        }
+        let start = j + 1
+        let k = start
+        while k < n {
+            if text.byte(k) == '"' {
+                let matched = true
+                for h in 0..hashes {
+                    if k + 1 + h >= n || text.byte(k + 1 + h) != '#' {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    return .Some((text[start..k].clone(), k + 1 + hashes))
+                }
+            }
+            k += 1
+        }
+    }
+    .None
+}
+
+priv fn read_rust_first_string_arg(text: str, pos: u64) -> Option<(str, u64)> {
+    let n = text.len()
+    let i = pos
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    if i >= n || text.byte(i) != '(' {
+        return .None
+    }
+    i += 1
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+        i += 1
+    }
+    read_rust_string_at(text, i)
+}
+
+priv fn rust_contract_kind(name: str) -> Option<str> {
+    if name == "get" || name == "post" || name == "put" || name == "patch" || name == "delete" || name == "route" || name == "fetch" {
+        .Some("route")
+    } else if name == "emit" || name == "publish" || name == "subscribe" {
+        .Some("event")
+    } else {
+        .None
+    }
+}
+
+priv fn rust_is_test_attr_body(body: str) -> bool {
+    let trimmed = body.trim()
+    trimmed == "test"
+        || trimmed.starts_with("test(")
+        || trimmed.contains("test)")
+        || (trimmed.starts_with("cfg(") && trimmed.contains("test") && !trimmed.contains("not(test)"))
+}
+
+priv fn scan_rust_contract_literals(text: str) -> Vec<pristine.model.ContractHit> {
+    let found: Vec<pristine.model.ContractHit> = []
+    if !rust_contract_has_marker(text) {
+        return found
+    }
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let depth: u64 = 0
+    let pending_test = false
+    let skip_depth: Option<u64> = .None
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        // Line comment
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        // Block comment
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                if text.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        // Attribute #[...] or #![...]
+        if b == '#' && i + 1 < n && (text.byte(i + 1) == '[' || (text.byte(i + 1) == '!' && i + 2 < n && text.byte(i + 2) == '[')) {
+            let is_inner = text.byte(i + 1) == '!'
+            let attr_line = line
+            let j = if is_inner { i + 3 } else { i + 2 }
+            let attr_start = j
+            let bdepth: u64 = 1
+            while j < n && bdepth > 0 {
+                let c = text.byte(j)
+                if c == '[' { bdepth += 1 }
+                else if c == ']' { bdepth -= 1 }
+                else if c == '\n' { line += 1 }
+                j += 1
+            }
+            let attr_end = if j > attr_start { j - 1 } else { attr_start }
+            let body = text[attr_start..attr_end].clone()
+            if rust_is_test_attr_body(body) {
+                if is_inner {
+                    if skip_depth.is_none() {
+                        if depth == 0 {
+                            return found
+                        }
+                        skip_depth = .Some(depth - 1)
+                    }
+                } else {
+                    pending_test = true
+                }
+            } else if skip_depth.is_none() && !pending_test {
+                // Route attributes like #[get("/api/v1/orders")] or #[actix_web::get("/api/v1/orders")]
+                let p_idx = body.find("(") catch { NotFound { .. } => body.len() }
+                let head = body[0..p_idx].clone().trim()
+                let name = head.clone()
+                let s: u64 = 0
+                while s + 1 < head.len() {
+                    if head.byte(s) == ':' && head.byte(s + 1) == ':' {
+                        name = head[(s + 2)..head.len()].clone()
+                        s += 2
+                    } else {
+                        s += 1
+                    }
+                }
+                if name == "get" || name == "post" || name == "put" || name == "patch" || name == "delete" || name == "route" {
+                    if p_idx < body.len() {
+                        if read_rust_first_string_arg(body, p_idx) is .Some((val, _)) {
+                            if is_route_value(val) {
+                                record_contract_hit(mut found, "route", val, attr_line)
+                            }
+                        }
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        // Skip string literals so keywords/braces inside strings don't corrupt depth
+        if b == '"' {
+            i += 1
+            while i < n {
+                let c = text.byte(i)
+                if c == '\\' && i + 1 < n {
+                    if text.byte(i + 1) == '\n' { line += 1 }
+                    i += 2
+                } else if c == '"' {
+                    i += 1
+                    break
+                } else {
+                    if c == '\n' { line += 1 }
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == 'r' && i + 1 < n && (text.byte(i + 1) == '#' || text.byte(i + 1) == '"') {
+            if i == 0 || !is_word_byte(text.byte(i - 1)) {
+                if read_rust_string_at(text, i) is .Some((val, next_i)) {
+                    for p in i..next_i {
+                        if text.byte(p) == '\n' { line += 1 }
+                    }
+                    let _ = val
+                    i = next_i
+                    continue
+                }
+            }
+        }
+        // Track braces for test module skipping
+        if b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            if skip_depth is .Some(sd) {
+                if depth <= sd {
+                    skip_depth = .None
+                }
+            }
+            i += 1
+            continue
+        }
+        if b == ';' && pending_test {
+            pending_test = false
+            i += 1
+            continue
+        }
+        // Char literal
+        if b == '\'' {
+            if i + 2 < n && text.byte(i + 1) == '\\' {
+                i += 4
+                continue
+            }
+            if i + 2 < n && text.byte(i + 2) == '\'' {
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+        // Identifiers: check `mod test(s)` and contract calls
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start = i
+            while i < n && is_word_byte(text.byte(i)) { i += 1 }
+            let ident = text[start..i].clone()
+            if skip_depth.is_some() {
+                continue
+            }
+            if pending_test {
+                if ident == "mod" || ident == "fn" || ident == "impl" || ident == "struct" || ident == "enum" || ident == "trait" || ident == "const" || ident == "static" {
+                    skip_depth = .Some(depth)
+                    pending_test = false
+                }
+                continue
+            }
+            if ident == "mod" {
+                let k = i
+                while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t') { k += 1 }
+                let ns = k
+                while k < n && is_word_byte(text.byte(k)) { k += 1 }
+                let mname = text[ns..k].clone()
+                if mname == "test" || mname == "tests" {
+                    let bpos = k
+                    while bpos < n && (text.byte(bpos) == ' ' || text.byte(bpos) == '\t' || text.byte(bpos) == '\n' || text.byte(bpos) == '\r') {
+                        bpos += 1
+                    }
+                    if bpos < n && text.byte(bpos) == '{' {
+                        skip_depth = .Some(depth)
+                    }
+                }
+                continue
+            }
+            if rust_contract_kind(ident) is .Some(kind) {
+                if read_rust_first_string_arg(text, i) is .Some((val, _)) {
+                    let valid = if kind == "route" { is_route_value(val) } else { is_event_value(val) }
+                    if valid {
+                        record_contract_hit(mut found, kind, val, line)
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
 pub fn extract_contract_hits(path: str, text: str) -> Vec<pristine.model.ContractHit> {
     if !is_contract_eligible(path) {
         return []
+    }
+    if path.ends_with(".rs") {
+        return scan_rust_contract_literals(text)
     }
     let is_python = path.ends_with(".py")
     let cleaned = if is_python {

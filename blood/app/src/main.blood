@@ -28,18 +28,116 @@ priv fn scope_error_report(diff: Option<str>) -> pristine.model.Report {
     unchecked_report(".", "could not resolve git changes for $scope")
 }
 
-priv fn cache_root_for_paths(paths: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    if paths.is_empty() {
-        return pristine.files.git_repo_root(".")
-    }
-    let anchor = anchor_path(paths)
-    let dir = if pristine.files.is_dir(anchor) {
-        anchor
+priv fn existing_dir_for_cache(cwd: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = if path.starts_with("/") {
+        path.clone()
     } else {
-        let par = pristine.files.dirname(anchor)
-        if par.is_empty() { "." } else { par }
+        pristine.files.join_path(cwd, path)
     }
-    pristine.files.git_repo_root(dir)
+    if !pristine.files.path_exists(full) {
+        return .None
+    }
+    let canonical = pristine.files.realpath(full)
+    if pristine.files.is_dir(canonical) {
+        .Some(canonical)
+    } else {
+        let par = pristine.files.dirname(canonical)
+        if par.is_empty() { .Some("/") } else { .Some(par) }
+    }
+}
+
+priv fn common_path(paths: [str]) -> Option<str> {
+    if paths.len() == 0 {
+        return .None
+    }
+    let prefix = paths[0].split("/")
+    for i in 1..paths.len() {
+        let cur = paths[i].split("/")
+        let limit = if prefix.len() < cur.len() { prefix.len() } else { cur.len() }
+        let matched: u64 = 0
+        while matched < limit && prefix[matched] == cur[matched] {
+            matched += 1
+        }
+        let next: Vec<str> = []
+        for j in 0..matched {
+            next.push(prefix[j].clone())
+        }
+        prefix = next
+    }
+    if prefix.len() == 0 {
+        return .None
+    }
+    let joined = std.text.join(prefix, "/")
+    if joined.is_empty() && paths[0].starts_with("/") {
+        .Some("/")
+    } else if joined.is_empty() {
+        .None
+    } else {
+        .Some(joined)
+    }
+}
+
+priv fn cache_root_for_paths(paths: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = pristine.files.realpath(pristine.files.current_dir())
+    let has_override = match std.sys.Env.var("PRISTINE_CACHE_DIR") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let target_dirs: Vec<str> = []
+    if paths.is_empty() {
+        target_dirs.push(cwd.clone())
+    } else {
+        for i in 0..paths.len() {
+            if existing_dir_for_cache(cwd, paths[i]) is .Some(d) {
+                target_dirs.push(d)
+            }
+        }
+    }
+    if target_dirs.is_empty() {
+        return .None
+    }
+    let first_repo = pristine.files.git_repo_root(target_dirs[0])
+    if first_repo is .Some(repo0) {
+        let repo0_canon = pristine.files.realpath(repo0)
+        let all_same = true
+        for i in 1..target_dirs.len() {
+            match pristine.files.git_repo_root(target_dirs[i]) {
+                .Some(ri) => {
+                    if pristine.files.realpath(ri) != repo0_canon {
+                        all_same = false
+                        break
+                    }
+                },
+                .None => {
+                    all_same = false
+                    break
+                },
+            }
+        }
+        if all_same {
+            return .Some(repo0_canon)
+        }
+    }
+    let any_repo = first_repo.is_some()
+    if !any_repo {
+        for i in 1..target_dirs.len() {
+            if pristine.files.git_repo_root(target_dirs[i]).is_some() {
+                any_repo = true
+                break
+            }
+        }
+    }
+    if any_repo && !has_override {
+        return .None
+    }
+    let .Some(common) = common_path(target_dirs.view_of()) else {
+        return .None
+    }
+    if has_override || target_dirs.contains(common) || common == cwd || common.starts_with("${cwd}/") {
+        .Some(common)
+    } else {
+        .None
+    }
 }
 
 priv fn check_usage_error(args: CheckArgs) -> Option<u8> needs { std.sys.Stdio } {

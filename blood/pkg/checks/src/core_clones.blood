@@ -558,6 +558,178 @@ priv fn fn_display_name(parsed: pristine.syntax.ParsedFile, fn_node: u32) -> str
     found ?? "<anonymous>"
 }
 
+priv fn py_expr_name(parsed: pristine.syntax.ParsedFile, node: u32) -> Option<str> {
+    let kind = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if kind == "identifier" {
+        return .Some(pristine.syntax.ParsedFile.text_of(parsed, node))
+    }
+    if kind == "attribute" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "attribute") is .Some(attr) {
+            return .Some(pristine.syntax.ParsedFile.text_of(parsed, attr))
+        }
+    }
+    if kind == "subscript" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "value") is .Some(val) {
+            return py_expr_name(parsed, val)
+        }
+    }
+    if kind == "call" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") is .Some(f) {
+            return py_expr_name(parsed, f)
+        }
+    }
+    .None
+}
+
+priv fn py_is_protocol_class(parsed: pristine.syntax.ParsedFile, cls: u32) -> bool {
+    let .Some(supers) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") else {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, supers)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "keyword_argument" {
+            continue
+        }
+        if py_expr_name(parsed, kids[i]) == .Some("Protocol") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_in_protocol_class(parsed: pristine.syntax.ParsedFile, fn_node: u32) -> bool {
+    let cur_opt = pristine.syntax.ParsedFile.parent_of(parsed, fn_node)
+    while cur_opt is .Some(cur) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, cur) == "class_definition" && py_is_protocol_class(parsed, cur) {
+            return true
+        }
+        cur_opt = pristine.syntax.ParsedFile.parent_of(parsed, cur)
+    }
+    false
+}
+
+priv fn py_has_exempt_decorator(parsed: pristine.syntax.ParsedFile, fn_node: u32) -> bool {
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, fn_node) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "decorated_definition" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "decorator" {
+            continue
+        }
+        let dec_kids = pristine.syntax.ParsedFile.named_children(parsed, kids[i])
+        if dec_kids.len() == 0 {
+            continue
+        }
+        let name = py_expr_name(parsed, dec_kids[0])
+        if name == .Some("overload") || name == .Some("abstractmethod") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn py_is_str_constant(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let raw = pristine.syntax.ParsedFile.text_of(parsed, node)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\'' || b == '"' {
+            return true
+        }
+        if b == 'b' || b == 'B' || b == 'f' || b == 'F' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn py_is_docstring_statement(parsed: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let candidate = if pristine.syntax.ParsedFile.kind_of(parsed, node) == "expression_statement" {
+        let .Some(first) = pristine.syntax.ParsedFile.first_named_child(parsed, node) else {
+            return false
+        }
+        first
+    } else {
+        node
+    }
+    let ck = pristine.syntax.ParsedFile.kind_of(parsed, candidate)
+    if ck == "docstring" {
+        true
+    } else if ck == "string" {
+        py_is_str_constant(parsed, candidate)
+    } else if ck == "concatenated_string" {
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, candidate)
+        for i in 0..kids.len() {
+            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "string" && !py_is_str_constant(parsed, kids[i]) {
+                return false
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn py_body_statements(parsed: pristine.syntax.ParsedFile, fn_node: u32) -> Vec<u32> {
+    let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, fn_node, "body") else {
+        return []
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    let stmts: Vec<u32> = []
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) != "comment" {
+            stmts.push(kids[i])
+        }
+    }
+    if stmts.len() > 0 && py_is_docstring_statement(parsed, stmts[0]) {
+        let rest: Vec<u32> = Vec.with_capacity(stmts.len() - 1)
+        for i in 1..stmts.len() {
+            rest.push(stmts[i])
+        }
+        return rest
+    }
+    stmts
+}
+
+priv fn py_is_long_body(parsed: pristine.syntax.ParsedFile, stmts: [u32], minimum: u64) -> bool {
+    let remaining = minimum
+    let stack_nodes: Vec<u32> = []
+    let stack_is_stmt: Vec<bool> = []
+    for i in 0..stmts.len() {
+        stack_nodes.push(stmts[i])
+        stack_is_stmt.push(true)
+    }
+    while stack_nodes.len() > 0 {
+        let cur = stack_nodes.pop() catch { NotFound { .. } => break }
+        let is_stmt = stack_is_stmt.pop() catch { NotFound { .. } => break }
+        if is_stmt {
+            if remaining <= 1 {
+                return true
+            }
+            remaining -= 1
+        }
+        let is_block = pristine.syntax.ParsedFile.kind_of(parsed, cur) == "block"
+        let kids = pristine.syntax.ParsedFile.named_children(parsed, cur)
+        for i in 0..kids.len() {
+            let child = kids[i]
+            if !is_block {
+                stack_nodes.push(child)
+                stack_is_stmt.push(false)
+            } else {
+                let ck = pristine.syntax.ParsedFile.kind_of(parsed, child)
+                if ck != "comment" && ck != "case_clause" {
+                    stack_nodes.push(child)
+                    stack_is_stmt.push(true)
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Extracts exact clone block records for Python, JS/TS, Rust, and Blood files.
 pub fn extract_clone_blocks(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.CloneBlockRecord> {
     if parsed.is_test || pristine.syntax.ParsedFile.has_error(parsed) {
@@ -566,16 +738,33 @@ pub fn extract_clone_blocks(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.
     let out: Vec<pristine.model.CloneBlockRecord> = []
     let fns = pristine.syntax.ParsedFile.nodes_of_any(parsed, function_kinds_for(parsed.language))
     let ignored = ignored_kinds_for(parsed.language)
+    let is_py = parsed.language == .Python
     for i in 0..fns.len() {
         let fn_node = fns[i]
         if is_in_any_test_scope(parsed, fn_node) {
             continue
         }
-        let .Some((body, _)) = long_function_body(parsed, fn_node) else {
-            continue
-        }
         let buf = std.bytes.Bytes.new()
-        hash_body_exact_into(parsed, body, ignored, mut buf)
+        if is_py {
+            if py_in_protocol_class(parsed, fn_node) || py_has_exempt_decorator(parsed, fn_node) {
+                continue
+            }
+            let stmts = py_body_statements(parsed, fn_node)
+            if !py_is_long_body(parsed, stmts.view_of(), MINIMUM_STATEMENTS) {
+                continue
+            }
+            for j in 0..stmts.len() {
+                if j > 0 {
+                    buf.push_byte('\n')
+                }
+                hash_body_exact_into(parsed, stmts[j], ignored, mut buf)
+            }
+        } else {
+            let .Some((body, _)) = long_function_body(parsed, fn_node) else {
+                continue
+            }
+            hash_body_exact_into(parsed, body, ignored, mut buf)
+        }
         let exact = sha256_hex(buf.view_of())
         let name = fn_display_name(parsed, fn_node)
         let line = pristine.syntax.ParsedFile.line_of(parsed, fn_node)

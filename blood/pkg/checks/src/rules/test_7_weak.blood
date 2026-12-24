@@ -116,13 +116,96 @@ priv fn file_name(path: str) -> str {
     if parts.len() == 0 { path.clone() } else { parts[parts.len() - 1].clone() }
 }
 
+priv fn py_parse_int(raw: str) -> Option<i64> {
+    if raw.is_empty() {
+        return .None
+    }
+    let s = raw.clone()
+    let neg = false
+    if s.starts_with("-") {
+        neg = true
+        s = s[1..s.len()].clone()
+    } else if s.starts_with("+") {
+        s = s[1..s.len()].clone()
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let val: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            continue
+        }
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_i64()
+    }
+    .Some(if neg { -val } else { val })
+}
+
+priv fn is_nonempty_iterable(parsed: pristine.syntax.ParsedFile, node_opt: Option<u32>) -> bool {
+    let .Some(node) = node_opt else {
+        return false
+    }
+    let k = pristine.syntax.ParsedFile.kind_of(parsed, node)
+    if k == "parenthesized_expression" && pristine.syntax.ParsedFile.node(parsed, node).named_child_count == 1 {
+        return is_nonempty_iterable(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, node))
+    }
+    if k == "tuple" || k == "list" || k == "set" || k == "dictionary" || k == "array" {
+        return pristine.syntax.ParsedFile.node(parsed, node).named_child_count > 0
+    }
+    if k == "call" {
+        let .Some(fn_node) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "function") else {
+            return false
+        }
+        let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, node, "arguments") else {
+            return false
+        }
+        let fname = pristine.syntax.ParsedFile.text_of(parsed, fn_node)
+        if fname == "enumerate" || fname == "reversed" {
+            return is_nonempty_iterable(parsed, pristine.syntax.ParsedFile.first_named_child(parsed, args))
+        }
+        if fname != "range" {
+            return false
+        }
+        let akids = pristine.syntax.ParsedFile.named_children(parsed, args)
+        if akids.len() == 1 {
+            if py_parse_int(pristine.syntax.ParsedFile.text_of(parsed, akids[0])) is .Some(v) {
+                return v > 0
+            }
+        } else if akids.len() == 2 {
+            if py_parse_int(pristine.syntax.ParsedFile.text_of(parsed, akids[0])) is .Some(start) {
+                if py_parse_int(pristine.syntax.ParsedFile.text_of(parsed, akids[1])) is .Some(stop) {
+                    return stop > start
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_effective_guard(parsed: pristine.syntax.ParsedFile, parent: u32, guard_kinds: [str]) -> bool {
+    let pk = pristine.syntax.ParsedFile.kind_of(parsed, parent)
+    if !str_in(guard_kinds, pk) {
+        return false
+    }
+    if (pk == "for_statement" || pk == "for_in_statement")
+        && is_nonempty_iterable(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, parent, "right"))
+    {
+        return false
+    }
+    true
+}
+
 priv fn is_guarded(parsed: pristine.syntax.ParsedFile, node: u32, owner: u32, guard_kinds: [str]) -> bool {
     let cur = pristine.syntax.ParsedFile.parent_of(parsed, node)
     while cur is .Some(nid) {
         if nid == owner {
             break
         }
-        if str_in(guard_kinds, pristine.syntax.ParsedFile.kind_of(parsed, nid)) {
+        if is_effective_guard(parsed, nid, guard_kinds) {
             return true
         }
         cur = pristine.syntax.ParsedFile.parent_of(parsed, nid)
@@ -575,6 +658,39 @@ priv fn py_is_existence_assert(parsed: pristine.syntax.ParsedFile, stmt: u32) ->
     false
 }
 
+priv fn py_direct_enclosing_class(parsed: pristine.syntax.ParsedFile, func: u32) -> Option<u32> {
+    let stmt = match pristine.syntax.ParsedFile.parent_of(parsed, func) {
+        .Some(p) => if pristine.syntax.ParsedFile.kind_of(parsed, p) == "decorated_definition" { p } else { func },
+        .None => func,
+    }
+    let .Some(body) = pristine.syntax.ParsedFile.parent_of(parsed, stmt) else { return .None }
+    if pristine.syntax.ParsedFile.kind_of(parsed, body) != "block" { return .None }
+    let .Some(owner) = pristine.syntax.ParsedFile.parent_of(parsed, body) else { return .None }
+    if pristine.syntax.ParsedFile.kind_of(parsed, owner) == "class_definition" { .Some(owner) } else { .None }
+}
+
+priv fn py_fn_has_evidence(parsed: pristine.syntax.ParsedFile, body: u32, bindings: Map<str, str>) -> bool {
+    if pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, body, ["assert_statement"]).len() > 0 {
+        return true
+    }
+    let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, body, ["call"])
+    for j in 0..calls.len() {
+        let callee = pristine.syntax.callee_of(parsed, calls[j])
+        let method = last_segment(callee, ".")
+        let q = pristine.syntax.python_qualified_callee(callee, bindings) ?? ""
+        if str_in(PY_MOCK_ASSERTIONS, method)
+            || q == "pytest.raises" || q == "pytest.warns" || q == "pytest.fail"
+            || callee == "pytest.raises" || callee == "pytest.warns" || callee == "pytest.fail"
+            || (callee.starts_with("self.") && (method.starts_with("assert") || method == "fail"))
+            || trim_leading_underscores(method).starts_with("assert_")
+            || trim_leading_underscores(method).starts_with("expect_")
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
     if !parsed.is_test {
         return []
@@ -593,6 +709,29 @@ priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
             break
         }
     }
+    let module_helpers: Set<str> = Set.new()
+    let class_helpers: Map<u32, Set<str>> = Map.new()
+    if any_marker {
+        for i in 0..funcs.len() {
+            let f = funcs[i]
+            let .Some(n) = pristine.syntax.ParsedFile.child_by_field(parsed, f, "name") else { continue }
+            let nm = pristine.syntax.ParsedFile.text_of(parsed, n)
+            if nm.is_empty() || nm.starts_with("test_") { continue }
+            let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, f, "body") else { continue }
+            if py_fn_has_evidence(parsed, body, bindings) {
+                match py_direct_enclosing_class(parsed, f) {
+                    .Some(cls) => {
+                        let s = class_helpers.lookup(cls) ?? Set.new()
+                        s.insert("self.${nm}")
+                        class_helpers.insert(cls, s)
+                    }
+                    .None => {
+                        module_helpers.insert(nm)
+                    }
+                }
+            }
+        }
+    }
     for i in 0..funcs.len() {
         let f = funcs[i]
         let .Some(n) = pristine.syntax.ParsedFile.child_by_field(parsed, f, "name") else {
@@ -609,6 +748,10 @@ priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
         let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, f, "body") else {
             continue
         }
+        let cls_helpers: Option<Set<str>> = match py_direct_enclosing_class(parsed, f) {
+            .Some(cls) => class_helpers.lookup(cls),
+            .None => .None,
+        }
         let asserts = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, body, ["assert_statement"])
         let calls = pristine.syntax.ParsedFile.typed_subtree_nodes(parsed, body, ["call"])
         let direct_count: u64 = 0
@@ -622,6 +765,10 @@ priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
             let callee = pristine.syntax.callee_of(parsed, c)
             let method = last_segment(callee, ".")
             let q = pristine.syntax.python_qualified_callee(callee, bindings) ?? ""
+            let is_cls_helper = match cls_helpers {
+                .Some(s) => s.contains(callee),
+                .None => false,
+            }
             if str_in(PY_MOCK_ASSERTIONS, method) {
                 mock_count += 1
                 evidence_nodes.push(c)
@@ -630,6 +777,8 @@ priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
                 || (callee.starts_with("self.") && (method.starts_with("assert") || method == "fail"))
                 || trim_leading_underscores(method).starts_with("assert_")
                 || trim_leading_underscores(method).starts_with("expect_")
+                || module_helpers.contains(callee)
+                || is_cls_helper
             {
                 direct_count += 1
                 evidence_nodes.push(c)
@@ -697,6 +846,31 @@ priv fn script_is_existence_chain(last: str, negated: bool) -> bool {
         || ((last == "toBeNull" || last == "toBeUndefined" || last == "toBeFalsy") && negated)
 }
 
+priv fn script_is_existence_expect(parsed: pristine.syntax.ParsedFile, call: u32, last: str, negated: bool) -> bool {
+    if script_is_existence_chain(last, negated) {
+        return true
+    }
+    if last != "toEqual" && last != "toStrictEqual" && last != "toMatchObject" {
+        return false
+    }
+    let cur = pristine.syntax.ParsedFile.parent_of(parsed, call)
+    while cur is .Some(anc) {
+        if pristine.syntax.ParsedFile.kind_of(parsed, anc) == "call_expression" {
+            let .Some(args) = pristine.syntax.ParsedFile.child_by_field(parsed, anc, "arguments") else {
+                return false
+            }
+            if pristine.syntax.ParsedFile.node(parsed, args).named_child_count == 1 {
+                if pristine.syntax.ParsedFile.first_named_child(parsed, args) is .Some(arg) {
+                    return pristine.syntax.ParsedFile.text_of(parsed, arg) == "expect.anything()"
+                }
+            }
+            return false
+        }
+        cur = pristine.syntax.ParsedFile.parent_of(parsed, anc)
+    }
+    false
+}
+
 priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
     if !parsed.is_test || !pristine.checks.testing.has_script_test_suffix(parsed.path) {
         return []
@@ -708,16 +882,63 @@ priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
     if tests.callbacks.len() == 0 {
         return []
     }
+    let calls = pristine.syntax.ParsedFile.nodes_of(parsed, "call_expression")
+    let helper_names: Vec<str> = []
+    let helper_starts: Vec<u32> = []
+    let helper_ends: Vec<u32> = []
+    if parsed.text.contains("function") || parsed.text.contains("=>") {
+        let hnodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, ["function_declaration", "variable_declarator"])
+        for i in 0..hnodes.len() {
+            let h = hnodes[i]
+            let hk = pristine.syntax.ParsedFile.kind_of(parsed, h)
+            let owner_opt: Option<u32> = if hk == "function_declaration" {
+                .Some(h)
+            } else {
+                pristine.syntax.ParsedFile.child_by_field(parsed, h, "value")
+            }
+            let .Some(owner) = owner_opt else { continue }
+            let .Some(name_node) = pristine.syntax.ParsedFile.child_by_field(parsed, h, "name") else { continue }
+            let ok = pristine.syntax.ParsedFile.kind_of(parsed, owner)
+            if (ok == "function_declaration" || ok == "arrow_function" || ok == "function_expression")
+                && pristine.syntax.ParsedFile.kind_of(parsed, name_node) == "identifier"
+            {
+                let info = pristine.syntax.ParsedFile.node(parsed, owner)
+                helper_names.push(pristine.syntax.ParsedFile.text_of(parsed, name_node))
+                helper_starts.push(info.start_byte)
+                helper_ends.push(info.end_byte)
+            }
+        }
+    }
+    let asserting_locals: Set<str> = Set.new()
+    for i in 0..calls.len() {
+        let c = calls[i]
+        let callee = pristine.syntax.callee_of(parsed, c)
+        let is_assert = str_in(EXPECT_CALLEES, callee) || callee == "assert" || callee.starts_with("assert.")
+        if is_assert {
+            let ci = pristine.syntax.ParsedFile.node(parsed, c)
+            for h in 0..helper_names.len() {
+                if ci.start_byte >= helper_starts[h] && ci.end_byte <= helper_ends[h] {
+                    asserting_locals.insert(helper_names[h].clone())
+                }
+            }
+        }
+    }
     let out: Vec<pristine.model.Finding> = []
     for i in 0..tests.callbacks.len() {
         let cb = tests.callbacks[i]
-        let calls = pristine.checks.testing.owned_calls(parsed, cb)
+        let cbi = pristine.syntax.ParsedFile.node(parsed, cb)
         let expects: Vec<(u32, str, bool)> = []
         let others: Vec<u32> = []
         for j in 0..calls.len() {
             let c = calls[j]
+            let ci = pristine.syntax.ParsedFile.node(parsed, c)
+            if ci.start_byte < cbi.start_byte || ci.end_byte > cbi.end_byte {
+                continue
+            }
             let callee = pristine.syntax.callee_of(parsed, c)
-            if str_in(EXPECT_CALLEES, callee) {
+            if asserting_locals.contains(callee) {
+                others.push(c)
+            } else if str_in(EXPECT_CALLEES, callee) {
                 let (last, neg) = script_matcher_chain(parsed, c)
                 expects.push((c, last, neg))
             } else if callee == "assert" || callee.starts_with("assert.") {
@@ -737,7 +958,7 @@ priv fn run_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
             let all_g = true
             for j in 0..expects.len() {
                 let (nid, last, neg) = expects[j]
-                if !script_is_existence_chain(last, neg) {
+                if !script_is_existence_expect(parsed, nid, last, neg) {
                     all_exist = false
                 }
                 if !last.starts_with("toHaveBeenCalled") && !last.starts_with("toBeCalled") {

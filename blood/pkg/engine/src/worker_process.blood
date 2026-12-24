@@ -272,70 +272,54 @@ priv fn process_chunk(
         .Ok(c) => c,
         .Err(_) => return unstartable_results(paths),
     }
-    let idx: u64 = 0
-    let active_opt: Option<std.sys.IoChild> = .Some(first)
-    let configured = false
-    let _final = process_chunk_rec(exe, env, paths, only, fact_mask, idx, active_opt, configured, mut pending_out, mut results)
-    results
-}
-
-priv fn process_chunk_rec(
-    exe: str,
-    env: Vec<str>,
-    paths: Vec<str>,
-    only: Vec<str>,
-    fact_mask: u64,
-    idx: u64,
-    move child_opt: Option<std.sys.IoChild>,
-    configured: bool,
-    mut pending_out: std.bytes.Bytes,
-    mut results: Vec<(str, pristine.model.Outcome, Option<[u8; 32]>)>,
-) -> () needs { std.sys.Process, std.sys.Clock } {
-    if idx >= paths.len() {
-        match child_opt {
-            .Some(active) => shutdown_worker(move active),
-            .None => {},
+    loop (idx: u64 = 0, child_opt: Option<std.sys.IoChild> = .Some(first), configured: bool = false) {
+        if idx >= paths.len() {
+            match move child_opt {
+                .Some(active) => shutdown_worker(move active),
+                .None => {},
+            }
+            break
         }
-        return ()
+        let p = paths[idx].clone()
+        let active_opt: Option<std.sys.IoChild> = match move child_opt {
+            .Some(c) => .Some(c),
+            .None => {
+                pending_out.clear()
+                match spawn_worker_child(exe, env) {
+                    .Ok(c) => .Some(c),
+                    .Err(_) => .None,
+                }
+            },
+        }
+        match move active_opt {
+            .Some(active) => {
+                let cfg: Option<(Vec<str>, u64)> = if configured {
+                    .None
+                } else {
+                    .Some((only.clone(), fact_mask))
+                }
+                let deadline = std.sys.Clock.now() + WORKER_DEADLINE_NS
+                let rep_opt = child_exchange_one(mut active, mut pending_out, p, cfg, deadline)
+                match rep_opt {
+                    .Some(rep) => {
+                        results.push((p, rep.outcome, rep.digest))
+                        continue(idx + 1, .Some(active), true)
+                    },
+                    .None => {
+                        std.sys.IoChild.abort(move active)
+                        pending_out.clear()
+                        results.push((p, .Unchecked { reason: LOST_FILE_REASON }, .None))
+                        continue(idx + 1, .None, false)
+                    },
+                }
+            },
+            .None => {
+                results.push((p, .Unchecked { reason: UNSTARTABLE_WORKER_REASON }, .None))
+                continue(idx + 1, .None, false)
+            },
+        }
     }
-    let p = paths[idx].clone()
-    let active_opt: Option<std.sys.IoChild> = match child_opt {
-        .Some(c) => .Some(c),
-        .None => {
-            pending_out.clear()
-            match spawn_worker_child(exe, env) {
-                .Ok(c) => .Some(c),
-                .Err(_) => .None,
-            }
-        },
-    }
-    match active_opt {
-        .Some(active) => {
-            let cfg: Option<(Vec<str>, u64)> = if configured {
-                .None
-            } else {
-                .Some((only.clone(), fact_mask))
-            }
-            let deadline = std.sys.Clock.now() + WORKER_DEADLINE_NS
-            let rep_opt = child_exchange_one(mut active, mut pending_out, p, cfg, deadline)
-            match rep_opt {
-                .Some(rep) => {
-                    results.push((p, rep.outcome, rep.digest))
-                    process_chunk_rec(exe, env, paths, only, fact_mask, idx + 1, .Some(active), true, mut pending_out, mut results)
-                },
-                .None => {
-                    std.sys.IoChild.abort(move active)
-                    pending_out.clear()
-                    results.push((p, .Unchecked { reason: LOST_FILE_REASON }, .None))
-                    process_chunk_rec(exe, env, paths, only, fact_mask, idx + 1, .None, false, mut pending_out, mut results)
-                },
-            }
-        },
-        .None => {
-            results.push((p, .Unchecked { reason: UNSTARTABLE_WORKER_REASON }, .None))
-            process_chunk_rec(exe, env, paths, only, fact_mask, idx + 1, .None, false, mut pending_out, mut results)
-        },
-    }
+    results
 }
 
 pub fn inspect_files_process(

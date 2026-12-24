@@ -22,7 +22,8 @@ def run_git(directory: Path, *arguments: str) -> None:
 
 
 def run_rust(profile: str, *arguments: str) -> tuple[int, str]:
-    binary = Path(__file__).parents[1] / "target" / profile / ("pristine.exe" if os.name == "nt" else "pristine")
+    override = os.environ.get("PRISTINE_BIN")
+    binary = Path(override) if override else Path(__file__).parents[1] / "target" / profile / ("pristine.exe" if os.name == "nt" else "pristine")
     result = subprocess.run(
         [str(binary), *arguments],
         capture_output=True,

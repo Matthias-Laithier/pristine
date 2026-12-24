@@ -232,6 +232,54 @@ test "parser sets HAS_ERROR on invalid syntax" {
     let r2 = parse_blood("fn unclosed() { let x = 1")
     assert r2.has_error()
     check_invariants(r2)
+
+    let r3 = parse_blood("Foo { bar: 1 }")
+    assert r3.has_error()
+    check_invariants(r3)
+}
+
+test "parser handles blood 0.0.19 edge cases" {
+    let src = r#"
+namespace demo.edges
+
+pub fn run(
+    scope: u64,
+    cb: |str, u64| -> Result<Vec<u8>, str>,
+    no_arg: || -> bool,
+) -> u64 {
+    let _ = std.r#test.TempDir.with_prefix("x")
+    let label = match scope {
+        0 => "zero",
+        _ => "many",
+    }
+    let _ = label
+    let ok = match no_arg() {
+        true => true,
+        false => assert false,
+    }
+    let _ = ok
+    if scope == 0 || scope == 1 {
+        scope {
+            let _ = cb("a", scope)
+        }
+    }
+    scope
+}
+"#
+    let res = parse_blood(src)
+    assert !res.has_error()
+    check_invariants(res)
+    assert count_kind(res, BK_SCOPE_EXPRESSION) == 1
+
+    let manifest = "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"regex\", source: .Blood }\n    ]\n}\n"
+    let r_manifest = parse_blood(manifest)
+    assert !r_manifest.has_error()
+    check_invariants(r_manifest)
+
+    let ws = "Workspace {\n    members: [\n        \"app\"\n        \"pkg/*\"\n    ]\n}\n"
+    let r_ws = parse_blood(ws)
+    assert !r_ws.has_error()
+    check_invariants(r_ws)
 }
 
 test "parser self-parses blood_nodes and blood_lexer cleanly" {

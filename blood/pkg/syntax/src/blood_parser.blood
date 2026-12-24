@@ -377,6 +377,17 @@ priv fn Parser.parse_type_inner(mut p: Parser) {
         p.skip_balanced(.LBracket, .RBracket)
     } else if p.at(.LBrace) {
         p.skip_balanced(.LBrace, .RBrace)
+    } else if p.at(.Pipe) {
+        p.bump()
+        while !p.is_eof() && !p.at(.Pipe) {
+            if p.at(.LParen) { p.skip_balanced(.LParen, .RParen) }
+            else if p.at(.LBracket) { p.skip_balanced(.LBracket, .RBracket) }
+            else if p.at(.LBrace) { p.skip_balanced(.LBrace, .RBrace) }
+            else { p.bump() }
+        }
+        if p.at(.Pipe) { p.bump() }
+    } else if p.at(.PipePipe) {
+        p.bump()
     } else if p.at_kw("fn") {
         p.bump()
         if p.at(.LParen) { p.skip_balanced(.LParen, .RParen) }
@@ -808,6 +819,10 @@ priv fn Parser.parse_layer_item(mut p: Parser) {
     p.close_node(n)
 }
 
+priv fn Parser.parse_manifest_brace_body(mut p: Parser) {
+    p.skip_balanced(.LBrace, .RBrace)
+}
+
 priv fn Parser.parse_bundle_item(mut p: Parser) {
     let n = p.open_node(BK_BUNDLE_ITEM, BF_NONE, FLAG_NAMED)
     p.bump()
@@ -904,6 +919,11 @@ priv fn Parser.parse_item(mut p: Parser) {
         p.parse_layer_item()
     } else if p.at_kw("bundle") {
         p.parse_bundle_item()
+    } else if (p.at_kw("Package") || p.at_kw("Workspace")) && p.tok_at(1).kind == .LBrace {
+        let sl = p.open_node(BK_STRUCT_EXPRESSION, BF_NONE, FLAG_NAMED)
+        p.bump_ident(BF_NAME)
+        p.parse_manifest_brace_body()
+        p.close_node(sl)
     } else if p.at_kw("test") {
         p.parse_test_item(BK_TEST_ITEM)
     } else if p.at_kw("prop") {

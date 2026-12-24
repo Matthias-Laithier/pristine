@@ -114,10 +114,13 @@ priv fn starts_scope(
         && is_bound_function(parsed, pristine.syntax.ParsedFile.parent_of(parsed, node))
 }
 
-priv fn nesting_kinds() -> Vec<str> {
+priv fn nesting_kinds(is_blood: bool) -> Vec<str> {
     let out: Vec<str> = []
     let levels = pristine.syntax.LEVEL_KINDS
     for i in 0..levels.len() {
+        if !is_blood && levels[i] == "try_expression" {
+            continue
+        }
         out.push(levels[i].clone())
     }
     let named = pristine.syntax.NAMED_FUNCTION_KINDS
@@ -168,7 +171,7 @@ pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
         depth: 0,
     }]
 
-    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, nesting_kinds())
+    let nodes = pristine.syntax.ParsedFile.nodes_of_any(parsed, nesting_kinds(parsed.language == .Blood))
     for i in 0..nodes.len() {
         let nid = nodes[i]
         let n = pristine.syntax.ParsedFile.node(parsed, nid)

@@ -77,6 +77,29 @@ priv fn record_site(
     sites.insert(site_key.clone(), move mods)
 }
 
+priv fn nearest_manifest_root(path: str, manifest_name: str) -> str needs { std.sys.Fs } {
+    let dir = pristine.imports.dirname(path)
+    let cur = dir.clone()
+    loop {
+        let cand = if cur.is_empty() { manifest_name.clone() } else { "${cur}/${manifest_name}" }
+        if pristine.files.is_file(cand) {
+            return cur
+        }
+        let git_path = if cur.is_empty() { ".git" } else { "${cur}/.git" }
+        if pristine.files.path_exists(git_path) {
+            return ""
+        }
+        if cur.is_empty() || cur == "/" || cur == "." {
+            return ""
+        }
+        let parent = pristine.imports.dirname(cur)
+        if parent == cur {
+            return ""
+        }
+        cur = parent
+    }
+}
+
 pub fn findings_for_sites(
     sites: Map<str, Map<str, u64>>,
     checked: Set<str>,
@@ -86,8 +109,11 @@ pub fn findings_for_sites(
         if mods.len() < 2 {
             return
         }
-        let sep = site_key.find("\u{0}") catch { NotFound { .. } => return }
-        let key = site_key[(sep + 1)..site_key.len()].clone()
+        let parts = site_key.split("\u{0}")
+        if parts.len() < 2 {
+            return
+        }
+        let key = parts[parts.len() - 1]
         let mkeys = mods.keys_view()
         for i in 0..mkeys.len() {
             let p = mkeys[i]
@@ -127,6 +153,7 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
         }
         checked.insert(p.clone())
         let family = lang_family(p)
+        let manifest_name = if family == "rust" { "Cargo.toml" } else { "pyproject.toml" }
         let cached: Option<pristine.model.SingletonFacts> = match ctx.outcomes.get_view(p) {
             .Some(.Checked { checked: co }) => co.singleton_facts.clone(),
             _ => .None,
@@ -144,10 +171,13 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
             },
         }
         if facts_opt is .Some(facts) {
-            for j in 0..facts.items.len() {
-                let item = facts.items[j]
-                let site_key = "${family}\u{0}${item.specifier}"
-                record_site(mut sites, site_key, p, item.line)
+            if !facts.items.is_empty() {
+                let root = nearest_manifest_root(p, manifest_name)
+                for j in 0..facts.items.len() {
+                    let item = facts.items[j]
+                    let site_key = "${root}\u{0}${family}\u{0}${item.specifier}"
+                    record_site(mut sites, site_key, p, item.line)
+                }
             }
         }
     }

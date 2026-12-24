@@ -10,8 +10,14 @@ priv const EXEMPT_FOLDERS: [str; 10] = [
     "alembic", "generated", "vendored", "stories", "fixtures", "examples", "scripts", "template", "templates", "migrations",
 ]
 
+priv const PY_MANIFESTS: [str; 3] = ["pyproject.toml", "setup.py", "setup.cfg"]
+priv const TS_MANIFESTS: [str; 2] = ["package.json", "tsconfig.json"]
+priv const RUST_MANIFESTS: [str; 1] = ["Cargo.toml"]
+priv const BLOOD_MANIFESTS: [str; 2] = ["package.blood", "workspace.blood"]
+
 priv struct TypeRecord {
     ecosystem: str
+    root: str
     path: str
     name: str
     line: u64
@@ -140,8 +146,81 @@ priv fn same_vec(a: [str], b: [str]) -> bool {
     true
 }
 
+priv fn has_manifest_in(dir: str, eco: str) -> bool needs { std.sys.Fs } {
+    if eco == "python" {
+        for i in 0..PY_MANIFESTS.len() {
+            if pristine.files.is_file(pristine.files.join_path(dir, PY_MANIFESTS[i])) {
+                return true
+            }
+        }
+        false
+    } else if eco == "typescript" {
+        for i in 0..TS_MANIFESTS.len() {
+            if pristine.files.is_file(pristine.files.join_path(dir, TS_MANIFESTS[i])) {
+                return true
+            }
+        }
+        false
+    } else if eco == "rust" {
+        for i in 0..RUST_MANIFESTS.len() {
+            if pristine.files.is_file(pristine.files.join_path(dir, RUST_MANIFESTS[i])) {
+                return true
+            }
+        }
+        false
+    } else if eco == "blood" {
+        for i in 0..BLOOD_MANIFESTS.len() {
+            if pristine.files.is_file(pristine.files.join_path(dir, BLOOD_MANIFESTS[i])) {
+                return true
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn nearest_manifest_root(
+    path: str,
+    eco: str,
+    mut cache: Map<str, str>,
+) -> str needs { std.sys.Fs } {
+    let dir = pristine.checks.core.directory_of(path)
+    let key = "${eco}\u{1f}${dir}"
+    if cache.lookup(key) is .Some(found) {
+        return found.clone()
+    }
+    let cur = dir.clone()
+    let visited: Vec<str> = []
+    let result = ""
+    while !cur.is_empty() {
+        let vk = "${eco}\u{1f}${cur}"
+        if cache.lookup(vk) is .Some(found) {
+            result = found.clone()
+            break
+        }
+        visited.push(move vk)
+        if has_manifest_in(cur, eco) {
+            result = cur.clone()
+            break
+        }
+        if cur == "/" || cur == "." {
+            break
+        }
+        let parent = pristine.checks.core.dir_of(cur)
+        if parent == cur {
+            break
+        }
+        cur = if parent.is_empty() { "." } else { parent }
+    }
+    for i in 0..visited.len() {
+        cache.insert(visited[i].clone(), result.clone())
+    }
+    result
+}
+
 priv fn records_duplicate(a: TypeRecord, b: TypeRecord) -> bool {
-    if a.ecosystem != b.ecosystem || a.path == b.path {
+    if a.ecosystem != b.ecosystem || a.root != b.root || a.path == b.path {
         return false
     }
     if a.bases.len() > 0 && b.bases.len() > 0 && !same_vec(a.bases.view_of(), b.bases.view_of()) {
@@ -173,6 +252,7 @@ priv fn load_records(
             }
         }
     }
+    let root_cache: Map<str, str> = Map.new()
     for i in 0..paths.len() {
         let p = paths[i]
         if is_skipped(ctx.outcomes, p) { continue }
@@ -180,11 +260,13 @@ priv fn load_records(
         if is_exempt_path(p, eco) { continue }
         if ctx.outcomes.lookup(p) is .Some(.Checked { checked }) {
             if checked.type_records is .Some(facts) {
+                let root = nearest_manifest_root(p, eco, mut root_cache)
                 for j in 0..facts.len() {
                     let f = facts[j]
                     if !pristine.checks.core.is_exempt_type_name(f.name) && f.fields.len() >= pristine.checks.core.MIN_TYPE_FIELDS {
                         out.push(TypeRecord {
                             ecosystem: eco.clone(),
+                            root: root.clone(),
                             path: p.clone(),
                             name: f.name.clone(),
                             line: f.line,
@@ -215,11 +297,13 @@ priv fn load_records(
             pristine.syntax.ParsedFile.parse(p, lang, text, false)
         }
         let facts = pristine.checks.core.extract_type_records(parsed)
+        let root = nearest_manifest_root(p, eco, mut root_cache)
         for j in 0..facts.len() {
             let f = facts[j]
             if !pristine.checks.core.is_exempt_type_name(f.name) && f.fields.len() >= pristine.checks.core.MIN_TYPE_FIELDS {
                 out.push(TypeRecord {
                     ecosystem: eco.clone(),
+                    root: root.clone(),
                     path: p.clone(),
                     name: f.name.clone(),
                     line: f.line,

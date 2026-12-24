@@ -547,7 +547,7 @@ pub fn tokenize(src: str) -> Vec<Token> {
             }
             if l.pos + k < l.len && l.src.byte(l.pos + k) == '"' {
                 kind = l.lex_raw_string()
-            } else if k == 1 && l.pos + 2 < l.len && is_ident_start(l.src.byte(l.pos + 2)) {
+            } else if k == 2 && l.pos + 2 < l.len && is_ident_start(l.src.byte(l.pos + 2)) {
                 l.advance()
                 l.advance()
                 while l.pos < l.len && is_ident_cont(l.peek()) {

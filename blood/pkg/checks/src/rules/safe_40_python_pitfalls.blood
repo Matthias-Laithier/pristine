@@ -37,6 +37,20 @@ priv const MUTABLE_CALLS: [str; 12] = [
     "OrderedDict",
     "collections.OrderedDict",
 ]
+priv const EXEMPT_CLASS_BASES: [str; 10] = [
+    "BaseModel",
+    "BaseSettings",
+    "TypedDict",
+    "Enum",
+    "StrEnum",
+    "IntEnum",
+    "Flag",
+    "IntFlag",
+    "NamedTuple",
+    "Protocol",
+]
+priv const CLASS_CONSTANT_ANNOTATIONS: [str; 2] = ["ClassVar", "Final"]
+priv const READ_ONLY_COLLECTION_ANNOTATIONS: [str; 5] = ["Mapping", "Sequence", "Collection", "AbstractSet", "Iterable"]
 priv const COMPREHENSIONS: [str; 3] = ["list_comprehension", "dictionary_comprehension", "set_comprehension"]
 priv const CLOSURE_WRAPPERS: [str; 5] = ["parenthesized_expression", "tuple", "list", "pair", "dictionary"]
 priv const CONTAINER_METHODS: [str; 5] = ["append", "extend", "add", "setdefault", "insert"]
@@ -361,6 +375,170 @@ priv fn mutable_default_findings(
                 pristine.syntax.ParsedFile.line_of(parsed, p),
                 "mutable default argument for parameter '${name}'; default to None and initialize inside the function",
             ))
+        }
+    }
+}
+
+// Mutable class attributes and dataclass field defaults
+
+priv fn has_annotation_head(parsed: pristine.syntax.ParsedFile, annotation: Option<u32>, heads: [str]) -> bool {
+    let .Some(ann) = annotation else { return false }
+    let inner = if pristine.syntax.ParsedFile.kind_of(parsed, ann) == "type" {
+        pristine.syntax.ParsedFile.first_named_child(parsed, ann) ?? ann
+    } else {
+        ann
+    }
+    let ik = pristine.syntax.ParsedFile.kind_of(parsed, inner)
+    let head: Option<u32> = if ik == "subscript" || ik == "generic_type" {
+        match pristine.syntax.ParsedFile.child_by_field(parsed, inner, "value") {
+            .Some(v) => .Some(v),
+            .None => pristine.syntax.ParsedFile.first_named_child(parsed, inner),
+        }
+    } else {
+        .Some(inner)
+    }
+    match head {
+        .Some(h) => pristine.syntax.contains_str(heads, pristine.checks.boundaries.tail(pristine.syntax.ParsedFile.text_of(parsed, h))),
+        .None => false,
+    }
+}
+
+priv fn is_dataclass_decorator(parsed: pristine.syntax.ParsedFile, child: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(parsed, child) != "decorator" {
+        return false
+    }
+    match pristine.syntax.ParsedFile.first_named_child(parsed, child) {
+        .Some(expr) => pristine.checks.boundaries.tail(pristine.checks.boundaries.expression_head(parsed, expr)) == "dataclass",
+        .None => false,
+    }
+}
+
+priv fn has_exempt_class_base(parsed: pristine.syntax.ParsedFile, cls: u32) -> bool {
+    let .Some(bases) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "superclasses") else {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, bases)
+    for i in 0..kids.len() {
+        if pristine.syntax.contains_str(EXEMPT_CLASS_BASES, pristine.checks.boundaries.base_name(parsed, kids[i])) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_dataclass_node(parsed: pristine.syntax.ParsedFile, cls: u32) -> bool {
+    if !parsed.text.contains("dataclass") {
+        return false
+    }
+    let .Some(parent) = pristine.syntax.ParsedFile.parent_of(parsed, cls) else {
+        return false
+    }
+    if pristine.syntax.ParsedFile.kind_of(parsed, parent) != "decorated_definition" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, parent)
+    for i in 0..kids.len() {
+        if is_dataclass_decorator(parsed, kids[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_all_upper_attr(name: str) -> bool {
+    let s: u64 = 0
+    while s < name.len() && name.byte(s) == '_' {
+        s += 1
+    }
+    if s >= name.len() {
+        return false
+    }
+    let first = name.byte(s)
+    if first < 'A' || first > 'Z' {
+        return false
+    }
+    for i in (s + 1)..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ctypes_attr(name: str) -> bool {
+    if name.len() < 3 || !name.starts_with("_") || !name.ends_with("_") {
+        return false
+    }
+    let s: u64 = 0
+    while s < name.len() && name.byte(s) == '_' {
+        s += 1
+    }
+    s < name.len()
+}
+
+priv fn class_attribute_findings(
+    parsed: pristine.syntax.ParsedFile,
+    bindings: Map<str, str>,
+    mut out: Vec<pristine.model.Finding>,
+) {
+    if parsed.is_test || !parsed.text.contains("class") {
+        return
+    }
+    let classes = pristine.syntax.ParsedFile.nodes_of(parsed, "class_definition")
+    for i in 0..classes.len() {
+        let cls = classes[i]
+        let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, cls, "body") else {
+            continue
+        }
+        let dataclass = is_dataclass_node(parsed, cls)
+        if !dataclass && has_exempt_class_base(parsed, cls) {
+            continue
+        }
+        let stmts = pristine.syntax.ParsedFile.named_children(parsed, body)
+        for j in 0..stmts.len() {
+            let st = stmts[j]
+            let sk = pristine.syntax.ParsedFile.kind_of(parsed, st)
+            let assign_opt: Option<u32> = if sk == "assignment" {
+                .Some(st)
+            } else if sk == "expression_statement" {
+                match pristine.syntax.ParsedFile.first_named_child(parsed, st) {
+                    .Some(inner) => if pristine.syntax.ParsedFile.kind_of(parsed, inner) == "assignment" { .Some(inner) } else { .None },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let .Some(assignment) = assign_opt else { continue }
+            let ann = pristine.syntax.ParsedFile.child_by_field(parsed, assignment, "type")
+            if has_annotation_head(parsed, ann, CLASS_CONSTANT_ANNOTATIONS) {
+                continue
+            }
+            let .Some(left) = pristine.syntax.ParsedFile.child_by_field(parsed, assignment, "left") else { continue }
+            if pristine.syntax.ParsedFile.kind_of(parsed, left) != "identifier" {
+                continue
+            }
+            if !is_mutable_value(parsed, pristine.syntax.ParsedFile.child_by_field(parsed, assignment, "right"), bindings) {
+                continue
+            }
+            let name = pristine.syntax.ParsedFile.text_of(parsed, left)
+            let line = pristine.syntax.ParsedFile.line_of(parsed, assignment)
+            if dataclass {
+                out.push(pristine.checks.boundaries.exec_error(
+                    parsed,
+                    CHECK_ID,
+                    line,
+                    "mutable default on dataclass field '${name}'; use field(default_factory=...)",
+                ))
+            } else if !is_all_upper_attr(name) && !is_ctypes_attr(name) && !has_annotation_head(parsed, ann, READ_ONLY_COLLECTION_ANNOTATIONS) {
+                out.push(pristine.checks.boundaries.exec_warning(
+                    parsed,
+                    CHECK_ID,
+                    line,
+                    "mutable class attribute '${name}' is shared across instances; initialize in __init__ or annotate with ClassVar",
+                ))
+            }
         }
     }
 }
@@ -692,6 +870,7 @@ pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
     cargo_cult_async_findings(parsed, mut findings)
     asyncio_call_findings(parsed, bindings, mut findings)
     mutable_default_findings(parsed, bindings, mut findings)
+    class_attribute_findings(parsed, bindings, mut findings)
     closure_trap_findings(parsed, mut findings)
     import_findings(parsed, mut findings)
     exception_findings(parsed, mut findings)

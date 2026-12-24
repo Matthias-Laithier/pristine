@@ -12,6 +12,10 @@ priv const CODE_SUFFIXES: [str; 12] = [
 ]
 priv const VAGUE_NAMES: [str; 5] = ["common", "misc", "helpers", "utils", "util"]
 priv const VAGUE_SPLIT_WORDS: [str; 6] = ["part", "chunk", "slice", "helper", "helpers", "util"]
+priv const ROUTING_FOLDERS: [str; 5] = ["app", "pages", "routes", "functions", "api"]
+priv const PRESCRIBED_FOLDERS: [str; 6] = ["services", "scripts", "bin", "cmd", "static", "public"]
+priv const LONE_MSG_PREFIX: str = "folder '"
+priv const LONE_MSG_SUFFIX: str = "/' holds only this file; move the file into the parent directory, or into the folder of the files it belongs with"
 
 pub fn path_spec() -> pristine.checks.PathCheckSpec {
     pristine.checks.make_path_spec(
@@ -114,6 +118,211 @@ priv fn is_empty_module_root(path: str) -> bool needs { std.sys.Fs } {
     text.trim().is_empty()
 }
 
+priv fn is_checked_outcome(path: str, outcomes: Map<str, pristine.model.Outcome>) -> bool {
+    outcomes.lookup(path) is .Some(.Checked { .. })
+}
+
+priv fn is_generated_file(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let limit = if text.len() < 8192 { text.len() } else { 8192 }
+    pristine.files.is_generated(text[0..limit])
+}
+
+priv fn has_generated_in_dir(
+    dir: str,
+    files: [str],
+    outcomes: Map<str, pristine.model.Outcome>,
+) -> bool needs { std.sys.Fs } {
+    for i in 0..files.len() {
+        let p = files[i]
+        if !is_checked_outcome(p, outcomes) && is_generated_file(p) {
+            return true
+        }
+    }
+    let list_dir = if dir.is_empty() { "." } else { dir }
+    let entries = try {
+        std.sys.Fs.list(list_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.name.starts_with(".") || !is_code_name(entry.name) {
+            continue
+        }
+        let full = if list_dir == "." { entry.name.clone() } else { pristine.files.join_path(list_dir, entry.name) }
+        if !is_checked_outcome(full, outcomes) && is_generated_file(full) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_word_separator(b: u8) -> bool {
+    b == '_' || b == '.' || b == '-' || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn push_word_lower(mut out: Vec<str>, mut cur: std.bytes.Bytes) {
+    if cur.len() > 0 {
+        let s = cur.to_str() ?? ""
+        if !s.is_empty() {
+            out.push(ascii_lower(s))
+        }
+        cur.clear()
+    }
+}
+
+priv fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_prev = false
+    let prev: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let sep = is_word_separator(b)
+        let camel = has_prev && ((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')) && (b >= 'A' && b <= 'Z')
+        if sep || camel {
+            push_word_lower(mut out, mut cur)
+            if !sep {
+                cur.push_byte(b)
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        prev = b
+        has_prev = true
+    }
+    push_word_lower(mut out, mut cur)
+    out
+}
+
+priv fn words_start_with(name_words: [str], folder_words: [str]) -> bool {
+    if name_words.len() < folder_words.len() {
+        return false
+    }
+    for i in 0..folder_words.len() {
+        if name_words[i] != folder_words[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn conventional_lone_name(name: str, stem: str, folder_words: [str], name_words: [str]) -> bool {
+    if name == "__init__.py" || name == "__main__.py" || name == "mod.rs" || name == "lib.rs" || name == "main.rs" || stem == "index" {
+        return true
+    }
+    if words_start_with(name_words, folder_words) {
+        return true
+    }
+    str_in(folder_words, "test")
+}
+
+priv fn is_candidate_lone(dir: str, folder: str, name: str) -> bool {
+    let folder_words = split_words(folder)
+    let name_words = split_words(name)
+    let low_dir = ascii_lower(dir)
+    let parts = low_dir.split("/")
+    let (stem, ext) = pristine.imports.splitext(name)
+    if conventional_lone_name(name, stem, folder_words.view_of(), name_words.view_of()) {
+        return false
+    }
+    for i in 0..parts.len() {
+        if str_in(PRESCRIBED_FOLDERS, parts[i]) {
+            return false
+        }
+    }
+    if str_in(SCRIPT_SUFFIXES, ascii_lower(ext)) {
+        for i in 0..parts.len() {
+            if str_in(ROUTING_FOLDERS, parts[i]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_cache_dir_entry(name: str) -> bool {
+    name == "__pycache__" || name == ".pristine_cache"
+}
+
+priv fn can_merge_parent(parent: str) -> bool needs { std.sys.Fs } {
+    let list_dir = if parent.is_empty() { "." } else { parent }
+    let entries = try {
+        std.sys.Fs.list(list_dir)?
+    } catch {
+        std.sys.IoError { .. } => return true,
+    }
+    let dirs: u64 = 0
+    let code: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if is_cache_dir_entry(e.name) {
+            continue
+        }
+        let full = if list_dir == "." { e.name.clone() } else { pristine.files.join_path(list_dir, e.name) }
+        match e.kind {
+            .Dir => dirs += 1,
+            .File => if is_code_name(e.name) { code += 1 },
+            .Symlink => {
+                if pristine.files.is_dir(full) {
+                    dirs += 1
+                } else if pristine.files.is_file(full) && is_code_name(e.name) {
+                    code += 1
+                }
+            },
+            .Other => {},
+        }
+    }
+    dirs <= code
+}
+
+priv fn is_lone_on_disk(dir: str, parent: str, name: str) -> bool needs { std.sys.Fs } {
+    let list_dir = if dir.is_empty() { "." } else { dir }
+    let entries = try {
+        std.sys.Fs.list(list_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let count: u64 = 0
+    let only_name = ""
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if is_cache_dir_entry(e.name) {
+            continue
+        }
+        count += 1
+        only_name = e.name.clone()
+        if count > 1 {
+            return false
+        }
+    }
+    count == 1 && only_name == name && can_merge_parent(parent)
+}
+
+priv fn sibling_name_count(by_dir: Map<str, Vec<str>>, parent: str, name: str) -> u64 {
+    let count: u64 = 0
+    let keys = by_dir.keys_view()
+    for i in 0..keys.len() {
+        let d = keys[i]
+        if pristine.checks.core.dir_of(d) != parent {
+            continue
+        }
+        if by_dir.lookup(d) is .Some(dfiles) {
+            for j in 0..dfiles.len() {
+                if pristine.checks.core.base_name(dfiles[j]) == name {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
 ) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
@@ -163,14 +372,16 @@ pub fn run_path(
             counted += 1
         }
         if counted > TARGET_FILES {
-            let sev: pristine.model.Severity = if counted > HARD_LIMIT_FILES { .Error } else { .Warning }
-            out.push(pristine.model.Finding.code(
-                first,
-                1,
-                CHECK_ID,
-                sev,
-                "directory holds ${counted} code files, over the target of 8 (hard limit 15); move each set of files that share a responsibility into a subdirectory named after it",
-            ))
+            if !has_generated_in_dir(dir, files.view_of(), ctx.outcomes) {
+                let sev: pristine.model.Severity = if counted > HARD_LIMIT_FILES { .Error } else { .Warning }
+                out.push(pristine.model.Finding.code(
+                    first,
+                    1,
+                    CHECK_ID,
+                    sev,
+                    "directory holds ${counted} code files, over the target of 8 (hard limit 15); move each set of files that share a responsibility into a subdirectory named after it",
+                ))
+            }
         }
         if bucket_for(dir) is .Some(bucket) {
             let blist = buckets.lookup(bucket) ?? []
@@ -178,6 +389,50 @@ pub fn run_path(
                 blist.push(files[j].clone())
             }
             buckets.insert(bucket, move blist)
+        }
+    }
+
+    // Single-file folders.
+    let multi_layouts: Set<str> = Set.new()
+    for i in 0..dkeys.len() {
+        if by_dir.lookup(dkeys[i]) is .Some(files) {
+            if files.len() > 1 {
+                multi_layouts.insert(ascii_lower(pristine.checks.core.base_name(dkeys[i])))
+            }
+        }
+    }
+    for i in 0..dkeys.len() {
+        let dir = dkeys[i]
+        let .Some(files) = by_dir.lookup(dir) else {
+            continue
+        }
+        if files.len() != 1 {
+            continue
+        }
+        let folder = pristine.checks.core.base_name(dir)
+        if folder.is_empty() || multi_layouts.contains(ascii_lower(folder)) {
+            continue
+        }
+        let only = files[0]
+        let name = pristine.checks.core.base_name(only)
+        if !is_candidate_lone(dir, folder, name) {
+            continue
+        }
+        let parent = pristine.checks.core.dir_of(dir)
+        if sibling_name_count(by_dir, parent, name) > 1 {
+            continue
+        }
+        if has_generated_in_dir(dir, files.view_of(), ctx.outcomes) {
+            continue
+        }
+        if is_lone_on_disk(dir, parent, name) {
+            out.push(pristine.model.Finding.code(
+                only,
+                1,
+                CHECK_ID,
+                .Warning,
+                "${LONE_MSG_PREFIX}${folder}${LONE_MSG_SUFFIX}",
+            ))
         }
     }
 

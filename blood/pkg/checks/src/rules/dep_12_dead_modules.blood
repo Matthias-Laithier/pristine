@@ -9,11 +9,26 @@ priv const ZERO_MSG: str = "unreachable production module with zero importers; r
 priv const TEST_MSG: str = "module is only imported by tests and unreachable from production entrypoints; remove dead code or wire it"
 priv const ISLAND_MSG: str = "module belongs to an unreachable dead import island ({}); remove dead code or wire it from an entrypoint"
 
-priv const STANDARD_ENTRYPOINTS: [str; 11] = [
-    "main.py", "__main__.py", "app.py", "cli.py", "manage.py", "wsgi.py", "asgi.py",
-    "main.ts", "main.tsx", "main.js", "main.jsx",
+priv const STANDARD_ENTRYPOINTS: [str; 15] = [
+    "conftest.py", "__main__.py", "main.py", "app.py", "cli.py", "wsgi.py", "asgi.py",
+    "index.tsx", "index.jsx", "main.tsx", "main.jsx", "main.ts", "main.js", "App.tsx", "App.jsx",
+]
+priv const NEXT_APP_STEMS: [str; 11] = [
+    "page", "layout", "route", "loading", "error", "not-found", "template", "default",
+    "global-error", "middleware", "instrumentation",
+]
+priv const NEXT_APP_EXTS: [str; 4] = ["ts", "tsx", "js", "jsx"]
+priv const ROOT_DIRS: [str; 5] = ["pages", "routes", "migrations", "alembic", "scripts"]
+priv const SOURCE_EXTENSIONS: [str; 11] = [
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".rs", ".blood",
 ]
 priv const RUST_ROOT_NAMES: [str; 3] = ["main.rs", "lib.rs", "build.rs"]
+priv const RUST_TARGET_DIRS: [str; 4] = ["bin", "examples", "benches", "fuzz_targets"]
+priv const RUST_NON_PROD_FILES: [str; 8] = [
+    "test.rs", "testing.rs", "testutil.rs", "test_util.rs", "test_utils.rs",
+    "mocks.rs", "mocked.rs", "build.rs",
+]
+priv const RUST_NON_PROD_DIRS: [str; 4] = ["test_helpers", "benches", "examples", "fuzz_targets"]
 
 pub fn path_spec() -> pristine.checks.PathCheckSpec {
     pristine.checks.make_path_spec(
@@ -26,21 +41,81 @@ pub fn path_spec() -> pristine.checks.PathCheckSpec {
     )
 }
 
+priv fn is_source_code_path(path: str) -> bool {
+    let lower = pristine.files.ascii_lower(path)
+    for i in 0..SOURCE_EXTENSIONS.len() {
+        if lower.ends_with(SOURCE_EXTENSIONS[i]) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_python_init(path: str) -> bool {
     path == "__init__.py" || path.ends_with("/__init__.py")
 }
 
 priv fn is_rust_root(path: str) -> bool {
+    if !path.ends_with(".rs") {
+        return false
+    }
     let base = pristine.files.basename(path)
     if pristine.syntax.contains_str(RUST_ROOT_NAMES, base) {
         return true
     }
-    if path.ends_with(".rs") {
-        let parts = pristine.files.pure_posix_parts(path)
-        for i in 0..parts.len() {
-            if i + 1 < parts.len() && (parts[i] == "bin" || parts[i] == "examples" || parts[i] == "benches") {
-                return true
-            }
+    let dir = pristine.imports.dirname(path)
+    if dir.is_empty() {
+        return false
+    }
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(RUST_TARGET_DIRS, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_rust_non_production(path: str) -> bool {
+    if !path.ends_with(".rs") {
+        return false
+    }
+    if pristine.imports.is_rust_test_support(path) {
+        return true
+    }
+    if pristine.syntax.contains_str(RUST_NON_PROD_FILES, pristine.files.basename(path)) {
+        return true
+    }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(RUST_NON_PROD_DIRS, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_in_root_dir(parent: str) -> bool {
+    if parent.is_empty() {
+        return false
+    }
+    let parts = pristine.files.ascii_lower(parent).split("/")
+    for i in 0..parts.len() {
+        if pristine.syntax.contains_str(ROOT_DIRS, parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_in_test_dir(parent: str) -> bool {
+    if parent.is_empty() {
+        return false
+    }
+    let parts = parent.split("/")
+    for i in 0..parts.len() {
+        if parts[i] != "." && pristine.files.holds_test_material(parts[i]) {
+            return true
         }
     }
     false
@@ -50,9 +125,56 @@ priv fn is_blood_entrypoint(path: str) -> bool {
     pristine.files.basename(path) == "main.blood"
 }
 
-priv fn blood_manifest_entries(all_paths: [str]) -> Set<str> needs { std.sys.Fs } {
+priv fn abs_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        pristine.imports.normpath(path)
+    } else {
+        pristine.imports.normpath(pristine.imports.join(cwd, path))
+    }
+}
+
+priv fn contract_entrypoint_roots(
+    all_paths: [str],
+    sources: Map<str, pristine.imports.SourceFile>,
+    cwd: str,
+) -> Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let start: str = cwd.clone()
+    for i in 0..all_paths.len() {
+        let full = abs_path(cwd, all_paths[i])
+        if pristine.files.path_exists(full) {
+            start = full
+            break
+        }
+    }
+    let contract = pristine.model.load_contract(.Some(start)) catch {
+        _ => return out,
+    }
+    if contract.entrypoints.is_empty() {
+        return out
+    }
+    let keys = sources.keys_view()
+    for i in 0..keys.len() {
+        let p = keys[i]
+        let abs = abs_path(cwd, p)
+        let rel = pristine.model.contract_relative(abs, contract.root_dir)
+        for j in 0..contract.entrypoints.len() {
+            if pristine.model.matches_glob(rel, contract.entrypoints[j]) {
+                out.insert(p.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn manifest_roots_for_paths(
+    all_paths: [str],
+    sources: Map<str, pristine.imports.SourceFile>,
+) -> Set<str> needs { std.sys.Fs } {
     let out: Set<str> = Set.new()
     let seen_dirs: Set<str> = Set.new()
+    let py_modules: Set<str> = Set.new()
     for i in 0..all_paths.len() {
         let dir = pristine.imports.dirname(all_paths[i])
         let cur = dir.clone()
@@ -60,13 +182,14 @@ priv fn blood_manifest_entries(all_paths: [str]) -> Set<str> needs { std.sys.Fs 
             if !seen_dirs.insert(cur.clone()) {
                 break
             }
-            let manifest = if cur.is_empty() { "package.blood" } else { "${cur}/package.blood" }
-            let text = std.sys.Fs.read_text(manifest) catch {
+            // Blood package.blood entry:
+            let blood_manifest = if cur.is_empty() { "package.blood" } else { "${cur}/package.blood" }
+            let blood_text = std.sys.Fs.read_text(blood_manifest) catch {
                 std.sys.IoError { .. } => "",
                 std.Malformed { .. } => "",
             }
-            if !text.is_empty() {
-                let lines = text.lines()
+            if !blood_text.is_empty() {
+                let lines = blood_text.lines()
                 for li in 0..lines.len() {
                     let line = lines[li].trim()
                     if line.starts_with("entry:") {
@@ -83,6 +206,74 @@ priv fn blood_manifest_entries(all_paths: [str]) -> Set<str> needs { std.sys.Fs 
                     }
                 }
             }
+            // pyproject.toml [project.scripts] / [project.gui-scripts] / [project.entry-points]
+            let py_manifest = if cur.is_empty() { "pyproject.toml" } else { "${cur}/pyproject.toml" }
+            let py_text = std.sys.Fs.read_text(py_manifest) catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if !py_text.is_empty() {
+                let section = ""
+                let lines = py_text.lines()
+                for li in 0..lines.len() {
+                    let line = lines[li].trim()
+                    if line.is_empty() || line.starts_with("#") { continue }
+                    if line.starts_with("[") && line.ends_with("]") {
+                        section = line[1..(line.len() - 1)].clone().trim()
+                        continue
+                    }
+                    if section == "project.scripts"
+                        || section == "project.gui-scripts"
+                        || section.starts_with("project.entry-points")
+                        || section == "tool.poetry.scripts"
+                    {
+                        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound { .. } => .None }
+                        if eq_opt is .Some(eq) {
+                            let rhs = pristine.checks.boundaries.trim_quotes(line[(eq + 1)..line.len()].clone().trim())
+                            let colon = rhs.find(":") catch { NotFound { .. } => rhs.len() }
+                            let mod_name = rhs[0..colon].clone().trim()
+                            if !mod_name.is_empty() {
+                                py_modules.insert(mod_name)
+                            }
+                        }
+                    }
+                }
+            }
+            // package.json main / module / bin / exports
+            let pkg_manifest = if cur.is_empty() { "package.json" } else { "${cur}/package.json" }
+            let pkg_text = std.sys.Fs.read_text(pkg_manifest) catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if !pkg_text.is_empty() {
+                let keys: [str; 3] = ["main", "module", "bin"]
+                let lines = pkg_text.lines()
+                for li in 0..lines.len() {
+                    let line = lines[li].trim()
+                    for ki in 0..keys.len() {
+                        let pat = "\"${keys[ki]}\""
+                        if line.starts_with(pat) {
+                            let col_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+                            if col_opt is .Some(col) {
+                                let raw = line[(col + 1)..line.len()].clone().trim()
+                                let trimmed = if raw.ends_with(",") { raw[0..(raw.len() - 1)].clone().trim() } else { raw }
+                                let val = pristine.checks.boundaries.trim_quotes(trimmed)
+                                if !val.is_empty() && !val.starts_with("{") {
+                                    let rel = if val.starts_with("./") { val[2..val.len()].clone() } else { val }
+                                    let full = if cur.is_empty() {
+                                        pristine.imports.normpath(rel)
+                                    } else {
+                                        pristine.imports.normpath(pristine.imports.join(cur, rel))
+                                    }
+                                    if sources.contains(full) {
+                                        out.insert(move full)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if cur.is_empty() || cur == "/" || cur == "." {
                 break
             }
@@ -93,12 +284,50 @@ priv fn blood_manifest_entries(all_paths: [str]) -> Set<str> needs { std.sys.Fs 
             cur = parent
         }
     }
+    if py_modules.len() > 0 {
+        let skeys = sources.keys_view()
+        let mlist = py_modules.items_view()
+        for mi in 0..mlist.len() {
+            let rel = mlist[mi].replace(".", "/")
+            let f1 = "${rel}.py"
+            let f2 = "/${rel}.py"
+            let i1 = "${rel}/__init__.py"
+            let i2 = "/${rel}/__init__.py"
+            for si in 0..skeys.len() {
+                let p = skeys[si]
+                if p.ends_with(".py") && (p == f1 || p.ends_with(f2) || p == i1 || p.ends_with(i2)) {
+                    out.insert(p.clone())
+                }
+            }
+        }
+    }
     out
 }
 
 priv fn is_standard_entrypoint(path: str, content: str) -> bool {
     let base = pristine.files.basename(path)
-    if pristine.syntax.contains_str(STANDARD_ENTRYPOINTS, base) || is_rust_root(path) || is_blood_entrypoint(path) {
+    let parent = pristine.imports.dirname(path)
+    if base == "conftest.py" {
+        return parent.is_empty() || !is_in_test_dir(parent)
+    }
+    if is_rust_root(path) || is_blood_entrypoint(path) {
+        return true
+    }
+    if pristine.files.is_test_path(path) {
+        return false
+    }
+    if pristine.syntax.contains_str(STANDARD_ENTRYPOINTS, base) {
+        return true
+    }
+    let (stem, ext) = pristine.imports.splitext(base)
+    let ext_no_dot = if ext.starts_with(".") { ext[1..ext.len()].clone() } else { ext }
+    if pristine.syntax.contains_str(NEXT_APP_STEMS, stem) && pristine.syntax.contains_str(NEXT_APP_EXTS, ext_no_dot) {
+        return true
+    }
+    if !ext_no_dot.is_empty() && stem.contains(".") && pristine.files.ascii_lower(base).contains(".config.") {
+        return true
+    }
+    if is_in_root_dir(parent) {
         return true
     }
     if path.ends_with(".py") && content.contains("__name__") && content.contains("__main__") {
@@ -127,7 +356,11 @@ priv fn push_adj(mut map: Map<str, Vec<str>>, key: str, value: str) {
     }
 }
 
-priv fn expand_reachable(starts: [str], outgoing: Map<str, Vec<str>>) -> Set<str> {
+priv fn expand_reachable(
+    starts: [str],
+    outgoing: Map<str, Vec<str>>,
+    dir_inits: Map<str, str>,
+) -> Set<str> {
     let reachable: Set<str> = Set.new()
     let stack: Vec<str> = []
     for i in 0..starts.len() {
@@ -144,6 +377,26 @@ priv fn expand_reachable(starts: [str], outgoing: Map<str, Vec<str>>) -> Set<str
                 }
             }
         }
+        if dir_inits.len() > 0 && cur.ends_with(".py") {
+            let directory = pristine.imports.dirname(cur)
+            while !directory.is_empty() && directory != "/" {
+                if dir_inits.lookup(directory) is .Some(init) {
+                    if reachable.insert(init.clone()) {
+                        stack.push(init)
+                    }
+                }
+                let next_dir = pristine.imports.dirname(directory)
+                if next_dir == directory {
+                    break
+                }
+                directory = next_dir
+            }
+            if dir_inits.lookup("") is .Some(init) {
+                if reachable.insert(init.clone()) {
+                    stack.push(init)
+                }
+            }
+        }
     }
     reachable
 }
@@ -156,9 +409,20 @@ pub fn detect_dead_modules(
     extra_roots: Set<str>,
     barrels: Set<str>,
 ) -> Vec<pristine.model.Finding> {
+    let dir_inits: Map<str, str> = Map.new()
+    let skeys = sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        if is_python_init(p) {
+            dir_inits.insert(pristine.imports.dirname(p), p.clone())
+        }
+    }
     let starts: Vec<str> = []
     for i in 0..all_paths.len() {
         let p = all_paths[i]
+        if !sources.contains(p) {
+            continue
+        }
         let content = match sources.get_view(p) {
             .Some(s) => s.content,
             .None => "",
@@ -177,7 +441,7 @@ pub fn detect_dead_modules(
             push_adj(mut outgoing, e.source, e.target)
         }
     }
-    let reachable = expand_reachable(starts.view_of(), outgoing)
+    let reachable = expand_reachable(starts.view_of(), outgoing, dir_inits)
     let checked: Set<str> = Set.new()
     for i in 0..checked_paths.len() {
         checked.insert(checked_paths[i].clone())
@@ -188,10 +452,11 @@ pub fn detect_dead_modules(
         let p = all_paths[i]
         let name = pristine.files.basename(p)
         if reachable.contains(p)
+            || !is_source_code_path(p)
             || pristine.syntax.contains_str(pristine.imports.SCRIPT_INDEX_NAMES, name)
             || pristine.checks.composition.is_declaration_name(name)
             || pristine.files.is_test_path(p)
-            || (p.ends_with(".rs") && pristine.imports.is_rust_test_support(p))
+            || is_rust_non_production(p)
             || (is_python_init(p) && barrels.contains(p))
         {
             continue
@@ -291,7 +556,7 @@ pub fn detect_dead_modules(
     out
 }
 
-pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Env, std.sys.Fs, pristine.ts_ffi.TsC } {
     let graph_paths = match ctx.graph_files {
         .Some(gf) => gf,
         .None => ctx.files.clone(),
@@ -300,13 +565,26 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
         return []
     }
     let sources: Vec<pristine.imports.SourceFile> = []
+    let source_paths: Vec<str> = []
     for i in 0..graph_paths.len() {
         let p = graph_paths[i]
+        if !is_source_code_path(p) {
+            continue
+        }
+        match ctx.outcomes.get_view(p) {
+            .Some(.Skipped { .. }) => continue,
+            .Some(.Unsupported { .. }) => continue,
+            _ => (),
+        }
         let content = std.sys.Fs.read_text(p) catch {
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
         }
+        source_paths.push(p.clone())
         sources.push(pristine.imports.SourceFile.new(p, content))
+    }
+    if sources.len() == 0 {
+        return []
     }
     let outcomes: Map<str, pristine.model.CheckedOutcome> = Map.new()
     ctx.outcomes.for_each { k, v =>
@@ -318,9 +596,15 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
     let edges: Vec<pristine.imports.ImportEdge> = []
     for i in 0..graph.edges.len() { edges.push(graph.edges[i].clone()) }
     for i in 0..graph.rust_mod_edges.len() { edges.push(graph.rust_mod_edges[i].clone()) }
-    let extra_roots = blood_manifest_entries(graph_paths.view_of())
+    let cwd = pristine.files.realpath(pristine.files.current_dir())
+    let extra_roots = manifest_roots_for_paths(source_paths.view_of(), graph.sources)
+    let c_roots = contract_entrypoint_roots(source_paths.view_of(), graph.sources, cwd)
+    let c_items = c_roots.items_view()
+    for i in 0..c_items.len() {
+        extra_roots.insert(c_items[i].clone())
+    }
     let barrels = pristine.imports.pure_barrels(graph.sources)
-    detect_dead_modules(graph_paths.view_of(), ctx.files.view_of(), edges.view_of(), graph.sources, extra_roots, barrels)
+    detect_dead_modules(source_paths.view_of(), ctx.files.view_of(), edges.view_of(), graph.sources, extra_roots, barrels)
 }
 
 test "dep_12_flags_unreachable_rust_orphan" {

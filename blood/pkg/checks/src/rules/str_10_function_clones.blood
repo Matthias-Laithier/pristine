@@ -66,6 +66,50 @@ priv fn first_checked_member(
     .None
 }
 
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_exempt_folder(part: str) -> bool {
+    let low = ascii_lower_str(part)
+    low == "alembic" || low == "template" || low == "templates"
+        || low.contains("migration") || low.ends_with("generated")
+}
+
+priv fn compares_directory(dir: str) -> bool {
+    if dir.is_empty() || dir == "." {
+        return true
+    }
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if pristine.files.is_vendored_dir_name(p)
+            || pristine.files.holds_test_material(p)
+            || is_exempt_folder(p)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compared_path(path: str) -> bool {
+    let dir = pristine.checks.core.dir_of(path)
+    let name = pristine.checks.core.base_name(path)
+    compares_directory(dir)
+        && name != pristine.files.PYTEST_CONFTEST
+        && !pristine.files.is_test_file_name(name)
+}
+
 pub fn run_path(
     ctx: pristine.checks.PathCheckContext,
 ) -> Vec<pristine.model.Finding> needs { std.sys.Fs, std.sys.Env, std.sys.Process, pristine.ts_ffi.TsC } {
@@ -73,12 +117,23 @@ pub fn run_path(
     let by_shape: Map<str, Vec<pristine.checks.core.FunctionBody>> = Map.new()
     for i in 0..ctx.files.len() {
         let path = ctx.files[i]
+        if !compared_path(path) {
+            continue
+        }
         checked.insert(path.clone())
         let .Some(.Checked { checked: outcome }) = ctx.outcomes.lookup(path) else {
             continue
         }
         for j in 0..outcome.clone_blocks.len() {
             if decode_clone_record(path, outcome.clone_blocks[j]) is .Some(body) {
+                let key = body.shape.clone()
+                let bucket = by_shape.lookup(key) ?? []
+                bucket.push(body)
+                by_shape.insert(move key, move bucket)
+            }
+        }
+        for j in 0..outcome.py_blocks.len() {
+            if decode_clone_record(path, outcome.py_blocks[j]) is .Some(body) {
                 let key = body.shape.clone()
                 let bucket = by_shape.lookup(key) ?? []
                 bucket.push(body)

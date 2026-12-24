@@ -428,7 +428,27 @@ priv fn scope_param_names(parsed: pristine.syntax.ParsedFile, scope: u32) -> Set
     out
 }
 
-priv fn is_registration(parsed: pristine.syntax.ParsedFile, scope: u32, mutn: Mutation) -> bool {
+priv fn returned_values(parsed: pristine.syntax.ParsedFile, scope: u32) -> Vec<u32> {
+    let rets: Vec<u32> = []
+    if pristine.syntax.ParsedFile.kind_of(parsed, scope) == "arrow_function" {
+        if pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body") is .Some(b) {
+            if pristine.syntax.ParsedFile.kind_of(parsed, b) != "statement_block" {
+                rets.push(b)
+                return rets
+            }
+        }
+    }
+    let rkinds: [str; 1] = ["return_statement"]
+    let own = pristine.syntax.own_nodes_in_scope(parsed, scope, SCOPE_KINDS, .Some(rkinds))
+    for i in 0..own.len() {
+        if pristine.syntax.ParsedFile.first_named_child(parsed, own[i]) is .Some(v) {
+            rets.push(v)
+        }
+    }
+    rets
+}
+
+priv fn stores_and_returns(parsed: pristine.syntax.ParsedFile, scope: u32, mutn: Mutation, match_ident: bool, match_anon: bool) -> bool {
     let params = scope_param_names(parsed, scope)
     if params.len() == 0 {
         return false
@@ -444,30 +464,31 @@ priv fn is_registration(parsed: pristine.syntax.ParsedFile, scope: u32, mutn: Mu
     if stored.len() == 0 {
         return false
     }
-    let rets: Vec<u32> = []
-    if pristine.syntax.ParsedFile.kind_of(parsed, scope) == "arrow_function" {
-        if pristine.syntax.ParsedFile.child_by_field(parsed, scope, "body") is .Some(b) {
-            if pristine.syntax.ParsedFile.kind_of(parsed, b) != "statement_block" {
-                rets.push(b)
-            }
-        }
-    }
-    if rets.len() == 0 {
-        let rkinds: [str; 1] = ["return_statement"]
-        let own = pristine.syntax.own_nodes_in_scope(parsed, scope, SCOPE_KINDS, .Some(rkinds))
-        for i in 0..own.len() {
-            if pristine.syntax.ParsedFile.first_named_child(parsed, own[i]) is .Some(v) {
-                rets.push(v)
-            }
-        }
-    }
+    let rets = returned_values(parsed, scope)
     for i in 0..stored.len() {
+        let param = stored[i]
         for j in 0..rets.len() {
-            if pristine.syntax.ParsedFile.kind_of(parsed, rets[j]) == "identifier"
-                && pristine.syntax.ParsedFile.text_of(parsed, rets[j]) == stored[i]
-            {
+            let rv = rets[j]
+            let rvk = pristine.syntax.ParsedFile.kind_of(parsed, rv)
+            if match_ident && rvk == "identifier" && pristine.syntax.ParsedFile.text_of(parsed, rv) == param {
                 return true
             }
+            if match_anon && pristine.syntax.contains_str(ANON_FN_KINDS, rvk) && pristine.checks.core.names_in(parsed, rv).contains(param) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_registration(parsed: pristine.syntax.ParsedFile, scope: u32, mutn: Mutation) -> bool {
+    stores_and_returns(parsed, scope, mutn, true, false)
+}
+
+priv fn any_scope_is_test_setup(parsed: pristine.syntax.ParsedFile, scopes: Vec<u32>) -> bool {
+    for i in 0..scopes.len() {
+        if is_test_setup(parsed, scopes[i]) {
+            return true
         }
     }
     false
@@ -526,6 +547,21 @@ priv fn check_py_or_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.m
                 }
             }
         }
+        let owned: Set<str> = Set.new()
+        for i in 0..muts.len() {
+            let mutn = muts[i]
+            if owned.contains(mutn.name) || mutn.rebinds {
+                continue
+            }
+            let scopes = pristine.checks.core.scopes_of(parsed, mutn.node, SCOPE_KINDS)
+            if scopes.len() == 0 {
+                continue
+            }
+            let scope = scopes[0]
+            if is_memoized_in_scope(parsed, scope, mutn) || stores_and_returns(parsed, scope, mutn, false, true) {
+                owned.insert(mutn.name)
+            }
+        }
         for i in 0..muts.len() {
             let mutn = muts[i]
             let scopes = pristine.checks.core.scopes_of(parsed, mutn.node, SCOPE_KINDS)
@@ -533,9 +569,9 @@ priv fn check_py_or_script(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.m
                 continue
             }
             let scope = scopes[0]
-            let exempt = is_test_setup(parsed, scope)
+            let exempt = owned.contains(mutn.name)
                 || is_lazy_init(parsed, mutn)
-                || (!mutn.rebinds && is_memoized_in_scope(parsed, scope, mutn))
+                || any_scope_is_test_setup(parsed, scopes)
             if exempt {
                 continue
             }

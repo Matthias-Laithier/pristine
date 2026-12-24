@@ -232,6 +232,45 @@ test "blood namespace facts and cross-namespace edge resolution" {
     assert has_cli_core
 }
 
+priv fn has_edge(edges: [ImportEdge], src: str, tgt: str) -> bool {
+    for i in 0..edges.len() {
+        if edges[i].source == src && edges[i].target == tgt {
+            return true
+        }
+    }
+    false
+}
+
+test "blood same-namespace sibling edges for tests and production files" {
+    let f_types = "namespace demo.math\npub struct Vec2 { pub x: u64, pub y: u64 }\npub const ZERO: u64 = 0\n"
+    let f_ops = "namespace demo.math\npub fn add_x(a: Vec2, b: Vec2) -> u64 { a.x + b.x + ZERO }\n"
+    let f_unrel = "namespace demo.math\npub fn unrelated(n: u64) -> u64 { n + 1 }\n"
+    let f_test = "namespace demo.math\ntest \"adds x\" {\n    let v = Vec2 { x: 1, y: 2 }\n    assert add_x(v, v) == 2\n}\n"
+    let f_spec = "namespace demo.math\ntest \"spec\" { assert unrelated(1) == 2 }\n"
+    let f_tests = "namespace demo.math\ntest \"tests\" { assert ZERO == 0 }\n"
+    let f_other_pkg = "namespace demo.math\npub fn other_pkg_fn() -> u64 { ZERO }\n"
+    let files: Vec<SourceFile> = [
+        SourceFile.new("pkg/math/src/types.blood", f_types),
+        SourceFile.new("pkg/math/src/ops.blood", f_ops),
+        SourceFile.new("pkg/math/src/unrelated.blood", f_unrel),
+        SourceFile.new("pkg/math/src/ops_tests.blood", f_test),
+        SourceFile.new("pkg/math/src/unrel_spec.blood", f_spec),
+        SourceFile.new("pkg/math/src/tests.blood", f_tests),
+        SourceFile.new("pkg/other/src/extra.blood", f_other_pkg),
+    ]
+    let edges = extract_and_resolve_blood_edges(files.view_of())
+    assert has_edge(edges.view_of(), "pkg/math/src/ops.blood", "pkg/math/src/types.blood")
+    assert !has_edge(edges.view_of(), "pkg/math/src/types.blood", "pkg/math/src/ops.blood")
+    assert !has_edge(edges.view_of(), "pkg/math/src/unrelated.blood", "pkg/math/src/types.blood")
+    assert !has_edge(edges.view_of(), "pkg/math/src/ops.blood", "pkg/math/src/unrelated.blood")
+    assert has_edge(edges.view_of(), "pkg/math/src/ops_tests.blood", "pkg/math/src/types.blood")
+    assert has_edge(edges.view_of(), "pkg/math/src/ops_tests.blood", "pkg/math/src/ops.blood")
+    assert !has_edge(edges.view_of(), "pkg/math/src/ops_tests.blood", "pkg/math/src/unrelated.blood")
+    assert has_edge(edges.view_of(), "pkg/math/src/unrel_spec.blood", "pkg/math/src/unrelated.blood")
+    assert has_edge(edges.view_of(), "pkg/math/src/tests.blood", "pkg/math/src/types.blood")
+    assert !has_edge(edges.view_of(), "pkg/other/src/extra.blood", "pkg/math/src/types.blood")
+}
+
 test "unified build_import_graph and imported_symbol_names" {
     let py_a = "from . import b\nfrom .b import helper\n"
     let py_b = "def helper(): return 1\n"

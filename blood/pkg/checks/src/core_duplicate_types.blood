@@ -377,31 +377,24 @@ priv fn rust_struct_or_enum_record(
     item: u32,
 ) -> Option<pristine.model.TypeRecordFact> {
     let kind = pristine.syntax.ParsedFile.kind_of(parsed, item)
+    if kind != "struct_item" {
+        return .None
+    }
     let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, item, "body") else {
         return .None
     }
     let body_kind = pristine.syntax.ParsedFile.kind_of(parsed, body)
-    let fields: Vec<str> = []
-    if kind == "struct_item" && body_kind == "field_declaration_list" {
-        let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
-        for i in 0..kids.len() {
-            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "field_declaration" {
-                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "name") is .Some(nn) {
-                    fields.push(pristine.syntax.ParsedFile.text_of(parsed, nn))
-                }
-            }
-        }
-    } else if kind == "enum_item" && body_kind == "enum_variant_list" {
-        let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
-        for i in 0..kids.len() {
-            if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "enum_variant" {
-                if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "name") is .Some(nn) {
-                    fields.push(pristine.syntax.ParsedFile.text_of(parsed, nn))
-                }
-            }
-        }
-    } else {
+    if body_kind != "field_declaration_list" {
         return .None
+    }
+    let fields: Vec<str> = []
+    let kids = pristine.syntax.ParsedFile.named_children(parsed, body)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(parsed, kids[i]) == "field_declaration" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, kids[i], "name") is .Some(nn) {
+                fields.push(pristine.syntax.ParsedFile.text_of(parsed, nn))
+            }
+        }
     }
     let unique = sorted_unique(fields)
     if unique.len() < MIN_TYPE_FIELDS {
@@ -445,7 +438,7 @@ priv fn collect_rust_types(
         if tested || rust_is_test_module(parsed, child) {
             continue
         }
-        if ck == "struct_item" || ck == "enum_item" {
+        if ck == "struct_item" {
             if rust_struct_or_enum_record(parsed, child) is .Some(rec) {
                 out.push(move rec)
             }
@@ -454,7 +447,7 @@ priv fn collect_rust_types(
         let cn = pristine.syntax.ParsedFile.node(parsed, child)
         if cn.named_child_count > 0 {
             let sub = pristine.syntax.ParsedFile.text_of(parsed, child)
-            if sub.contains("struct") || sub.contains("enum") {
+            if sub.contains("struct") {
                 collect_rust_types(parsed, child, has_inner, mut out)
             }
         }
@@ -462,7 +455,7 @@ priv fn collect_rust_types(
 }
 
 priv fn extract_rust_type_records(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.TypeRecordFact> {
-    if !parsed.text.contains("struct") && !parsed.text.contains("enum") {
+    if !parsed.text.contains("struct") {
         return []
     }
     let out: Vec<pristine.model.TypeRecordFact> = []
