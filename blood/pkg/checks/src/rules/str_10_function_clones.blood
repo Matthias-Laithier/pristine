@@ -4,7 +4,7 @@ priv const CHECK_ID: str = "STR-10"
 priv const TITLE: str = "Identical Function Bodies"
 priv const CHECKED_BY: str = "check"
 priv const SUMMARY: str = "Python and Rust functions and methods whose bodies of at least 6 statements are identical after parsing, identifiers included, across the repository. Test, generated, vendored, migration, and template files, overloads, abstract methods, and protocol stubs are exempt. Each group is reported once, on its first checked member. JS/TS functions, methods, and block-bodied arrows use exact syntax trees, including identifiers and literal spelling, with comments and optional semicolons ignored, at the same threshold."
-priv const EXTRACTION_ADVICE: str = "extract the shared logic into one named helper and call it from each site"
+priv const EXTRACTION_ADVICE: str = "extract the shared behavior into one function or method that every caller uses"
 
 pub fn path_spec() -> pristine.checks.PathCheckSpec {
     pristine.checks.make_path_spec(

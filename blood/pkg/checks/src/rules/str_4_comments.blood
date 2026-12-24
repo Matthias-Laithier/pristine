@@ -126,8 +126,21 @@ priv fn is_boundary_at(s: str, pos: u64) -> bool {
     pos >= s.len() || !is_word_byte(s.byte(pos))
 }
 
+priv fn matches_at(text: str, pos: u64, needle: str) -> bool {
+    let n = needle.len()
+    if pos + n > text.len() {
+        return false
+    }
+    for i in 0..n {
+        if text.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn parse_noqa_code(s: str, start: u64) -> Option<u64> {
-    if start + 3 <= s.len() && s[start..(start + 3)] == "all" {
+    if matches_at(s, start, "all") {
         return .Some(start + 3)
     }
     let i = start
@@ -192,7 +205,7 @@ priv fn match_type_directive(body: str) -> bool {
     if i == body.len() {
         return false
     }
-    if i + 6 <= body.len() && body[i..(i + 6)] == "ignore" {
+    if matches_at(body, i, "ignore") {
         let j = i + 6
         if is_ws_to_end(body, j) {
             return true
@@ -228,13 +241,13 @@ priv fn match_fmt_directive(body: str) -> bool {
         return false
     }
     let i = skip_ws(body, 4)
-    if i + 3 <= body.len() && body[i..(i + 3)] == "off" && is_ws_to_end(body, i + 3) {
+    if matches_at(body, i, "off") && is_ws_to_end(body, i + 3) {
         return true
     }
-    if i + 2 <= body.len() && body[i..(i + 2)] == "on" && is_ws_to_end(body, i + 2) {
+    if matches_at(body, i, "on") && is_ws_to_end(body, i + 2) {
         return true
     }
-    i + 4 <= body.len() && body[i..(i + 4)] == "skip" && is_ws_to_end(body, i + 4)
+    matches_at(body, i, "skip") && is_ws_to_end(body, i + 4)
 }
 
 priv fn match_pragma_directive(body: str) -> bool {
@@ -242,14 +255,14 @@ priv fn match_pragma_directive(body: str) -> bool {
         return false
     }
     let i = skip_ws(body, 7)
-    if !(i + 2 <= body.len() && body[i..(i + 2)] == "no") {
+    if !matches_at(body, i, "no") {
         return false
     }
     let j = skip_ws(body, i + 2)
     if j == i + 2 {
         return false
     }
-    j + 5 <= body.len() && body[j..(j + 5)] == "cover" && is_ws_to_end(body, j + 5)
+    matches_at(body, j, "cover") && is_ws_to_end(body, j + 5)
 }
 
 priv fn match_coding_directive(body: str) -> bool {
@@ -257,10 +270,10 @@ priv fn match_coding_directive(body: str) -> bool {
     if body.starts_with("-*-") {
         i = skip_ws(body, 3)
     }
-    if i + 2 <= body.len() && body[i..(i + 2)] == "en" {
+    if matches_at(body, i, "en") {
         i += 2
     }
-    if !(i + 6 <= body.len() && body[i..(i + 6)] == "coding") {
+    if !matches_at(body, i, "coding") {
         return false
     }
     let j = i + 6
@@ -299,7 +312,7 @@ priv fn match_coverage_ignore(body: str) -> bool {
         let t = tools[i]
         if body.starts_with(t) {
             let j = skip_ws(body, t.len())
-            if j > t.len() && j + 6 <= body.len() && body[j..(j + 6)] == "ignore" && is_boundary_at(body, j + 6) {
+            if j > t.len() && matches_at(body, j, "ignore") && is_boundary_at(body, j + 6) {
                 return true
             }
         }
@@ -418,8 +431,30 @@ priv fn preview(text: str) -> str {
     if flat.len() <= PREVIEW_LENGTH {
         return flat
     }
-    let end = flat.floor_char_boundary(PREVIEW_LENGTH)
-    flat[0..end].clone()
+    let count: u64 = 0
+    let idx: u64 = 0
+    let n = flat.len()
+    while idx < n {
+        if count >= PREVIEW_LENGTH {
+            return flat[0..idx].clone()
+        }
+        let b = flat.byte(idx)
+        let step: u64 = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else {
+            4
+        }
+        if idx + step > n {
+            break
+        }
+        idx += step
+        count += 1
+    }
+    flat
 }
 
 priv fn script_metadata_lines(parsed: pristine.syntax.ParsedFile, non_doc_lines: Set<u64>) -> Set<u64> {

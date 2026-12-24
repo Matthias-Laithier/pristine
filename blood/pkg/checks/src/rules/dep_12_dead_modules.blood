@@ -304,6 +304,107 @@ priv fn manifest_roots_for_paths(
     out
 }
 
+priv fn is_root_init(path: str, sources: Map<str, pristine.imports.SourceFile>) -> bool {
+    if !is_python_init(path) {
+        return false
+    }
+    let dir = pristine.imports.dirname(path)
+    if dir.is_empty() || dir == "/" || dir == "." {
+        return true
+    }
+    let parent = pristine.imports.dirname(dir)
+    let parent_init = if parent.is_empty() {
+        "__init__.py"
+    } else if parent == "/" {
+        "/__init__.py"
+    } else {
+        "${parent}/__init__.py"
+    }
+    !sources.contains(parent_init)
+}
+
+priv fn assignment_has_all(f: pristine.syntax.ParsedFile, stmt: u32) -> bool {
+    let kind = pristine.syntax.ParsedFile.kind_of(f, stmt)
+    let cur: u32 = if kind == "assignment" {
+        stmt
+    } else if kind == "expression_statement" {
+        let kids = pristine.syntax.ParsedFile.named_children(f, stmt)
+        if kids.len() == 1 && pristine.syntax.ParsedFile.kind_of(f, kids[0]) == "assignment" {
+            kids[0]
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    loop {
+        if pristine.syntax.ParsedFile.child_by_field(f, cur, "left") is .Some(left) {
+            if pristine.syntax.ParsedFile.kind_of(f, left) == "identifier"
+                && pristine.syntax.ParsedFile.text_of(f, left).trim() == "__all__"
+            {
+                return true
+            }
+        }
+        if pristine.syntax.ParsedFile.child_by_field(f, cur, "type") is .Some(_) {
+            return false
+        }
+        match pristine.syntax.ParsedFile.child_by_field(f, cur, "right") {
+            .Some(right) => {
+                if pristine.syntax.ParsedFile.kind_of(f, right) == "assignment" {
+                    cur = right
+                } else {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+}
+
+priv fn defines_dunder_all(path: str, content: str) -> bool needs { pristine.ts_ffi.TsC } {
+    if !content.contains("__all__") {
+        return false
+    }
+    let f = pristine.syntax.ParsedFile.parse(path, .Python, content, false)
+    let root = pristine.syntax.ParsedFile.root(f)
+    let kids = pristine.syntax.ParsedFile.named_children(f, root)
+    for i in 0..kids.len() {
+        if assignment_has_all(f, kids[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_py_main_guard(content: str) -> bool {
+    if content.starts_with("#!") {
+        return true
+    }
+    if !content.contains("__main__") {
+        return false
+    }
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("if ") || line.starts_with("if\t") {
+            let rest = line[3..line.len()].clone().trim()
+            if rest.starts_with("__name__") {
+                let after_name = rest[8..rest.len()].clone().trim()
+                if after_name.starts_with("==") {
+                    let after_eq = after_name[2..after_name.len()].clone().trim()
+                    if (after_eq.starts_with("'__main__'") || after_eq.starts_with("\"__main__\"")) {
+                        let tail = after_eq[10..after_eq.len()].clone().trim()
+                        if tail.starts_with(":") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn is_standard_entrypoint(path: str, content: str) -> bool {
     let base = pristine.files.basename(path)
     let parent = pristine.imports.dirname(path)
@@ -330,10 +431,7 @@ priv fn is_standard_entrypoint(path: str, content: str) -> bool {
     if is_in_root_dir(parent) {
         return true
     }
-    if path.ends_with(".py") && content.contains("__name__") && content.contains("__main__") {
-        return true
-    }
-    if is_python_init(path) && content.contains("__all__") {
+    if path.ends_with(".py") && has_py_main_guard(content) {
         return true
     }
     false
@@ -476,7 +574,7 @@ pub fn detect_dead_modules(
             continue
         }
         has_any.insert(e.target.clone())
-        if !pristine.files.is_test_path(e.source) {
+        if !pristine.files.is_test_path(e.source) && !is_rust_non_production(e.source) {
             let s: Set<str> = match prod_importers.get_view(e.target) {
                 .Some(existing) => {
                     let ns: Set<str> = Set.new()
@@ -602,6 +700,17 @@ pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Fin
     let c_items = c_roots.items_view()
     for i in 0..c_items.len() {
         extra_roots.insert(c_items[i].clone())
+    }
+    let skeys = graph.sources.keys_view()
+    for i in 0..skeys.len() {
+        let p = skeys[i]
+        if is_python_init(p) && !pristine.files.is_test_path(p) && is_root_init(p, graph.sources) {
+            if graph.sources.get_view(p) is .Some(src) {
+                if defines_dunder_all(p, src.content) {
+                    extra_roots.insert(p.clone())
+                }
+            }
+        }
     }
     let barrels = pristine.imports.pure_barrels(graph.sources)
     detect_dead_modules(source_paths.view_of(), ctx.files.view_of(), edges.view_of(), graph.sources, extra_roots, barrels)

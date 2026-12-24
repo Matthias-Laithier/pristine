@@ -788,7 +788,7 @@ priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
             out.push(pristine.checks.core.finding_at(parsed, f, CHECK_ID, .Error, "test '${name}' has no assertions; ${PY_EMPTY_FIX}"))
         } else if mock_count > 0 && asserts.len() == 0 && direct_count == 0 {
             out.push(pristine.checks.core.finding_at(parsed, f, CHECK_ID, .Warning, "test '${name}' only asserts mock calls; ${MOCK_ONLY_FIX}"))
-        } else if direct_count == 0 && asserts.len() > 0 {
+        } else if mock_count == 0 && direct_count == 0 && asserts.len() > 0 {
             let all_exist = true
             for j in 0..asserts.len() {
                 if !py_is_existence_assert(parsed, asserts[j]) {
@@ -809,6 +809,17 @@ priv fn run_python(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Fin
                 if all_g {
                     out.push(pristine.checks.core.finding_at(parsed, f, CHECK_ID, .Warning, "test '${name}' guards every assertion inside a conditional or loop; ${GUARDED_FIX}"))
                 }
+            }
+        } else {
+            let all_g = true
+            for j in 0..evidence_nodes.len() {
+                if !is_guarded(parsed, evidence_nodes[j], f, PY_GUARD_KINDS) {
+                    all_g = false
+                    break
+                }
+            }
+            if all_g {
+                out.push(pristine.checks.core.finding_at(parsed, f, CHECK_ID, .Warning, "test '${name}' guards every assertion inside a conditional or loop; ${GUARDED_FIX}"))
             }
         }
     }

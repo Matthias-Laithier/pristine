@@ -127,7 +127,7 @@ priv fn is_generated_file(path: str) -> bool needs { std.sys.Fs } {
         std.sys.IoError { .. } => return false
         std.Malformed { .. } => return false
     }
-    let limit = if text.len() < 8192 { text.len() } else { 8192 }
+    let limit = if text.len() < 8192 { text.len() } else { text.floor_char_boundary(8192) }
     pristine.files.is_generated(text[0..limit])
 }
 

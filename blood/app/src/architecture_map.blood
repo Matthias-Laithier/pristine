@@ -411,11 +411,24 @@ pub fn arch_condensed_layers(graph: Vec<DirEdges>) -> (Vec<Vec<str>>, Vec<Vec<st
     (layers, cycles)
 }
 
+priv fn is_graph_source_path(path: str, suffixes: [str]) -> bool {
+    for i in 0..suffixes.len() {
+        if path.ends_with(suffixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn load_live_import_graph(paths: Vec<str>) -> ArchGraph needs { std.sys.Fs, pristine.ts_ffi.TsC } {
+    let suffixes = pristine.imports.graph_suffixes()
     let source_files: Vec<pristine.imports.SourceFile> = []
     let sources: Vec<str> = []
     for i in 0..paths.len() {
         let p = paths[i]
+        if !is_graph_source_path(p, suffixes.view_of()) {
+            continue
+        }
         let bytes = std.sys.Fs.read(p) catch {
             std.sys.IoError { .. } => continue,
         }

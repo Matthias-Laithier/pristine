@@ -46,6 +46,155 @@ priv fn add_undirected(mut neighbors: Map<str, Set<str>>, a: str, b: str) {
     neighbors.insert(b.clone(), move nb)
 }
 
+priv fn outgoing_graph(edges: [pristine.imports.ImportEdge]) -> Map<str, Vec<str>> {
+    let outgoing: Map<str, Vec<str>> = Map.new()
+    for e in 0..edges.len() {
+        let edge = edges[e]
+        if edge.source == edge.target || is_barrel_path(edge.source) || is_barrel_path(edge.target) {
+            continue
+        }
+        let targets = outgoing.lookup(edge.source) ?? []
+        if targets.len() == 0 || targets[targets.len() - 1] != edge.target {
+            targets.push(edge.target.clone())
+        }
+        outgoing.insert(edge.source.clone(), move targets)
+    }
+    outgoing
+}
+
+priv fn bfs_sub(
+    mut pending: Vec<str>,
+    direct: Set<str>,
+    mut sub_seen: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+    prefix: str,
+) {
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => break }
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        for i in 0..targets.len() {
+            let candidate = targets[i]
+            if !direct.contains(candidate)
+                && (prefix.is_empty() || candidate.starts_with(prefix))
+                && !sub_seen.contains(candidate)
+            {
+                sub_seen.insert(candidate.clone())
+                pending.push(candidate.clone())
+            }
+        }
+    }
+}
+
+priv fn reverse_sub(
+    direct: Set<str>,
+    sub_seen: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    let local_in: Map<str, Vec<str>> = Map.new()
+    let sub_list = sub_seen.items_view()
+    for i in 0..sub_list.len() {
+        let node = sub_list[i]
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        let has_direct = false
+        for j in 0..targets.len() {
+            let target = targets[j]
+            if direct.contains(target) {
+                has_direct = true
+            }
+            if sub_seen.contains(target) {
+                let srcs = local_in.lookup(target) ?? []
+                srcs.push(node.clone())
+                local_in.insert(target.clone(), move srcs)
+            }
+        }
+        if has_direct && !seen.contains(node) {
+            seen.insert(node.clone())
+            pending.push(node.clone())
+        }
+    }
+    if pending.len() == 0 {
+        return Set.new()
+    }
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => break }
+        let .Some(srcs) = local_in.lookup(node) else { continue }
+        for i in 0..srcs.len() {
+            let candidate = srcs[i]
+            if !seen.contains(candidate) {
+                seen.insert(candidate.clone())
+                pending.push(candidate.clone())
+            }
+        }
+    }
+    seen
+}
+
+priv fn add_active_edges(
+    active_sub: Set<str>,
+    direct: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+    mut neighbors: Map<str, Set<str>>,
+) {
+    let dlist = direct.items_view()
+    for i in 0..dlist.len() {
+        let node = dlist[i]
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        for j in 0..targets.len() {
+            let target = targets[j]
+            if active_sub.contains(target) {
+                add_undirected(mut neighbors, node, target)
+            }
+        }
+    }
+    let alist = active_sub.items_view()
+    for i in 0..alist.len() {
+        let node = alist[i]
+        let .Some(targets) = outgoing.lookup(node) else { continue }
+        for j in 0..targets.len() {
+            let target = targets[j]
+            if direct.contains(target) || active_sub.contains(target) {
+                add_undirected(mut neighbors, node, target)
+            }
+        }
+    }
+}
+
+priv fn active_neighbors(
+    files: [str],
+    direct: Set<str>,
+    outgoing: Map<str, Vec<str>>,
+    directory: str,
+) -> Map<str, Set<str>> {
+    let prefix = if directory == "." { "" } else { "${directory}/" }
+    let neighbors: Map<str, Set<str>> = Map.new()
+    let sub_seen: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        let .Some(targets) = outgoing.lookup(file) else { continue }
+        for j in 0..targets.len() {
+            let neighbor = targets[j]
+            if direct.contains(neighbor) {
+                add_undirected(mut neighbors, file, neighbor)
+            } else if (prefix.is_empty() || neighbor.starts_with(prefix)) && !sub_seen.contains(neighbor) {
+                sub_seen.insert(neighbor.clone())
+                pending.push(neighbor.clone())
+            }
+        }
+    }
+    if pending.len() == 0 {
+        return neighbors
+    }
+    bfs_sub(mut pending, direct, mut sub_seen, outgoing, prefix)
+    let active_sub = reverse_sub(direct, sub_seen, outgoing)
+    if active_sub.len() > 0 {
+        add_active_edges(active_sub, direct, outgoing, mut neighbors)
+    }
+    neighbors
+}
+
 priv fn group_names(cluster: [str]) -> str {
     let names: Vec<str> = Vec.with_capacity(cluster.len())
     for i in 0..cluster.len() {
@@ -107,6 +256,7 @@ pub fn run_path(
         dkeys.push(dkeys_raw[i].clone())
     }
     dkeys.sort()
+    let outgoing = outgoing_graph(graph.edges.view_of())
     let out: Vec<pristine.model.Finding> = []
     for i in 0..dkeys.len() {
         let dir = dkeys[i]
@@ -131,15 +281,9 @@ pub fn run_path(
         if !has_checked {
             continue
         }
-        let neighbors: Map<str, Set<str>> = Map.new()
-        for e in 0..graph.edges.len() {
-            let edge = graph.edges[e]
-            if edge.source == edge.target || is_barrel_path(edge.source) || is_barrel_path(edge.target) {
-                continue
-            }
-            if direct.contains(edge.source) && direct.contains(edge.target) {
-                add_undirected(mut neighbors, edge.source, edge.target)
-            }
+        let neighbors = active_neighbors(files.view_of(), direct, outgoing, dir)
+        if neighbors.len() < MIN_CLUSTER_SIZE * MIN_CLUSTERS {
+            continue
         }
         let connected: Set<str> = Set.new()
         for j in 0..files.len() {

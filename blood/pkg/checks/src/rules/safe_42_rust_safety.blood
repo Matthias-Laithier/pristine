@@ -123,14 +123,14 @@ priv fn strip_prefix(s: str, prefix: str) -> Option<str> {
 }
 
 priv fn strip_ws(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let b = s.byte(i)
         if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
-            out.push(s[i..(i + 1)])
+            out.push_byte(b)
         }
     }
-    out
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
 priv fn trim_ws(s: str) -> str {

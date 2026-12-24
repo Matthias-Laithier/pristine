@@ -64,16 +64,7 @@ pub fn file_check() -> pristine.checks.FileCheck {
 }
 
 priv fn to_ascii_lower(s: str) -> str {
-    let out = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push(std.text.from_utf8([b + 32]) catch { Malformed { .. } => "" })
-        } else {
-            out.push(s[i..(i + 1)])
-        }
-    }
-    out
+    pristine.files.ascii_lower(s)
 }
 
 priv fn make_set(items: [str]) -> Set<str> {

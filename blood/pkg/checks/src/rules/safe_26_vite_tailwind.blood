@@ -44,16 +44,12 @@ pub fn file_check() -> pristine.checks.FileCheck {
 }
 
 priv fn to_ascii_upper(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b >= 'a' && b <= 'z' {
-            out.push(std.text.from_utf8([b - 32]) catch { Malformed { .. } => "" })
-        } else {
-            out.push(s[i..(i + 1)])
-        }
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
     }
-    out
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
 priv fn is_secret_vite_name(name: str) -> bool {

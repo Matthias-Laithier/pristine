@@ -85,7 +85,7 @@ priv fn parse_sc_star_binding(text: str, pos: u64) -> Option<u64> {
     }
     let after_star = pos + 1
     let ws1 = skip_sc_ws(text, after_star)
-    if ws1 == after_star || ws1 + 2 > text.len() || text[ws1..(ws1 + 2)] != "as" {
+    if ws1 == after_star || !matches_at(text, ws1, "as") {
         return .Some(after_star)
     }
     let ws2 = skip_sc_ws(text, ws1 + 2)
@@ -163,14 +163,13 @@ priv fn parse_sc_binding_from(text: str, pos: u64) -> Option<(str, u64)> {
         return .None
     }
     let before_from = skip_sc_ws(text, after_binding)
-    let n = text.len()
-    if before_from + 4 <= n && text[before_from..(before_from + 4)] == "from" {
+    if matches_at(text, before_from, "from") {
         if before_from == 0 || !is_sc_word_byte(text.byte(before_from - 1)) {
             let after_from = skip_sc_ws(text, before_from + 4)
             return parse_sc_specifier(text, after_from)
         }
     }
-    if after_binding >= pos + 5 && text[(after_binding - 5)..after_binding] == "$$from" {
+    if after_binding >= pos + 6 && matches_at(text, after_binding - 6, "$$from") {
         let after_from = skip_sc_ws(text, after_binding)
         return parse_sc_specifier(text, after_from)
     }
@@ -178,7 +177,7 @@ priv fn parse_sc_binding_from(text: str, pos: u64) -> Option<(str, u64)> {
 }
 
 priv fn parse_sc_clause(text: str, pos: u64) -> Option<(str, u64)> {
-    if pos + 4 <= text.len() && text[pos..(pos + 4)] == "type" {
+    if matches_at(text, pos, "type") {
         let ws = skip_sc_ws(text, pos + 4)
         if ws > pos + 4 {
             if parse_sc_binding_from(text, ws) is .Some(found) {
@@ -208,7 +207,7 @@ priv fn parse_sc_call_spec(text: str, open_paren: u64) -> Option<(str, u64)> {
 
 priv fn match_sc_import(text: str, pos: u64) -> Option<(str, u64)> {
     let n = text.len()
-    if pos + 6 > n || text[pos..(pos + 6)] != "import" {
+    if !matches_at(text, pos, "import") {
         return .None
     }
     let after_kw = pos + 6
@@ -229,8 +228,7 @@ priv fn match_sc_import(text: str, pos: u64) -> Option<(str, u64)> {
 }
 
 priv fn match_sc_export(text: str, pos: u64) -> Option<(str, u64)> {
-    let n = text.len()
-    if pos + 6 > n || text[pos..(pos + 6)] != "export" {
+    if !matches_at(text, pos, "export") {
         return .None
     }
     let after_kw = pos + 6
@@ -242,8 +240,7 @@ priv fn match_sc_export(text: str, pos: u64) -> Option<(str, u64)> {
 }
 
 priv fn match_sc_require(text: str, pos: u64) -> Option<(str, u64)> {
-    let n = text.len()
-    if pos + 7 > n || text[pos..(pos + 7)] != "require" {
+    if !matches_at(text, pos, "require") {
         return .None
     }
     let ws = skip_sc_ws(text, pos + 7)
@@ -252,11 +249,11 @@ priv fn match_sc_require(text: str, pos: u64) -> Option<(str, u64)> {
 
 priv fn match_sc_url(text: str, pos: u64) -> Option<(str, u64)> {
     let n = text.len()
-    if pos + 3 > n || text[pos..(pos + 3)] != "new" {
+    if !matches_at(text, pos, "new") {
         return .None
     }
     let ws1 = skip_sc_ws(text, pos + 3)
-    if ws1 == pos + 3 || ws1 + 3 > n || text[ws1..(ws1 + 3)] != "URL" {
+    if ws1 == pos + 3 || !matches_at(text, ws1, "URL") {
         return .None
     }
     let open = skip_sc_ws(text, ws1 + 3)
@@ -272,7 +269,7 @@ priv fn match_sc_url(text: str, pos: u64) -> Option<(str, u64)> {
     }
     let meta = skip_sc_ws(text, comma + 1)
     let meta_kw = "import.meta.url"
-    if meta + meta_kw.len() > n || text[meta..(meta + meta_kw.len())] != meta_kw {
+    if !matches_at(text, meta, meta_kw) {
         return .None
     }
     let close = skip_sc_ws(text, meta + meta_kw.len())

@@ -68,6 +68,19 @@ pub fn fold_identifiers(text: str) -> str {
     buf.to_str() catch { std.Malformed { .. } => text.clone() }
 }
 
+priv fn matches_at(text: str, pos: u64, needle: str) -> bool {
+    let n = needle.len()
+    if pos + n > text.len() {
+        return false
+    }
+    for i in 0..n {
+        if text.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn classify_import_gate(text: str) -> u8 {
     let folded = fold_identifiers(text)
     let gate: u8 = 0
@@ -77,8 +90,8 @@ priv fn classify_import_gate(text: str) -> u8 {
         let idx = folded.find_from("import", start) catch { std.NotFound { .. } => break }
         gate = 1
         let after = idx + 6
-        let is_mod = after + 7 <= n && folded[after..(after + 7)] == "_module"
-        let is_dunder = idx >= 2 && after + 2 <= n && folded[(idx - 2)..idx] == "__" && folded[after..(after + 2)] == "__"
+        let is_mod = matches_at(folded, after, "_module")
+        let is_dunder = idx >= 2 && matches_at(folded, idx - 2, "__") && matches_at(folded, after, "__")
         if is_mod || is_dunder {
             return 2
         }
@@ -467,11 +480,11 @@ pub fn candidate_imports(text: str) -> Vec<pristine.model.PythonImportRecord> {
             i += 1
             continue
         }
-        if i + 5 <= n && folded[i..(i + 4)] == "from" && (folded.byte(i + 4) == ' ' || folded.byte(i + 4) == '\t') {
+        if i + 5 <= n && matches_at(folded, i, "from") && (folded.byte(i + 4) == ' ' || folded.byte(i + 4) == '\t') {
             let p1 = skip_py_ws(folded, i + 4)
             let (raw_mod, p2) = read_py_ident_or_dots(folded, p1)
             let p3 = skip_py_ws(folded, p2)
-            if p3 + 7 <= n && folded[p3..(p3 + 6)] == "import" && (folded.byte(p3 + 6) == ' ' || folded.byte(p3 + 6) == '\t' || folded.byte(p3 + 6) == '(') {
+            if p3 + 7 <= n && matches_at(folded, p3, "import") && (folded.byte(p3 + 6) == ' ' || folded.byte(p3 + 6) == '\t' || folded.byte(p3 + 6) == '(') {
                 let p4 = skip_py_ws(folded, p3 + 6)
                 let (level, dotted) = split_relative_module(raw_mod)
                 let (listing, next_pos) = if p4 < n && folded.byte(p4) == '(' {
@@ -492,7 +505,7 @@ pub fn candidate_imports(text: str) -> Vec<pristine.model.PythonImportRecord> {
                 continue
             }
         }
-        if i + 7 <= n && folded[i..(i + 6)] == "import" && (folded.byte(i + 6) == ' ' || folded.byte(i + 6) == '\t') {
+        if i + 7 <= n && matches_at(folded, i, "import") && (folded.byte(i + 6) == ' ' || folded.byte(i + 6) == '\t') {
             let p1 = skip_py_ws(folded, i + 6)
             let (listing, next_pos) = scan_py_continued(folded, p1)
             let names = listed_names(listing)

@@ -22,6 +22,11 @@ priv const NODE_BUILTINS: [str; 35] = [
 ]
 priv const NODE_BUILTINS_MORE: [str; 7] = ["sys", "util", "v8", "vm", "wasi", "worker_threads", "zlib"]
 
+priv const PY_DEV_GROUP_NAMES: [str; 8] = ["dev", "test", "tests", "lint", "docs", "typing", "check", "qa"]
+priv const PY_EXEMPT_DIRS: [str; 7] = ["scripts", "migrations", "alembic", "docs", "examples", "benchmarks", "tools"]
+priv const PY_EXEMPT_FILES: [str; 6] = ["conftest.py", "tasks.py", "noxfile.py", "fabfile.py", "setup.py", "manage.py"]
+priv const PY_STDLIB_NAMES: str = "__future__ _abc _aix_support _android_support _apple_support _ast _ast_unparse _asyncio _bisect _blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize _compat_pickle _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm _decimal _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _hmac _imp _interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _math_integer _md5 _multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _py_warnings _pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random _remote_debugging _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _types _typing _uuid _warnings _weakref _weakrefset _winapi _wmi _zoneinfo _zstd abc annotationlib antigravity argparse array ast asyncio atexit base64 bdb binascii bisect builtins bz2 cProfile calendar cmath cmd code codecs codeop collections colorsys compileall compression concurrent configparser contextlib contextvars copy copyreg csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math mimetypes mmap modulefinder msvcrt multiprocessing netrc nt ntpath nturl2path numbers opcode operator optparse os pathlib pdb pickle pickletools pkgutil platform plistlib poplib posix posixpath pprint profile profiling pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat statistics string stringprep struct subprocess symtable sys sysconfig syslog tabnanny tarfile tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing typing_extensions unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo"
+
 pub fn path_spec() -> pristine.checks.PathCheckSpec {
     pristine.checks.make_path_spec(
         CHECK_ID,
@@ -800,14 +805,666 @@ pub fn check_script_specs(
     check_script_specs_full(path, specs, "", deps, dev_deps, [])
 }
 
+priv fn py_stdlib_set() -> Set<str> {
+    let s: Set<str> = Set.new()
+    let parts = PY_STDLIB_NAMES.split(" ")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            s.insert(parts[i].clone())
+        }
+    }
+    s
+}
+
+priv fn norm_py_pkg(name: str) -> str {
+    let trimmed = name.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_sep = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '-' || b == '_' || b == '.' {
+            if !prev_sep {
+                out.push_byte('_')
+                prev_sep = true
+            }
+        } else {
+            prev_sep = false
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+}
+
+priv fn py_import_aliases(module: str) -> Vec<str> {
+    match module {
+        "pil" => ["pillow"],
+        "yaml" => ["pyyaml"],
+        "cv2" => ["opencv_python", "opencv_python_headless", "opencv_contrib_python"],
+        "bs4" => ["beautifulsoup4"],
+        "sklearn" => ["scikit_learn"],
+        "dotenv" => ["python_dotenv"],
+        "jwt" => ["pyjwt"],
+        "jose" => ["python_jose"],
+        "dateutil" => ["python_dateutil"],
+        "crypto" => ["pycryptodome", "pycryptodomex"],
+        "git" => ["gitpython"],
+        "magic" => ["python_magic"],
+        "multipart" => ["python_multipart"],
+        "psycopg2" => ["psycopg2", "psycopg2_binary"],
+        "serial" => ["pyserial"],
+        "attr" => ["attrs"],
+        "openssl" => ["pyopenssl"],
+        "grpc" => ["grpcio"],
+        "pydantic_settings" => ["pydantic_settings"],
+        "tree_sitter" => ["tree_sitter"],
+        "pkg_resources" => ["setuptools"],
+        "skimage" => ["scikit_image"],
+        "fitz" => ["pymupdf"],
+        "docx" => ["python_docx"],
+        "pptx" => ["python_pptx"],
+        _ => [],
+    }
+}
+
+priv fn py_transitives(dep: str) -> Vec<str> {
+    match dep {
+        "fastapi" => ["starlette", "pydantic", "anyio", "uvicorn"],
+        "pydantic" => ["pydantic_core", "annotated_types"],
+        "httpx" => ["anyio", "httpcore", "h11", "certifi", "idna", "sniffio"],
+        "requests" => ["urllib3", "certifi", "charset_normalizer", "idna"],
+        "boto3" => ["botocore", "s3transfer", "jmespath"],
+        "flask" => ["werkzeug", "jinja2", "markupsafe", "itsdangerous", "click", "blinker"],
+        "typer" => ["click"],
+        "sqlalchemy" => ["greenlet"],
+        "pytest" => ["pluggy", "_pytest", "iniconfig", "packaging"],
+        "langchain" => ["langchain_core"],
+        "aiohttp" => ["multidict", "yarl", "attrs", "frozenlist", "aiosignal"],
+        "mistralai" => ["pydantic", "httpx"],
+        "mistralai_agents" => ["pydantic", "httpx"],
+        "mistralai_workflows" => ["pydantic", "httpx", "temporalio"],
+        "pyjwt" => ["cryptography"],
+        _ => [],
+    }
+}
+
+priv fn matches_py_declared(module: str, declared: Set<str>) -> bool {
+    if declared.contains(module) {
+        return true
+    }
+    let aliases = py_import_aliases(module)
+    for i in 0..aliases.len() {
+        if declared.contains(aliases[i]) {
+            return true
+        }
+    }
+    let prefix = "${module}_"
+    let items = declared.items_view()
+    for i in 0..items.len() {
+        if items[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_py_source_eligible(path: str) -> bool {
+    if !path.ends_with(".py") {
+        return false
+    }
+    let name = pristine.files.basename(path)
+    if pristine.syntax.contains_str(PY_EXEMPT_FILES, name) {
+        return false
+    }
+    let dir = pristine.imports.dirname(path)
+    if !dir.is_empty() {
+        let parts = dir.split("/")
+        for i in 0..parts.len() {
+            let part = parts[i]
+            if !part.is_empty() {
+                if pristine.syntax.contains_str(PY_EXEMPT_DIRS, pristine.files.ascii_lower(part))
+                    || pristine.files.holds_test_material(part)
+                {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn dir_py_module_names(base: str) -> Set<str> needs { std.sys.Fs } {
+    let names: Set<str> = Set.new()
+    let target = if base.is_empty() { "." } else { base }
+    let entries = std.sys.Fs.list(target) catch {
+        std.sys.IoError { .. } => return names,
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.starts_with(".") {
+            continue
+        }
+        if e.name.ends_with(".py") {
+            let stem = e.name[0..(e.name.len() - 3)].clone()
+            names.insert(norm_py_pkg(stem))
+        } else if e.kind is .Dir {
+            names.insert(norm_py_pkg(e.name))
+        }
+    }
+    names
+}
+
+priv fn is_py_req_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+priv fn is_py_req_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn py_requirement_name(req: str) -> Option<str> {
+    let s = req.trim()
+    if s.is_empty() || !is_py_req_start(s.byte(0)) {
+        return .None
+    }
+    let end: u64 = 1
+    while end < s.len() && is_py_req_char(s.byte(end)) {
+        end += 1
+    }
+    .Some(norm_py_pkg(s[0..end].clone()))
+}
+
+priv fn collect_quoted_strings_from_toml(text: str, mut out: Vec<str>) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            let start = i
+            while i < n && text.byte(i) != q {
+                if text.byte(i) == '\\' && i + 1 < n {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i <= n {
+                out.push(text[start..i].clone())
+            }
+            if i < n {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn find_unquoted_close_bracket(s: str) -> Option<u64> {
+    let in_sq = false
+    let in_dq = false
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '"' && !in_sq {
+            if i == 0 || s.byte(i - 1) != '\\' {
+                in_dq = !in_dq
+            }
+        } else if b == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if b == ']' && !in_sq && !in_dq {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn parse_toml_array(lines: [str], start_idx: u64, initial_rhs: str) -> (Vec<str>, u64) {
+    let vals: Vec<str> = []
+    let idx = start_idx
+    let chunk = strip_toml_comment(initial_rhs)
+    let after_open = match find_opt(chunk, "[") {
+        .Some(pos) => chunk[(pos + 1)..chunk.len()].clone(),
+        .None => return (vals, idx),
+    }
+    if find_unquoted_close_bracket(after_open) is .Some(close) {
+        collect_quoted_strings_from_toml(after_open[0..close].clone(), mut vals)
+        return (vals, idx)
+    }
+    collect_quoted_strings_from_toml(after_open, mut vals)
+    idx += 1
+    while idx < lines.len() {
+        let line = strip_toml_comment(lines[idx])
+        if find_unquoted_close_bracket(line) is .Some(close) {
+            collect_quoted_strings_from_toml(line[0..close].clone(), mut vals)
+            return (vals, idx)
+        }
+        collect_quoted_strings_from_toml(line, mut vals)
+        idx += 1
+    }
+    (vals, idx)
+}
+
+priv fn is_py_dev_group(group: str) -> bool {
+    pristine.syntax.contains_str(PY_DEV_GROUP_NAMES, pristine.files.ascii_lower(group))
+}
+
+priv fn add_py_reqs(reqs: [str], mut target: Set<str>) {
+    for i in 0..reqs.len() {
+        if py_requirement_name(reqs[i]) is .Some(name) {
+            target.insert(name)
+        }
+    }
+}
+
+priv fn load_pyproject_deps(path: str) -> Option<(Set<str>, Set<str>, Set<str>)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if text.is_empty() {
+        return .None
+    }
+    let runtime: Set<str> = Set.new()
+    let dev: Set<str> = Set.new()
+    let section = ""
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = strip_toml_comment(lines[i])
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..(line.len() - 1)].clone().trim()
+            i += 1
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound { .. } => .None }
+        let .Some(eq) = eq_opt else {
+            i += 1
+            continue
+        }
+        let key = pristine.checks.boundaries.trim_quotes(line[0..eq].clone().trim())
+        let rhs = line[(eq + 1)..line.len()].clone().trim()
+        if section == "project" {
+            if key == "name" {
+                let val = pristine.checks.boundaries.trim_quotes(rhs)
+                if !val.is_empty() {
+                    runtime.insert(norm_py_pkg(val))
+                }
+            } else if key == "dependencies" && rhs.starts_with("[") {
+                let (vals, next_i) = parse_toml_array(lines.view_of(), i, rhs)
+                add_py_reqs(vals.view_of(), mut runtime)
+                i = next_i
+            }
+        } else if (section == "project.optional-dependencies" || section == "dependency-groups") && rhs.starts_with("[") {
+            let (vals, next_i) = parse_toml_array(lines.view_of(), i, rhs)
+            if is_py_dev_group(key) {
+                add_py_reqs(vals.view_of(), mut dev)
+            } else {
+                add_py_reqs(vals.view_of(), mut runtime)
+            }
+            i = next_i
+        } else if section == "tool.poetry.dependencies" {
+            if !key.is_empty() && pristine.files.ascii_lower(key) != "python" {
+                runtime.insert(norm_py_pkg(key))
+            }
+        } else if section == "tool.poetry.dev-dependencies" {
+            if !key.is_empty() {
+                dev.insert(norm_py_pkg(key))
+            }
+        }
+        i += 1
+    }
+    if runtime.is_empty() && dev.is_empty() {
+        return .None
+    }
+    let direct: Vec<str> = []
+    let ritems = runtime.items_view()
+    for j in 0..ritems.len() {
+        direct.push(ritems[j].clone())
+    }
+    for j in 0..direct.len() {
+        let tr = py_transitives(direct[j])
+        for k in 0..tr.len() {
+            runtime.insert(tr[k].clone())
+        }
+    }
+    let filtered_dev: Set<str> = Set.new()
+    let ditems = dev.items_view()
+    for j in 0..ditems.len() {
+        if !runtime.contains(ditems[j]) {
+            filtered_dev.insert(ditems[j].clone())
+        }
+    }
+    let root = pristine.imports.dirname(path)
+    let local = dir_py_module_names(root)
+    let src_dir = if root.is_empty() { "src" } else { "${root}/src" }
+    let src_mods = dir_py_module_names(src_dir)
+    let sitems = src_mods.items_view()
+    for j in 0..sitems.len() {
+        local.insert(sitems[j].clone())
+    }
+    .Some((runtime, filtered_dev, local))
+}
+
+priv fn find_pyproject_deps(start_path: str) -> Option<(Set<str>, Set<str>, Set<str>)> needs { std.sys.Fs } {
+    let cur = pristine.imports.dirname(start_path)
+    loop {
+        let cand = if cur.is_empty() { "pyproject.toml" } else { "${cur}/pyproject.toml" }
+        if pristine.files.is_file(cand) {
+            if load_pyproject_deps(cand) is .Some(loaded) {
+                return .Some(loaded)
+            }
+        }
+        let git_path = if cur.is_empty() { ".git" } else { "${cur}/.git" }
+        if pristine.files.path_exists(git_path) {
+            return .None
+        }
+        if cur.is_empty() || cur == "/" || cur == "." {
+            return .None
+        }
+        let parent = pristine.imports.dirname(cur)
+        if parent == cur {
+            return .None
+        }
+        cur = parent
+    }
+}
+
+priv fn py_root_before_dot(raw: str) -> str {
+    let dot_opt: Option<u64> = try { .Some(raw.find(".")?) } catch { NotFound { .. } => .None }
+    match dot_opt {
+        .Some(pos) => raw[0..pos].clone(),
+        .None => raw.clone(),
+    }
+}
+
+priv fn py_type_checking_cond(f: pristine.syntax.ParsedFile, node: u32) -> bool {
+    let cur = node
+    loop {
+        if pristine.syntax.ParsedFile.kind_of(f, cur) == "parenthesized_expression" {
+            let kids = pristine.syntax.ParsedFile.named_children(f, cur)
+            if kids.len() == 1 {
+                cur = kids[0]
+                continue
+            }
+        }
+        break
+    }
+    let kind = pristine.syntax.ParsedFile.kind_of(f, cur)
+    if kind == "identifier" {
+        return pristine.syntax.ParsedFile.text_of(f, cur).trim() == "TYPE_CHECKING"
+    }
+    if kind == "attribute" {
+        if pristine.syntax.ParsedFile.child_by_field(f, cur, "attribute") is .Some(attr) {
+            return pristine.syntax.ParsedFile.text_of(f, attr).trim() == "TYPE_CHECKING"
+        }
+    }
+    false
+}
+
+priv fn py_handler_catches_import_error(f: pristine.syntax.ParsedFile, handler: u32) -> bool {
+    let raw = pristine.syntax.ParsedFile.text_of(f, handler)
+    let colon = raw.find(":") catch { NotFound { .. } => raw.len() }
+    let header = raw[0..colon].clone()
+    if !header.starts_with("except") {
+        return false
+    }
+    let exc = header[6..header.len()].clone().trim()
+    if exc.is_empty() {
+        return true
+    }
+    let as_opt: Option<u64> = try { .Some(exc.find(" as ")?) } catch { NotFound { .. } => .None }
+    if as_opt is .Some(pos) {
+        exc = exc[0..pos].clone().trim()
+    }
+    if exc.starts_with("(") && exc.ends_with(")") {
+        let inner = exc[1..(exc.len() - 1)].clone()
+        let parts = inner.split(",")
+        for i in 0..parts.len() {
+            let name = parts[i].trim()
+            if name == "ImportError" || name == "ModuleNotFoundError" {
+                return true
+            }
+        }
+        return false
+    }
+    exc == "ImportError" || exc == "ModuleNotFoundError"
+}
+
+priv fn py_skipped_try(f: pristine.syntax.ParsedFile, node: u32) -> bool {
+    if pristine.syntax.ParsedFile.kind_of(f, node) != "try_statement" {
+        return false
+    }
+    let kids = pristine.syntax.ParsedFile.named_children(f, node)
+    for i in 0..kids.len() {
+        if pristine.syntax.ParsedFile.kind_of(f, kids[i]) == "except_clause"
+            && py_handler_catches_import_error(f, kids[i])
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_py_children_rev(f: pristine.syntax.ParsedFile, node: u32, mut pending: Vec<u32>) {
+    let kids = pristine.syntax.ParsedFile.named_children(f, node)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        pending.push(kids[i])
+    }
+}
+
+priv fn push_py_list_rev(list: [u32], mut pending: Vec<u32>) {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        pending.push(list[i])
+    }
+}
+
+priv fn py_runtime_imports(path: str, text: str) -> Vec<(str, u64)> needs { pristine.ts_ffi.TsC } {
+    let f = pristine.syntax.ParsedFile.parse(path, .Python, text, false)
+    let root = pristine.syntax.ParsedFile.root(f)
+    let out: Vec<(str, u64)> = []
+    let pending: Vec<u32> = []
+    push_py_children_rev(f, root, mut pending)
+    while pending.len() > 0 {
+        let node = pending.pop() catch { NotFound { .. } => break }
+        if py_skipped_try(f, node) {
+            continue
+        }
+        let kind = pristine.syntax.ParsedFile.kind_of(f, node)
+        if kind == "import_statement" {
+            let line = pristine.syntax.ParsedFile.line_of(f, node)
+            let kids = pristine.syntax.ParsedFile.named_children(f, node)
+            for i in 0..kids.len() {
+                let child = kids[i]
+                let target = if pristine.syntax.ParsedFile.kind_of(f, child) == "aliased_import" {
+                    pristine.syntax.ParsedFile.child_by_field(f, child, "name") ?? child
+                } else {
+                    child
+                }
+                let raw = pristine.syntax.ParsedFile.text_of(f, target).trim()
+                if !raw.is_empty() {
+                    out.push((py_root_before_dot(raw), line))
+                }
+            }
+            continue
+        }
+        if kind == "import_from_statement" {
+            let line = pristine.syntax.ParsedFile.line_of(f, node)
+            if pristine.syntax.ParsedFile.child_by_field(f, node, "module_name") is .Some(mn) {
+                let raw = pristine.syntax.ParsedFile.text_of(f, mn).trim()
+                if !raw.is_empty() && !raw.starts_with(".") {
+                    out.push((py_root_before_dot(raw), line))
+                }
+            }
+            continue
+        }
+        if kind == "future_import_statement" {
+            continue
+        }
+        if kind == "if_statement" {
+            if pristine.syntax.ParsedFile.child_by_field(f, node, "condition") is .Some(cond) {
+                if py_type_checking_cond(f, cond) {
+                    continue
+                }
+            }
+            let ordered: Vec<u32> = []
+            if pristine.syntax.ParsedFile.child_by_field(f, node, "consequence") is .Some(cons) {
+                let ckids = pristine.syntax.ParsedFile.named_children(f, cons)
+                for i in 0..ckids.len() { ordered.push(ckids[i]) }
+            }
+            let skip_rem = false
+            let alts = pristine.syntax.ParsedFile.named_children(f, node)
+            for i in 0..alts.len() {
+                let alt = alts[i]
+                let akind = pristine.syntax.ParsedFile.kind_of(f, alt)
+                if akind == "elif_clause" {
+                    if skip_rem { continue }
+                    if pristine.syntax.ParsedFile.child_by_field(f, alt, "condition") is .Some(ac) {
+                        if py_type_checking_cond(f, ac) {
+                            skip_rem = true
+                            continue
+                        }
+                    }
+                    if pristine.syntax.ParsedFile.child_by_field(f, alt, "consequence") is .Some(ac_cons) {
+                        let ak = pristine.syntax.ParsedFile.named_children(f, ac_cons)
+                        for j in 0..ak.len() { ordered.push(ak[j]) }
+                    }
+                } else if akind == "else_clause" && !skip_rem {
+                    if pristine.syntax.ParsedFile.child_by_field(f, alt, "body") is .Some(ab) {
+                        let ak = pristine.syntax.ParsedFile.named_children(f, ab)
+                        for j in 0..ak.len() { ordered.push(ak[j]) }
+                    }
+                }
+            }
+            push_py_list_rev(ordered.view_of(), mut pending)
+            continue
+        }
+        if kind == "try_statement" {
+            let ordered: Vec<u32> = []
+            if pristine.syntax.ParsedFile.child_by_field(f, node, "body") is .Some(body) {
+                let bkids = pristine.syntax.ParsedFile.named_children(f, body)
+                for i in 0..bkids.len() { ordered.push(bkids[i]) }
+            }
+            let tkids = pristine.syntax.ParsedFile.named_children(f, node)
+            let order_kinds: [str; 3] = ["else_clause", "finally_clause", "except_clause"]
+            for ok in 0..order_kinds.len() {
+                let want = order_kinds[ok]
+                for i in 0..tkids.len() {
+                    let ch = tkids[i]
+                    if pristine.syntax.ParsedFile.kind_of(f, ch) == want {
+                        if want == "else_clause" {
+                            if pristine.syntax.ParsedFile.child_by_field(f, ch, "body") is .Some(cb) {
+                                let ck = pristine.syntax.ParsedFile.named_children(f, cb)
+                                for j in 0..ck.len() { ordered.push(ck[j]) }
+                            }
+                        } else {
+                            let ckids = pristine.syntax.ParsedFile.named_children(f, ch)
+                            for j in 0..ckids.len() {
+                                if pristine.syntax.ParsedFile.kind_of(f, ckids[j]) == "block" {
+                                    let bk = pristine.syntax.ParsedFile.named_children(f, ckids[j])
+                                    for m in 0..bk.len() { ordered.push(bk[m]) }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            push_py_list_rev(ordered.view_of(), mut pending)
+            continue
+        }
+        push_py_children_rev(f, node, mut pending)
+    }
+    out
+}
+
+pub fn check_python_imports(
+    path: str,
+    roots: [(str, u64)],
+    runtime: Set<str>,
+    dev: Set<str>,
+    local: Set<str>,
+    nearby: Set<str>,
+    stdlib: Set<str>,
+) -> Vec<pristine.model.Finding> {
+    let out: Vec<pristine.model.Finding> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..roots.len() {
+        let (raw_mod, line) = roots[i]
+        if raw_mod.is_empty() || stdlib.contains(raw_mod) || !seen.insert(raw_mod.clone()) {
+            continue
+        }
+        let norm = norm_py_pkg(raw_mod)
+        if local.contains(norm) || nearby.contains(norm) || matches_py_declared(norm, runtime) {
+            continue
+        }
+        if matches_py_declared(norm, dev) {
+            out.push(pristine.model.Finding.code(
+                path,
+                line,
+                CHECK_ID,
+                .Error,
+                "production code imports dev dependency '${raw_mod}'; move it to [project.dependencies] or remove it",
+            ))
+        } else if !runtime.is_empty() {
+            out.push(pristine.model.Finding.code(
+                path,
+                line,
+                CHECK_ID,
+                .Warning,
+                "imports undeclared Python package '${raw_mod}' not listed in pyproject.toml",
+            ))
+        }
+    }
+    out
+}
+
 pub fn run_path(ctx: pristine.checks.PathCheckContext) -> Vec<pristine.model.Finding> needs { std.sys.Fs, pristine.ts_ffi.TsC } {
     let out: Vec<pristine.model.Finding> = []
+    let stdlib = py_stdlib_set()
     for i in 0..ctx.files.len() {
         let p = ctx.files[i]
         if pristine.files.is_test_path(p) || pristine.checks.composition.is_declaration_name(p) {
             continue
         }
-        if p.ends_with(".rs") {
+        if p.ends_with(".py") {
+            if !is_py_source_eligible(p) { continue }
+            let .Some((runtime, dev, local)) = find_pyproject_deps(p) else { continue }
+            let text = std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let file_dir = pristine.imports.dirname(p)
+            let nearby = dir_py_module_names(file_dir)
+            let parent_dir = pristine.imports.dirname(file_dir)
+            if parent_dir != file_dir {
+                let pmods = dir_py_module_names(parent_dir)
+                let pitems = pmods.items_view()
+                for j in 0..pitems.len() {
+                    nearby.insert(pitems[j].clone())
+                }
+            }
+            let roots = py_runtime_imports(p, text)
+            let pf = check_python_imports(p, roots.view_of(), runtime, dev, local, nearby, stdlib)
+            for j in 0..pf.len() { out.push(pf[j].clone()) }
+        } else if p.ends_with(".rs") {
             if !is_rust_source_eligible(p) || pristine.imports.is_rust_test_support(p) { continue }
             let .Some((manifest_path, manifest)) = find_nearest_file(p, "Cargo.toml") else { continue }
             let member_dir = pristine.imports.dirname(manifest_path)

@@ -498,7 +498,7 @@ priv fn find_script_singleton_line(cleaned: str, local: str, is_constructor: boo
                 while k > 0 && (cleaned.byte(k - 1) == ' ' || cleaned.byte(k - 1) == '\t' || cleaned.byte(k - 1) == '\n' || cleaned.byte(k - 1) == '\r') {
                     k -= 1
                 }
-                if k < pos && k >= 3 && cleaned[(k - 3)..k] == "new" {
+                if k < pos && k >= 3 && cleaned.byte(k - 3) == 'n' && cleaned.byte(k - 2) == 'e' && cleaned.byte(k - 1) == 'w' {
                     let ok = k == 3 || !is_word_byte(cleaned.byte(k - 4))
                     if ok {
                         return .Some(count_newlines_before(cleaned, k - 3))
@@ -512,7 +512,7 @@ priv fn find_script_singleton_line(cleaned: str, local: str, is_constructor: boo
                 }
             }
         }
-        from = pos + 1
+        from = after
     }
     .None
 }

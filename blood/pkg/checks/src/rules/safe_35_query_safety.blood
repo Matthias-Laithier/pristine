@@ -271,6 +271,54 @@ priv fn collect_refs(parsed: pristine.syntax.ParsedFile, node: u32, skip_callees
     out
 }
 
+priv fn fn_local_names(parsed: pristine.syntax.ParsedFile, func: u32) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let sub = pristine.syntax.ParsedFile.subtree_nodes(parsed, func)
+    for i in 0..sub.len() {
+        let cur = sub[i]
+        let ck = pristine.syntax.ParsedFile.kind_of(parsed, cur)
+        if ck == "variable_declarator" || ck == "function_declaration" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "name") is .Some(n) {
+                pattern_names(parsed, n, mut out)
+            }
+        } else if pristine.syntax.contains_str(ALL_FUNCTION_KINDS, ck) {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "parameter") is .Some(p) {
+                pattern_names(parsed, p, mut out)
+            }
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "parameters") is .Some(ps) {
+                pattern_names(parsed, ps, mut out)
+            }
+        } else if ck == "catch_clause" {
+            if pristine.syntax.ParsedFile.child_by_field(parsed, cur, "parameter") is .Some(p) {
+                pattern_names(parsed, p, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn scoped_names(
+    params: Set<str>,
+    decl_ends: [u32],
+    decl_names: [Set<str>],
+    node_start: u32,
+) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let pview = params.items_view()
+    for i in 0..pview.len() {
+        out.insert(pview[i].clone())
+    }
+    for i in 0..decl_ends.len() {
+        if decl_ends[i] < node_start {
+            let dview = decl_names[i].items_view()
+            for j in 0..dview.len() {
+                out.insert(dview[j].clone())
+            }
+        }
+    }
+    out
+}
+
 pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
     if !pristine.checks.boundaries.eligible_script(parsed) {
         return []
@@ -388,9 +436,29 @@ pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
             let .Some(body) = pristine.syntax.ParsedFile.child_by_field(parsed, func, "body") else { continue }
             let owned: Vec<u32> = [body]
             collect_owned(parsed, body, mut owned)
+            let decl_ends: Vec<u32> = []
+            let decl_names: Vec<Set<str>> = []
             for j in 0..owned.len() {
                 let n = owned[j]
-                if pristine.syntax.ParsedFile.kind_of(parsed, n) != "call_expression" { continue }
+                let nk = pristine.syntax.ParsedFile.kind_of(parsed, n)
+                if nk == "variable_declarator" {
+                    let is_fn_val = match pristine.syntax.ParsedFile.child_by_field(parsed, n, "value") {
+                        .Some(v) => pristine.syntax.contains_str(FN_VALUE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, v)),
+                        .None => false,
+                    }
+                    if !is_fn_val {
+                        let dnames: Set<str> = Set.new()
+                        if pristine.syntax.ParsedFile.child_by_field(parsed, n, "name") is .Some(dn) {
+                            pattern_names(parsed, dn, mut dnames)
+                        }
+                        if dnames.len() > 0 {
+                            decl_ends.push(pristine.syntax.ParsedFile.node(parsed, n).end_byte)
+                            decl_names.push(move dnames)
+                        }
+                    }
+                    continue
+                }
+                if nk != "call_expression" { continue }
                 let ct = pristine.checks.boundaries.tail(pristine.checks.boundaries.callee_text(parsed, n))
                 if !pristine.syntax.contains_str(QUERY_CALLS, ct) { continue }
                 let .Some(props) = first_object_props(parsed, n) else { continue }
@@ -398,13 +466,15 @@ pub fn run(parsed: pristine.syntax.ParsedFile) -> Vec<pristine.model.Finding> {
                 let .Some(fn_node) = props.lookup("queryFn") else { continue }
                 if pristine.syntax.contains_str(IDENT_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, key_node)) { continue }
                 if !pristine.syntax.contains_str(FN_VALUE_KINDS, pristine.syntax.ParsedFile.kind_of(parsed, fn_node)) { continue }
+                let scoped = scoped_names(params, decl_ends.view_of(), decl_names.view_of(), pristine.syntax.ParsedFile.node(parsed, n).start_byte)
+                let excluded = fn_local_names(parsed, fn_node)
                 let key_refs = collect_refs(parsed, key_node, false)
                 let fn_refs = collect_refs(parsed, fn_node, true)
                 let missing: Vec<str> = []
                 let fview = fn_refs.items_view()
                 for k in 0..fview.len() {
                     let name = fview[k]
-                    if params.contains(name) && !key_refs.contains(name) {
+                    if scoped.contains(name) && !excluded.contains(name) && !key_refs.contains(name) {
                         let first = name.byte(0)
                         if !(first >= 'A' && first <= 'Z') && !missing.contains(name) {
                             missing.push(name.clone())
