@@ -16,15 +16,14 @@ struct ImportFields {
 }
 
 impl ImportFields {
-    fn for_node(node: Node<'_>) -> Self {
-        let language = node.language();
+    fn for_node(_node: Node<'_>) -> Self {
         let ids = field_ids(Language::Python);
         Self {
             name: ids.name,
             alias: ids.alias,
             module_name: ids.module_name,
-            import_statement_kind: language.id_for_node_kind("import_statement", true),
-            dotted_name_kind: language.id_for_node_kind("dotted_name", true),
+            import_statement_kind: crate::syntax::kind_id_for(Language::Python, "import_statement"),
+            dotted_name_kind: crate::syntax::kind_id_for(Language::Python, "dotted_name"),
         }
     }
 }

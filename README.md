@@ -99,7 +99,7 @@ reason = "centralize filesystem paths"
 
 ## Performance
 
-Pristine inspects files in isolated worker processes by default. `--jobs N` limits concurrency to N file workers and defaults to half the CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Repository checks run on every scan, including when files are cached. Pass `--no-cache` to recheck every selected file.
+Pristine inspects files in isolated worker processes by default. `--jobs N` limits concurrency to N file workers and defaults to the available CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Repository checks run on every scan, including when files are cached. Pass `--no-cache` to recheck every selected file.
 
 For trusted local sources, `pristine check --in-process --jobs 4 .` runs file checks on threads and avoids worker startup and JSON transfer. Rust panics that unwind leave the affected file unchecked. Threads share a process: a native crash or stack overflow can terminate the scan, and a blocked read or parser has no per-file timeout. Use the default workers when you need fault isolation.
 

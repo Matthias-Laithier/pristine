@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use tree_sitter::Node;
 
 use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::kinds::{kind_id_for, kind_name};
 use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::splat::next_sibling_or_up;
 use crate::syntax::{Language, ParsedFile, node_text};
@@ -10,13 +11,13 @@ use crate::syntax::{Language, ParsedFile, node_text};
 use super::{FUNCTION_KIND, SPLATS};
 
 pub(super) fn first_identifier<'a>(group: Node<'a>) -> Option<Node<'a>> {
-    if group.kind() == "identifier" {
+    let ident_id = kind_id_for(Language::Python, "identifier");
+    if group.kind_id() == ident_id {
         return Some(group);
     }
-    if let Some(first) = group.named_child(0).filter(|first| first.kind() == "identifier") {
+    if let Some(first) = group.named_child(0).filter(|first| first.kind_id() == ident_id) {
         return Some(first);
     }
-    let ident_id = group.language().id_for_node_kind("identifier", true);
     let mut cursor = group.walk();
     loop {
         let node = cursor.node();
@@ -34,7 +35,7 @@ pub(super) fn first_identifier<'a>(group: Node<'a>) -> Option<Node<'a>> {
 }
 
 pub fn parameter_groups<'a>(text: &str, function: Node<'a>) -> Vec<(String, Node<'a>)> {
-    if function.kind() != FUNCTION_KIND {
+    if kind_name(Language::Python, function.kind_id()) != FUNCTION_KIND {
         return Vec::new();
     }
     let Some(declared) = child_by_field_id(function, field_ids(Language::Python).parameters) else {
@@ -67,7 +68,7 @@ pub fn parameters<'a>(text: &str, function: Node<'a>) -> HashMap<String, Node<'a
 }
 
 pub fn is_variadic(parameter: Node<'_>) -> bool {
-    if SPLATS.contains(&parameter.kind()) {
+    if SPLATS.contains(&kind_name(Language::Python, parameter.kind_id())) {
         return true;
     }
     if parameter.named_child_count() == 0 {
@@ -79,7 +80,7 @@ pub fn is_variadic(parameter: Node<'_>) -> bool {
     }
     loop {
         let child = cursor.node();
-        if child.is_named() && SPLATS.contains(&child.kind()) {
+        if child.is_named() && SPLATS.contains(&kind_name(Language::Python, child.kind_id())) {
             return true;
         }
         if !cursor.goto_next_sibling() {

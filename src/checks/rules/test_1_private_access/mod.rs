@@ -2,14 +2,12 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::calls::callee_of;
-use crate::syntax::python_scopes::ancestors;
-use crate::syntax::python_tests::is_python_test_module;
+use crate::syntax::fields::child_by_field_id;
 use crate::syntax::{Language, ParsedFile, line_of};
-use regex::Regex;
-use rustc_hash::FxHashSet;
-use std::sync::LazyLock;
+use std::num::NonZeroU16;
 use tree_sitter::Node;
+
+mod python;
 mod rust;
 mod rust_macros;
 #[cfg(test)]
@@ -17,14 +15,14 @@ mod rust_tests;
 mod script;
 #[cfg(test)]
 mod tests;
+
 const CHECK_ID: &str = "TEST-1";
 const OWN_RECEIVERS: &[&str] = &["self", "cls", "super()"];
 const EFFECTIVELY_PUBLIC: &[&str] = &["_meta", "_asdict", "_replace", "_fields", "_make", "_field_defaults"];
 const PUBLIC_MODULE_PRIVATES: &[&str] = &["sys._getframe", "os._exit"];
 const MESSAGE: &str = "test reaches into private attribute '{}'; assert on the public outcome instead: return values, persisted state, emitted events, or calls to fakes";
 type RustAccess = (usize, usize, String);
-static PATCH_CALLEES: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\A(?:\w+\.)*(?:patch(?:\.object|\.multiple|\.dict)?|setattr|delattr|spy)\z").ok());
+
 pub const CHECK: VisitorFileCheck = VisitorFileCheck {
     check: FileCheck {
         check_id: CHECK_ID,
@@ -41,38 +39,79 @@ privates such as _meta, _asdict, _replace, _fields, sys._getframe, and os._exit 
     },
 };
 
-struct NonRustPrivateVisitor;
+struct ScriptPrivateVisitor<'a> {
+    property_field: Option<NonZeroU16>,
+    members: Vec<Node<'a>>,
+}
 
-impl<'a> FileVisitor<'a> for NonRustPrivateVisitor {
-    fn visit(&mut self, _parsed: &'a ParsedFile, _node: Node<'a>) {}
+impl<'a> FileVisitor<'a> for ScriptPrivateVisitor<'a> {
+    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        if child_by_field_id(node, self.property_field).is_some_and(|name| is_private_name(parsed.node_text(name))) {
+            self.members.push(node);
+        }
+    }
 
     fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        let accesses = if parsed.language == Language::Python && is_python_test_module(parsed) {
-            python_accesses(parsed)
-        } else if parsed.language.is_script() {
-            script::accesses(parsed)
-        } else {
-            Vec::new()
-        };
-        out.extend(findings(parsed, accesses));
+        out.extend(findings(
+            parsed,
+            script::filter_accesses(parsed, self.members, self.property_field),
+        ));
     }
 }
 
 fn visitor_kinds(language: Language) -> &'static [&'static str] {
     match language {
         Language::Rust => rust::RUST_KINDS,
-        Language::Python => &["module"],
-        lang if lang.is_script() => &["program"],
+        Language::Python => python::PYTHON_KINDS,
+        lang if lang.is_script() => script::SCRIPT_KINDS,
         _ => &[],
     }
+}
+
+fn skip_py_trivia(text: &str, mut next: usize) -> usize {
+    let bytes = text.as_bytes();
+    while let Some(ch) = text[next..].chars().next() {
+        if ch.is_whitespace() || matches!(ch, '\\' | '\u{FEFF}') {
+            next += ch.len_utf8();
+            continue;
+        }
+        if ch != '#' {
+            break;
+        }
+        next += memchr::memchr(b'\n', &bytes[next..]).map_or(bytes.len() - next, |i| i + 1);
+    }
+    next
+}
+
+fn has_dot_underscore_loose(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while let Some(offset) = memchr::memchr(b'.', &bytes[pos..]) {
+        let next = skip_py_trivia(text, pos + offset + 1);
+        if matches!(bytes.get(next), Some(b'_' | b'/')) {
+            return true;
+        }
+        pos += offset + 1;
+    }
+    false
 }
 
 fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
     if parsed.language == Language::Rust {
         return rust::start_rust(parsed);
     }
-    (parsed.is_test && parsed.text.contains('_') && parsed.text.contains('.'))
-        .then(|| Box::new(NonRustPrivateVisitor) as Box<dyn FileVisitor<'a> + 'a>)
+    if !parsed.is_test || !has_dot_underscore_loose(&parsed.text) {
+        return None;
+    }
+    if parsed.language == Language::Python {
+        return Some(python::start_python(parsed));
+    }
+    (parsed.language.is_script() && script::has_test_suffix(parsed)).then(|| {
+        Box::new(ScriptPrivateVisitor {
+            property_field: script::property_field_id(parsed.language),
+            members: Vec::new(),
+        }) as Box<dyn FileVisitor<'a> + 'a>
+    })
 }
 
 #[cfg(test)]
@@ -80,6 +119,7 @@ pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::test_file(
     "tests/orders_test.rs",
     "#[test]\nfn reads_private(obj: &Object) {\n    assert_eq!(obj._internal, 1);\n}\n",
 ));
+
 fn is_private_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix('_') else {
         return false;
@@ -89,6 +129,7 @@ fn is_private_name(name: &str) -> bool {
         && chars.all(|character| character == '_' || character.is_alphanumeric())
         && !rest.ends_with('_')
 }
+
 fn rust_private_name(name: &str) -> bool {
     let rest = name.trim_start_matches('_');
     rest.len() < name.len()
@@ -102,83 +143,12 @@ fn rust_private_name(name: &str) -> bool {
         && !rest.ends_with('_')
         && !EFFECTIVELY_PUBLIC.contains(&name)
 }
-fn is_private(parsed: &ParsedFile, node: Node<'_>, kind: &str, field: &str) -> bool {
-    node.kind() == kind
-        && node
-            .child_by_field_name(field)
-            .is_some_and(|name| is_private_name(parsed.node_text(name)))
-}
+
 fn starts_with_mock_or_fake(text: &str) -> bool {
     text.get(..4)
         .is_some_and(|prefix| ["mock", "fake"].iter().any(|name| prefix.eq_ignore_ascii_case(name)))
 }
-fn is_patched(parsed: &ParsedFile, access: Node<'_>) -> bool {
-    ancestors(access)
-        .into_iter()
-        .find(|holder| holder.kind() == "call")
-        .is_some_and(|holder| {
-            PATCH_CALLEES
-                .as_ref()
-                .is_some_and(|pattern| pattern.is_match(&callee_of(&parsed.text, holder)))
-        })
-}
-fn own_members(parsed: &ParsedFile) -> FxHashSet<String> {
-    let functions = parsed
-        .nodes_of(&["function_definition"])
-        .into_iter()
-        .filter_map(|node| parsed.text_of(node.child_by_field_name("name")));
-    let attributes = parsed
-        .nodes_of(&["attribute"])
-        .into_iter()
-        .filter(|node| {
-            node.child_by_field_name("object")
-                .is_some_and(|receiver| OWN_RECEIVERS.contains(&parsed.node_text(receiver)))
-        })
-        .filter_map(|node| parsed.text_of(node.child_by_field_name("attribute")));
-    functions.chain(attributes).map(str::to_string).collect()
-}
-fn name_exempt(parsed: &ParsedFile, access: Node<'_>, receiver: Node<'_>, exempt: &FxHashSet<String>) -> bool {
-    let name = parsed.text_of(access.child_by_field_name("attribute")).unwrap_or("");
-    let receiver = parsed.node_text(receiver);
-    exempt.contains(name)
-        || EFFECTIVELY_PUBLIC.contains(&name)
-        || PUBLIC_MODULE_PRIVATES
-            .iter()
-            .any(|full| full.strip_prefix(receiver).and_then(|rest| rest.strip_prefix('.')) == Some(name))
-}
-fn python_exempt(parsed: &ParsedFile, access: Node<'_>, receiver: Node<'_>, exempt: &FxHashSet<String>) -> bool {
-    let node = receiver
-        .child_by_field_name("attribute")
-        .filter(|_| receiver.kind() == "attribute")
-        .unwrap_or(receiver);
-    let text = parsed.node_text(node).trim_start_matches('*');
-    OWN_RECEIVERS.contains(&text)
-        || starts_with_mock_or_fake(text)
-        || receiver
-            .child_by_field_name("object")
-            .filter(|_| is_private(parsed, receiver, "attribute", "attribute"))
-            .is_some_and(|inner| !python_exempt(parsed, receiver, inner, exempt))
-        || name_exempt(parsed, access, receiver, exempt)
-        || is_patched(parsed, access)
-}
-fn python_accesses(parsed: &ParsedFile) -> Vec<Node<'_>> {
-    let accesses: Vec<Node<'_>> = parsed
-        .nodes_of(&["attribute"])
-        .into_iter()
-        .filter(|node| is_private(parsed, *node, "attribute", "attribute"))
-        .collect();
-    if accesses.is_empty() {
-        return Vec::new();
-    }
-    let exempt = own_members(parsed);
-    accesses
-        .into_iter()
-        .filter(|node| {
-            node.child_by_field_name("object")
-                .is_some_and(|receiver| !python_exempt(parsed, *node, receiver, &exempt))
-        })
-        .collect()
-}
+
 pub fn check_private_access_in_tests(parsed: &ParsedFile) -> Vec<Finding> {
     CHECK.visitor.run(parsed)
 }

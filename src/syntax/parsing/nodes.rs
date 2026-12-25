@@ -4,6 +4,7 @@ use tree_sitter::Node;
 
 use super::MODULE_WRAPPER_FIELDS;
 use crate::syntax::fields::{FieldIds, child_by_field_cached, child_by_field_with_ids, field_ids, field_ids_for_node};
+use crate::syntax::kinds::{KindTable, kind_name_for_node, kind_table_for_ts, named_id_for_ts};
 use crate::syntax::splat::{KindSet, collect_named, next_bounded};
 use crate::syntax::{ASYNC_KINDS, FUNCTION_KINDS, ParsedFile, named_children, named_subtree, node_text};
 
@@ -28,7 +29,7 @@ pub fn typed_nodes<'a>(source: &'a ParsedFile, kinds: &[&str]) -> Vec<Node<'a>> 
 
 pub fn typed_subtree_nodes<'a>(source: Node<'a>, kinds: &[&str]) -> Vec<Node<'a>> {
     if let &[kind] = kinds {
-        let target = source.language().id_for_node_kind(kind, true);
+        let target = named_id_for_ts(&source.language(), kind);
         if target == 0 {
             return Vec::new();
         }
@@ -49,9 +50,10 @@ pub fn typed_subtree_nodes<'a>(source: Node<'a>, kinds: &[&str]) -> Vec<Node<'a>
 
 fn unwrapped_with_fields<'a>(mut node: Node<'a>, ids: Option<&FieldIds>) -> Node<'a> {
     loop {
+        let kind = kind_name_for_node(node);
         let field = MODULE_WRAPPER_FIELDS
             .iter()
-            .find(|(kind, _)| *kind == node.kind())
+            .find(|(candidate, _)| *candidate == kind)
             .map(|(_, field)| *field);
         let Some(field) = field else {
             return node;
@@ -74,7 +76,7 @@ fn module_statements_with_fields<'a>(root: Node<'a>, ids: Option<&FieldIds>) -> 
     let mut statements = Vec::new();
     for raw in named_children(root) {
         let statement = unwrapped_with_fields(raw, ids);
-        if statement.kind() == MODULE_EXPRESSION_KIND {
+        if kind_name_for_node(statement) == MODULE_EXPRESSION_KIND {
             statements.extend(named_children(statement));
         } else {
             statements.push(statement);
@@ -113,17 +115,26 @@ fn contains_async_modifier(modifiers: Node<'_>) -> bool {
     (0..modifiers.child_count()).any(|index| {
         modifiers
             .child(index)
-            .is_some_and(|child| child.kind() == ASYNC_KEYWORD)
+            .is_some_and(|child| kind_name_for_node(child) == ASYNC_KEYWORD)
     })
 }
 
 fn has_async_keyword(child: Node<'_>) -> bool {
-    child.kind() == ASYNC_KEYWORD || (child.kind() == FUNCTION_MODIFIERS_KIND && contains_async_modifier(child))
+    let kind = kind_name_for_node(child);
+    kind == ASYNC_KEYWORD || (kind == FUNCTION_MODIFIERS_KIND && contains_async_modifier(child))
 }
 
 pub fn is_async(node: Node<'_>) -> bool {
-    ASYNC_KINDS.contains(&node.kind())
+    ASYNC_KINDS.contains(&kind_name_for_node(node))
         && (0..node.child_count().min(ASYNC_SCAN_LIMIT)).any(|index| node.child(index).is_some_and(has_async_keyword))
+}
+
+fn kind_set_with_table(table: Option<&KindTable>, language: &tree_sitter::Language, kinds: &[&str]) -> KindSet {
+    let Some(table) = table else {
+        return KindSet::from_kinds(language, kinds);
+    };
+    let ids: Vec<u16> = kinds.iter().map(|kind| table.named_id(kind)).collect();
+    KindSet::from_ids(&ids)
 }
 
 pub fn owned_nodes<'a>(scope: Node<'a>, stop_kinds: &[&str]) -> Vec<Node<'a>> {
@@ -132,15 +143,19 @@ pub fn owned_nodes<'a>(scope: Node<'a>, stop_kinds: &[&str]) -> Vec<Node<'a>> {
     if !cursor.goto_first_child() {
         return output;
     }
-    let stops = KindSet::from_kinds(&scope.language(), stop_kinds);
+    let language = scope.language();
+    let table = kind_table_for_ts(&language);
+    let stops = kind_set_with_table(table, &language, stop_kinds);
     let mut depth = 1usize;
     loop {
         let node = cursor.node();
-        let keep = node.is_named() && !stops.contains(node.kind_id());
+        let id = node.kind_id();
+        let keep = node.is_named() && !stops.contains(id);
         if keep {
             output.push(node);
         }
-        if keep && cursor.goto_first_child() {
+        let descend = keep && table.is_none_or(|t| !t.is_leaf(id));
+        if descend && cursor.goto_first_child() {
             depth += 1;
             continue;
         }
@@ -155,11 +170,12 @@ pub fn returns_jsx(function: Node<'_>) -> bool {
         return false;
     };
     let language = body.language();
-    let jsx = KindSet::from_kinds(&language, JSX_KINDS);
+    let table = kind_table_for_ts(&language);
+    let jsx = kind_set_with_table(table, &language, JSX_KINDS);
     if jsx.is_empty() {
         return false;
     }
-    let nested = KindSet::from_kinds(&language, FUNCTION_KINDS);
+    let nested = kind_set_with_table(table, &language, FUNCTION_KINDS);
     let mut cursor = body.walk();
     let mut depth = 0usize;
     loop {
@@ -168,7 +184,7 @@ pub fn returns_jsx(function: Node<'_>) -> bool {
         if node.is_named() && jsx.contains(id) {
             return true;
         }
-        let descend = node.is_named() && (depth == 0 || !nested.contains(id));
+        let descend = node.is_named() && !table.is_some_and(|t| t.is_leaf(id)) && (depth == 0 || !nested.contains(id));
         if descend && cursor.goto_first_child() {
             depth += 1;
             continue;

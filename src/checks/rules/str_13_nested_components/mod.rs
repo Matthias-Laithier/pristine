@@ -154,7 +154,7 @@ impl<'a> FileVisitor<'a> for NestedComponentsVisitor<'a> {
     }
 
     fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        if self.functions.len() < MIN_NESTED_FUNCTIONS {
+        if self.functions.len() < MIN_NESTED_FUNCTIONS || !JSX_KINDS.iter().any(|kind| parsed.has_kind(kind)) {
             return;
         }
         let mut cache = FxHashMap::default();
@@ -167,10 +167,7 @@ impl<'a> FileVisitor<'a> for NestedComponentsVisitor<'a> {
 }
 
 fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    if !JSX_LANGUAGES.contains(&parsed.language)
-        || !parsed.text.contains('<')
-        || !JSX_KINDS.iter().any(|kind| parsed.has_kind(kind))
-    {
+    if !JSX_LANGUAGES.contains(&parsed.language) || !parsed.text.contains('<') {
         return None;
     }
     Some(Box::new(NestedComponentsVisitor { functions: Vec::new() }))

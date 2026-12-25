@@ -7,7 +7,6 @@ use crate::syntax::parsing::line_of;
 use crate::syntax::{Language, ParsedFile, named_children};
 
 const ASSERTION_KINDS: &[&str] = &["as_expression", "type_assertion"];
-const RUNTIME_TS_KINDS: &[&str] = &["enum_declaration", "internal_module", "module"];
 const UNKNOWN_COMPOSITES: &[&str] = &["parenthesized_type", "union_type", "intersection_type"];
 const EXEMPT_CAST_TARGETS: &[&str] = &["const", "unknown", "any"];
 const ENUM_MSG: &str =
@@ -20,15 +19,10 @@ fn is_typescript(parsed: &ParsedFile) -> bool {
     matches!(parsed.language, Language::TypeScript | Language::Tsx)
 }
 
-fn enum_namespace_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if !is_typescript(parsed)
-        || (!parsed.text.contains("enum") && !parsed.text.contains("namespace") && !parsed.text.contains("module"))
-    {
-        return Vec::new();
-    }
-    parsed
-        .nodes_of(RUNTIME_TS_KINDS)
-        .into_iter()
+fn enum_namespace_findings(parsed: &ParsedFile, runtime_ts: &[Node<'_>]) -> Vec<Finding> {
+    runtime_ts
+        .iter()
+        .copied()
         .filter(|node| {
             !node
                 .parent()
@@ -140,15 +134,12 @@ fn assertion_node_findings(parsed: &ParsedFile, node: Node<'_>) -> Vec<Finding> 
     findings
 }
 
-pub(super) fn type_findings(parsed: &ParsedFile) -> Vec<Finding> {
+pub(super) fn type_findings(parsed: &ParsedFile, runtime_ts: &[Node<'_>], assertions: &[Node<'_>]) -> Vec<Finding> {
     if !is_typescript(parsed) {
         return Vec::new();
     }
-    let mut findings = enum_namespace_findings(parsed);
-    if !parsed.text.contains("as") && !parsed.text.contains('<') {
-        return findings;
-    }
-    for node in parsed.nodes_of(ASSERTION_KINDS) {
+    let mut findings = enum_namespace_findings(parsed, runtime_ts);
+    for &node in assertions {
         findings.extend(assertion_node_findings(parsed, node));
     }
     findings

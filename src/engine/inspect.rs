@@ -84,12 +84,14 @@ fn parse_source(shown_path: &str, language: Language, text: String) -> Result<Pa
 
 fn checked_file(parsed: &ParsedFile, plan: &mut FilePlan) -> CheckedOutcome {
     let language_plan = plan.plan(parsed.language);
+    let mut visitor_findings = Vec::new();
+    language_plan.visitors.run(parsed, &mut visitor_findings);
     let mut findings: Vec<_> = language_plan
         .direct
         .iter()
         .flat_map(|check| (check.run)(parsed))
         .collect();
-    language_plan.visitors.run(parsed, &mut findings);
+    findings.extend(visitor_findings);
     CheckedOutcome::new(findings)
 }
 

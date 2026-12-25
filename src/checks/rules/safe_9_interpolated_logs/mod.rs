@@ -5,6 +5,7 @@ mod rust_tests;
 #[cfg(test)]
 mod tests;
 
+use std::num::NonZeroU16;
 use std::sync::LazyLock;
 
 use rustc_hash::FxHashSet;
@@ -15,6 +16,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVi
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{Language, ParsedFile, line_of, named_children};
 
 pub const CHECK_ID: &str = "SAFE-9";
@@ -90,59 +92,84 @@ fn is_logger_receiver(receiver: &str, script: bool) -> bool {
     matches!(tail, "logger" | "log" | "LOGGER" | "LOG")
 }
 
-fn logger_call(parsed: &ParsedFile, function: Node<'_>, field: &str, script: bool) -> bool {
-    let Some(method) = parsed.text_of(function.child_by_field_name(field)) else {
+fn script_property_field_id(language: Language) -> Option<NonZeroU16> {
+    static IDS: LazyLock<[Option<NonZeroU16>; 3]> = LazyLock::new(|| {
+        [
+            Language::TypeScript.ts_language().field_id_for_name("property"),
+            Language::Tsx.ts_language().field_id_for_name("property"),
+            Language::JavaScript.ts_language().field_id_for_name("property"),
+        ]
+    });
+    match language {
+        Language::TypeScript => IDS[0],
+        Language::Tsx => IDS[1],
+        Language::JavaScript => IDS[2],
+        _ => None,
+    }
+}
+
+fn logger_call(parsed: &ParsedFile, function: Node<'_>, field: Option<NonZeroU16>, script: bool) -> bool {
+    let Some(method) = parsed.text_of(child_by_field_id(function, field)) else {
         return false;
     };
-    let receiver = parsed.text_of(function.child_by_field_name("object")).unwrap_or("");
+    let receiver = parsed
+        .text_of(child_by_field_id(function, field_ids(parsed.language).object))
+        .unwrap_or("");
     LOG_METHODS.contains(method) && is_logger_receiver(receiver, script)
 }
 
 fn python_message_builder(parsed: &ParsedFile, call: Node<'_>) -> Option<&'static str> {
-    let function = call.child_by_field_name("function")?;
-    if function.kind() != "attribute" || !logger_call(parsed, function, "attribute", false) {
+    let fields = field_ids(Language::Python);
+    let function = child_by_field_id(call, fields.function)?;
+    if parsed.kind_of(function) != "attribute" || !logger_call(parsed, function, fields.attribute, false) {
         return None;
     }
-    let method = parsed.text_of(function.child_by_field_name("attribute"))?;
-    let arguments = call.child_by_field_name("arguments")?;
+    let method = parsed.text_of(child_by_field_id(function, fields.attribute))?;
+    let arguments = child_by_field_id(call, fields.arguments)?;
     let position = usize::from(method == "log");
     let message = py_non_comment_children(arguments)
         .into_iter()
-        .filter(|argument| !NON_MESSAGE_KINDS.contains(&argument.kind()))
+        .filter(|argument| !NON_MESSAGE_KINDS.contains(&parsed.kind_of(*argument)))
         .nth(position)?;
     parsed.built_string(message).map(|built| built.method)
 }
 
 fn script_interpolation(parsed: &ParsedFile, message: Node<'_>) -> Option<&'static str> {
-    if message.kind() == "template_string" {
+    if parsed.kind_of(message) == "template_string" {
         let substituted = named_children(message)
             .iter()
-            .any(|child| child.kind() == "template_substitution");
+            .any(|child| parsed.kind_of(*child) == "template_substitution");
         return substituted.then_some("template interpolation");
     }
-    if message.kind() != "binary_expression" || parsed.text_of(message.child_by_field_name("operator")) != Some("+") {
+    let fields = field_ids(parsed.language);
+    if parsed.kind_of(message) != "binary_expression"
+        || parsed.text_of(child_by_field_id(message, fields.operator)) != Some("+")
+    {
         return None;
     }
     let operands = [
-        message.child_by_field_name("left"),
-        message.child_by_field_name("right"),
+        child_by_field_id(message, fields.left),
+        child_by_field_id(message, fields.right),
     ];
     let has_string = operands
         .into_iter()
         .flatten()
-        .any(|operand| matches!(operand.kind(), "string" | "template_string"));
+        .any(|operand| matches!(parsed.kind_of(operand), "string" | "template_string"));
     has_string.then_some("string concatenation")
 }
 
 fn script_message_builder(parsed: &ParsedFile, call: Node<'_>) -> Option<&'static str> {
-    let function = call.child_by_field_name("function")?;
-    if function.kind() != "member_expression" || !logger_call(parsed, function, "property", true) {
+    let fields = field_ids(parsed.language);
+    let function = child_by_field_id(call, fields.function)?;
+    if parsed.kind_of(function) != "member_expression"
+        || !logger_call(parsed, function, script_property_field_id(parsed.language), true)
+    {
         return None;
     }
-    let arguments = call.child_by_field_name("arguments")?;
+    let arguments = child_by_field_id(call, fields.arguments)?;
     let message = named_children(arguments)
         .into_iter()
-        .find(|argument| argument.kind() != "comment")?;
+        .find(|argument| parsed.kind_of(*argument) != "comment")?;
     script_interpolation(parsed, message)
 }
 

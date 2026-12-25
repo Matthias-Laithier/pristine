@@ -3,9 +3,11 @@ use std::sync::OnceLock;
 
 use tree_sitter::{Node, Tree};
 
-use super::constants::{Language, kind_id_for};
+use super::constants::Language;
 pub use super::csr::NodeRef;
-use super::csr::{build_csr_index, resolve_merged_refs, resolve_preorder_refs};
+pub(crate) use super::csr::{build_csr_index, walk_named_nodes, with_csr_builder};
+use super::csr::{resolve_merged_refs, resolve_preorder_refs};
+use super::kinds::kind_id_for;
 use super::rust_semantics::RustFileSemantics;
 use super::script_semantics::ScriptTestSemantics;
 use super::splat::{collect_matching_ids, named_subtree};
@@ -49,21 +51,30 @@ pub struct ParsedFile {
 }
 
 impl ParsedFile {
+    #[inline]
+    pub(crate) fn has_csr(&self) -> bool {
+        self.csr.get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn install_csr(&self, csr: CsrIndex) {
+        let _ = self.csr.set(csr);
+    }
+
     fn csr(&self) -> &CsrIndex {
         self.csr.get_or_init(|| {
             let kind_count = self.tree.language().node_kind_count();
             if self.tree.root_node().has_error() {
-                CsrIndex {
-                    kind_offsets: vec![0u32; kind_count + 1],
-                    flat_refs: Vec::new(),
-                }
-            } else {
-                let mut cursor = self.tree.walk();
-                let (kind_offsets, flat_refs) = build_csr_index(&mut cursor, kind_count);
-                CsrIndex {
+                let kind_offsets = vec![0u32; kind_count + 1];
+                return CsrIndex {
                     kind_offsets,
-                    flat_refs,
-                }
+                    flat_refs: Vec::new(),
+                };
+            }
+            let (kind_offsets, flat_refs) = build_csr_index(&mut self.tree.walk(), kind_count);
+            CsrIndex {
+                kind_offsets,
+                flat_refs,
             }
         })
     }
@@ -76,25 +87,19 @@ impl ParsedFile {
     #[inline]
     fn refs_for_id(&self, id: u16) -> &[NodeRef] {
         let csr = self.csr();
-        let index = id as usize;
-        if index + 1 >= csr.kind_offsets.len() {
+        let (Some(&start), Some(&end)) = (csr.kind_offsets.get(id as usize), csr.kind_offsets.get(id as usize + 1))
+        else {
             return &[];
-        }
-        let start = csr.kind_offsets[index] as usize;
-        let end = csr.kind_offsets[index + 1] as usize;
-        &csr.flat_refs[start..end]
+        };
+        &csr.flat_refs[start as usize..end as usize]
     }
 
     #[inline]
     pub fn line_str(&self, one_based_line: usize) -> Option<&str> {
-        if one_based_line == 0 || one_based_line > self.line_starts.len() {
-            return None;
-        }
-        let index = one_based_line - 1;
-        let start = self.line_starts[index];
+        let index = one_based_line.checked_sub(1)?;
+        let &start = self.line_starts.get(index)?;
         let end = self.line_starts.get(index + 1).copied().unwrap_or(self.text.len());
-        let line = self.text.get(start..end)?;
-        Some(line.trim_end_matches(&['\r', '\n'][..]))
+        Some(self.text.get(start..end)?.trim_end_matches(&['\r', '\n'][..]))
     }
 
     #[inline]
@@ -117,16 +122,10 @@ impl ParsedFile {
 
     fn nodes_of_single<'a>(&'a self, kind: &str) -> Vec<Node<'a>> {
         let id = kind_id_for(self.language, kind);
-        let refs = if id == 0 { &[] } else { self.refs_for_id(id) };
-        if refs.is_empty() {
+        if id == 0 {
             return Vec::new();
         }
-        if (refs.len() <= 2 || refs.len() * INDEX_WALK_RATIO <= self.total_named())
-            && let Some(nodes) = resolve_preorder_refs(&self.tree, refs)
-        {
-            return nodes;
-        }
-        self.walked_nodes(&[id], refs.len())
+        self.nodes_for_ids(&[id])
     }
 
     fn stack_kind_ids(&self, kinds: &[&str]) -> ([u16; STACK_KIND_LIMIT], usize) {
@@ -191,7 +190,7 @@ impl ParsedFile {
     pub fn nodes_by_type(&self) -> HashMap<String, Vec<Node<'_>>> {
         let mut grouped: HashMap<String, Vec<Node<'_>>> = HashMap::new();
         for node in self.all_named_nodes() {
-            grouped.entry(node.kind().to_string()).or_default().push(node);
+            grouped.entry(self.kind_of(node).to_string()).or_default().push(node);
         }
         grouped
     }

@@ -1,12 +1,9 @@
-use super::find_clause;
 use super::{EARLY_EXIT_KINDS, PY_EXCEPT_KINDS, PY_JUMP_STOPS, PY_TERMINATING};
+use super::{any_owned_node, find_clause};
 use crate::syntax::named_children;
-use crate::syntax::parsing::owned_nodes;
 use tree_sitter::Node;
 fn has_early_exit(node: Node<'_>, stops: &[&str]) -> bool {
-    owned_nodes(node, stops)
-        .into_iter()
-        .any(|node| EARLY_EXIT_KINDS.contains(&node.kind()))
+    any_owned_node(node, stops, |child| EARLY_EXIT_KINDS.contains(&child.kind()))
 }
 fn py_if_terminates(if_stmt: Node<'_>) -> bool {
     let Some(else_clause) = find_clause(if_stmt, "else_clause") else {

@@ -121,3 +121,18 @@ pub(crate) const INSPECTION_BUILTINS: &[&str] = &[
 ];
 pub(crate) static WRAPPER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:typing\.)?(Optional|Annotated|Union)\[(.+)]$").ok());
+#[derive(Clone, Copy)]
+pub(crate) struct PyFileFlags {
+    pub(crate) has_pytest: bool,
+    pub(crate) has_global_or_nonlocal: bool,
+    pub(crate) has_update: bool,
+}
+impl PyFileFlags {
+    pub(crate) fn from_text(text: &str) -> Self {
+        Self {
+            has_pytest: text.contains("pytest_"),
+            has_global_or_nonlocal: text.contains("global") || text.contains("nonlocal"),
+            has_update: text.contains(".update"),
+        }
+    }
+}

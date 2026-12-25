@@ -130,10 +130,7 @@ pub(crate) fn script_state_at(node: Node<'_>, table: &ScopeTable) -> EnvState {
     let mut proc_vars: FxHashSet<String> = FxHashSet::default();
     let mut shadowed: Vec<&FxHashSet<String>> = Vec::new();
     let byte = node.start_byte();
-    for timeline in ancestors(node)
-        .filter(|scope| DECLARING_SCOPES.contains(&scope.kind()))
-        .filter_map(|scope| table.get(&scope.id()))
-    {
+    for timeline in ancestors(node).filter_map(|scope| table.get(&scope.id())) {
         if !timeline.events.is_empty() || !timeline.procs.is_empty() {
             collect_timeline_state(byte, timeline, &shadowed, &mut levels, &mut proc_vars);
         }
@@ -148,6 +145,13 @@ pub(crate) fn script_state_at(node: Node<'_>, table: &ScopeTable) -> EnvState {
         .map(|(variable, _)| variable.clone())
         .collect();
     (active, proven, proc_vars)
+}
+
+pub(crate) fn script_state_if_any(node: Node<'_>, table: &ScopeTable, has_state: bool) -> EnvState {
+    if !has_state {
+        return EnvState::default();
+    }
+    script_state_at(node, table)
 }
 
 pub(crate) fn static_captures<'h>(

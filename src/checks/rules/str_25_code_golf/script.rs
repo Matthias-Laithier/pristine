@@ -6,6 +6,7 @@ use super::{SEMICOLON_MSG, check_nested_ternary, line_finding};
 use crate::checks::core::readability_python::contract::{SCRIPT_FUNCTION_KINDS, finding};
 use crate::checks::definitions::FileVisitor;
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{Language, ParsedFile, kind_id_for, line_of};
 
 const IIFE_MSG: &str = "synchronous inline IIFE inside a function body; extract a named helper or use clear control flow instead of wrapping blocks to flatten nesting";
@@ -35,34 +36,34 @@ impl ScriptKindIds {
     }
 }
 
-fn iife_function<'a>(call: Node<'a>) -> Option<Node<'a>> {
-    let mut function = call.child_by_field_name("function")?;
-    while function.kind() == "parenthesized_expression" && function.named_child_count() == 1 {
+fn iife_function<'a>(parsed: &ParsedFile, call: Node<'a>) -> Option<Node<'a>> {
+    let mut function = child_by_field_id(call, field_ids(parsed.language).function)?;
+    while parsed.kind_of(function) == "parenthesized_expression" && function.named_child_count() == 1 {
         function = function.named_child(0)?;
     }
     Some(function)
 }
 
-fn has_enclosing_function(node: Node<'_>) -> bool {
+fn has_enclosing_function(parsed: &ParsedFile, node: Node<'_>) -> bool {
     std::iter::successors(node.parent(), |current| current.parent())
-        .any(|ancestor| SCRIPT_FUNCTION_KINDS.contains(&ancestor.kind()))
+        .any(|ancestor| SCRIPT_FUNCTION_KINDS.contains(&parsed.kind_of(ancestor)))
 }
 
 fn check_iife(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     if !matches!(parsed.bytes().get(call.start_byte()), Some(b'(' | b'f')) {
         return None;
     }
-    let function = iife_function(call)?;
-    if !matches!(function.kind(), "arrow_function" | "function_expression") {
+    let function = iife_function(parsed, call)?;
+    if !matches!(parsed.kind_of(function), "arrow_function" | "function_expression") {
         return None;
     }
     if parsed.node_text(function).trim_start().starts_with("async") {
         return None;
     }
-    let block_body = function
-        .child_by_field_name("body")
-        .is_some_and(|body| body.kind() == "statement_block");
-    (block_body && has_enclosing_function(call)).then(|| finding(parsed, call, "STR-25", Severity::Warning, IIFE_MSG))
+    let block_body = child_by_field_id(function, field_ids(parsed.language).body)
+        .is_some_and(|body| parsed.kind_of(body) == "statement_block");
+    (block_body && has_enclosing_function(parsed, call))
+        .then(|| finding(parsed, call, "STR-25", Severity::Warning, IIFE_MSG))
 }
 
 struct ScriptVisitor {
@@ -70,6 +71,7 @@ struct ScriptVisitor {
     has_semi: bool,
     has_question: bool,
     has_fn: bool,
+    ternary_ends: Vec<usize>,
     reported_semi: FxHashSet<usize>,
     reported_ternary: FxHashSet<usize>,
     packed: Vec<Finding>,
@@ -97,6 +99,24 @@ impl ScriptVisitor {
             previous = Some(current);
         }
     }
+    fn visit_ternary(&mut self, parsed: &ParsedFile, node: Node<'_>) {
+        let start = node.start_byte();
+        while self.ternary_ends.last().is_some_and(|&end| start >= end) {
+            self.ternary_ends.pop();
+        }
+        if !self.ternary_ends.is_empty() {
+            let consequence = field_ids(parsed.language).consequence;
+            check_nested_ternary(
+                parsed,
+                node,
+                "ternary_expression",
+                |parent, child| Some(child_by_field_id(parent, consequence) == Some(child)),
+                &mut self.reported_ternary,
+                &mut self.nested,
+            );
+        }
+        self.ternary_ends.push(node.end_byte());
+    }
 }
 
 impl<'a> FileVisitor<'a> for ScriptVisitor {
@@ -105,14 +125,7 @@ impl<'a> FileVisitor<'a> for ScriptVisitor {
         if self.has_semi && (id == self.ids.program || id == self.ids.statement_block) {
             self.check_block(parsed, node);
         } else if self.has_question && id == self.ids.ternary {
-            check_nested_ternary(
-                parsed,
-                node,
-                "ternary_expression",
-                |parent, child| Some(parent.child_by_field_name("consequence") == Some(child)),
-                &mut self.reported_ternary,
-                &mut self.nested,
-            );
+            self.visit_ternary(parsed, node);
         } else if self.has_fn
             && id == self.ids.call
             && let Some(hit) = check_iife(parsed, node)
@@ -146,6 +159,7 @@ pub(super) fn start_script<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVis
         has_semi,
         has_question,
         has_fn,
+        ternary_ends: Vec::new(),
         reported_semi: FxHashSet::default(),
         reported_ternary: FxHashSet::default(),
         packed: Vec::new(),

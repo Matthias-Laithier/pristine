@@ -3,11 +3,16 @@ use tree_sitter::Language as TsLanguage;
 mod build;
 mod discover;
 mod exact;
+mod exact_cache;
 
-pub use build::{ShapeTable, table_for};
+pub(super) use build::Complexity;
+pub use build::{ChildTag, ShapeTable, table_for};
 pub use discover::{Walk, for_each_named_child, long_script_functions, long_script_functions_in_tree, walk_named};
-pub use exact::{content_fingerprint, exact_body_key, remember_exact_key, serialize_body_key};
-
+pub use exact::serialize_body_key;
+#[cfg(test)]
+pub(super) use exact::serialize_body_key_with_complexity;
+pub(super) use exact::{append_raw, serialize_child_into};
+pub use exact_cache::{content_fingerprint, exact_body_key, remember_exact_key};
 pub const KIND_IGNORED: u32 = 1 << 0;
 pub const KIND_JSX_ELEMENT: u32 = 1 << 1;
 pub const KIND_FOR_LOOP: u32 = 1 << 2;
@@ -30,6 +35,8 @@ pub const KIND_FOR_IN: u32 = 1 << 18;
 pub const KIND_FUNCTION_DECLARATION: u32 = 1 << 19;
 pub const KIND_CLASS_DECLARATION: u32 = 1 << 20;
 pub const KIND_VARIABLE_DECLARATOR: u32 = 1 << 21;
+pub const KIND_LEAF: u32 = 1 << 22;
+pub const KIND_STMT_CONTAINER: u32 = 1 << 23;
 
 pub const SCRIPT_FUNCTIONS: &[&str] = &[
     "function_definition",
@@ -104,6 +111,7 @@ const STATEMENT_CONTAINERS: &[&str] = &[
     "internal_module",
     "module",
 ];
+const LOCAL_EXTRA_CONTAINERS: &[&str] = &["program", "ambient_declaration", "namespace_export", "ERROR"];
 
 const EXACT_KINDS: &[(&str, u32)] = &[
     ("comment", KIND_COMMENT),
@@ -126,13 +134,12 @@ const FLAG_LISTS: &[(&[&str], u32)] = &[
     (IGNORED, KIND_IGNORED),
     (SCRIPT_FUNCTIONS, KIND_FUNCTION),
     (OWN_BOUNDARIES, KIND_SCOPE_STOP),
-    (STATEMENT_CONTAINERS, KIND_CONTAINER),
+    (STATEMENT_CONTAINERS, KIND_CONTAINER | KIND_STMT_CONTAINER),
+    (LOCAL_EXTRA_CONTAINERS, KIND_STMT_CONTAINER),
     (OWN_BOUNDARIES, KIND_BOUNDARY),
     (CONTROL_FLOW_KINDS, KIND_CONTROL_FLOW),
     (JSX_ELEMENT_KINDS, KIND_JSX_ELEMENT),
 ];
-
-pub type KindTags = (Option<Box<[u8]>>, Option<Box<[u8]>>, Option<Box<[u8]>>);
 
 pub fn kind_flags(kind: &str) -> u32 {
     let mut flags = 0;
@@ -151,22 +158,27 @@ pub fn kind_flags(kind: &str) -> u32 {
     flags
 }
 
-pub fn classify(language: &TsLanguage, kind_id: u16, kind: &str) -> KindTags {
+pub fn classify(language: &TsLanguage, kind_id: u16, kind: &str) -> ChildTag {
     if IGNORED.contains(&kind) {
-        return (None, None, None);
+        return ChildTag::None;
     }
     let tag = tag_prefix(kind);
-    if is_fixed_unnamed(language, kind_id, kind) || FIXED_NAMED.contains(&kind) {
+    let fixed_unnamed = !language.node_kind_is_named(kind_id)
+        && language.node_kind_is_visible(kind_id)
+        && !kind.starts_with('_')
+        && !kind.contains(' ')
+        && kind != "end";
+    if fixed_unnamed || FIXED_NAMED.contains(&kind) {
         let mut fixed = tag;
         fixed.extend_from_slice(&len_tag(kind.len()));
         fixed.extend_from_slice(kind.as_bytes());
         fixed.push(b')');
-        return (Some(fixed.into_boxed_slice()), None, None);
+        return ChildTag::Fixed(fixed.into_boxed_slice());
     }
     if PURE_NAMED_LEAVES.contains(&kind) {
-        (None, Some(tag.into_boxed_slice()), None)
+        ChildTag::Leaf(tag.into_boxed_slice())
     } else {
-        (None, None, Some(tag.into_boxed_slice()))
+        ChildTag::Branch(tag.into_boxed_slice())
     }
 }
 
@@ -183,12 +195,4 @@ pub fn tag_prefix(kind: &str) -> Vec<u8> {
     tag.extend_from_slice(kind.as_bytes());
     tag.push(0);
     tag
-}
-
-fn is_fixed_unnamed(language: &TsLanguage, kind_id: u16, kind: &str) -> bool {
-    !language.node_kind_is_named(kind_id)
-        && language.node_kind_is_visible(kind_id)
-        && !kind.starts_with('_')
-        && !kind.contains(' ')
-        && kind != "end"
 }

@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::services::cache_files::atomic_write;
+use crate::services::cache_files::{atomic_write, compress_lz4, decompress_lz4};
 
 use bincode::Options;
 use rustc_hash::FxHashSet;
@@ -12,8 +12,10 @@ use serde::de::DeserializeOwned;
 
 use super::entries::StatSignature;
 
-pub const STORE_VERSION: u32 = 12;
+pub const STORE_VERSION: u32 = 13;
 pub const STORE_LIMIT_IN_BYTES: u64 = 256 * 1024 * 1024;
+const UNCOMPRESSED_STORE_LIMIT_IN_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_COMPRESSION_FACTOR: u64 = 16;
 pub const ENTRY_LIMIT: usize = 200_000;
 pub(super) const DELTA_ENTRY_LIMIT: usize = 256;
 pub(super) const DELTA_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
@@ -69,6 +71,12 @@ pub(super) fn read_store<T: DeserializeOwned>(path: &Path) -> Option<(T, StatSig
     read_store_limited(path, STORE_LIMIT_IN_BYTES).ok().flatten()
 }
 
+fn uncompressed_limit(disk_limit: u64) -> u64 {
+    disk_limit
+        .saturating_mul(MAX_COMPRESSION_FACTOR)
+        .min(UNCOMPRESSED_STORE_LIMIT_IN_BYTES)
+}
+
 pub(super) fn read_store_limited<T: DeserializeOwned>(
     path: &Path,
     limit: u64,
@@ -88,16 +96,26 @@ pub(super) fn read_store_limited<T: DeserializeOwned>(
     if payload.len() as u64 > limit {
         return Err(());
     }
-    let decoded = codec_with_limit(limit).deserialize(&payload).map_err(|_| ())?;
+    let raw_limit = uncompressed_limit(limit);
+    let raw = decompress_lz4(&payload, raw_limit).ok_or(())?;
+    let decoded = codec_with_limit(raw_limit).deserialize(&raw).map_err(|_| ())?;
     Ok(Some((decoded, signature)))
 }
 
 pub(super) fn encode_store(store: &impl Serialize, capacity_hint: usize, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut payload = Vec::with_capacity(capacity_hint);
-    codec_with_limit(limit)
-        .serialize_into(&mut payload, store)
+    let raw_limit = uncompressed_limit(limit);
+    let mut raw = Vec::with_capacity(capacity_hint);
+    codec_with_limit(raw_limit)
+        .serialize_into(&mut raw, store)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    Ok(payload)
+    let compressed = compress_lz4(&raw);
+    if compressed.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "compressed store exceeds limit",
+        ));
+    }
+    Ok(compressed)
 }
 
 pub(super) fn write_store(path: &Path, store: &impl Serialize, capacity_hint: usize) -> std::io::Result<()> {

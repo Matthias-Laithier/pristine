@@ -1,177 +1,128 @@
 mod contract;
+mod script;
+mod suppressions;
 #[cfg(test)]
 mod tests;
 
-pub use contract::{
-    ANY_FIX, ASSERTION_FIX, ASSERTION_KINDS, ASSERTION_PART_COUNT, CAST_FIX, CHECK_ID, DECLARATION_SUFFIXES,
-    SCRIPT_LANGUAGES, SUMMARY, UNKNOWN_COMPOSITES, python_escapes,
-};
+use std::num::NonZeroU16;
 
+use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use crate::checks::core::values::{has_keyword, last_named_child};
-use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
+use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
-use crate::syntax::{Language, ParsedFile, named_children};
-use contract::{escape_finding, suppression_findings};
+use crate::reports::findings::Finding;
+use crate::syntax::fields::field_ids;
+use crate::syntax::{Language, ParsedFile, kind_id_for};
+use contract::{
+    ANY_NAMES, CAST_NAMES, CHECK_ID, DECLARATION_SUFFIXES, SUMMARY, bound_targets, cast_finding,
+    push_annotation_findings,
+};
+use script::{SCRIPT_VISITOR_KINDS, start_script_visitor};
+use suppressions::suppression_findings;
 
-pub const CHECK: FileCheck = FileCheck {
-    check_id: CHECK_ID,
-    anchor: FindingScope::Line,
-    title: "Type Checker Escapes",
-    summary: SUMMARY,
-    languages: CheckLanguages::PythonAndTypeScript,
-    run,
+const PYTHON_VISITOR_KINDS: &[&str] = &["type", "call"];
+
+pub const CHECK: VisitorFileCheck = VisitorFileCheck {
+    check: FileCheck {
+        check_id: CHECK_ID,
+        anchor: FindingScope::Line,
+        title: "Type Checker Escapes",
+        summary: SUMMARY,
+        languages: CheckLanguages::PythonAndTypeScript,
+        run,
+    },
+    visitor: NodeVisitor::Stateful {
+        kinds: visitor_kinds,
+        start: start_visitor,
+    },
 };
 
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
 
-fn assertion_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
-    if node.named_child_count() < ASSERTION_PART_COUNT {
+struct PythonVisitor {
+    type_id: u16,
+    call_id: u16,
+    func_field: Option<NonZeroU16>,
+    any_targets: FxHashSet<String>,
+    cast_targets: FxHashSet<String>,
+    check_suppressions: bool,
+    seen: FxHashSet<usize>,
+    any_findings: Vec<Finding>,
+    cast_findings: Vec<Finding>,
+}
+
+impl<'a> FileVisitor<'a> for PythonVisitor {
+    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        let id = node.kind_id();
+        if id == self.type_id && !self.any_targets.is_empty() {
+            push_annotation_findings(parsed, node, &self.any_targets, &mut self.seen, &mut self.any_findings);
+        } else if id == self.call_id && !self.cast_targets.is_empty() {
+            self.cast_findings
+                .extend(cast_finding(parsed, node, &self.cast_targets, self.func_field));
+        }
+    }
+
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        out.extend(self.any_findings);
+        out.extend(self.cast_findings);
+        if self.check_suppressions {
+            out.extend(suppression_findings(parsed));
+        }
+    }
+}
+
+fn visitor_kinds(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::TypeScript | Language::Tsx => SCRIPT_VISITOR_KINDS,
+        Language::Python => PYTHON_VISITOR_KINDS,
+        _ => &[],
+    }
+}
+
+fn start_python_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
+    let text = parsed.text.as_str();
+    let check_suppressions = text.contains("ignore") && (text.contains("type:") || text.contains("pyright:"));
+    let check_escapes =
+        !parsed.is_ascii() || (text.contains("typing") && (text.contains("Any") || text.contains("cast")));
+    let (any_targets, cast_targets) = if check_escapes {
+        let bindings = parsed.import_bindings();
+        (
+            bound_targets(&bindings, ANY_NAMES, "Any"),
+            bound_targets(&bindings, CAST_NAMES, "cast"),
+        )
+    } else {
+        (FxHashSet::default(), FxHashSet::default())
+    };
+    if any_targets.is_empty() && cast_targets.is_empty() && !check_suppressions {
         return None;
     }
-    let first = node.named_child(0);
-    let last = last_named_child(node);
-    let (mut expression, target) = if node.kind() == "type_assertion" {
-        (last, first.and_then(|type_node| type_node.named_child(0)))
-    } else {
-        (first, last)
-    };
-    while let Some(current) = expression
-        && current.kind() == "parenthesized_expression"
-    {
-        expression = current.named_child(0);
-    }
-    Some((expression?, target?))
+    Some(Box::new(PythonVisitor {
+        type_id: kind_id_for(Language::Python, "type"),
+        call_id: kind_id_for(Language::Python, "call"),
+        func_field: field_ids(Language::Python).function,
+        any_targets,
+        cast_targets,
+        check_suppressions,
+        seen: FxHashSet::default(),
+        any_findings: Vec::new(),
+        cast_findings: Vec::new(),
+    }))
 }
 
-fn remains_unknown(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    if node.kind() == "predefined_type" {
-        return parsed.node_text(node) == "unknown";
+fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
+    if DECLARATION_SUFFIXES.iter().any(|suffix| parsed.path.ends_with(suffix)) {
+        return None;
     }
-    if !UNKNOWN_COMPOSITES.contains(&node.kind()) {
-        return false;
+    match parsed.language {
+        Language::TypeScript | Language::Tsx => start_script_visitor(parsed, true),
+        Language::Python => start_python_visitor(parsed),
+        _ => None,
     }
-    let children = named_children(node);
-    if node.kind() == "union_type" {
-        children.into_iter().any(|child| remains_unknown(parsed, child))
-    } else {
-        !children.is_empty() && children.into_iter().all(|child| remains_unknown(parsed, child))
-    }
-}
-
-fn double_assertion_through_unknown(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    if !ASSERTION_KINDS.contains(&node.kind()) {
-        return false;
-    }
-    let Some((expression, target)) = assertion_parts(node) else {
-        return false;
-    };
-    if !ASSERTION_KINDS.contains(&expression.kind()) {
-        return false;
-    }
-    let Some((_, intermediate)) = assertion_parts(expression) else {
-        return false;
-    };
-    remains_unknown(parsed, intermediate) && !remains_unknown(parsed, target)
-}
-
-fn push_any_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {
-    if !has_keyword(&parsed.text, "any") {
-        return;
-    }
-    out.extend(
-        parsed
-            .nodes_of(&["predefined_type"])
-            .into_iter()
-            .filter(|node| parsed.node_text(*node) == "any")
-            .map(|node| escape_finding(parsed, node, Severity::Error, format!("'any' type; {ANY_FIX}"))),
-    );
-}
-
-fn push_non_null_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {
-    if !parsed.text.contains('!') {
-        return;
-    }
-    out.extend(parsed.nodes_of(&["non_null_expression"]).into_iter().map(|node| {
-        escape_finding(
-            parsed,
-            node,
-            Severity::Warning,
-            format!("non-null assertion '{}'; {ASSERTION_FIX}", parsed.node_text(node)),
-        )
-    }));
-}
-
-fn push_double_assertion_findings(parsed: &ParsedFile, out: &mut Vec<Finding>) {
-    let text = parsed.text.as_str();
-    if !has_keyword(text, "unknown") {
-        return;
-    }
-    let has_as = has_keyword(text, "as");
-    let has_angle = text.contains('<');
-    let kinds: &[&str] = match (has_as, has_angle) {
-        (true, true) => ASSERTION_KINDS,
-        (true, false) => &["as_expression"],
-        (false, true) => &["type_assertion"],
-        (false, false) => return,
-    };
-    out.extend(
-        parsed
-            .nodes_of(kinds)
-            .into_iter()
-            .filter(|node| double_assertion_through_unknown(parsed, *node))
-            .map(|node| {
-                escape_finding(
-                    parsed,
-                    node,
-                    Severity::Warning,
-                    format!("double assertion through 'unknown' asserts a type the checker cannot verify; {CAST_FIX}"),
-                )
-            }),
-    );
-}
-
-pub fn script_escapes(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    push_any_findings(parsed, &mut findings);
-    push_non_null_findings(parsed, &mut findings);
-    push_double_assertion_findings(parsed, &mut findings);
-    findings
-}
-
-fn is_declaration_file(path: &str) -> bool {
-    DECLARATION_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))
 }
 
 pub fn run(parsed: &ParsedFile) -> Vec<Finding> {
-    if is_declaration_file(&parsed.path) {
-        return Vec::new();
-    }
-    let text = parsed.text.as_str();
-    let may_escape = if parsed.language == Language::Python {
-        !parsed.is_ascii()
-            || text.contains("ignore")
-            || (text.contains("typing") && (text.contains("Any") || text.contains("cast")))
-    } else {
-        SCRIPT_LANGUAGES.contains(&parsed.language)
-            && (has_keyword(text, "any")
-                || text.contains('!')
-                || has_keyword(text, "unknown")
-                || text.contains("@ts-ignore")
-                || text.contains("@ts-nocheck"))
-    };
-    if !may_escape {
-        return Vec::new();
-    }
-    let mut findings = if parsed.language == Language::Python {
-        python_escapes(parsed)
-    } else {
-        script_escapes(parsed)
-    };
-    findings.extend(suppression_findings(parsed));
-    findings
+    CHECK.visitor.run(parsed)
 }

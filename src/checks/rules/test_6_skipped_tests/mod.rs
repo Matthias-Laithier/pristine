@@ -1,4 +1,5 @@
-use std::sync::LazyLock;
+use std::num::NonZeroU16;
+use std::sync::{LazyLock, OnceLock};
 
 use aho_corasick::AhoCorasick;
 use tree_sitter::Node;
@@ -7,6 +8,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::checks::testing::suite_b::rust_attributes::{attribute_name, attributes, is_test_function};
+use crate::checks::testing::suite_b::script_scopes::{self, ScriptResolution};
 use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 
@@ -56,6 +58,37 @@ const SCRIPT_TOKENS: &[&str] = &[
 ];
 
 static SCRIPT_TOKENS_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(SCRIPT_TOKENS).ok());
+
+pub(super) fn property_field_id(language: Language) -> Option<NonZeroU16> {
+    static IDS: OnceLock<[Option<NonZeroU16>; 5]> = OnceLock::new();
+    let table = IDS.get_or_init(|| {
+        [
+            Language::Python.ts_language().field_id_for_name("property"),
+            Language::TypeScript.ts_language().field_id_for_name("property"),
+            Language::Tsx.ts_language().field_id_for_name("property"),
+            Language::JavaScript.ts_language().field_id_for_name("property"),
+            Language::Rust.ts_language().field_id_for_name("property"),
+        ]
+    });
+    table[language as usize]
+}
+
+pub(super) fn is_test_file(parsed: &ParsedFile) -> bool {
+    parsed
+        .pure_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(script_scopes::is_test_suffix)
+}
+
+pub(super) fn resolved_name(resolution: &mut ScriptResolution, parsed: &ParsedFile, call: Node<'_>) -> String {
+    let qualified = resolution.qualified(parsed, call);
+    let framework = qualified.starts_with("vitest.") || qualified.starts_with("@jest/globals.");
+    match framework.then(|| qualified.split_once('.')) {
+        Some(Some((_, name))) => name.to_string(),
+        _ => qualified,
+    }
+}
 
 fn visitor_kinds(language: Language) -> &'static [&'static str] {
     match language {

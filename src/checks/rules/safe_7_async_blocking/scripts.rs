@@ -101,40 +101,41 @@ fn script_finding(
 }
 
 struct ScriptBlockingVisitor<'a> {
-    bindings: Bindings,
-    call_counts: CallCounts<'a>,
-    candidates: Candidates<'a>,
+    calls: Vec<Node<'a>>,
 }
 
 impl<'a> FileVisitor<'a> for ScriptBlockingVisitor<'a> {
-    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
-        if let Some(candidate) = script_candidate(parsed, node, &self.bindings, &mut self.call_counts) {
-            self.candidates.push(candidate);
-        }
+    fn visit(&mut self, _parsed: &'a ParsedFile, node: Node<'a>) {
+        self.calls.push(node);
     }
 
     fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        if self.candidates.is_empty() {
+        if self.calls.is_empty() {
             return;
         }
-        let possible = possible_names(parsed, &self.candidates, &self.call_counts);
+        let bindings = script_sync_bindings(parsed);
+        if bindings.is_empty() {
+            return;
+        }
+        let mut call_counts = FxHashMap::default();
+        let candidates: Candidates<'a> = self
+            .calls
+            .into_iter()
+            .filter_map(|call| script_candidate(parsed, call, &bindings, &mut call_counts))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let possible = possible_names(parsed, &candidates, &call_counts);
         let mut scopes = ScriptScopes::new();
         out.extend(
-            self.candidates
+            candidates
                 .into_iter()
                 .filter_map(|(call, head, is_fs)| script_finding(parsed, call, head, is_fs, &possible, &mut scopes)),
         );
     }
 }
 
-pub(super) fn start_script_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    let bindings = script_sync_bindings(parsed);
-    if bindings.is_empty() {
-        return None;
-    }
-    Some(Box::new(ScriptBlockingVisitor {
-        bindings,
-        call_counts: FxHashMap::default(),
-        candidates: Vec::new(),
-    }))
+pub(super) fn start_script_visitor<'a>(_parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
+    Some(Box::new(ScriptBlockingVisitor { calls: Vec::new() }))
 }

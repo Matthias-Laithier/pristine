@@ -26,6 +26,13 @@ pub(super) fn dir_module_names_cached(base: &str, cache: &mut DirModulesCache) -
     loaded
 }
 
+fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+    let Ok(kind) = entry.file_type() else {
+        return false;
+    };
+    kind.is_dir() || (kind.is_symlink() && entry.path().is_dir())
+}
+
 pub(super) fn dir_module_names(base: &str) -> FxHashSet<String> {
     let mut names = FxHashSet::default();
     let Ok(entries) = std::fs::read_dir(base) else {
@@ -38,7 +45,7 @@ pub(super) fn dir_module_names(base: &str) -> FxHashSet<String> {
         }
         if let Some(stem) = name.strip_suffix(".py") {
             names.insert(norm_pkg(stem));
-        } else if entry.path().is_dir() {
+        } else if entry_is_dir(&entry) {
             names.insert(norm_pkg(&name));
         }
     }

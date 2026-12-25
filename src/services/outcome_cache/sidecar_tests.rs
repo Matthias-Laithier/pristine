@@ -94,15 +94,20 @@ fn outcome_with_tag(path: &str, rule: &str, line: usize) -> Outcome {
 }
 
 fn seed_g1_for_delta(root: &Path) -> (Outcome, std::path::PathBuf) {
-    for name in ["a.py", "b.py", "d.py", "e.py"] {
-        fs::write(root.join(name), "VALUE = 1\n").unwrap();
-    }
     let a_v1 = outcome_with_tag("a.py", "R-A1", 1);
     let mut initial = opened(root, "toolchain-a");
-    assert!(initial.insert("a.py", a_v1.clone()));
-    assert!(initial.insert("b.py", outcome_with_tag("b.py", "R-B1", 2)));
-    assert!(initial.insert("d.py", outcome_with_tag("d.py", "R-D1", 3)));
-    assert!(initial.insert("e.py", outcome_with_tag("e.py", "R-E1", 4)));
+    for (index, name) in ["a.py", "b.py", "d.py", "e.py", "f.py", "g.py", "h.py", "i.py"]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(root.join(name), format!("VALUE_{index} = {index}\n")).unwrap();
+        let outcome = if index == 0 {
+            a_v1.clone()
+        } else {
+            outcome_with_tag(name, &format!("R-{index}-BASE-UNIQUE-TAG"), index + 1)
+        };
+        assert!(initial.insert(name, outcome));
+    }
     assert!(initial.save());
     let delta_path = delta_store_path(initial.store_path());
     assert!(!delta_path.exists());
@@ -125,9 +130,11 @@ fn compact_after_delta_preserves_g1_and_delta_facts_when_facts_not_loaded() {
     assert!(delta_path.is_file());
 
     fs::write(root.join("c.py"), "VALUE = 3\n").unwrap();
+    fs::write(root.join("d.py"), "VALUE = 4\n").unwrap();
     let mut compactor = opened(root, "toolchain-a");
     assert!(!compactor.facts_loaded);
     assert!(compactor.insert("c.py", c_v1.clone()));
+    assert!(compactor.insert("d.py", outcome_with_tag("d.py", "R-D2", 11)));
     assert!(compactor.save());
     assert!(!delta_path.exists());
 

@@ -1,6 +1,6 @@
 use super::super::rules::is_script_app_setting;
 use super::flow::{is_env_value_expr, real_process_env, real_process_node};
-use super::model::{Bindings, ScopeTable, script_state_at};
+use super::model::{Bindings, ScopeTable, script_state_if_any};
 use super::param_pattern::destructured_keys;
 use super::syntax::{is_process_env_type, property_key_name};
 use crate::checks::rules::safe_1_scattered_settings::shared::NodeCache;
@@ -15,16 +15,16 @@ pub(crate) use members::{ScriptReadContext, in_operator_lines, is_script_node_re
 pub(crate) fn is_destructured_env_read(
     parsed: &ParsedFile,
     node: Node<'_>,
-    left: Option<Node<'_>>,
-    value: Option<Node<'_>>,
+    (left, value): (Option<Node<'_>>, Option<Node<'_>>),
     bindings: &Bindings,
     scopes: &mut ScriptScopes,
     table: &ScopeTable,
+    has_env_vars: bool,
 ) -> bool {
     let (Some(left), Some(value)) = (left.filter(|left| left.kind() == "object_pattern"), value) else {
         return false;
     };
-    let (active, _, proc_vars) = script_state_at(node, table);
+    let (active, _, proc_vars) = script_state_if_any(node, table, has_env_vars);
     if real_process_node(parsed, Some(value), bindings, scopes, &proc_vars) {
         return nested_process_env_keys(parsed, left)
             .into_iter()
@@ -37,32 +37,32 @@ pub(crate) fn is_destructured_env_read(
     is_env_value_expr(parsed, Some(value), bindings, scopes, &active, &proc_vars)
         && keys.into_iter().any(|key| is_script_app_setting(&key, true))
 }
+fn destructured_sides(node: Node<'_>) -> (Option<Node<'_>>, Option<Node<'_>>) {
+    let (left_field, value_field) = if node.kind() == "variable_declarator" {
+        ("name", "value")
+    } else {
+        ("left", "right")
+    };
+    (
+        node.child_by_field_name(left_field),
+        node.child_by_field_name(value_field),
+    )
+}
 pub(crate) fn destructured_env_lines(
     parsed: &ParsedFile,
     bindings: &Bindings,
     scopes: &mut ScriptScopes,
     table: &ScopeTable,
     nodes: &NodeCache<'_>,
+    has_env_vars: bool,
 ) -> Vec<usize> {
     nodes
         .nodes(&["variable_declarator", "assignment_expression"])
-        .filter_map(|node| {
-            let (left_field, value_field) = if node.kind() == "variable_declarator" {
-                ("name", "value")
-            } else {
-                ("left", "right")
-            };
-            is_destructured_env_read(
-                parsed,
-                node,
-                node.child_by_field_name(left_field),
-                node.child_by_field_name(value_field),
-                bindings,
-                scopes,
-                table,
-            )
-            .then(|| line_of(node))
+        .filter(|node| {
+            let sides = destructured_sides(*node);
+            is_destructured_env_read(parsed, *node, sides, bindings, scopes, table, has_env_vars)
         })
+        .map(|node| line_of(node))
         .collect()
 }
 fn destructured_param_env(
@@ -71,6 +71,7 @@ fn destructured_param_env(
     bindings: &Bindings,
     scopes: &mut ScriptScopes,
     table: &ScopeTable,
+    has_env_vars: bool,
 ) -> bool {
     let pattern = param
         .child_by_field_name("pattern")
@@ -81,7 +82,7 @@ fn destructured_param_env(
     let default = param
         .child_by_field_name("value")
         .or_else(|| param.child_by_field_name("right"));
-    let (_, proven, proc_vars) = script_state_at(param, table);
+    let (_, proven, proc_vars) = script_state_if_any(param, table, has_env_vars);
     let is_env_param = is_process_env_type(parsed.text_of(param.child_by_field_name("type")).unwrap_or_default())
         || is_env_value_expr(parsed, default, bindings, scopes, &proven, &proc_vars);
     is_env_param
@@ -95,13 +96,14 @@ pub(crate) fn destructured_param_lines(
     scopes: &mut ScriptScopes,
     table: &ScopeTable,
     nodes: &NodeCache<'_>,
+    has_env_vars: bool,
 ) -> Vec<usize> {
     nodes
         .nodes(&["required_parameter", "optional_parameter", "assignment_pattern"])
         .filter_map(|param| {
             let parent = param.parent().filter(|parent| parent.kind() == "formal_parameters")?;
             let _owner = parent.parent().filter(|owner| FUNCTION_KINDS.contains(&owner.kind()))?;
-            destructured_param_env(parsed, param, bindings, scopes, table).then(|| line_of(param))
+            destructured_param_env(parsed, param, bindings, scopes, table, has_env_vars).then(|| line_of(param))
         })
         .collect()
 }

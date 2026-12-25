@@ -1,6 +1,6 @@
 use super::super::super::rules::{is_command_runner_callee, is_settings_module_target, is_subprocess_callee};
 use super::super::imports::{namespace_and_cjs_sources, resolved_callee_source};
-use super::super::model::{Bindings, NameSet, ScopeTable, ScriptSources, script_state_at};
+use super::super::model::{Bindings, NameSet, ScopeTable, ScriptSources, script_state_if_any};
 use super::super::model::{OBJECT_WRAP_CALLS, SAFE_OBJECT_CALLS};
 use super::super::syntax::{normalized_callee, property_key_name, unwrap_script_expr};
 use super::is_env_value_expr;
@@ -99,8 +99,9 @@ pub(crate) fn passes_env(
     bindings: &Bindings,
     scopes: &mut ScriptScopes,
     table: &ScopeTable,
+    has_env_vars: bool,
 ) -> bool {
-    let (_, proven, proc_vars) = script_state_at(call, table);
+    let (_, proven, proc_vars) = script_state_if_any(call, table, has_env_vars);
     values
         .iter()
         .any(|expression| is_env_value_expr(parsed, *expression, bindings, scopes, &proven, &proc_vars))
@@ -110,7 +111,7 @@ fn forwarded_call_line(
     call: Node<'_>,
     bindings: &Bindings,
     scopes: &mut ScriptScopes,
-    table: &ScopeTable,
+    (table, has_env_vars): (&ScopeTable, bool),
     sources: &ScriptSources<'_>,
     names: (&NameSet, &NameSet),
 ) -> Option<usize> {
@@ -124,33 +125,41 @@ fn forwarded_call_line(
         .any(|value| is_env_value_expr(parsed, *value, bindings, scopes, names.0, names.1))
         .then_some(())?;
     (!is_exempt_script_forward(parsed, call, &callee, scopes, sources)).then_some(())?;
-    passes_env(parsed, call, &values, bindings, scopes, table).then(|| line_of(call))
+    passes_env(parsed, call, &values, bindings, scopes, table, has_env_vars).then(|| line_of(call))
+}
+fn build_script_sources<'a>(
+    bindings: &'a Bindings,
+    namespaces: &'a NameSet,
+    cjs: &'a super::super::model::CjsSourceTable,
+    declared_by_scope: &'a super::super::model::ScopeNames,
+) -> ScriptSources<'a> {
+    ScriptSources {
+        bindings,
+        namespaces,
+        cjs,
+        declared_by_scope,
+    }
 }
 pub(crate) fn forwarded_process_env_lines(
     parsed: &ParsedFile,
     bindings: &Bindings,
     scopes: &mut ScriptScopes,
-    table: &ScopeTable,
+    state: (&ScopeTable, bool),
     nodes: &NodeCache<'_>,
     env_names: &NameSet,
     proc_names: &NameSet,
 ) -> Vec<usize> {
+    let (table, _) = state;
     let (namespaces, cjs) = namespace_and_cjs_sources(parsed, nodes);
     let declared_by_scope = table
         .iter()
         .map(|(scope_id, timeline)| (*scope_id, timeline.declared.clone()))
         .collect();
-    let sources = ScriptSources {
-        bindings,
-        namespaces: &namespaces,
-        cjs: &cjs,
-        declared_by_scope: &declared_by_scope,
-    };
+    let sources = build_script_sources(bindings, &namespaces, &cjs, &declared_by_scope);
+    let names = (env_names, proc_names);
     nodes
         .nodes(&["call_expression"])
         .chain(nodes.nodes(&["new_expression"]))
-        .filter_map(|call| {
-            forwarded_call_line(parsed, call, bindings, scopes, table, &sources, (env_names, proc_names))
-        })
+        .filter_map(|call| forwarded_call_line(parsed, call, bindings, scopes, state, &sources, names))
         .collect()
 }

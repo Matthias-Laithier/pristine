@@ -119,9 +119,8 @@ pub(super) fn collect_import_nodes<'a>(text: &str, root: tree_sitter::Node<'a>) 
     if IMPORT_FINDER.find(slice).is_none() {
         return Vec::new();
     }
-    let language = root.language();
-    let import_id = language.id_for_node_kind("import_statement", true);
-    let from_id = language.id_for_node_kind("import_from_statement", true);
+    let import_id = crate::syntax::kind_id_for(crate::syntax::Language::Python, "import_statement");
+    let from_id = crate::syntax::kind_id_for(crate::syntax::Language::Python, "import_from_statement");
     walk_import_nodes(bytes, &IMPORT_FINDER, root, import_id, from_id)
 }
 

@@ -1,11 +1,12 @@
-use tree_sitter::Node;
+use tree_sitter::{Node, TreeCursor};
 
 use crate::checks::core::placement::cohesion::shared::Set;
-use crate::checks::core::placement::common::is_plain_identifier;
+use crate::syntax::ParsedFile;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::python_scopes::own_nodes;
-use crate::syntax::{FUNCTION_KINDS, ParsedFile, named_children};
 
-pub(super) const NAME_FIELDS: &[&str] = &["name", "left", "alias"];
+pub(super) use super::attr_meta::{AttrMeta, collect_identifiers, collect_identifiers_into};
+
 pub(super) const LOCAL_BINDING_KINDS: &[&str] = &[
     "assignment",
     "augmented_assignment",
@@ -16,90 +17,128 @@ pub(super) const LOCAL_BINDING_KINDS: &[&str] = &[
     "class_definition",
     "as_pattern",
 ];
-pub(super) const MUTATION_TARGET_KINDS: &[&str] =
-    &["attribute", "subscript", "member_expression", "subscript_expression"];
 const SCRIPT_LOCAL_KINDS: &[&str] = &["variable_declarator"];
 const SCRIPT_REF_KINDS: &[&str] = &["identifier", "shorthand_property_identifier"];
-
-pub(super) fn field_children<'tree>(node: Node<'tree>, field: &str) -> Vec<Node<'tree>> {
-    let mut cursor = node.walk();
-    node.children_by_field_name(field, &mut cursor).collect()
-}
-
-fn insert_indexed(child: Node<'_>, parsed: &ParsedFile, names: Option<&Set>, found: &mut Set) {
-    if !child.kind().contains("identifier") || !is_plain_identifier(child) {
-        return;
-    }
-    let name = parsed.node_text(child);
-    if names.is_none_or(|names| names.contains(name)) {
-        found.insert(name.to_string());
-    }
-}
-
-pub(super) fn collect_identifiers(node: Node<'_>, parsed: &ParsedFile, names: Option<&Set>) -> Set {
-    let mut found = Set::default();
-    let mut pending = vec![node];
-    while let Some(child) = pending.pop() {
-        insert_indexed(child, parsed, names, &mut found);
-        let mut cursor = child.walk();
-        pending.extend(child.named_children(&mut cursor));
-    }
-    found
-}
+const SCRIPT_SCOPE_KINDS: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "function_expression",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+    "class_declaration",
+    "class",
+];
 
 pub(super) fn identifiers(node: Node<'_>, parsed: &ParsedFile) -> Set {
     collect_identifiers(node, parsed, None)
 }
 
-fn single_target(target: Node<'_>, parsed: &ParsedFile) -> Set {
-    if target.kind() == "identifier" {
-        return [parsed.node_text(target).to_string()].into_iter().collect();
-    }
-    if MUTATION_TARGET_KINDS.contains(&target.kind()) {
-        Set::default()
+fn is_name_field(field: Option<std::num::NonZeroU16>, meta: &AttrMeta) -> bool {
+    field.is_some() && (field == meta.name_field || field == meta.left_field || field == meta.alias_field)
+}
+
+fn push_target_names(target: Node<'_>, parsed: &ParsedFile, meta: &AttrMeta, out: &mut Set) {
+    if target.kind_id() == meta.ident_id {
+        out.insert(parsed.node_text(target).to_string());
     } else {
-        identifiers(target, parsed)
+        collect_identifiers_into(target, parsed, None, out);
+    }
+}
+
+fn collect_name_targets<'tree>(binding: Node<'tree>, meta: &AttrMeta) -> Vec<Node<'tree>> {
+    let mut cursor = binding.walk();
+    if !cursor.goto_first_child() {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    loop {
+        if is_name_field(cursor.field_id(), meta) {
+            targets.push(cursor.node());
+        }
+        if !cursor.goto_next_sibling() {
+            return targets;
+        }
+    }
+}
+
+pub(super) fn bound_names_into(binding: Node<'_>, parsed: &ParsedFile, out: &mut Set) {
+    if binding.child_count() == 0 {
+        return;
+    }
+    let meta = AttrMeta::for_language(parsed.language);
+    let targets = collect_name_targets(binding, meta);
+    if targets
+        .iter()
+        .any(|target| meta.is_mutation_target_kind(target.kind_id()))
+    {
+        return;
+    }
+    for target in targets {
+        push_target_names(target, parsed, meta, out);
+    }
+}
+
+pub(super) fn collect_definition_names(item: Node<'_>, parsed: &ParsedFile) -> Set {
+    let mut names = Set::default();
+    bound_names_into(item, parsed, &mut names);
+    let mut cursor = item.walk();
+    if !cursor.goto_first_child() {
+        return names;
+    }
+    loop {
+        if cursor.node().is_named() {
+            bound_names_into(cursor.node(), parsed, &mut names);
+        }
+        if !cursor.goto_next_sibling() {
+            return names;
+        }
     }
 }
 
 pub(super) fn bound_names(binding: Node<'_>, parsed: &ParsedFile) -> Set {
-    if binding.child_count() == 0 {
-        return Set::default();
-    }
-    let mut targets = Vec::new();
-    let mut cursor = binding.walk();
-    for field in NAME_FIELDS {
-        targets.extend(binding.children_by_field_name(field, &mut cursor));
-    }
-    if targets.len() == 1 {
-        return single_target(targets[0], parsed);
-    }
-    if targets
-        .iter()
-        .any(|target| MUTATION_TARGET_KINDS.contains(&target.kind()))
-    {
-        return Set::default();
-    }
-    targets
-        .into_iter()
-        .flat_map(|target| identifiers(target, parsed))
-        .collect()
+    let mut out = Set::default();
+    bound_names_into(binding, parsed, &mut out);
+    out
 }
 
 fn is_script_scope(kind: &str) -> bool {
-    FUNCTION_KINDS.contains(&kind) || matches!(kind, "class_declaration" | "class")
+    SCRIPT_SCOPE_KINDS.contains(&kind)
+}
+
+fn collect_parameter_names(
+    cursor: &mut TreeCursor<'_>,
+    parsed: &ParsedFile,
+    pattern: Option<std::num::NonZeroU16>,
+    out: &mut Set,
+) {
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        let param = cursor.node();
+        if param.is_named() {
+            let target = child_by_field_id(param, pattern).unwrap_or(param);
+            collect_identifiers_into(target, parsed, None, out);
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
 }
 
 fn script_parameters(node: Node<'_>, parsed: &ParsedFile) -> Set {
-    if let Some(parameters) = node.child_by_field_name("parameters") {
-        return named_children(parameters)
-            .into_iter()
-            .flat_map(|parameter| identifiers(parameter.child_by_field_name("pattern").unwrap_or(parameter), parsed))
-            .collect();
+    let fields = field_ids(parsed.language);
+    let mut out = Set::default();
+    if let Some(parameters) = child_by_field_id(node, fields.parameters) {
+        let mut cursor = parameters.walk();
+        collect_parameter_names(&mut cursor, parsed, fields.pattern, &mut out);
+        return out;
     }
-    node.child_by_field_name("parameter")
-        .map(|parameter| identifiers(parameter, parsed))
-        .unwrap_or_default()
+    if let Some(parameter) = child_by_field_id(node, fields.parameter) {
+        collect_identifiers_into(parameter, parsed, None, &mut out);
+    }
+    out
 }
 
 fn scan_script_member<'tree>(
@@ -115,8 +154,7 @@ fn scan_script_member<'tree>(
         return;
     }
     if is_script_scope(kind) || SCRIPT_LOCAL_KINDS.contains(&kind) {
-        let name = member
-            .child_by_field_name("name")
+        let name = child_by_field_id(member, field_ids(parsed.language).name)
             .map(|name| parsed.node_text(name))
             .unwrap_or("");
         local.insert(name.to_string());
@@ -134,20 +172,9 @@ pub(super) fn inner_shadowed(node: Node<'_>, shadowed: &Set, masked: &Set) -> Se
     }
 }
 
-pub(super) fn nested_references(
-    nested: Vec<Node<'_>>,
-    parsed: &ParsedFile,
-    shadowed: &Set,
-    recurse: fn(Node<'_>, &ParsedFile, &Set) -> Set,
-) -> Set {
-    nested
-        .into_iter()
-        .flat_map(|member| recurse(member, parsed, shadowed))
-        .collect()
-}
-
 pub(super) fn script_references(node: Node<'_>, parsed: &ParsedFile, shadowed: &Set) -> Set {
-    let Some(body) = node.child_by_field_name("body") else {
+    let fields = field_ids(parsed.language);
+    let Some(body) = child_by_field_id(node, fields.body) else {
         return identifiers(node, parsed).difference(shadowed).cloned().collect();
     };
     if !is_script_scope(node.kind()) {
@@ -156,14 +183,12 @@ pub(super) fn script_references(node: Node<'_>, parsed: &ParsedFile, shadowed: &
     let mut local = script_parameters(node, parsed);
     let mut raw_references = Set::default();
     let mut nested = Vec::new();
-    let mut scopes = FUNCTION_KINDS.to_vec();
-    scopes.extend(["class_declaration", "class"]);
-    for member in own_nodes(body, &scopes, None) {
+    for member in own_nodes(body, SCRIPT_SCOPE_KINDS, None) {
         scan_script_member(member, parsed, &mut local, &mut raw_references, &mut nested);
     }
     let masked: Set = shadowed.union(&local).cloned().collect();
     let mut found: Set = raw_references.difference(&masked).cloned().collect();
-    found.extend(nested_references(
+    found.extend(super::python::nested_references(
         nested,
         parsed,
         &inner_shadowed(node, shadowed, &masked),

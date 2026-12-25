@@ -84,10 +84,16 @@ fn is_dynamic_sql_arg(parsed: &ParsedFile, arg: Node<'_>, bindings: &Bindings) -
 }
 
 pub(super) fn may_scan_sql(parsed: &ParsedFile) -> bool {
-    let text = &parsed.text;
-    parsed.has_kind("string")
-        && SQL_FUNCTIONS.iter().any(|function| has_identifier(text, function))
-        && (text.contains(".format") || parsed.has_kind("interpolation") || parsed.has_kind("binary_operator"))
+    let bytes = parsed.bytes();
+    let has_quote = memchr::memchr(b'"', bytes).is_some() || memchr::memchr(b'\'', bytes).is_some();
+    has_quote
+        && SQL_FUNCTIONS
+            .iter()
+            .any(|function| has_identifier(&parsed.text, function))
+        && (parsed.text.contains(".format")
+            || memchr::memchr(b'{', bytes).is_some()
+            || memchr::memchr(b'+', bytes).is_some()
+            || memchr::memchr(b'%', bytes).is_some())
 }
 
 fn sql_callee(parsed: &ParsedFile, node: Node<'_>, is_ascii: bool) -> Option<String> {
@@ -120,6 +126,11 @@ fn dynamic_target(parsed: &ParsedFile, node: Node<'_>, bindings: &Bindings) -> b
 }
 
 pub(super) fn scan_sql(parsed: &ParsedFile, calls: &[Node<'_>], out: &mut Vec<(usize, String)>) {
+    let has_builder =
+        parsed.text.contains(".format") || parsed.has_kind("interpolation") || parsed.has_kind("binary_operator");
+    if !parsed.has_kind("string") || !has_builder {
+        return;
+    }
     let bindings = import_bindings(parsed);
     let is_ascii = parsed.is_ascii();
     for node in calls.iter().copied() {

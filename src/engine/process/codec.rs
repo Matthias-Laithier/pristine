@@ -35,7 +35,7 @@ pub(super) enum BinaryPayload<'a> {
 
 fn binary_options() -> impl Options {
     bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+        .with_varint_encoding()
         .with_limit(MAX_REPLY)
 }
 

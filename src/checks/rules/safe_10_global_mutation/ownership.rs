@@ -2,7 +2,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 use super::model::{COMPARISON_KINDS, Mutation, SCOPE_KINDS};
-use crate::checks::core::values::{has_operator, last_named_child, names_in, scope_of, text_at};
+use crate::checks::core::values::{has_operator, last_named_child, names_in, text_at};
 use crate::syntax::python_scopes::own_nodes;
 use crate::syntax::{ANONYMOUS_FUNCTION_KINDS, named_children, node_text};
 
@@ -112,9 +112,8 @@ fn returns_parameter(text: &str, value: Node<'_>, parameter: &str, kinds: &[&str
     kinds.contains(&value.kind()) && names_in(text, value).contains(parameter)
 }
 
-pub(super) fn is_registration<'a>(text: &'a str, mutation: &Mutation<'a>) -> bool {
-    scope_of(mutation.node, SCOPE_KINDS)
-        .is_some_and(|scope| stores_and_returns(text, scope, mutation, REGISTRATION_KINDS))
+pub(super) fn is_registration<'a>(text: &'a str, mutation: &Mutation<'a>, scope: Node<'a>) -> bool {
+    stores_and_returns(text, scope, mutation, REGISTRATION_KINDS)
 }
 
 fn scope_lookups<'a>(text: &'a str, scope: Node<'a>) -> Vec<(usize, &'a str)> {

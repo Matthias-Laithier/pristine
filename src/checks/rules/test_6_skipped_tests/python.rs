@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use tree_sitter::Node;
 
@@ -9,10 +10,9 @@ use crate::syntax::ParsedFile;
 use crate::syntax::calls::callee_of;
 use crate::syntax::named_children;
 use crate::syntax::parsing::subtree_nodes;
-use crate::syntax::python_calls::import_bindings_in;
-use crate::syntax::python_tests::{is_python_test_module, is_test_definition};
+use crate::syntax::python_tests::{PYTEST_CONFTEST, is_test_definition};
 
-pub(super) const PYTHON_KINDS: &[&str] = &["decorator", "assignment", "function_definition"];
+pub(super) const PYTHON_KINDS: &[&str] = &["decorator", "assignment", "function_definition", "class_definition"];
 
 fn skip_call_in_statement<'tree>(
     parsed: &ParsedFile,
@@ -81,66 +81,94 @@ fn is_fixture_function(parsed: &ParsedFile, function: Node<'_>, bindings: &HashM
     })
 }
 
-struct PythonSkippedVisitor {
-    bindings: HashMap<String, String>,
+struct PythonSkippedVisitor<'a> {
+    is_conftest: bool,
+    defines_tests: bool,
     has_decorators: bool,
     has_pytestmark: bool,
-    decorator_findings: Vec<Finding>,
-    pytestmark_findings: Vec<Finding>,
-    body_findings: Vec<Finding>,
+    decorators: Vec<Node<'a>>,
+    pytestmarks: Vec<Node<'a>>,
+    functions: Vec<Node<'a>>,
 }
 
-impl PythonSkippedVisitor {
-    fn visit_pytestmark(&mut self, parsed: &ParsedFile, assignment: Node<'_>) {
-        if parsed.text_of(assignment.child_by_field_name("left")) != Some("pytestmark") {
-            return;
-        }
-        let Some(right) = assignment.child_by_field_name("right") else {
-            return;
-        };
-        for node in subtree_nodes(right) {
-            if let Some(name) = mark_skip_name(parsed, node, &self.bindings) {
-                self.pytestmark_findings.push(mark_error(parsed, node, &name, true));
-            }
+fn visit_pytestmark_assignment(
+    parsed: &ParsedFile,
+    assignment: Node<'_>,
+    bindings: &HashMap<String, String>,
+    out: &mut Vec<Finding>,
+) {
+    let Some(right) = assignment.child_by_field_name("right") else {
+        return;
+    };
+    for node in subtree_nodes(right) {
+        if let Some(name) = mark_skip_name(parsed, node, bindings) {
+            out.push(mark_error(parsed, node, &name, true));
         }
     }
 }
 
-impl<'a> FileVisitor<'a> for PythonSkippedVisitor {
+impl<'a> PythonSkippedVisitor<'a> {
+    fn visit_function(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        let is_test = is_test_definition(&parsed.text, node);
+        self.defines_tests |= is_test;
+        let decorated = node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "decorated_definition");
+        if is_test || decorated {
+            self.functions.push(node);
+        }
+    }
+}
+
+impl<'a> FileVisitor<'a> for PythonSkippedVisitor<'a> {
     fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
         match node.kind() {
-            "decorator" if self.has_decorators => {
-                if let Some(found) = decorator_finding(parsed, node, &self.bindings) {
-                    self.decorator_findings.push(found);
-                }
-            }
-            "assignment" if self.has_pytestmark => self.visit_pytestmark(parsed, node),
-            "function_definition"
-                if is_test_definition(&parsed.text, node) || is_fixture_function(parsed, node, &self.bindings) =>
+            "decorator" if self.has_decorators => self.decorators.push(node),
+            "assignment"
+                if self.has_pytestmark && parsed.text_of(node.child_by_field_name("left")) == Some("pytestmark") =>
             {
-                function_skip_findings(parsed, node, &self.bindings, &mut self.body_findings);
+                self.pytestmarks.push(node);
+            }
+            "function_definition" => self.visit_function(parsed, node),
+            "class_definition" if !self.defines_tests && is_test_definition(&parsed.text, node) => {
+                self.defines_tests = true;
             }
             _ => {}
         }
     }
 
-    fn finish(self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        out.extend(self.decorator_findings);
-        out.extend(self.pytestmark_findings);
-        out.extend(self.body_findings);
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if (!self.is_conftest && !self.defines_tests)
+            || (self.decorators.is_empty() && self.pytestmarks.is_empty() && self.functions.is_empty())
+        {
+            return;
+        }
+        let bindings = parsed.import_bindings_ref();
+        out.extend(
+            self.decorators
+                .into_iter()
+                .filter_map(|decorator| decorator_finding(parsed, decorator, bindings)),
+        );
+        for assignment in self.pytestmarks {
+            visit_pytestmark_assignment(parsed, assignment, bindings, out);
+        }
+        for function in self.functions {
+            if is_test_definition(&parsed.text, function) || is_fixture_function(parsed, function, bindings) {
+                function_skip_findings(parsed, function, bindings, out);
+            }
+        }
     }
 }
 
 pub(super) fn start_python<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    if !is_python_test_module(parsed) {
-        return None;
-    }
+    let is_conftest = Path::new(&parsed.path).file_name().and_then(|name| name.to_str()) == Some(PYTEST_CONFTEST);
     Some(Box::new(PythonSkippedVisitor {
-        bindings: import_bindings_in(&parsed.text, parsed.root()),
+        is_conftest,
+        defines_tests: false,
         has_decorators: parsed.text.contains('@'),
         has_pytestmark: parsed.text.contains("pytestmark"),
-        decorator_findings: Vec::new(),
-        pytestmark_findings: Vec::new(),
-        body_findings: Vec::new(),
+        decorators: Vec::new(),
+        pytestmarks: Vec::new(),
+        functions: Vec::new(),
     }))
 }

@@ -3,6 +3,7 @@ use tree_sitter::Node;
 
 use crate::checks::core::values::has_keyword;
 use crate::clients::script_calls::{BINDING_FIELDS, BOUND_IDENTIFIERS, PATTERN_CONTAINERS};
+use crate::syntax::fields::{FieldIds, child_by_field_id, child_by_field_with_ids, field_ids};
 use crate::syntax::{ParsedFile, named_children};
 
 const COLLECTION_TYPES: &[(&str, &str)] = &[("Array", "array"), ("Map", "map"), ("Record", "object")];
@@ -65,7 +66,9 @@ pub(super) fn collection_kind(parsed: &ParsedFile, node: Node<'_>, shadowed: &Fx
 }
 
 fn generic_kind(parsed: &ParsedFile, node: Node<'_>, shadowed: &FxHashSet<&str>) -> Option<&'static str> {
-    let name = parsed.text_of(node.child_by_field_name("name")).unwrap_or("");
+    let name = parsed
+        .text_of(child_by_field_id(node, field_ids(parsed.language).name))
+        .unwrap_or("");
     COLLECTION_TYPES
         .iter()
         .find(|(builtin, _)| *builtin == name)
@@ -92,16 +95,21 @@ fn insert_collection<'a>(parsed: &'a ParsedFile, node: Node<'a>, out: &mut FxHas
     }
 }
 
-fn collect_pattern_collections<'a>(parsed: &'a ParsedFile, pattern: Node<'a>, out: &mut FxHashSet<&'a str>) {
-    let kind = pattern.kind();
+fn collect_pattern_collections<'a>(
+    parsed: &'a ParsedFile,
+    pattern: Node<'a>,
+    fields: &FieldIds,
+    out: &mut FxHashSet<&'a str>,
+) {
+    let kind = parsed.kind_of(pattern);
     if BOUND_IDENTIFIERS.contains(&kind) {
         insert_collection(parsed, pattern, out);
         return;
     }
     if let Some((_, field)) = BINDING_FIELDS.iter().find(|(entry, _)| *entry == kind)
-        && let Some(child) = pattern.child_by_field_name(field)
+        && let Some(child) = child_by_field_with_ids(pattern, fields, field)
     {
-        collect_pattern_collections(parsed, child, out);
+        collect_pattern_collections(parsed, child, fields, out);
         return;
     }
     if !PATTERN_CONTAINERS.contains(&kind) {
@@ -109,30 +117,36 @@ fn collect_pattern_collections<'a>(parsed: &'a ParsedFile, pattern: Node<'a>, ou
     }
     let mut cursor = pattern.walk();
     for child in pattern.named_children(&mut cursor) {
-        collect_pattern_collections(parsed, child, out);
+        collect_pattern_collections(parsed, child, fields, out);
     }
 }
 
 fn collect_import_clause_names<'a>(parsed: &'a ParsedFile, node: Node<'a>, out: &mut FxHashSet<&'a str>) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if child.kind() == "identifier" {
+        if parsed.kind_of(child) == "identifier" {
             insert_collection(parsed, child, out);
         }
     }
 }
 
-fn collect_declaration_names<'a>(parsed: &'a ParsedFile, node: Node<'a>, out: &mut FxHashSet<&'a str>) {
-    if matches!(node.kind(), "import_clause" | "namespace_import") {
+fn collect_declaration_names<'a>(
+    parsed: &'a ParsedFile,
+    node: Node<'a>,
+    fields: &FieldIds,
+    out: &mut FxHashSet<&'a str>,
+) {
+    let kind = parsed.kind_of(node);
+    if matches!(kind, "import_clause" | "namespace_import") {
         collect_import_clause_names(parsed, node, out);
         return;
     }
-    let mut target = node.child_by_field_name(declaration_field(node.kind()));
-    if node.kind() == "import_specifier" && target.is_none() {
-        target = node.child_by_field_name("name");
+    let mut target = child_by_field_with_ids(node, fields, declaration_field(kind));
+    if kind == "import_specifier" && target.is_none() {
+        target = child_by_field_id(node, fields.name);
     }
     if let Some(target) = target {
-        collect_pattern_collections(parsed, target, out);
+        collect_pattern_collections(parsed, target, fields, out);
     }
 }
 
@@ -150,9 +164,10 @@ pub(super) fn shadowed_collections(parsed: &ParsedFile) -> FxHashSet<&str> {
     if !COLLECTION_TYPES.iter().any(|(name, _)| has_keyword(&parsed.text, name)) {
         return FxHashSet::default();
     }
+    let fields = field_ids(parsed.language);
     let mut shadowed = FxHashSet::default();
     for node in parsed.nodes_of(DECLARATION_KINDS) {
-        collect_declaration_names(parsed, node, &mut shadowed);
+        collect_declaration_names(parsed, node, fields, &mut shadowed);
     }
     shadowed
 }

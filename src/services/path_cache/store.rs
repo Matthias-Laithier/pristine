@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::files::paths::FileStat;
 use crate::files::paths::markers::GIT_MARKER_BIT;
 use crate::reports::findings::Finding;
-use crate::services::cache_files::{atomic_write, ensure_gitignore};
+use crate::services::cache_files::{atomic_write, compress_lz4, decompress_lz4, ensure_gitignore};
 
-pub(super) const CACHE_VERSION: u32 = 1;
+pub(super) const CACHE_VERSION: u32 = 2;
 pub(super) const CACHE_LIMIT_IN_BYTES: u64 = 16 * 1024 * 1024;
+const UNCOMPRESSED_CACHE_LIMIT_IN_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct StoredPathChecks {
@@ -45,7 +46,7 @@ fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .reject_trailing_bytes()
-        .with_limit(CACHE_LIMIT_IN_BYTES)
+        .with_limit(UNCOMPRESSED_CACHE_LIMIT_IN_BYTES)
 }
 
 pub(super) fn read_record(path: &Path) -> Option<StoredPathChecks> {
@@ -59,17 +60,21 @@ pub(super) fn read_record(path: &Path) -> Option<StoredPathChecks> {
     if payload.len() as u64 > CACHE_LIMIT_IN_BYTES {
         return None;
     }
-    let record: StoredPathChecks = codec().deserialize(&payload).ok()?;
+    let raw = decompress_lz4(&payload, UNCOMPRESSED_CACHE_LIMIT_IN_BYTES)?;
+    let record: StoredPathChecks = codec().deserialize(&raw).ok()?;
     (record.version == CACHE_VERSION).then_some(record)
 }
 
 pub(super) fn write_record(cache_dir: &Path, store_path: &Path, record: &StoredPathChecks) -> std::io::Result<()> {
     fs::create_dir_all(cache_dir)?;
     ensure_gitignore(cache_dir)?;
-    let mut payload = Vec::new();
-    codec()
-        .serialize_into(&mut payload, record)
+    let raw = codec()
+        .serialize(record)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let payload = compress_lz4(&raw);
+    if payload.len() as u64 > CACHE_LIMIT_IN_BYTES {
+        return Err(std::io::Error::other("path cache write skipped"));
+    }
     atomic_write(store_path, &payload)
 }
 

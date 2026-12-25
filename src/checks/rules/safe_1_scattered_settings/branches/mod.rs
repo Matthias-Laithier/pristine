@@ -1,14 +1,15 @@
 mod python_termination;
 mod python_windows;
 mod script;
+mod traversal;
 use super::shared::{ExpiryRange, SkipRanges, ancestors};
-use crate::syntax::named_children;
 pub use python_termination::{py_block_terminates, py_finally_has_jump, py_handler_block};
 pub use python_windows::{py_branch_info, py_branch_node, py_can_cap_branch, py_try_body_clear_window, py_try_skips};
 pub use script::{
     js_body_terminates, js_branch_info, js_branch_node, js_can_cap_branch, js_closure_can_cap, js_finally_has_jump,
     js_try_skips, script_event_order,
 };
+pub(super) use traversal::{any_owned_node, find_clause};
 use tree_sitter::Node;
 
 pub const EARLY_EXIT_KINDS: &[&str] = &["break_statement", "continue_statement"];
@@ -63,9 +64,6 @@ pub(super) const JS_SHORT_CIRCUIT_OPS: &[&str] = &["&&", "||", "??"];
 pub fn js_loop_stops() -> &'static [&'static str] {
     &JS_BREAK_STOPS[..12]
 }
-pub(super) fn find_clause<'tree>(container: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
-    named_children(container).into_iter().find(|child| child.kind() == kind)
-}
 pub fn enclosing_try_clause_end(
     node: Node<'_>,
     owner: Node<'_>,
@@ -94,9 +92,9 @@ pub fn enclosing_try_clause_end(
     None
 }
 pub fn has_prior_jump(branch: Node<'_>, clear_byte: usize, stops: &[&str], kinds: &[&str]) -> bool {
-    crate::syntax::parsing::owned_nodes(branch, stops)
-        .into_iter()
-        .any(|node| kinds.contains(&node.kind()) && node.start_byte() < clear_byte)
+    any_owned_node(branch, stops, |node| {
+        kinds.contains(&node.kind()) && node.start_byte() < clear_byte
+    })
 }
 fn try_post_clause_step(
     try_stmt: Node<'_>,

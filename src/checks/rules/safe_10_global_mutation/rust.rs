@@ -6,7 +6,7 @@ use tree_sitter::Node;
 use super::{CHECK_ID, FIX_HINT};
 use crate::checks::core::values::{finding, scope_of};
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::parsing::{function_name, typed_subtree_nodes};
+use crate::syntax::parsing::function_name;
 use crate::syntax::{ParsedFile, line_of};
 
 const RUST_SCOPES: &[&str] = &["function_item", "closure_expression"];
@@ -86,7 +86,8 @@ fn global<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> Option<Global<'a>> {
 }
 
 fn globals<'a>(parsed: &'a ParsedFile) -> Vec<Global<'a>> {
-    typed_subtree_nodes(parsed.root(), &["static_item"])
+    parsed
+        .nodes_of(&["static_item"])
         .into_iter()
         .filter_map(|node| global(parsed, node))
         .collect()
@@ -141,7 +142,8 @@ pub(super) fn findings(parsed: &ParsedFile) -> Vec<Finding> {
         .collect();
     if globals.iter().any(|global| !global.mutable) {
         findings.extend(
-            typed_subtree_nodes(parsed.root(), &["call_expression"])
+            parsed
+                .nodes_of(&["call_expression"])
                 .into_iter()
                 .filter_map(|call| mutation_finding(parsed, call, &globals)),
         );

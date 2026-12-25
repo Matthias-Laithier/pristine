@@ -114,10 +114,9 @@ fn loop_findings(parsed: &ParsedFile, loop_node: Node<'_>) -> Vec<Finding> {
     loop_body_findings(parsed, body, &targets)
 }
 
-pub(super) fn loop_closure_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    parsed
-        .nodes_of(&["for_statement"])
-        .into_iter()
-        .flat_map(|loop_node| loop_findings(parsed, loop_node))
+pub(super) fn loop_closure_findings(parsed: &ParsedFile, for_loops: &[Node<'_>]) -> Vec<Finding> {
+    for_loops
+        .iter()
+        .flat_map(|loop_node| loop_findings(parsed, *loop_node))
         .collect()
 }

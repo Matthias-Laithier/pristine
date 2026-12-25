@@ -44,16 +44,26 @@ fn has_rust_env_var(text: &str) -> bool {
     })
 }
 
+fn is_js_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
+pub(crate) fn has_process_ident(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    memchr::memmem::find_iter(bytes, b"process").any(|pos| {
+        let before_ok = pos == 0 || !is_js_ident_byte(bytes[pos - 1]);
+        let after_ok = bytes.get(pos + 7).is_none_or(|byte| !is_js_ident_byte(*byte));
+        before_ok && after_ok
+    })
+}
+
 fn mentions_environment(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
     match parsed.language {
         Language::Python => has_env_marker(text),
         Language::Rust => has_rust_env_var(text),
         language if language.is_script() => {
-            has_env_marker(text)
-                || ["process", "ProcessEnv", "dotenv"]
-                    .iter()
-                    .any(|marker| text.contains(marker))
+            has_env_marker(text) || has_process_ident(text) || text.contains("ProcessEnv") || text.contains("dotenv")
         }
         _ => true,
     }

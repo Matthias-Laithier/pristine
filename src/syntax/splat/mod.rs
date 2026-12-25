@@ -1,3 +1,4 @@
+use super::kinds::named_id_for_ts;
 use tree_sitter::{Language as TsLanguage, Node, TreeCursor};
 
 mod python;
@@ -22,7 +23,7 @@ impl KindSet {
             empty: true,
         };
         for &kind in kinds {
-            let id = language.id_for_node_kind(kind, true);
+            let id = named_id_for_ts(language, kind);
             if id != 0 {
                 set.insert(id);
             }

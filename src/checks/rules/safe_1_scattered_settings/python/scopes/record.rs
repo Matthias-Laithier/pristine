@@ -5,9 +5,10 @@ use super::clears::{record_non_assignment, record_py_clear, record_py_clears};
 use super::context::{PyBodyContext, record_py_env_level};
 use super::eval::eval_rhs_in_scope;
 use crate::checks::boundaries::data_flow::common::{py_non_comment_children, unwrap_parens};
-use crate::syntax::ParsedFile;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::owned_nodes;
 use crate::syntax::python_calls::positional_arguments;
+use crate::syntax::{Language, ParsedFile};
 use tree_sitter::Node;
 
 fn py_event_order(node: Node<'_>) -> (i64, i64) {
@@ -16,7 +17,7 @@ fn py_event_order(node: Node<'_>) -> (i64, i64) {
             (node.end_byte() as i64, -(node.start_byte() as i64))
         }
         "for_statement" | "with_statement" => {
-            let body = node.child_by_field_name("body");
+            let body = child_by_field_id(node, field_ids(Language::Python).body);
             let start = body.map_or(node.start_byte(), |body| body.start_byte());
             (start as i64, -(node.end_byte() as i64))
         }
@@ -27,28 +28,31 @@ fn assignment_target_and_rhs<'tree>(
     parsed: &ParsedFile,
     node: Node<'tree>,
 ) -> (Option<Node<'tree>>, Option<Node<'tree>>, bool) {
+    let fields = field_ids(Language::Python);
     let is_aug = node.kind() == "augmented_assignment";
-    if is_aug && parsed.text_of(node.child_by_field_name("operator")) != Some("|=") {
+    if is_aug && parsed.text_of(child_by_field_id(node, fields.operator)) != Some("|=") {
         return (None, None, is_aug);
     }
     let (left_field, right_field) = if node.kind() == "named_expression" {
-        ("name", "value")
+        (fields.name, fields.value)
     } else {
-        ("left", "right")
+        (fields.left, fields.right)
     };
     (
-        node.child_by_field_name(left_field),
-        node.child_by_field_name(right_field),
+        child_by_field_id(node, left_field),
+        child_by_field_id(node, right_field),
         is_aug,
     )
 }
 fn update_call_target_and_sources<'tree>(parsed: &ParsedFile, node: Node<'tree>) -> Option<(String, Vec<Node<'tree>>)> {
-    let function = unwrap_parens(node.child_by_field_name("function"))?;
-    if function.kind() != "attribute" || parsed.text_of(function.child_by_field_name("attribute")) != Some("update") {
+    let fields = field_ids(Language::Python);
+    let function = unwrap_parens(child_by_field_id(node, fields.function))?;
+    if function.kind() != "attribute" || parsed.text_of(child_by_field_id(function, fields.attribute)) != Some("update")
+    {
         return None;
     }
-    let object = unwrap_parens(function.child_by_field_name("object"))?;
-    let arguments = node.child_by_field_name("arguments")?;
+    let object = unwrap_parens(child_by_field_id(function, fields.object))?;
+    let arguments = child_by_field_id(node, fields.arguments)?;
     if object.kind() != "identifier" {
         return None;
     }
@@ -113,8 +117,7 @@ fn record_py_assignment(ctx: &mut PyBodyContext<'_, '_>, node: Node<'_>) {
     }
     record_identifier_assignment(ctx, node, left, right, is_aug);
 }
-pub(crate) fn record_body_assignments(ctx: &mut PyBodyContext<'_, '_>) {
-    let has_update = ctx.parsed.text.contains(".update");
+pub(crate) fn record_body_assignments(ctx: &mut PyBodyContext<'_, '_>, has_update: bool) {
     let mut nodes = owned_nodes(ctx.body, STOP_SCOPES);
     nodes.retain(|node| {
         let kind = node.kind();

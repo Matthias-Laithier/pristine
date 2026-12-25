@@ -1,14 +1,17 @@
 mod imports;
 mod scopes;
+mod shadow;
 
+use std::sync::OnceLock;
 use std::sync::RwLock;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 use super::ParsedFile;
 use super::calls::callee_of;
 use scopes::scope_bindings;
+use shadow::shadowed_names;
 
 pub use imports::script_imported_names;
 
@@ -50,6 +53,7 @@ pub const SCRIPT_TEST_SCOPES: &[&str] = &[
 #[derive(Debug)]
 pub struct ScriptTestSemantics {
     imports: FxHashMap<String, String>,
+    shadowed: OnceLock<FxHashSet<String>>,
     scopes: RwLock<FxHashMap<usize, FxHashMap<String, Option<String>>>>,
 }
 
@@ -63,6 +67,7 @@ impl ScriptTestSemantics {
         }
         Self {
             imports,
+            shadowed: OnceLock::new(),
             scopes: RwLock::new(FxHashMap::default()),
         }
     }
@@ -83,7 +88,7 @@ impl ScriptTestSemantics {
     }
 
     fn scope_binding(&self, parsed: &ParsedFile, scope: Node<'_>, name: &str) -> Option<Option<String>> {
-        if !SCRIPT_TEST_SCOPES.contains(&scope.kind()) {
+        if !SCRIPT_TEST_SCOPES.contains(&parsed.kind_of(scope)) {
             return None;
         }
         let id = scope.id();
@@ -100,9 +105,36 @@ impl ScriptTestSemantics {
         found
     }
 
+    fn cache_program_imports(&self, root_id: usize) {
+        let program = self
+            .imports
+            .iter()
+            .map(|(name, target)| (name.clone(), Some(target.clone())))
+            .collect();
+        let mut guard = self.scopes.write().unwrap_or_else(|err| err.into_inner());
+        guard.entry(root_id).or_insert(program);
+    }
+
+    fn shadowed(&self, parsed: &ParsedFile) -> &FxHashSet<String> {
+        self.shadowed.get_or_init(|| {
+            let shadowed = shadowed_names(parsed, &self.imports);
+            if shadowed.is_empty() {
+                self.cache_program_imports(parsed.root().id());
+            }
+            shadowed
+        })
+    }
+
+    fn global_fallback(name: &str) -> Option<String> {
+        SCRIPT_TEST_GLOBALS.contains(&name).then(|| name.to_string())
+    }
+
     pub fn resolve(&self, parsed: &ParsedFile, name: &str, at: Node<'_>) -> Option<String> {
         if !self.is_relevant(name) {
             return None;
+        }
+        if !self.shadowed(parsed).contains(name) {
+            return self.imports.get(name).cloned().or_else(|| Self::global_fallback(name));
         }
         let mut current = at.parent();
         while let Some(scope) = current {
@@ -111,7 +143,7 @@ impl ScriptTestSemantics {
             }
             current = scope.parent();
         }
-        SCRIPT_TEST_GLOBALS.contains(&name).then(|| name.to_string())
+        Self::global_fallback(name)
     }
 
     pub fn qualified(&self, parsed: &ParsedFile, call: Node<'_>) -> String {

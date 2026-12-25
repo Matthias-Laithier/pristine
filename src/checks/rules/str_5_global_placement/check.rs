@@ -1,17 +1,15 @@
 use tree_sitter::Node;
 
-use crate::checks::core::placement::cohesion::shared::Set;
 use crate::checks::core::placement::common::{finding, is_cfg_test_attribute, sorted_names};
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::top_level_statements;
-use crate::syntax::{Language, ParsedFile, line_of, named_children};
+use crate::syntax::{Language, ParsedFile, line_of};
 
-use super::bindings::{
-    LanguageSpec, ModuleState, ReferenceKind, bindings, has_trailing_binding, is_function_valued, value_of,
-};
+use super::bindings::{LanguageSpec, ModuleState, ReferenceKind, bindings, is_function_valued, value_of};
 use super::dependencies::reads_adjacent_dependencies;
-use super::exemptions::is_exempt;
-use super::references::bound_names;
+use super::exemptions::{has_trailing_binding, is_exempt};
+use super::references::{bound_names, collect_definition_names};
 
 const CHECK_ID: &str = "STR-5";
 const MESSAGE: &str =
@@ -38,15 +36,11 @@ fn record_definition<'tree>(
     if !state.started || !item_bindings.is_empty() {
         return;
     }
-    let names: Set = std::iter::once(item)
-        .chain(named_children(item))
-        .flat_map(|holder| bound_names(holder, state.parsed))
-        .collect();
+    let names = collect_definition_names(item, state.parsed);
     if !names.is_empty() {
-        let kind = if spec == LanguageSpec::Script {
-            ReferenceKind::Script
-        } else {
-            ReferenceKind::Module
+        let kind = match spec {
+            LanguageSpec::Script => ReferenceKind::Script,
+            LanguageSpec::Python => ReferenceKind::Module,
         };
         state.add_declaration(item, names, kind);
     }
@@ -80,7 +74,7 @@ fn constant_finding(item: Node<'_>, parsed: &ParsedFile, started: bool, test_ite
     if !started || test_item {
         return None;
     }
-    let name = item.child_by_field_name("name")?;
+    let name = child_by_field_id(item, field_ids(parsed.language).name)?;
     Some(finding(
         &parsed.path,
         line_of(item),
@@ -170,7 +164,7 @@ pub(crate) fn check_global_placement(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     let statements = top_level_statements(parsed);
-    if !has_trailing_binding(&statements, spec) {
+    if !has_trailing_binding(&statements, spec, parsed.language) {
         return Vec::new();
     }
     let mut state = ModuleState::new(parsed);

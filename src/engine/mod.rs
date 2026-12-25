@@ -22,7 +22,7 @@ pub use self::process::worker_main;
 use self::scheduling::sort_lpt;
 use self::workers::PathRun;
 
-const MAX_WARM_PARSE_ERROR_RECHECK: usize = 64;
+const MAX_WARM_PARSE_ERROR_RECHECK: usize = 512;
 
 pub struct ExecutionResult {
     pub outcomes: FxHashMap<String, Outcome>,

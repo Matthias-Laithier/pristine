@@ -4,10 +4,12 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::Finding;
+use crate::syntax::kinds::kind_id_for;
 use crate::syntax::{Language, ParsedFile};
 
 mod common;
 mod python;
+mod python_asserts;
 mod python_evidence;
 mod python_scope;
 mod rust;
@@ -21,6 +23,7 @@ mod rust_setup_tests;
 mod rust_tests;
 mod script;
 mod script_evidence;
+mod script_matchers;
 #[cfg(test)]
 mod tests;
 
@@ -50,17 +53,50 @@ pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::test_file(
     "#[test]\nfn no_assertion() {\n    let _ = compute(1);\n}\n",
 ));
 
-struct NonRustWeakVisitor;
+const SCRIPT_KINDS: &[&str] = &[
+    "import_statement",
+    "call_expression",
+    "function_declaration",
+    "variable_declarator",
+];
 
-impl<'a> FileVisitor<'a> for NonRustWeakVisitor {
+struct PythonWeakVisitor;
+
+impl<'a> FileVisitor<'a> for PythonWeakVisitor {
     fn visit(&mut self, _parsed: &'a ParsedFile, _node: Node<'a>) {}
 
     fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        match parsed.language {
-            Language::Python => out.extend(python::weak_tests(parsed)),
-            language if language.is_script() => out.extend(script::weak_tests(parsed)),
-            _ => {}
+        out.extend(python::weak_tests(parsed));
+    }
+}
+
+struct ScriptWeakVisitor<'a> {
+    import_id: u16,
+    call_id: u16,
+    imports: Vec<Node<'a>>,
+    calls: Vec<Node<'a>>,
+    helper_nodes: Vec<Node<'a>>,
+}
+
+impl<'a> FileVisitor<'a> for ScriptWeakVisitor<'a> {
+    fn visit(&mut self, _parsed: &'a ParsedFile, node: Node<'a>) {
+        let id = node.kind_id();
+        if id == self.import_id {
+            self.imports.push(node);
+        } else if id == self.call_id {
+            self.calls.push(node);
+        } else {
+            self.helper_nodes.push(node);
         }
+    }
+
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        out.extend(script::weak_tests_from_nodes(
+            parsed,
+            &self.imports,
+            &self.calls,
+            &self.helper_nodes,
+        ));
     }
 }
 
@@ -68,7 +104,7 @@ fn visitor_kinds(language: Language) -> &'static [&'static str] {
     match language {
         Language::Rust => rust::RUST_KINDS,
         Language::Python => &["module"],
-        lang if lang.is_script() => &["program"],
+        lang if lang.is_script() => SCRIPT_KINDS,
         _ => &[],
     }
 }
@@ -77,9 +113,22 @@ fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> +
     if parsed.language == Language::Rust {
         return rust::start_rust(parsed);
     }
-    parsed
-        .is_test
-        .then(|| Box::new(NonRustWeakVisitor) as Box<dyn FileVisitor<'a> + 'a>)
+    if !parsed.is_test {
+        return None;
+    }
+    if parsed.language == Language::Python {
+        return python_scope::python_candidate(parsed).then(|| Box::new(PythonWeakVisitor) as Box<dyn FileVisitor<'a>>);
+    }
+    if parsed.language.is_script() && script::is_script_candidate(parsed) {
+        return Some(Box::new(ScriptWeakVisitor {
+            import_id: kind_id_for(parsed.language, "import_statement"),
+            call_id: kind_id_for(parsed.language, "call_expression"),
+            imports: Vec::new(),
+            calls: Vec::new(),
+            helper_nodes: Vec::new(),
+        }));
+    }
+    None
 }
 
 fn run(parsed: &ParsedFile) -> Vec<Finding> {

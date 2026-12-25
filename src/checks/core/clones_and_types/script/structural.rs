@@ -7,7 +7,7 @@ use crate::syntax::{ParsedFile, parsing::function_name};
 
 use super::super::structural::{StructuralBody, decode_records, encode_record, group_structural_clones};
 use super::emit::ScriptEmitter;
-use super::patterns::{collect_function_locals, extract_params, qualifies_script_complexity};
+use super::patterns::qualifies_script_complexity;
 use super::shapes::{
     ShapeTable, content_fingerprint, exact_body_key, long_script_functions, long_script_functions_in_tree,
     serialize_body_key, table_for,
@@ -67,28 +67,50 @@ pub(super) fn extract_source_blocks(source: &ScriptSource) -> (Vec<CloneBlockRec
     collect_script_blocks(source.bytes(), &source.text, table, &longs, needs)
 }
 
-fn collect_one_block(
-    content: &[u8],
-    text: &str,
-    table: &'static ShapeTable,
-    function: Node<'_>,
-    body: Node<'_>,
+fn collect_one_block<'a>(
+    emitter: &mut ScriptEmitter<'a>,
+    content: &'a [u8],
+    function: Node<'a>,
+    body: Node<'a>,
     needs: BlockNeeds,
     blocks: &mut ScriptBlocks,
 ) {
     let line = function.start_position().row + 1;
-    let name = function_name(text, function);
-    let exact_hash = needs.clones.then(|| {
-        let hash = serialize_body_key(body, content, table);
-        blocks.clones.push((line, format!("{hash}:{name}")));
-        hash
-    });
-    if !needs.structural {
+    let name = function_name(emitter.text, function);
+    if needs.clones && needs.structural {
+        collect_fused_block(emitter, function, body, name, line, blocks);
         return;
     }
-    let exact = || exact_hash.unwrap_or_else(|| serialize_body_key(body, content, table));
-    if let Some(record) = build_structural_record(function, body, content, table, name, line, exact) {
-        blocks.structural.push(record);
+    if needs.clones {
+        let hash = serialize_body_key(body, content, emitter.table);
+        blocks.clones.push((line, format!("{hash}:{name}")));
+        return;
+    }
+    if qualifies_script_complexity(body, emitter.table) {
+        let exact = serialize_body_key(body, content, emitter.table);
+        blocks
+            .structural
+            .push(emit_structural_record(emitter, function, body, &exact, name, line));
+    }
+}
+
+fn collect_fused_block<'a>(
+    emitter: &mut ScriptEmitter<'a>,
+    function: Node<'a>,
+    body: Node<'a>,
+    name: &str,
+    line: usize,
+    blocks: &mut ScriptBlocks,
+) {
+    let scope = emitter.enter_body(function, body, true);
+    emitter.emit(body, Some(scope), true, 0);
+    let (exact_hash, qualified) = emitter.finish_exact();
+    blocks.clones.push((line, format!("{exact_hash}:{name}")));
+    if qualified {
+        let structural_hash = emitter.out.hash();
+        blocks
+            .structural
+            .push(encode_record(line, &structural_hash, &exact_hash, name, &emitter.used));
     }
 }
 
@@ -103,48 +125,25 @@ fn collect_script_blocks(
         clones: Vec::with_capacity(if needs.clones { longs.len() } else { 0 }),
         structural: Vec::new(),
     };
+    let mut emitter = ScriptEmitter::new(text, table);
     for &(function, body) in longs {
-        collect_one_block(content, text, table, function, body, needs, &mut blocks);
+        collect_one_block(&mut emitter, content, function, body, needs, &mut blocks);
     }
     (blocks.clones, blocks.structural)
 }
 
-fn emit_structural_hash<'a>(
+fn emit_structural_record<'a>(
+    emitter: &mut ScriptEmitter<'a>,
     function: Node<'a>,
     body: Node<'a>,
-    content: &'a [u8],
-    table: &'static ShapeTable,
-) -> (String, Vec<&'a str>) {
-    let (param_names, header) = extract_params(content, function);
-    let mut emitter = ScriptEmitter::new(content, table, &header, body.end_byte() - body.start_byte());
-    let params: FxHashMap<&str, usize> = param_names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (*name, index))
-        .collect();
-    let locals_pool = collect_function_locals(content, body, table)
-        .into_iter()
-        .filter(|name| !params.contains_key(name))
-        .collect();
-    let scope = emitter.push_scope(params, locals_pool, None);
-    emitter.emit(body, Some(scope), true, 0);
-    (emitter.out.hash(), emitter.used)
-}
-
-fn build_structural_record(
-    function: Node<'_>,
-    body: Node<'_>,
-    content: &[u8],
-    table: &'static ShapeTable,
+    exact_hash: &str,
     name: &str,
     line: usize,
-    exact_hash: impl FnOnce() -> String,
-) -> Option<CloneBlockRecord> {
-    if !qualifies_script_complexity(body, table) {
-        return None;
-    }
-    let (structural_hash, used) = emit_structural_hash(function, body, content, table);
-    Some(encode_record(line, &structural_hash, &exact_hash(), name, &used))
+) -> CloneBlockRecord {
+    let scope = emitter.enter_body(function, body, false);
+    emitter.emit(body, Some(scope), true, 0);
+    let structural_hash = emitter.out.hash();
+    encode_record(line, &structural_hash, exact_hash, name, &emitter.used)
 }
 
 pub fn extract_script_structural_blocks(parsed: &ParsedFile) -> Vec<CloneBlockRecord> {
@@ -156,14 +155,17 @@ pub fn extract_script_structural_blocks(parsed: &ParsedFile) -> Vec<CloneBlockRe
     sort_longs(&mut longs);
     let content = parsed.bytes();
     let fingerprint = content_fingerprint(content);
+    let mut emitter = ScriptEmitter::new(&parsed.text, table);
     longs
         .into_iter()
         .filter_map(|(function, body)| {
+            if !qualifies_script_complexity(body, table) {
+                return None;
+            }
             let line = function.start_position().row + 1;
             let name = function_name(&parsed.text, function);
-            build_structural_record(function, body, content, table, name, line, || {
-                exact_body_key(body, content, table, fingerprint)
-            })
+            let exact = exact_body_key(body, content, table, fingerprint);
+            Some(emit_structural_record(&mut emitter, function, body, &exact, name, line))
         })
         .collect()
 }

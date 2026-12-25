@@ -1,6 +1,7 @@
 use tree_sitter::{Node, TreeCursor};
 
 use crate::syntax::ParsedFile;
+use crate::syntax::fields::child_by_field_id;
 
 use super::build::ShapeTable;
 use super::{KIND_CONTAINER, KIND_FUNCTION, KIND_STATEMENT, SCRIPT_FUNCTIONS};
@@ -87,7 +88,7 @@ fn advance(cursor: &mut TreeCursor<'_>) -> bool {
 }
 
 fn long_body_of<'a>(function: Node<'a>, table: &ShapeTable) -> Option<Node<'a>> {
-    let body = function.child_by_field_name("body")?;
+    let body = child_by_field_id(function, table.field_body)?;
     if i32::from(body.kind_id()) != table.block_id() || body.named_child_count() == 0 {
         return None;
     }

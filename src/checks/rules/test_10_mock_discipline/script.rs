@@ -3,6 +3,7 @@ use tree_sitter::Node;
 use crate::checks::testing::suite_b::script_scopes::ScriptResolution;
 use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 
 use super::warning;
 
@@ -37,12 +38,12 @@ fn is_internal_code_specifier(specifier: &str) -> bool {
 }
 
 fn internal_specifier<'a>(parsed: &'a ParsedFile, call: Node<'_>) -> Option<&'a str> {
-    let arguments = call.child_by_field_name("arguments")?;
+    let arguments = child_by_field_id(call, field_ids(parsed.language).arguments)?;
     if arguments.named_child_count() == 0 {
         return None;
     }
     let first = arguments.named_child(0)?;
-    if first.kind() != "string" {
+    if parsed.kind_of(first) != "string" {
         return None;
     }
     let specifier = parsed
@@ -57,17 +58,19 @@ fn is_module_mock_candidate(callee: &str) -> bool {
         .is_none_or(|(_, tail)| MODULE_MOCK_METHODS.contains(&tail))
 }
 
-pub(super) fn script_module_mocks(parsed: &ParsedFile) -> Vec<Finding> {
-    if (!parsed.text.contains("vi") && !parsed.text.contains("jest"))
-        || !INTERNAL_PREFIXES.iter().any(|prefix| parsed.text.contains(prefix))
-    {
-        return Vec::new();
-    }
+pub(super) fn mentions_module_mock(text: &str) -> bool {
+    (text.contains("vi") || text.contains("jest")) && INTERNAL_PREFIXES.iter().any(|prefix| text.contains(prefix))
+}
+
+pub(super) fn is_candidate_call(parsed: &ParsedFile, call: Node<'_>) -> bool {
+    internal_specifier(parsed, call).is_some()
+}
+
+pub(super) fn script_module_mocks(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
     let mut resolution = ScriptResolution::default();
-    parsed
-        .nodes_of(&["call_expression"])
-        .into_iter()
-        .filter_map(|call| {
+    calls
+        .iter()
+        .filter_map(|&call| {
             let specifier = internal_specifier(parsed, call)?;
             let callee = parsed.callee_of(call);
             let mocked = is_module_mock_candidate(&callee)

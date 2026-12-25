@@ -8,8 +8,9 @@ use crate::checks::boundaries::execution_a::common::{
     self, body_text, call_function, first_child_if, normalized, statements_of,
 };
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::subtree_nodes;
-use crate::syntax::{CALL_KINDS, ParsedFile, line_of, named_children};
+use crate::syntax::{CALL_KINDS, Language, ParsedFile, kind_name, line_of, named_children};
 
 const EXPECTED_EXCEPTIONS: &[&str] = &[
     "FileNotFoundError",
@@ -62,13 +63,13 @@ fn asserts_failure(parsed: &ParsedFile, clause: Node<'_>, names: &FxHashSet<Stri
     };
     let bodies: Vec<Node<'_>> = named_children(attempt)
         .into_iter()
-        .filter(|child| child.kind() == "block")
+        .filter(|child| kind_name(Language::Python, child.kind_id()) == "block")
         .collect();
     let statements = bodies.first().map(|body| statements_of(*body)).unwrap_or_default();
     let Some(last) = statements.last() else {
         return false;
     };
-    let call = if last.kind() == "expression_statement" {
+    let call = if kind_name(Language::Python, last.kind_id()) == "expression_statement" {
         named_children(*last).into_iter().next()
     } else {
         Some(*last)
@@ -76,7 +77,7 @@ fn asserts_failure(parsed: &ParsedFile, clause: Node<'_>, names: &FxHashSet<Stri
     let Some(call) = call else {
         return false;
     };
-    CALL_KINDS.contains(&call.kind())
+    CALL_KINDS.contains(&kind_name(Language::Python, call.kind_id()))
         && FAILING_ASSERTIONS.contains(&normalized(parsed, call).split('(').next().unwrap_or(""))
 }
 
@@ -97,15 +98,15 @@ fn discards_unexpected(clause: Node<'_>, names: &FxHashSet<String>) -> bool {
         return false;
     }
     let falls_back = clause.parent().is_some_and(|attempt| {
-        let Some(body) = attempt.child_by_field_name("body") else {
+        let Some(body) = child_by_field_id(attempt, field_ids(Language::Python).body) else {
             return false;
         };
         named_children(attempt)
             .iter()
-            .any(|child| child.kind() == "else_clause")
+            .any(|child| kind_name(Language::Python, child.kind_id()) == "else_clause")
             || subtree_nodes(body)
                 .into_iter()
-                .any(|node| node.kind() == "return_statement")
+                .any(|node| kind_name(Language::Python, node.kind_id()) == "return_statement")
     });
     !falls_back
 }
@@ -143,19 +144,21 @@ pub fn logged_verdict(
     parsed: &ParsedFile,
     names: &FxHashSet<String>,
     statements: &[Node<'_>],
-    scope: &HandlerScope,
     defaults: &FxHashSet<&'static str>,
+    returned: &FxHashSet<String>,
+    scope: &mut Option<HandlerScope>,
 ) -> Option<(Severity, String)> {
     if statements.len() <= 1 || !names.iter().any(|name| BROAD_EXCEPTIONS.contains(&name.as_str())) {
         return None;
     }
     let last = *statements.last()?;
     let candidate = is_default_return_candidate(parsed, last, defaults)?;
-    let log_fns: Option<Vec<Node<'_>>> = statements[..statements.len() - 1]
+    let log_fns: Vec<Node<'_>> = statements[..statements.len() - 1]
         .iter()
         .map(|statement| call_function(*statement))
-        .collect();
-    let result = logged_default(parsed, &log_fns?, &candidate, defaults, scope)?;
+        .collect::<Option<_>>()?;
+    let scope = scope.get_or_insert_with(|| python_scope(parsed, returned));
+    let result = logged_default(parsed, &log_fns, &candidate, defaults, scope)?;
     Some((
         Severity::Warning,
         format!("only logs, then does '{result}', which hides the failure; {NARROW_HINT}"),
@@ -169,15 +172,13 @@ pub(super) fn clause_finding(
     returned: &FxHashSet<String>,
     scope: &mut Option<HandlerScope>,
 ) -> Option<Finding> {
-    let caught = clause.child_by_field_name("value");
+    let caught = child_by_field_id(clause, field_ids(Language::Python).value);
     let block = named_children(clause).last().copied()?;
     let names = caught_names(parsed, caught);
     let statements = statements_of(block);
     let body = body_text(parsed, &statements);
-    let verdict = python_verdict(parsed, clause, &names, body.as_deref()).or_else(|| {
-        let scope = scope.get_or_insert_with(|| python_scope(parsed, returned));
-        logged_verdict(parsed, &names, &statements, scope, defaults)
-    })?;
+    let verdict = python_verdict(parsed, clause, &names, body.as_deref())
+        .or_else(|| logged_verdict(parsed, &names, &statements, defaults, returned, scope))?;
     let (severity, detail) = verdict;
     let head = common::exception_head(parsed, caught);
     Some(common::check_finding!(

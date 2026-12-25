@@ -117,7 +117,7 @@ impl SelectedLanguagePlan {
 }
 
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 pub(super) fn is_selected(check_id: &str, only: &[String]) -> bool {

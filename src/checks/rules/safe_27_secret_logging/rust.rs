@@ -2,7 +2,7 @@ use tree_sitter::Node;
 
 use super::names::{SAFE_METADATA_ATTRS, SAFE_WRAPPERS, has_safe_prefix, is_secret_identifier};
 use super::{CHECK_ID, LOG_FIX};
-use crate::checks::boundaries::data_flow::common::{extend_findings, finding_at};
+use crate::checks::boundaries::data_flow::common::finding_at;
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::{ParsedFile, is_in_rust_test_scope, named_children};
 
@@ -103,29 +103,25 @@ fn is_log_macro(parsed: &ParsedFile, node: Node<'_>) -> bool {
         && parts.next().is_none()
 }
 
-pub(super) fn sensitive_logging(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    extend_findings(parsed.nodes_of(&["macro_invocation"]), &mut findings, |node| {
-        if is_in_rust_test_scope(parsed, node) || !is_log_macro(parsed, node) {
-            return None;
-        }
-        let tokens = named_children(node)
-            .into_iter()
-            .find(|child| child.kind() == "token_tree")?;
-        let leaked = if env_dump(parsed.node_text(tokens)) {
-            Some("std::env::vars()".to_string())
-        } else {
-            rust_secret_token(parsed, tokens)
-        };
-        leaked.map(|leaked| {
-            finding_at(
-                parsed,
-                node,
-                CHECK_ID,
-                Severity::Error,
-                format!("logs sensitive value '{leaked}'; {LOG_FIX}"),
-            )
-        })
-    });
-    findings
+pub(super) fn macro_finding(parsed: &ParsedFile, node: Node<'_>) -> Option<Finding> {
+    if is_in_rust_test_scope(parsed, node) || !is_log_macro(parsed, node) {
+        return None;
+    }
+    let tokens = named_children(node)
+        .into_iter()
+        .find(|child| child.kind() == "token_tree")?;
+    let leaked = if env_dump(parsed.node_text(tokens)) {
+        Some("std::env::vars()".to_string())
+    } else {
+        rust_secret_token(parsed, tokens)
+    };
+    leaked.map(|leaked| {
+        finding_at(
+            parsed,
+            node,
+            CHECK_ID,
+            Severity::Error,
+            format!("logs sensitive value '{leaked}'; {LOG_FIX}"),
+        )
+    })
 }

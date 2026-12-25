@@ -1,189 +1,169 @@
-use tree_sitter::Node;
+use std::num::NonZeroU16;
 
-use super::super::super::super::python_dump::{for_each_child, for_each_named_child, text_of};
+use tree_sitter::{Node, TreeCursor};
+
+use super::super::super::super::python_dump::text_of;
 use super::super::emitter::{MAX_DEPTH, PyEmitter};
+use super::super::shapes::{FLAG_AS_PATTERN_TARGET, FLAG_BINDING_GROUP, PyTag};
 
-const PATTERN_GROUP_KINDS: &[&str] = &[
-    "case_pattern",
-    "class_pattern",
-    "union_pattern",
-    "list_pattern",
-    "tuple_pattern",
-    "splat_pattern",
-    "complex_pattern",
-];
-const BINDING_GROUP_KINDS: &[&str] = &[
-    "pattern_list",
-    "tuple_pattern",
-    "list_pattern",
-    "tuple",
-    "list",
-    "list_splat_pattern",
-    "splat_pattern",
-];
-const VALUE_PATTERN_KINDS: &[&str] = &[
-    "dotted_name",
-    "attribute",
-    "string",
-    "integer",
-    "float",
-    "true",
-    "false",
-    "none",
-];
-
-pub fn emit_scope_statement(emitter: &mut PyEmitter<'_>, node: Node<'_>) -> bool {
-    let kind = node.kind();
-    emitter.out.pieces(&["(", kind]);
-    for_each_child(node, |child, _| {
-        if child.is_named() {
-            emitter.out.pieces(&["name:", text_of(emitter.text, child)]);
-        }
-    });
-    emitter.out.push(")");
-    true
-}
-
-pub fn emit_attribute(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) -> bool {
-    let (Some(object), Some(attribute)) = (
-        node.child_by_field_name("object"),
-        node.child_by_field_name("attribute"),
-    ) else {
-        return false;
-    };
-    emitter.out.push("(attribute");
-    emitter.emit(object, scope, depth + 1);
-    emitter.out.pieces(&["attr:", text_of(emitter.text, attribute)]);
-    emitter.out.push(")");
-    true
-}
-
-pub fn emit_keyword_argument(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) -> bool {
-    let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else {
-        return false;
-    };
-    emitter.out.push("(keyword_argument");
-    emitter.out.pieces(&["name:", text_of(emitter.text, name)]);
-    emitter.emit(value, scope, depth + 1);
-    emitter.out.push(")");
-    true
-}
-
-pub fn emit_binding(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
+pub fn emit_binding(emitter: &mut PyEmitter<'_>, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
     if depth > MAX_DEPTH {
         emitter.out.push("...");
         return;
     }
-    match node.kind() {
-        "identifier" => emitter.bound(scope, text_of(emitter.text, node)),
-        "as_pattern_target" => {
-            if node.named_child_count() > 0
-                && let Some(inner) = node.named_child(0)
-            {
-                emit_binding(emitter, inner, scope, depth + 1);
-            }
-        }
-        kind if BINDING_GROUP_KINDS.contains(&kind) => {
-            emitter.out.pieces(&["(", kind]);
-            for_each_named_child(node, |child| emit_binding(emitter, child, scope, depth + 1));
-            emitter.out.push(")");
-        }
-        _ => emitter.emit(node, scope, depth + 1),
+    let node = cursor.node();
+    let kind_id = node.kind_id();
+    if emitter.table.tag(kind_id) == PyTag::Identifier {
+        emitter.bound(scope, text_of(emitter.text, node));
+        return;
+    }
+    let flags = emitter.table.flags(kind_id);
+    if flags & FLAG_AS_PATTERN_TARGET != 0 {
+        emit_as_pattern_target(emitter, cursor, scope, depth + 1);
+    } else if flags & FLAG_BINDING_GROUP != 0 {
+        emit_binding_group(emitter, cursor, kind_id, scope, depth + 1);
+    } else {
+        emitter.emit_at(cursor, scope, depth + 1);
     }
 }
 
-pub fn emit_assignment(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
+fn emit_as_pattern_target(
+    emitter: &mut PyEmitter<'_>,
+    cursor: &mut TreeCursor<'_>,
+    scope: Option<usize>,
+    depth: usize,
+) {
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        if cursor.node().is_named() {
+            emit_binding(emitter, cursor, scope, depth);
+            break;
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+    cursor.goto_parent();
+}
+
+fn emit_binding_group(
+    emitter: &mut PyEmitter<'_>,
+    cursor: &mut TreeCursor<'_>,
+    kind_id: u16,
+    scope: Option<usize>,
+    depth: usize,
+) {
+    emitter.out.pieces(&["(", emitter.table.kind_name(kind_id)]);
+    if cursor.goto_first_child() {
+        emit_binding_children(emitter, cursor, scope, depth);
+        cursor.goto_parent();
+    }
+    emitter.out.push(")");
+}
+
+fn emit_binding_children(emitter: &mut PyEmitter<'_>, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
+    loop {
+        if cursor.node().is_named() {
+            emit_binding(emitter, cursor, scope, depth);
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+}
+
+pub fn emit_binding_node(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
+    let mut cursor = node.walk();
+    emit_binding(emitter, &mut cursor, scope, depth);
+}
+
+pub fn emit_assignment(emitter: &mut PyEmitter<'_>, cursor: &mut TreeCursor<'_>, scope: Option<usize>, depth: usize) {
     emitter.out.push("(assignment");
-    if let Some(left) = node.child_by_field_name("left") {
-        emit_binding(emitter, left, scope, depth + 1);
-    }
-    emitter.emit_fields(node, &["type", "right"], scope, depth);
+    let fields = &emitter.table.fields;
+    emit_assign_children(
+        emitter,
+        cursor,
+        fields.left,
+        fields.type_field,
+        fields.right,
+        scope,
+        depth + 1,
+    );
     emitter.out.push(")");
 }
 
-pub fn emit_augmented_assignment(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
+pub fn emit_augmented_assignment(
+    emitter: &mut PyEmitter<'_>,
+    cursor: &mut TreeCursor<'_>,
+    scope: Option<usize>,
+    depth: usize,
+) {
     emitter.out.push("(augmented_assignment");
-    if let Some(left) = node.child_by_field_name("left") {
-        emit_binding(emitter, left, scope, depth + 1);
-    }
-    if let Some(operator) = node.child_by_field_name("operator") {
-        emitter.out.pieces(&["op:", text_of(emitter.text, operator)]);
-    }
-    emitter.emit_fields(node, &["right"], scope, depth);
+    let fields = &emitter.table.fields;
+    emit_augmented_children(
+        emitter,
+        cursor,
+        fields.left,
+        fields.operator,
+        fields.right,
+        scope,
+        depth + 1,
+    );
     emitter.out.push(")");
 }
 
-pub fn emit_as_pattern(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
-    emitter.out.push("(as_pattern");
-    let alias = node.child_by_field_name("alias");
-    for_each_named_child(node, |child| {
-        if Some(child) == alias {
-            emit_binding(emitter, child, scope, depth + 1);
-        } else if child.kind() == "case_pattern" {
-            emit_pattern(emitter, child, scope, depth + 1);
-        } else {
-            emitter.emit(child, scope, depth + 1);
-        }
-    });
-    emitter.out.push(")");
-}
-
-pub fn emit_case_clause(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
-    emitter.out.push("(case_clause");
-    for_each_named_child(node, |child| {
-        if child.kind() == "case_pattern" {
-            emit_pattern(emitter, child, scope, depth + 1);
-        } else {
-            emitter.emit(child, scope, depth + 1);
-        }
-    });
-    emitter.out.push(")");
-}
-
-pub fn emit_pattern(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
-    if depth > MAX_DEPTH {
-        emitter.out.push("...");
+fn emit_assign_children(
+    emitter: &mut PyEmitter<'_>,
+    cursor: &mut TreeCursor<'_>,
+    left: Option<NonZeroU16>,
+    type_field: Option<NonZeroU16>,
+    right: Option<NonZeroU16>,
+    scope: Option<usize>,
+    depth: usize,
+) {
+    if !cursor.goto_first_child() {
         return;
     }
-    let kind = node.kind();
-    match kind {
-        "identifier" => emitter.bound(scope, text_of(emitter.text, node)),
-        "keyword_pattern" => emit_keyword_pattern(emitter, node, scope, depth),
-        "dict_pattern" => emit_dict_pattern(emitter, node, scope, depth),
-        kind if VALUE_PATTERN_KINDS.contains(&kind) => emitter.emit(node, scope, depth + 1),
-        kind if PATTERN_GROUP_KINDS.contains(&kind) => {
-            emitter.out.pieces(&["(", kind]);
-            for_each_named_child(node, |child| emit_pattern(emitter, child, scope, depth + 1));
-            emitter.out.push(")");
+    loop {
+        let field = cursor.field_id();
+        if field.is_some() && field == left {
+            emit_binding(emitter, cursor, scope, depth);
+        } else if field.is_some() && (field == type_field || field == right) {
+            emitter.emit_at(cursor, scope, depth);
         }
-        _ => emitter.emit(node, scope, depth + 1),
+        if !cursor.goto_next_sibling() {
+            break;
+        }
     }
+    cursor.goto_parent();
 }
 
-fn emit_keyword_pattern(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
-    emitter.out.push("(keyword_pattern");
-    let name = node.child_by_field_name("name");
-    for_each_named_child(node, |child| {
-        if Some(child) == name {
-            emitter.out.pieces(&["name:", text_of(emitter.text, child)]);
-        } else {
-            emit_pattern(emitter, child, scope, depth + 1);
+fn emit_augmented_children(
+    emitter: &mut PyEmitter<'_>,
+    cursor: &mut TreeCursor<'_>,
+    left: Option<NonZeroU16>,
+    operator: Option<NonZeroU16>,
+    right: Option<NonZeroU16>,
+    scope: Option<usize>,
+    depth: usize,
+) {
+    if !cursor.goto_first_child() {
+        return;
+    }
+    loop {
+        let field = cursor.field_id();
+        if field.is_some() && field == left {
+            emit_binding(emitter, cursor, scope, depth);
+        } else if field.is_some() && field == operator {
+            emitter.out.pieces(&["op:", text_of(emitter.text, cursor.node())]);
+        } else if field.is_some() && field == right {
+            emitter.emit_at(cursor, scope, depth);
         }
-    });
-    emitter.out.push(")");
-}
-
-fn emit_dict_pattern(emitter: &mut PyEmitter<'_>, node: Node<'_>, scope: Option<usize>, depth: usize) {
-    emitter.out.push("(dict_pattern");
-    for_each_child(node, |child, field| {
-        if !child.is_named() {
-            return;
+        if !cursor.goto_next_sibling() {
+            break;
         }
-        if field == Some("key") {
-            emitter.emit(child, scope, depth + 1);
-        } else {
-            emit_pattern(emitter, child, scope, depth + 1);
-        }
-    });
-    emitter.out.push(")");
+    }
+    cursor.goto_parent();
 }

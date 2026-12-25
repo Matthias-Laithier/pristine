@@ -33,16 +33,14 @@ pub(in super::super) fn runtime_footgun_findings(
     parsed: &ParsedFile,
     bindings: &Bindings,
     calls: &[Node<'_>],
+    finallies: &[Node<'_>],
 ) -> Vec<Finding> {
     if parsed.is_test {
         return Vec::new();
     }
     let mut findings = subprocess_findings(parsed, bindings, calls);
-    let has_jump = parsed.text.contains("return") || parsed.text.contains("break") || parsed.text.contains("continue");
-    if has_jump && parsed.text.contains("finally") {
-        for clause in parsed.nodes_of(&["finally_clause"]) {
-            findings.extend(clause_findings(parsed, clause));
-        }
+    for &clause in finallies {
+        findings.extend(clause_findings(parsed, clause));
     }
     findings.extend(module_level_asyncio_findings(parsed, bindings, calls));
     findings.extend(alembic_add_column_findings(parsed, calls));

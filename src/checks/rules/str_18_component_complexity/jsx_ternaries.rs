@@ -1,13 +1,18 @@
-use super::{CHECK_ID, FUNCTION_KINDS, Finding, JSX_KINDS, Node, ParsedFile, Severity, TERNARY_FIX, check_finding};
+use memchr::memchr;
 
-fn has_ternary_ancestor(node: Node<'_>) -> bool {
+use super::{CHECK_ID, FUNCTION_KINDS, Finding, JSX_KINDS, Node, ParsedFile, Severity, TERNARY_FIX, check_finding};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{Language, kind_name};
+
+fn has_ternary_ancestor(node: Node<'_>, language: Language, ternary_id: u16) -> bool {
     let mut holder = node.parent();
     while let Some(current) = holder {
-        if FUNCTION_KINDS.contains(&current.kind()) {
-            return false;
-        }
-        if current.kind() == "ternary_expression" {
+        let id = current.kind_id();
+        if id == ternary_id {
             return true;
+        }
+        if FUNCTION_KINDS.contains(&kind_name(language, id)) {
+            return false;
         }
         holder = current.parent();
     }
@@ -28,14 +33,19 @@ fn advance_branch(cursor: &mut tree_sitter::TreeCursor<'_>, root_id: usize, desc
     }
 }
 
-fn branch_has_jsx(branch: Option<Node<'_>>) -> bool {
-    let Some(branch) = branch else {
+fn may_contain_jsx(bytes: &[u8], node: Node<'_>) -> bool {
+    memchr(b'<', &bytes[node.start_byte()..node.end_byte()]).is_some()
+}
+
+fn branch_has_jsx(bytes: &[u8], language: Language, branch: Option<Node<'_>>) -> bool {
+    let Some(branch) = branch.filter(|node| may_contain_jsx(bytes, *node)) else {
         return false;
     };
-    if FUNCTION_KINDS.contains(&branch.kind()) {
+    let branch_kind = kind_name(language, branch.kind_id());
+    if FUNCTION_KINDS.contains(&branch_kind) {
         return false;
     }
-    if JSX_KINDS.contains(&branch.kind()) {
+    if JSX_KINDS.contains(&branch_kind) {
         return true;
     }
     let mut cursor = branch.walk();
@@ -44,24 +54,28 @@ fn branch_has_jsx(branch: Option<Node<'_>>) -> bool {
     }
     let root_id = branch.id();
     loop {
-        let node = cursor.node();
-        if JSX_KINDS.contains(&node.kind()) {
+        let kind = kind_name(language, cursor.node().kind_id());
+        if JSX_KINDS.contains(&kind) {
             return true;
         }
-        let descend = !FUNCTION_KINDS.contains(&node.kind());
-        if !advance_branch(&mut cursor, root_id, descend) {
+        if !advance_branch(&mut cursor, root_id, !FUNCTION_KINDS.contains(&kind)) {
             return false;
         }
     }
 }
 
-pub(super) fn nested_jsx_ternary_finding(parsed: &ParsedFile, ternary: Node<'_>) -> Option<Finding> {
-    if !has_ternary_ancestor(ternary) {
+pub(super) fn nested_jsx_ternary_finding(parsed: &ParsedFile, ternary: Node<'_>, ternary_id: u16) -> Option<Finding> {
+    let bytes = parsed.bytes();
+    if !may_contain_jsx(bytes, ternary) {
         return None;
     }
-    let consequence = ternary.child_by_field_name("consequence");
-    let alternative = ternary.child_by_field_name("alternative");
-    (branch_has_jsx(consequence) || branch_has_jsx(alternative)).then(|| {
+    let fields = field_ids(parsed.language);
+    let consequence = child_by_field_id(ternary, fields.consequence);
+    let alternative = child_by_field_id(ternary, fields.alternative);
+    if !branch_has_jsx(bytes, parsed.language, consequence) && !branch_has_jsx(bytes, parsed.language, alternative) {
+        return None;
+    }
+    has_ternary_ancestor(ternary, parsed.language, ternary_id).then(|| {
         check_finding!(
             parsed,
             ternary,

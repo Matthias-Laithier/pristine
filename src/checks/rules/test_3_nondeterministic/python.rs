@@ -1,8 +1,12 @@
-use super::{CLOCK_TARGET, finding, qualified_calls, raw_calls};
+use super::{CLOCK_TARGET, finding, qualified_calls};
+use crate::checks::definitions::FileVisitor;
 use crate::clients::syntax::import_bindings;
 use crate::reports::findings::Finding;
-use crate::syntax::ParsedFile;
+use crate::syntax::calls::callee_of;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::python_scopes::{ancestors, enclosing_functions};
+use crate::syntax::python_tests::is_python_test_module;
+use crate::syntax::{Language, ParsedFile, kind_name};
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 const SLEEP_CALLS: &[&str] = &["time.sleep", "asyncio.sleep"];
@@ -37,7 +41,7 @@ fn patched_arguments(parsed: &ParsedFile, node: Node<'_>, callee: &str) -> Optio
     if !patch {
         return None;
     }
-    node.child_by_field_name("arguments")
+    child_by_field_id(node, field_ids(Language::Python).arguments)
         .map(|arguments| parsed.node_text(arguments).to_string())
 }
 fn is_sleep_patched(parsed: &ParsedFile, raw_calls: &[(Node<'_>, String)]) -> bool {
@@ -64,11 +68,10 @@ fn is_clock_frozen(
         .any(|(node, callee)| call_freezes_clock(parsed, *node, callee))
 }
 fn is_seeded(calls: &[(Node<'_>, String, String)]) -> bool {
+    let args_field = field_ids(Language::Python).arguments;
     calls.iter().any(|(node, _, qualified)| {
         SEEDING_CALLS.contains(&qualified.as_str())
-            && node
-                .child_by_field_name("arguments")
-                .is_some_and(|arguments| arguments.named_child_count() > 0)
+            && child_by_field_id(*node, args_field).is_some_and(|arguments| arguments.named_child_count() > 0)
     })
 }
 fn kind_of(qualified: &str, state: CallState) -> Option<&'static str> {
@@ -85,23 +88,25 @@ fn kind_of(qualified: &str, state: CallState) -> Option<&'static str> {
     unseeded_random.then_some(RANDOM)
 }
 fn is_tolerated_sleep(parsed: &ParsedFile, call: Node<'_>) -> bool {
+    let fields = field_ids(Language::Python);
     let Some(function) = enclosing_functions(call).into_iter().next() else {
         return true;
     };
-    let name = parsed.text_of(function.child_by_field_name("name")).unwrap_or("");
-    if !name.starts_with("test") || parsed.text_of(call.child_by_field_name("arguments")) == Some(ZERO_DELAY) {
+    let name = parsed.text_of(child_by_field_id(function, fields.name)).unwrap_or("");
+    if !name.starts_with("test") || parsed.text_of(child_by_field_id(call, fields.arguments)) == Some(ZERO_DELAY) {
         return true;
     }
     ancestors(call)
         .into_iter()
         .take_while(|holder| holder.id() != function.id())
-        .any(|holder| LOOP_KINDS.contains(&holder.kind()))
+        .any(|holder| LOOP_KINDS.contains(&kind_name(Language::Python, holder.kind_id())))
 }
 fn in_test_function(parsed: &ParsedFile, call: Node<'_>) -> bool {
+    let name_field = field_ids(Language::Python).name;
     enclosing_functions(call)
         .into_iter()
         .next()
-        .and_then(|function| function.child_by_field_name("name"))
+        .and_then(|function| child_by_field_id(function, name_field))
         .is_some_and(|name| parsed.node_text(name).starts_with("test"))
 }
 fn reported(parsed: &ParsedFile, node: Node<'_>, callee: &str, qualified: &str, state: CallState) -> Option<Finding> {
@@ -114,9 +119,28 @@ fn reported(parsed: &ParsedFile, node: Node<'_>, callee: &str, qualified: &str, 
     }
     Some(finding(parsed, node, callee, kind, false))
 }
-pub(super) fn python_findings(parsed: &ParsedFile) -> Vec<Finding> {
+pub(super) struct PythonNondetVisitor<'a> {
+    raw: Vec<(Node<'a>, String)>,
+}
+
+impl<'a> FileVisitor<'a> for PythonNondetVisitor<'a> {
+    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        self.raw.push((node, callee_of(&parsed.text, node).into_owned()));
+    }
+
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if is_python_test_module(parsed) {
+            out.extend(python_findings(parsed, self.raw));
+        }
+    }
+}
+
+pub(super) fn start_python<'a>() -> Box<dyn FileVisitor<'a> + 'a> {
+    Box::new(PythonNondetVisitor { raw: Vec::new() })
+}
+
+pub(super) fn python_findings(parsed: &ParsedFile, raw: Vec<(Node<'_>, String)>) -> Vec<Finding> {
     let bindings = import_bindings(parsed);
-    let raw = raw_calls(parsed);
     let calls = qualified_calls(parsed, &bindings, &raw);
     let state = CallState {
         seeded: is_seeded(&calls),

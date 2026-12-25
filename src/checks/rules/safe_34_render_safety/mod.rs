@@ -22,7 +22,7 @@ use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::is_async;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 use body::collect_body_findings;
-use hints::{RenderHints, SIDE_EFFECT_AC, may_have_call_alloc, may_have_render_safety_issue};
+use hints::{RenderHints, callee_hints};
 use providers::{length_leak_findings, provider_findings};
 use refs::collect_ref_accesses;
 use setters::collect_setters;
@@ -43,8 +43,6 @@ type FnMap<'a> = FxHashMap<usize, Node<'a>>;
 type BodyFindings = FxHashMap<usize, Vec<(usize, Finding)>>;
 
 static UNSTABLE_KINDS: LazySet = lazy_set!("object array arrow_function function_expression new_expression");
-static NEW_TOKENS: LazySet = lazy_set!("QueryClient WebSocket EventSource Worker BroadcastChannel Intl");
-static SIDE_EFFECT_TOKENS: LazySet = lazy_set!("fetch mutate Storage setTimeout queueMicrotask scrollTo");
 static NEW_ALLOCATION_CTORS: LazySet = lazy_set!(
     "QueryClient WebSocket EventSource Worker BroadcastChannel Intl.NumberFormat Intl.DateTimeFormat Intl.Collator Intl.RelativeTimeFormat"
 );
@@ -129,7 +127,7 @@ fn collect_context_findings<'a>(
     has_jsx: bool,
 ) -> Vec<Finding> {
     let (mut functions, mut body_by_function) =
-        maybe_collect(hints.needs_body(), || collect_body_findings(cx, has_jsx));
+        maybe_collect(hints.needs_body(), || collect_body_findings(cx, hints, has_jsx));
     let (setter_functions, mut setters_by_function) =
         maybe_collect(has_jsx && hints.may_setter, || collect_setters(cx));
     let (ref_functions, mut refs_by_function) = maybe_collect(hints.may_ref, || collect_ref_accesses(cx));
@@ -146,7 +144,7 @@ fn collect_context_findings<'a>(
 }
 
 pub fn check_render_safety(parsed: &ParsedFile) -> Vec<Finding> {
-    if !eligible(parsed) || !may_have_render_safety_issue(&parsed.text) {
+    if !eligible(parsed) {
         return Vec::new();
     }
     let hints = RenderHints::detect(parsed.bytes());
@@ -157,7 +155,7 @@ pub fn check_render_safety(parsed: &ParsedFile) -> Vec<Finding> {
         return length_leak_findings(parsed);
     }
     let cx = ScriptContext::new(parsed);
-    let has_jsx = parsed.text.contains('<') && cx.has_jsx();
+    let has_jsx = (hints.has_lt || parsed.text.contains('<')) && cx.has_jsx();
     if !has_jsx && !has_hook_token(parsed) {
         return Vec::new();
     }

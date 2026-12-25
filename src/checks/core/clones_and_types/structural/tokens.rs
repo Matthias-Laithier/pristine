@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,7 +18,28 @@ impl Slot {
 
     pub fn write_into(self, text: &mut String) {
         let marker = if self.parameter { 'p' } else { 'v' };
-        let _ = write!(text, "V:S{}:{}{}", self.scope, marker, self.index);
+        text.push_str("V:S");
+        push_usize(text, self.scope);
+        text.push(':');
+        text.push(marker);
+        push_usize(text, self.index);
+    }
+}
+
+fn push_usize(text: &mut String, mut value: usize) {
+    if value == 0 {
+        text.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut start = buf.len();
+    while value > 0 {
+        start -= 1;
+        buf[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    if let Ok(digits) = std::str::from_utf8(&buf[start..]) {
+        text.push_str(digits);
     }
 }
 
@@ -124,4 +143,22 @@ pub fn hex_digest(bytes: &[u8]) -> String {
         out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slot;
+
+    #[test]
+    fn slot_write_into_formats_scope_marker_and_index() {
+        for value in [0, 1, 9, 10, 42, 12345] {
+            let mut param = String::new();
+            Slot::new(value, value, true).write_into(&mut param);
+            assert_eq!(param, format!("V:S{value}:p{value}"));
+
+            let mut local = String::new();
+            Slot::new(value, value + 1, false).write_into(&mut local);
+            assert_eq!(local, format!("V:S{value}:v{}", value + 1));
+        }
+    }
 }

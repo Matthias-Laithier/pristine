@@ -10,6 +10,7 @@ pub mod constants;
 mod csr;
 pub mod fields;
 pub mod index;
+pub mod kinds;
 pub mod parsing;
 pub mod python_calls;
 pub mod python_scopes;
@@ -23,9 +24,10 @@ pub mod splat;
 pub use constants::{
     ANONYMOUS_FUNCTION_KINDS, ASYNC_KINDS, CALL_KINDS, COMMENT_KINDS, COMPREHENSION_KINDS, CONTROL_KINDS,
     DOCSTRING_CONTAINERS, DOCSTRING_LANGUAGES, DOCUMENTATION_PREFIXES, ELSE_CONTAINERS, FUNCTION_KINDS, IF_KINDS,
-    LEVEL_KINDS, Language, NAME_BINDING_KINDS, NAMED_FUNCTION_KINDS, NESTED_SCOPE_KINDS, kind_id_for,
+    LEVEL_KINDS, Language, NAME_BINDING_KINDS, NAMED_FUNCTION_KINDS, NESTED_SCOPE_KINDS,
 };
 pub use index::{CommentText, FunctionSpan, NodeRef, ParsedFile};
+pub use kinds::{kind_id_for, kind_name};
 pub use parsing::{is_first_docstring, normalized_script_bytes, parse_file};
 pub use rust_test_scope::{is_in_rust_test_scope, is_rust_cfg_test_attribute, is_rust_test_attribute};
 pub(crate) use splat::{children_by_field, named_children, named_subtree};
@@ -151,6 +153,11 @@ impl ParsedFile {
     #[inline]
     pub fn text_of<'a>(&'a self, node: Option<Node<'_>>) -> Option<&'a str> {
         node.map(|found| self.node_text(found))
+    }
+
+    #[inline]
+    pub fn kind_of(&self, node: Node<'_>) -> &'static str {
+        kind_name(self.language, node.kind_id())
     }
 }
 

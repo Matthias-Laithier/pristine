@@ -66,7 +66,7 @@ pub struct CheckArgs {
         long,
         value_name = "N",
         value_parser = parse_positive_usize,
-        help = "Run at most N file workers (default: half the CPU cores, at least 1)"
+        help = "Run at most N file workers (default: available CPU cores, at least 1)"
     )]
     pub jobs: Option<usize>,
     #[arg(

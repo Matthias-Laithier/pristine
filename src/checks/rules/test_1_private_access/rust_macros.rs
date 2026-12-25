@@ -1,9 +1,13 @@
 use super::{RustAccess, rust_private_name, starts_with_mock_or_fake};
-use crate::syntax::{ParsedFile, line_of};
+use crate::syntax::{Language, ParsedFile, kind_name, line_of};
 use tree_sitter::Node;
 
+fn kind(node: Node<'_>) -> &'static str {
+    kind_name(Language::Rust, node.kind_id())
+}
+
 fn receiver_start(tokens: &[Node<'_>], mut index: usize) -> usize {
-    while index >= 2 && tokens[index - 1].kind() == "." {
+    while index >= 2 && kind(tokens[index - 1]) == "." {
         index -= 2;
     }
     index
@@ -11,18 +15,18 @@ fn receiver_start(tokens: &[Node<'_>], mut index: usize) -> usize {
 
 fn nested_private(parsed: &ParsedFile, tokens: &[Node<'_>], receiver: usize) -> bool {
     receiver >= 2
-        && tokens[receiver - 1].kind() == "."
+        && kind(tokens[receiver - 1]) == "."
         && parsed.text_of(Some(tokens[receiver])).is_some_and(rust_private_name)
 }
 
 fn token_access(parsed: &ParsedFile, tokens: &[Node<'_>], index: usize) -> Option<RustAccess> {
-    if tokens.get(index)?.kind() != "." {
+    if kind(*tokens.get(index)?) != "." {
         return None;
     }
     let field = *tokens.get(index + 1)?;
     let receiver_index = index.checked_sub(1)?;
     let receiver = tokens[receiver_index];
-    if !matches!(receiver.kind(), "identifier" | "self")
+    if !matches!(kind(receiver), "identifier" | "self")
         || !parsed.text_of(Some(field)).is_some_and(rust_private_name)
         || nested_private(parsed, tokens, receiver_index)
     {
@@ -48,7 +52,7 @@ fn collect_tokens(parsed: &ParsedFile, tree: Node<'_>, found: &mut Vec<RustAcces
     let mut cursor = tree.walk();
     let tokens: Vec<Node<'_>> = tree.children(&mut cursor).collect();
     for (index, token) in tokens.iter().enumerate() {
-        if token.kind() == "token_tree" {
+        if kind(*token) == "token_tree" {
             collect_tokens(parsed, *token, found);
         }
         if let Some(access) = token_access(parsed, &tokens, index) {
@@ -64,7 +68,7 @@ pub(super) fn collect_macro_accesses(parsed: &ParsedFile, invocation: Node<'_>, 
     }
     let mut cursor = invocation.walk();
     for child in invocation.named_children(&mut cursor) {
-        if child.kind() == "token_tree" {
+        if kind(child) == "token_tree" {
             collect_tokens(parsed, child, found);
         }
     }

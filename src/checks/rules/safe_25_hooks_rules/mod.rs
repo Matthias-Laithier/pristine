@@ -7,11 +7,15 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, named_children};
-use rules::{check_hooks_rules, start_visitor, visitor_kinds};
+use crate::syntax::fields::{FieldIds, child_by_field_id, field_ids};
+use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, kind_name, named_children};
+use rules::{check_hooks_rules, classify_hook_call, hook_callee, start_visitor, visitor_kinds};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::num::NonZeroU16;
+use std::sync::OnceLock;
 use tree_sitter::Node;
+
 const CHECK_ID: &str = "SAFE-25";
 
 const SHORT_CIRCUIT_OPERATORS: &[&str] = &["&&", "||", "??"];
@@ -41,6 +45,46 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
 
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
+
+fn handler_field_id(language: Language) -> Option<NonZeroU16> {
+    static IDS: OnceLock<[Option<NonZeroU16>; 5]> = OnceLock::new();
+    let table = IDS.get_or_init(|| {
+        [
+            Language::Python.ts_language().field_id_for_name("handler"),
+            Language::TypeScript.ts_language().field_id_for_name("handler"),
+            Language::Tsx.ts_language().field_id_for_name("handler"),
+            Language::JavaScript.ts_language().field_id_for_name("handler"),
+            Language::Rust.ts_language().field_id_for_name("handler"),
+        ]
+    });
+    table[language as usize]
+}
+
+struct HooksVisitor<'a> {
+    fields: &'static FieldIds,
+    candidates: Vec<(Node<'a>, Cow<'a, str>)>,
+}
+
+impl<'a> FileVisitor<'a> for HooksVisitor<'a> {
+    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        if let Some(hook) = hook_callee(parsed, node, self.fields) {
+            self.candidates.push((node, hook));
+        }
+    }
+
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        let context = ScriptContext::new(parsed);
+        let mut exit_cache = FxHashMap::default();
+        for (node, hook) in self.candidates {
+            if let Some(finding) = classify_hook_call(&context, parsed, node, &hook, self.fields, &mut exit_cache) {
+                out.push(finding);
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

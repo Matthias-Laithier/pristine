@@ -2,9 +2,11 @@ use super::{all_environment_reads, is_within};
 use crate::clients::libraries::SCRIPT_MODEL_CLIENTS;
 use crate::clients::literals::string_content;
 use crate::clients::script_imports::{binding_targets, import_bindings as script_import_bindings, is_type_only_import};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::compact_text;
 use crate::syntax::{ParsedFile, line_of, named_children};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::OnceCell;
 use tree_sitter::Node;
 const SCRIPT_ENVIRONMENTS: &[&str] = &["process.env", "import.meta.env"];
 const SCRIPT_LOCAL_CLIENT_KEYS: &[&str] = &["baseURL", "fetch", "serverURL", "httpClient"];
@@ -13,40 +15,39 @@ const OBJECT: &str = "object";
 const PAIR: &str = "pair";
 const SHORTHAND: &str = "shorthand_property_identifier";
 const IDENTIFIER: &str = "identifier";
-fn object_entries<'a>(call: Node<'a>) -> Option<Vec<Node<'a>>> {
-    let arguments = call.child_by_field_name("arguments")?;
+fn object_entries<'a>(parsed: &ParsedFile, call: Node<'a>) -> Option<Vec<Node<'a>>> {
+    let arguments = child_by_field_id(call, field_ids(parsed.language).arguments)?;
     let options = arguments.named_child(0)?;
-    (options.kind() == OBJECT).then(|| named_children(options))
+    (parsed.kind_of(options) == OBJECT).then(|| named_children(options))
 }
 fn entry_key<'a>(parsed: &'a ParsedFile, entry: Node<'_>) -> Option<&'a str> {
-    match entry.kind() {
+    match parsed.kind_of(entry) {
         SHORTHAND => Some(parsed.node_text(entry)),
-        PAIR => parsed.text_of(entry.child_by_field_name("key")),
+        PAIR => parsed.text_of(child_by_field_id(entry, field_ids(parsed.language).key)),
         _ => None,
     }
 }
 fn api_key_entry<'a>(parsed: &ParsedFile, entry: Node<'a>) -> Option<Node<'a>> {
-    if entry.kind() == SHORTHAND {
+    let kind = parsed.kind_of(entry);
+    if kind == SHORTHAND {
         return (parsed.node_text(entry) == API_KEY).then_some(entry);
     }
-    if entry.kind() != PAIR {
+    if kind != PAIR {
         return None;
     }
-    let key = entry.child_by_field_name("key")?;
-    entry
-        .child_by_field_name("value")
-        .filter(|_| parsed.node_text(key) == API_KEY)
+    let fields = field_ids(parsed.language);
+    let key = child_by_field_id(entry, fields.key)?;
+    child_by_field_id(entry, fields.value).filter(|_| parsed.node_text(key) == API_KEY)
 }
 fn is_implicit_script_live_client(parsed: &ParsedFile, call: Node<'_>) -> bool {
-    if call.kind() != "new_expression" {
+    if parsed.kind_of(call) != "new_expression" {
         return false;
     }
-    let Some(entries) = object_entries(call) else {
-        return call
-            .child_by_field_name("arguments")
+    let Some(entries) = object_entries(parsed, call) else {
+        return child_by_field_id(call, field_ids(parsed.language).arguments)
             .is_none_or(|arguments| arguments.named_child_count() == 0);
     };
-    if entries.iter().any(|entry| entry.kind() == "spread_element") {
+    if entries.iter().any(|entry| parsed.kind_of(*entry) == "spread_element") {
         return false;
     }
     !entries
@@ -111,17 +112,17 @@ fn imported_clients(parsed: &ParsedFile) -> FxHashSet<String> {
         .collect()
 }
 fn api_key_node<'a>(parsed: &ParsedFile, call: Node<'a>) -> Option<Node<'a>> {
-    object_entries(call)?
+    object_entries(parsed, call)?
         .into_iter()
         .find_map(|entry| api_key_entry(parsed, entry))
 }
 fn live_client_call<'a>(
-    parsed: &ParsedFile,
+    parsed: &'a ParsedFile,
     call: Node<'a>,
     clients: &FxHashSet<String>,
-    declared: &FxHashMap<String, Vec<Node<'a>>>,
+    declared: &OnceCell<FxHashMap<String, Vec<Node<'a>>>>,
 ) -> Option<(usize, Option<String>)> {
-    let field = if call.kind() == "new_expression" {
+    let field = if parsed.kind_of(call) == "new_expression" {
         "constructor"
     } else {
         "function"
@@ -135,7 +136,8 @@ fn live_client_call<'a>(
             .then_some(None)
             .map(|key| (line_of(call), key));
     };
-    let (is_environment, name) = script_env_key(parsed, key, Some(declared));
+    let map = declared.get_or_init(|| super::declared_values(parsed, "variable_declarator", "name", "value"));
+    let (is_environment, name) = script_env_key(parsed, key, Some(map));
     is_environment.then_some(name).map(|key| (line_of(call), key))
 }
 pub(super) fn live_clients(parsed: &ParsedFile) -> Option<(usize, Option<String>)> {
@@ -146,7 +148,7 @@ pub(super) fn live_clients(parsed: &ParsedFile) -> Option<(usize, Option<String>
     if clients.is_empty() {
         return None;
     }
-    let declared = super::declared_values(parsed, "variable_declarator", "name", "value");
+    let declared = OnceCell::new();
     parsed
         .nodes_of(&["new_expression", "call_expression"])
         .into_iter()

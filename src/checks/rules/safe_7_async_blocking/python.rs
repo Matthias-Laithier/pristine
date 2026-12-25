@@ -127,38 +127,49 @@ impl<'a> PythonScan<'a> {
     }
 }
 
-impl<'a> FileVisitor<'a> for PythonScan<'a> {
+struct PythonBlockingVisitor<'a> {
+    calls: Vec<Node<'a>>,
+}
+
+impl<'a> FileVisitor<'a> for PythonBlockingVisitor<'a> {
     fn visit(&mut self, _parsed: &'a ParsedFile, node: Node<'a>) {
-        self.visit_call(node);
+        self.calls.push(node);
     }
 
-    fn finish(mut self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        self.findings
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if self.calls.is_empty() {
+            return;
+        }
+        let bindings = parsed.import_bindings_ref();
+        let blocking: Bindings = bindings
+            .iter()
+            .filter(|(_, target)| BLOCKING_ROOTS.contains(target.split('.').next().unwrap_or("")))
+            .map(|(name, target)| (name.clone(), target.clone()))
+            .collect();
+        let has_pathlib = bindings
+            .values()
+            .any(|target| target.split('.').next().unwrap_or("") == "pathlib");
+        let mut scan = PythonScan {
+            parsed,
+            bindings,
+            blocking,
+            has_pathlib,
+            base: None,
+            cache: FxHashMap::default(),
+            findings: Vec::new(),
+        };
+        for call in self.calls {
+            scan.visit_call(call);
+        }
+        scan.findings
             .sort_by_key(|(node, finding)| (finding.line, std::cmp::Reverse(node.end_byte()), node.start_byte()));
-        out.extend(self.findings.into_iter().map(|(_, finding)| finding));
+        out.extend(scan.findings.into_iter().map(|(_, finding)| finding));
     }
 }
 
 pub(super) fn start_python_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    if !parsed.text.contains("def") {
-        return None;
-    }
-    let bindings = parsed.import_bindings_ref();
-    let blocking: Bindings = bindings
-        .iter()
-        .filter(|(_, target)| BLOCKING_ROOTS.contains(target.split('.').next().unwrap_or("")))
-        .map(|(name, target)| (name.clone(), target.clone()))
-        .collect();
-    let has_pathlib = bindings
-        .values()
-        .any(|target| target.split('.').next().unwrap_or("") == "pathlib");
-    Some(Box::new(PythonScan {
-        parsed,
-        bindings,
-        blocking,
-        has_pathlib,
-        base: None,
-        cache: FxHashMap::default(),
-        findings: Vec::new(),
-    }))
+    parsed
+        .text
+        .contains("def")
+        .then(|| Box::new(PythonBlockingVisitor { calls: Vec::new() }) as Box<dyn FileVisitor<'a> + 'a>)
 }

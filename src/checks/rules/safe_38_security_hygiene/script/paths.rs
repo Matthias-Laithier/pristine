@@ -3,6 +3,7 @@ use crate::checks::boundaries::data_flow::common::{first_named_child, push_line,
 use crate::clients::literals::string_content;
 use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::{compact_text, owned_nodes};
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, named_children};
 use rustc_hash::FxHashSet;
@@ -24,14 +25,13 @@ fn unwrap_await(node: Option<Node<'_>>) -> Option<Node<'_>> {
     )
 }
 fn is_route_param_expr(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
-    let Some(expression) = unwrap_await(node) else {
-        return false;
-    };
-    if matches!(expression.kind(), "member_expression" | "subscript_expression") {
-        return ROUTE_PARAM_OBJECTS
-            .contains(&compact_text(&parsed.text, expression.child_by_field_name("object")).as_ref());
+    let Some(expr) = unwrap_await(node) else { return false };
+    let kind = parsed.kind_of(expr);
+    if matches!(kind, "member_expression" | "subscript_expression") {
+        let obj = child_by_field_id(expr, field_ids(parsed.language).object);
+        return ROUTE_PARAM_OBJECTS.contains(&compact_text(&parsed.text, obj).as_ref());
     }
-    expression.kind() == "call_expression" && ROUTE_PARAM_CALLS.contains(&callee_of(&parsed.text, expression).as_ref())
+    kind == "call_expression" && ROUTE_PARAM_CALLS.contains(&callee_of(&parsed.text, expr).as_ref())
 }
 fn is_route_param_source(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
     unwrap_await(node).is_some_and(|expression| {
@@ -40,21 +40,22 @@ fn is_route_param_source(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
     })
 }
 fn pattern_binding(parsed: &ParsedFile, pattern: Node<'_>) -> Vec<String> {
-    let mut names = Vec::new();
-    for child in named_children(pattern) {
-        let target = if child.kind() == "pair_pattern" {
-            child.child_by_field_name("value")
-        } else {
-            Some(child)
-        };
-        let Some(target) = target else {
-            continue;
-        };
-        if matches!(target.kind(), "shorthand_property_identifier_pattern" | "identifier") {
-            names.push(parsed.node_text(target).to_string());
-        }
-    }
-    names
+    let value_id = field_ids(parsed.language).value;
+    named_children(pattern)
+        .into_iter()
+        .filter_map(|child| {
+            let target = if parsed.kind_of(child) == "pair_pattern" {
+                child_by_field_id(child, value_id)
+            } else {
+                Some(child)
+            }?;
+            matches!(
+                parsed.kind_of(target),
+                "shorthand_property_identifier_pattern" | "identifier"
+            )
+            .then(|| parsed.node_text(target).to_string())
+        })
+        .collect()
 }
 fn is_containment_tail(tail: &str, receiver: &str, param_vars: &FxHashSet<String>) -> bool {
     if matches!(tail, "relative" | "isAbsolute") {
@@ -66,7 +67,7 @@ fn is_containment_tail(tail: &str, receiver: &str, param_vars: &FxHashSet<String
 }
 fn has_script_containment(parsed: &ParsedFile, function: Node<'_>, param_vars: &FxHashSet<String>) -> bool {
     for node in owned_nodes(function, FUNCTION_KINDS) {
-        if node.kind() != "call_expression" {
+        if parsed.kind_of(node) != "call_expression" {
             continue;
         }
         let callee = callee_of(&parsed.text, node);
@@ -81,22 +82,26 @@ fn arg_uses_route_param(parsed: &ParsedFile, arg: Node<'_>, param_vars: &FxHashS
     if is_route_param_expr(parsed, Some(arg)) {
         return Some(compact_text(&parsed.text, Some(arg)).to_string());
     }
-    if arg.kind() != "identifier" {
+    if parsed.kind_of(arg) != "identifier" {
         return None;
     }
     let name = parsed.node_text(arg);
     param_vars.contains(name).then(|| name.to_string())
 }
 fn record_param_declarator(parsed: &ParsedFile, node: Node<'_>, param_vars: &mut FxHashSet<String>) {
-    if node.kind() != "variable_declarator" || !is_route_param_source(parsed, node.child_by_field_name("value")) {
+    let ids = field_ids(parsed.language);
+    if parsed.kind_of(node) != "variable_declarator"
+        || !is_route_param_source(parsed, child_by_field_id(node, ids.value))
+    {
         return;
     }
-    let Some(name_node) = node.child_by_field_name("name") else {
+    let Some(name_node) = child_by_field_id(node, ids.name) else {
         return;
     };
-    if name_node.kind() == "identifier" {
+    let name_kind = parsed.kind_of(name_node);
+    if name_kind == "identifier" {
         param_vars.insert(parsed.node_text(name_node).to_string());
-    } else if name_node.kind() == "object_pattern" {
+    } else if name_kind == "object_pattern" {
         param_vars.extend(pattern_binding(parsed, name_node));
     }
 }
@@ -106,7 +111,7 @@ fn join_hit(
     param_vars: &FxHashSet<String>,
     imported_fns: &FxHashSet<String>,
 ) -> Option<String> {
-    if node.kind() != "call_expression" {
+    if parsed.kind_of(node) != "call_expression" {
         return None;
     }
     let callee = callee_of(&parsed.text, node);
@@ -114,8 +119,7 @@ fn join_hit(
     if !is_join {
         return None;
     }
-    let args: Vec<Node<'_>> = node
-        .child_by_field_name("arguments")
+    let args: Vec<Node<'_>> = child_by_field_id(node, field_ids(parsed.language).arguments)
         .map(named_children)
         .unwrap_or_default();
     args.into_iter()
@@ -156,10 +160,6 @@ fn mentions_route_input(text: &str) -> bool {
     text.contains("params") || text.contains("query") || text.contains("req.param")
 }
 pub(super) fn scan_script_paths(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    let text = &parsed.text;
-    if !(text.contains("join") || text.contains("resolve")) || !mentions_route_input(text) {
-        return;
-    }
     let imported_fns = imported_path_fns(parsed);
     let mut reported: Vec<usize> = Vec::new();
     for function in parsed.nodes_of(FUNCTION_KINDS) {
@@ -173,22 +173,24 @@ pub(super) fn scan_script_paths(parsed: &ParsedFile, findings: &mut Vec<Finding>
     }
 }
 fn path_specifier_alias(parsed: &ParsedFile, spec: Node<'_>) -> Option<String> {
-    if spec.kind() != "import_specifier" {
+    if parsed.kind_of(spec) != "import_specifier" {
         return None;
     }
-    let imported = parsed.text_of(spec.child_by_field_name("name"))?;
+    let ids = field_ids(parsed.language);
+    let imported = parsed.text_of(child_by_field_id(spec, ids.name))?;
     if !PATH_JOIN_METHODS.contains(&imported) {
         return None;
     }
-    let alias = parsed.text_of(spec.child_by_field_name("alias")).unwrap_or(imported);
+    let alias = parsed.text_of(child_by_field_id(spec, ids.alias)).unwrap_or(imported);
     Some(alias.to_string())
 }
 pub(super) fn imported_path_fns(parsed: &ParsedFile) -> FxHashSet<String> {
+    let source_id = field_ids(parsed.language).source;
     parsed
         .nodes_of(&["import_statement"])
         .into_iter()
         .filter(|statement| {
-            string_content(parsed, statement.child_by_field_name("source"))
+            string_content(parsed, child_by_field_id(*statement, source_id))
                 .is_some_and(|source| PATH_MODULE_SPECIFIERS.contains(&source.as_str()))
         })
         .flat_map(|statement| owned_nodes(statement, FUNCTION_KINDS))

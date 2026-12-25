@@ -3,11 +3,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::imports::edges::{FileSignature, stat_signature};
-use crate::services::cache_files::{acquire_store_lock, atomic_write, ensure_gitignore};
+use crate::services::cache_files::{acquire_store_lock, atomic_write, compress_lz4, decompress_lz4, ensure_gitignore};
 use bincode::Options;
 
 use super::probes::PROBE_LIMIT;
 use super::types::{EDGE_LIMIT, ENTRY_LIMIT, GraphEdgeStore, STORE_LIMIT_IN_BYTES, STORE_VERSION};
+
+const UNCOMPRESSED_STORE_LIMIT_IN_BYTES: u64 = 512 * 1024 * 1024;
 
 fn within_limits(store: &GraphEdgeStore) -> bool {
     let python_ok = store.python.as_ref().is_none_or(|py| {
@@ -52,7 +54,7 @@ fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .reject_trailing_bytes()
-        .with_limit(STORE_LIMIT_IN_BYTES)
+        .with_limit(UNCOMPRESSED_STORE_LIMIT_IN_BYTES)
 }
 
 fn current_file_signature(path: &Path) -> Option<FileSignature> {
@@ -86,7 +88,8 @@ pub(super) fn read_store_with_sig(
     expected_cwd: &str,
 ) -> Option<(GraphEdgeStore, FileSignature)> {
     let (payload, signature) = read_regular_bytes_with_sig(path)?;
-    let store: GraphEdgeStore = codec().deserialize(&payload).ok()?;
+    let raw = decompress_lz4(&payload, UNCOMPRESSED_STORE_LIMIT_IN_BYTES)?;
+    let store: GraphEdgeStore = codec().deserialize(&raw).ok()?;
     let valid = store.version == STORE_VERSION
         && store.toolchain_fingerprint == expected_fingerprint
         && store.base == expected_base
@@ -137,9 +140,10 @@ fn merge_dirty_slots(disk: Option<GraphEdgeStore>, current: &GraphEdgeStore, dir
 }
 
 fn serialize_store(store: &GraphEdgeStore) -> std::io::Result<Vec<u8>> {
-    let payload = codec()
+    let raw = codec()
         .serialize(store)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let payload = compress_lz4(&raw);
     if payload.len() as u64 > STORE_LIMIT_IN_BYTES {
         return Err(std::io::Error::other("graph cache write skipped"));
     }

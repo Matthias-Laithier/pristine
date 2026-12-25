@@ -40,14 +40,11 @@ fn find_repo_root(dir_real: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn is_standard_git_layout(repo_root: &Path, git_dir: &Path) -> bool {
+fn is_standard_git_layout(_repo_root: &Path, git_dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(git_dir) else {
         return false;
     };
-    meta.is_dir()
-        && !git_dir.join("commondir").exists()
-        && !git_dir.join("info/sparse-checkout").exists()
-        && !repo_root.join(".gitmodules").exists()
+    meta.is_dir() && !git_dir.join("commondir").exists() && !git_dir.join("info/sparse-checkout").exists()
 }
 
 fn strip_inline_comment(value: &str) -> &str {

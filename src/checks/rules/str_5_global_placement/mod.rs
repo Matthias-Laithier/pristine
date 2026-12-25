@@ -1,3 +1,4 @@
+mod attr_meta;
 mod bindings;
 mod check;
 mod dependencies;

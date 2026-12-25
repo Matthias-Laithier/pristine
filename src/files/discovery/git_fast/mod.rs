@@ -25,7 +25,7 @@ use self::config::{RepoContext, global_ignore_path, resolve_standard_repo};
 pub(crate) use self::context::FastEntry;
 use self::context::{WalkContext, is_ignored_dir, join_rel};
 use self::ignore::{IgnoreRules, IgnoreStack};
-use self::index::read_tracked_paths;
+use self::index::read_index_entries;
 use self::walk::{DirTask, walk_directory};
 
 fn push_ignore_file(stack: &mut IgnoreStack, path: &Path, prefix: &str, ignore_case: bool) -> Option<()> {
@@ -119,8 +119,11 @@ pub(crate) fn fast_git_files_resolved(dir_real: &Path) -> Option<Vec<FastEntry>>
     let ctx = resolve_standard_repo(dir_real)?;
     let dir_rel = directory_rel(dir_real, &ctx.repo_root)?;
     let (stack, ancestor_ignored) = build_initial_stack(&ctx, &dir_rel)?;
-    let tracked = read_tracked_paths(&ctx.git_dir)?;
-    let walk = WalkContext::new(tracked, ctx.ignore_case, has_fresh_stats());
+    let index = read_index_entries(&ctx.git_dir)?;
+    let walk = WalkContext::new(index.tracked, index.gitlinks, ctx.ignore_case, has_fresh_stats());
+    if walk.is_inside_gitlink(&dir_rel) {
+        return None;
+    }
     let (mut entries, dir_markers) = if ancestor_ignored {
         (Vec::new(), Vec::new())
     } else {

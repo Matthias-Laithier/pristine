@@ -1,14 +1,21 @@
+use std::num::NonZeroU16;
+use std::sync::LazyLock;
+
 use memchr::memmem;
 use tree_sitter::Node;
 
-use super::{CHECK_ID, MESSAGE, RustAccess, rust_private_name, starts_with_mock_or_fake};
+use super::{CHECK_ID, MESSAGE, RustAccess, has_dot_underscore_loose, rust_private_name, starts_with_mock_or_fake};
 use crate::checks::definitions::FileVisitor;
 use crate::checks::testing::{RustTestRanges, in_tests_module, rust_test_scope_ranges};
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::compact_text;
-use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_id_for, line_of};
-
+use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_id_for, kind_name, line_of};
 pub(super) const RUST_KINDS: &[&str] = &["field_expression", "call_expression", "macro_invocation"];
+fn field_field_id() -> Option<NonZeroU16> {
+    static ID: LazyLock<Option<NonZeroU16>> = LazyLock::new(|| Language::Rust.ts_language().field_id_for_name("field"));
+    *ID
+}
 
 #[derive(Clone, Copy)]
 struct RustKindIds {
@@ -29,15 +36,16 @@ impl RustKindIds {
 }
 
 fn private_field(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    node.kind() == "field_expression"
+    kind_name(Language::Rust, node.kind_id()) == "field_expression"
         && parsed
-            .text_of(node.child_by_field_name("field"))
+            .text_of(child_by_field_id(node, field_field_id()))
             .is_some_and(rust_private_name)
 }
 
 fn receiver_head(mut receiver: Node<'_>) -> Node<'_> {
-    while receiver.kind() == "field_expression"
-        && let Some(value) = receiver.child_by_field_name("value")
+    let value_field = field_ids(Language::Rust).value;
+    while kind_name(Language::Rust, receiver.kind_id()) == "field_expression"
+        && let Some(value) = child_by_field_id(receiver, value_field)
     {
         receiver = value;
     }
@@ -45,7 +53,7 @@ fn receiver_head(mut receiver: Node<'_>) -> Node<'_> {
 }
 
 fn exempt(parsed: &ParsedFile, access: Node<'_>) -> bool {
-    let Some(receiver) = access.child_by_field_name("value") else {
+    let Some(receiver) = child_by_field_id(access, field_ids(Language::Rust).value) else {
         return true;
     };
     let head = parsed.node_text(receiver_head(receiver));
@@ -56,8 +64,9 @@ fn exempt(parsed: &ParsedFile, access: Node<'_>) -> bool {
 }
 
 fn called_function(mut function: Node<'_>) -> Option<Node<'_>> {
-    while function.kind() == "generic_function" {
-        function = function.child_by_field_name("function")?;
+    let fn_field = field_ids(Language::Rust).function;
+    while kind_name(Language::Rust, function.kind_id()) == "generic_function" {
+        function = child_by_field_id(function, fn_field)?;
     }
     Some(function)
 }
@@ -70,7 +79,7 @@ fn imports_mem(parsed: &ParsedFile, member: Option<&str>) -> bool {
 }
 
 fn transmute_function<'a>(parsed: &'a ParsedFile, call: Node<'a>) -> Option<Node<'a>> {
-    let function = called_function(call.child_by_field_name("function")?)?;
+    let function = called_function(child_by_field_id(call, field_ids(Language::Rust).function)?)?;
     if !parsed.node_text(function).contains("transmute") {
         return None;
     }
@@ -129,7 +138,7 @@ impl<'a> FileVisitor<'a> for RustPrivateVisitor {
             }
         } else if self.has_field_access
             && id == self.ids.macro_inv
-            && has_dot_underscore(parsed.node_text(node))
+            && has_dot_underscore_loose(parsed.node_text(node))
             && in_test_context(parsed, node)
         {
             super::rust_macros::collect_macro_accesses(parsed, node, &mut self.found);
@@ -142,39 +151,25 @@ impl<'a> FileVisitor<'a> for RustPrivateVisitor {
     }
 }
 
-fn has_dot_underscore(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while let Some(offset) = memchr::memchr(b'.', &bytes[pos..]) {
-        let mut next = pos + offset + 1;
-        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-            next += 1;
-        }
-        if matches!(bytes.get(next), Some(b'_' | b'/')) {
-            return true;
-        }
-        pos += offset + 1;
-    }
-    false
-}
-
 fn narrow_flags(parsed: &ParsedFile, scope: &RustTestRanges, field: bool, transmute: bool) -> (bool, bool) {
     let RustTestRanges::Ranges(ranges) = scope else {
         return (field, transmute);
     };
-    let bytes = parsed.bytes();
-    let f = field && ranges.iter().any(|&(s, e)| has_dot_underscore(&parsed.text[s..e]));
+    let f = field
+        && ranges
+            .iter()
+            .any(|&(s, e)| has_dot_underscore_loose(&parsed.text[s..e]));
     let t = transmute
         && ranges
             .iter()
-            .any(|&(s, e)| memmem::find(&bytes[s..e], b"transmute").is_some());
+            .any(|&(s, e)| memmem::find(&parsed.bytes()[s..e], b"transmute").is_some());
     (f, t)
 }
 
 pub(super) fn start_rust<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
     let bytes = parsed.bytes();
     let has_transmute = memmem::find(bytes, b"transmute").is_some();
-    let has_field_access = has_dot_underscore(&parsed.text);
+    let has_field_access = has_dot_underscore_loose(&parsed.text);
     if (!has_field_access && !has_transmute)
         || (!parsed.is_test && memmem::find(bytes, b"test").is_none() && memmem::find(bytes, b"quickcheck").is_none())
     {

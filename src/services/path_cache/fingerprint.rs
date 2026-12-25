@@ -1,16 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::files::paths::markers::MANIFEST_FILES;
-use crate::files::paths::{fresh_dir_markers_snapshot, with_discovered_file_stats};
+use crate::files::paths::{FileStat, fresh_dir_markers_snapshot, with_discovered_file_stats};
 
 use super::store::{StatMap, collect_ancestor_dirs, hash_stat, lookup_stat, resolve_location_into};
 
 type MarkerMap = FxHashMap<PathBuf, u32>;
 
 const FINGERPRINT_MAGIC: &[u8] = b"PRIPATH01\0";
+const PARALLEL_MANIFEST_THRESHOLD: usize = 64;
 pub(super) const RACY_WINDOW_NS: i64 = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,26 +39,13 @@ pub(super) fn compute_fingerprint(
     let markers = fresh_dir_markers_snapshot();
     let guard = markers
         .as_ref()
-        .map(|shared| shared.lock().unwrap_or_else(PoisonError::into_inner));
-    with_discovered_file_stats(|stats| {
-        compute_fingerprint_inner(
-            toolchain,
-            canonical_cwd,
-            canonical_root,
-            files,
-            check_ids,
-            stats,
-            guard.as_deref(),
-        )
-    })
+        .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner));
+    let ctx = (toolchain, canonical_cwd, canonical_root, files, check_ids);
+    with_discovered_file_stats(|stats| compute_fingerprint_inner(ctx, stats, guard.as_deref()))
 }
 
 fn compute_fingerprint_inner(
-    toolchain: &str,
-    cwd: &Path,
-    root: &Path,
-    files: &[String],
-    check_ids: &[&str],
+    (toolchain, cwd, root, files, check_ids): (&str, &Path, &Path, &[String], &[&str]),
     stats: Option<&StatMap>,
     markers: Option<&MarkerMap>,
 ) -> Option<FingerprintResult> {
@@ -76,7 +65,7 @@ fn compute_fingerprint_inner(
 }
 
 fn hash_sorted_check_ids(hasher: &mut blake3::Hasher, check_ids: &[&str]) {
-    let mut sorted: Vec<&str> = check_ids.to_vec();
+    let mut sorted = check_ids.to_vec();
     sorted.sort_unstable();
     hasher.update(&(sorted.len() as u64).to_le_bytes());
     for id in sorted {
@@ -87,7 +76,7 @@ fn hash_sorted_check_ids(hasher: &mut blake3::Hasher, check_ids: &[&str]) {
 }
 
 fn hash_one_file(
-    hasher: &mut blake3::Hasher,
+    h: &mut blake3::Hasher,
     cwd: &Path,
     path_str: &str,
     stats: Option<&StatMap>,
@@ -98,10 +87,10 @@ fn hash_one_file(
     if !stat.is_file() {
         return None;
     }
-    hasher.update(b"F");
-    hasher.update(path_str.as_bytes());
-    hasher.update(b"\0");
-    hash_stat(hasher, stat);
+    h.update(b"F");
+    h.update(path_str.as_bytes());
+    h.update(b"\0");
+    hash_stat(h, stat);
     Some(stat.mtime_ns.max(stat.ctime_ns))
 }
 
@@ -115,50 +104,54 @@ fn hash_sorted_files(
     let mut buf = PathBuf::new();
     let mut max_ts = i128::MIN;
     if files.windows(2).all(|w| w[0] <= w[1]) {
-        for path_str in files {
-            max_ts = max_ts.max(hash_one_file(hasher, canonical_cwd, path_str, stats, &mut buf)?);
+        for p in files {
+            max_ts = max_ts.max(hash_one_file(hasher, canonical_cwd, p, stats, &mut buf)?);
         }
         return Some(max_ts);
     }
     let mut sorted: Vec<&str> = files.iter().map(String::as_str).collect();
     sorted.sort_unstable();
-    for path_str in sorted {
-        max_ts = max_ts.max(hash_one_file(hasher, canonical_cwd, path_str, stats, &mut buf)?);
+    for p in sorted {
+        max_ts = max_ts.max(hash_one_file(hasher, canonical_cwd, p, stats, &mut buf)?);
     }
     Some(max_ts)
 }
 
-fn lookup_manifest_stat(
-    candidate: &Path,
-    cwd: &Path,
-    dir_mask: Option<u32>,
-    idx: usize,
-    stats: Option<&StatMap>,
-) -> Option<crate::files::paths::FileStat> {
-    if dir_mask.is_some_and(|mask| mask & (1u32 << idx) == 0) {
-        return None;
-    }
-    let rel = candidate.strip_prefix(cwd).ok().map(|p| p.to_string_lossy());
-    lookup_stat(candidate, rel.as_deref(), stats)
-}
-
-fn hash_dir_manifests(
-    hasher: &mut blake3::Hasher,
+fn probe_dir_manifests(
     cwd: &Path,
     dir: &Path,
     stats: Option<&StatMap>,
     markers: Option<&MarkerMap>,
-    candidate: &mut PathBuf,
-) -> i128 {
+) -> Vec<(usize, FileStat)> {
     let dir_mask = markers.and_then(|map| map.get(dir).copied());
-    let mut max_ts = i128::MIN;
+    if dir_mask == Some(0) {
+        return Vec::new();
+    }
+    let mut buf = PathBuf::new();
+    MANIFEST_FILES
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !dir_mask.is_some_and(|mask| mask & (1u32 << idx) == 0))
+        .filter_map(|(idx, name)| {
+            buf.clear();
+            buf.push(dir);
+            buf.push(name);
+            let rel = buf.strip_prefix(cwd).ok().map(|p| p.to_string_lossy());
+            lookup_stat(&buf, rel.as_deref(), stats).map(|stat| (idx, stat))
+        })
+        .collect()
+}
+
+fn feed_dir_manifests(hasher: &mut blake3::Hasher, dir: &Path, hits: &[(usize, FileStat)], buf: &mut PathBuf) -> i128 {
+    let (mut max_ts, mut pos) = (i128::MIN, 0);
     for (idx, name) in MANIFEST_FILES.iter().enumerate() {
-        candidate.clear();
-        candidate.push(dir);
-        candidate.push(name);
-        let marker = lookup_manifest_stat(candidate, cwd, dir_mask, idx, stats);
+        buf.clear();
+        buf.push(dir);
+        buf.push(name);
+        let marker = hits.get(pos).filter(|(i, _)| *i == idx).map(|(_, s)| *s);
+        pos += usize::from(marker.is_some());
         hasher.update(if marker.is_some() { b"P" } else { b"A" });
-        hasher.update(candidate.to_string_lossy().as_bytes());
+        hasher.update(buf.to_string_lossy().as_bytes());
         hasher.update(b"\0");
         if let Some(stat) = marker {
             max_ts = max_ts.max(stat.mtime_ns).max(stat.ctime_ns);
@@ -178,9 +171,21 @@ fn hash_ancestor_manifests(
 ) -> i128 {
     let dirs = collect_ancestor_dirs(cwd, root, files, markers);
     hasher.update(&(dirs.len() as u64).to_le_bytes());
-    let mut candidate = PathBuf::new();
+    let parallel =
+        dirs.len() >= PARALLEL_MANIFEST_THRESHOLD && markers.is_none_or(|m| dirs.iter().any(|d| !m.contains_key(d)));
+    let probed: Vec<_> = if parallel {
+        dirs.par_iter()
+            .map(|d| probe_dir_manifests(cwd, d, stats, markers))
+            .collect()
+    } else {
+        dirs.iter()
+            .map(|d| probe_dir_manifests(cwd, d, stats, markers))
+            .collect()
+    };
+    let mut buf = PathBuf::new();
     dirs.iter()
-        .map(|d| hash_dir_manifests(hasher, cwd, d, stats, markers, &mut candidate))
+        .zip(&probed)
+        .map(|(d, hits)| feed_dir_manifests(hasher, d, hits, &mut buf))
         .max()
         .unwrap_or(i128::MIN)
 }

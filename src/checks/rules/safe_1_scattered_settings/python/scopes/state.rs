@@ -42,11 +42,12 @@ pub fn env_state_at(
     parsed: &ParsedFile,
     node: Node<'_>,
     scopes: &EnvScopes<'_>,
+    has_pytest: bool,
 ) -> (FxHashSet<String>, FxHashSet<String>, FxHashSet<String>) {
-    if is_in_pytest_hook(parsed, node) {
+    if has_pytest && is_in_pytest_hook(parsed, node) {
         return Default::default();
     }
-    let (levels, shadowed) = collect_scope_levels(parsed, node, scopes);
+    let (levels, shadowed) = collect_scope_levels(parsed, node, scopes, false);
     let active: FxHashSet<String> = levels.keys().cloned().collect();
     let proven: FxHashSet<String> = levels
         .iter()
@@ -88,29 +89,32 @@ fn merge_scope_levels(
     }
 }
 
+fn is_pytest_hook_scope(parsed: &ParsedFile, scope: Node<'_>, kind: &str, has_pytest: bool) -> bool {
+    has_pytest && kind == "function_definition" && parsed.function_name(scope).starts_with("pytest_")
+}
+
 pub(crate) fn collect_scope_levels(
     parsed: &ParsedFile,
     node: Node<'_>,
     scopes: &EnvScopes<'_>,
+    has_pytest: bool,
 ) -> (FxHashMap<String, i32>, FxHashSet<String>) {
     let mut levels = FxHashMap::default();
     let mut shadowed = block_shadowed_names(parsed, node, false);
     let mut seen = shadowed.clone();
-    for scope in ancestors(node).filter(|scope| PY_SCOPE_KINDS.contains(&scope.kind())) {
-        if scope.kind() == "function_definition" && parsed.function_name(scope).starts_with("pytest_") {
+    for scope in ancestors(node) {
+        let kind = parsed.kind_of(scope);
+        if !PY_SCOPE_KINDS.contains(&kind) {
+            continue;
+        }
+        if is_pytest_hook_scope(parsed, scope, kind, has_pytest) {
             return Default::default();
         }
-        if let Some((events, declared)) = scopes.get(&scope.id()) {
-            merge_scope_levels(
-                node,
-                events,
-                declared,
-                &mut levels,
-                &mut shadowed,
-                &mut seen,
-                scope.kind() == "module",
-            );
-        }
+        let Some((events, declared)) = scopes.get(&scope.id()) else {
+            continue;
+        };
+        let is_module = kind == "module";
+        merge_scope_levels(node, events, declared, &mut levels, &mut shadowed, &mut seen, is_module);
     }
     (levels, shadowed)
 }

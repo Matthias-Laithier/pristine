@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::probes::{CargoProbe, ScriptResolutionProbes};
 use crate::imports::edges::ImportEdge;
 
-pub const STORE_VERSION: u32 = 2;
+pub const STORE_VERSION: u32 = 3;
 pub const STORE_LIMIT_IN_BYTES: u64 = 128 * 1024 * 1024;
 pub const ENTRY_LIMIT: usize = 200_000;
 pub const EDGE_LIMIT: usize = 2_000_000;

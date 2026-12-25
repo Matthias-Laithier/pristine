@@ -2,7 +2,6 @@ use super::{HOOKS, SUITES, needs_setup};
 use super::{direct_setup, real_timers_before, scan_state};
 use crate::checks::testing::suite_a::script_scopes::{ScriptResolution, callback, framework_call};
 use crate::syntax::ParsedFile;
-use crate::syntax::calls::calls_of;
 use crate::syntax::python_scopes::ancestors;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
@@ -17,6 +16,7 @@ impl<'a> TimerProbe<'a> {
     pub(super) fn new(
         parsed: &'a ParsedFile,
         candidates: &[(Node<'a>, &'static str)],
+        hook_calls: &[Node<'a>],
         resolution: &mut ScriptResolution,
     ) -> Self {
         let enabled = needs_setup(parsed, candidates);
@@ -28,12 +28,12 @@ impl<'a> TimerProbe<'a> {
             settled: FxHashMap::default(),
         };
         if enabled {
-            probe.collect_hooks(parsed, resolution);
+            probe.collect_hooks(parsed, hook_calls, resolution);
         }
         probe
     }
-    fn collect_hooks(&mut self, parsed: &'a ParsedFile, resolution: &mut ScriptResolution) {
-        for (call, _, _) in calls_of(parsed, "call_expression") {
+    fn collect_hooks(&mut self, parsed: &'a ParsedFile, hook_calls: &[Node<'a>], resolution: &mut ScriptResolution) {
+        for &call in hook_calls {
             let Some(body) = callback(call) else {
                 continue;
             };
@@ -42,7 +42,7 @@ impl<'a> TimerProbe<'a> {
             }
             let suite = Self::suite(parsed, resolution, call);
             let owner = callback(suite).unwrap_or(suite);
-            if direct_setup(call, owner) {
+            if direct_setup(parsed, call, owner) {
                 self.hooks.push((suite, body));
             }
         }
@@ -142,6 +142,6 @@ impl<'a> TimerProbe<'a> {
     }
 }
 fn is_suite(parsed: &ParsedFile, resolution: &mut ScriptResolution, holder: Node<'_>) -> bool {
-    holder.kind() == "program"
-        || (holder.kind() == "call_expression" && framework_call(parsed, resolution, holder, SUITES))
+    parsed.kind_of(holder) == "program"
+        || (parsed.kind_of(holder) == "call_expression" && framework_call(parsed, resolution, holder, SUITES))
 }

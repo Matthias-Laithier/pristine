@@ -70,7 +70,7 @@ fn classify_file_entry(
     if walk.is_case_shadowed(rel_path) {
         return None;
     }
-    if !walk.tracked.contains(rel_path) && stack.is_file_ignored(rel_path, scratch) {
+    if !walk.is_tracked(rel_path) && stack.is_file_ignored(rel_path, scratch) {
         return None;
     }
     if is_symlink {
@@ -93,9 +93,10 @@ fn queue_if_walkable(
     rel_path: String,
     out_name: String,
     stack: &IgnoreStack,
+    walk: &WalkContext,
     output: &mut DirOutput,
 ) {
-    if is_ignored_dir(name) || stack.is_dir_ignored(&rel_path, &mut output.scratch) {
+    if is_ignored_dir(name) || walk.is_gitlink(&rel_path) || stack.is_dir_ignored(&rel_path, &mut output.scratch) {
         return;
     }
     output.pending.push(DirTask {
@@ -136,7 +137,7 @@ fn process_entry(
     let rel_path = join_rel(&task.rel_dir, &name);
     let out_name = join_rel(&task.out_dir, &name);
     if file_type.is_dir() {
-        queue_if_walkable(entry, &name, rel_path, out_name, stack, output);
+        queue_if_walkable(entry, &name, rel_path, out_name, stack, walk, output);
         return;
     }
     let is_symlink = file_type.is_symlink();

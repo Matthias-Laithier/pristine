@@ -2,181 +2,144 @@ mod locals;
 
 use std::fmt::Write as _;
 
-use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-pub(super) use locals::{collect_block_lexical_locals, collect_for_loop_locals};
+use crate::syntax::fields::child_by_field_id;
+
+pub(super) use locals::{collect_block_lexical_locals, collect_for_loop_locals, collect_pattern_names};
 pub use locals::{collect_function_locals, qualifies_script_complexity};
 
 use super::node_str;
-use super::shapes::for_each_named_child;
+use super::shapes::{ShapeTable, for_each_named_child};
 
-pub fn write_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    match node.kind() {
-        "identifier" => write_identifier(out, content, node, names),
-        "shorthand_property_identifier_pattern" => {
-            let text = node_str(content, node);
-            names.push(text);
-            put(out, text);
-            put_index(out, ":", names.len() - 1);
+struct PatternWriter<'a, 'b> {
+    out: &'b mut String,
+    text: &'a str,
+    table: &'b ShapeTable,
+    names: &'b mut Vec<&'a str>,
+}
+
+impl<'a> PatternWriter<'a, '_> {
+    fn write(&mut self, node: Node<'_>) {
+        match self.table.kind_name(node.kind_id()) {
+            "identifier" => self.write_identifier(node),
+            "shorthand_property_identifier_pattern" => self.write_shorthand(node),
+            "required_parameter" | "optional_parameter" => self.write_parameter(node),
+            "assignment_pattern" | "object_assignment_pattern" => self.write_assignment(node),
+            "pair_pattern" => self.write_pair(node),
+            "object_pattern" | "array_pattern" => self.write_group(node),
+            "rest_pattern" => self.write_rest(node),
+            kind => self.out.push_str(kind),
         }
-        "required_parameter" | "optional_parameter" => write_parameter(out, content, node, names),
-        "assignment_pattern" | "object_assignment_pattern" => write_assignment_pattern(out, content, node, names),
-        "pair_pattern" => write_pair_pattern(out, content, node, names),
-        "object_pattern" | "array_pattern" => write_group_pattern(out, content, node, names),
-        "rest_pattern" => write_rest_pattern(out, content, node, names),
-        kind => put(out, kind),
+    }
+
+    fn write_identifier(&mut self, node: Node<'_>) {
+        let ident = node_str(self.text, node);
+        if ident == "this" {
+            self.out.push_str("this");
+            return;
+        }
+        self.names.push(ident);
+        put_index(self.out, "", self.names.len() - 1);
+    }
+
+    fn write_shorthand(&mut self, node: Node<'_>) {
+        let ident = node_str(self.text, node);
+        self.names.push(ident);
+        self.out.push_str(ident);
+        put_index(self.out, ":", self.names.len() - 1);
+    }
+
+    fn write_parameter(&mut self, node: Node<'_>) {
+        if let Some(pattern) = child_by_field_id(node, self.table.field_pattern) {
+            self.write(pattern);
+        }
+        if self.table.kind_name(node.kind_id()) == "optional_parameter" {
+            self.out.push('?');
+        }
+    }
+
+    fn write_assignment(&mut self, node: Node<'_>) {
+        if let Some(left) = child_by_field_id(node, self.table.field_left) {
+            self.write(left);
+            self.out.push('=');
+        }
+    }
+
+    fn write_pair(&mut self, node: Node<'_>) {
+        if let Some(key) = child_by_field_id(node, self.table.field_key) {
+            self.out.push_str(node_str(self.text, key));
+        }
+        self.out.push(':');
+        if let Some(value) = child_by_field_id(node, self.table.field_value) {
+            self.write(value);
+        }
+    }
+
+    fn write_group(&mut self, node: Node<'_>) {
+        let is_object = self.table.kind_name(node.kind_id()) == "object_pattern";
+        self.out.push(if is_object { '{' } else { '[' });
+        let mut first = true;
+        for_each_named_child(node, |child| {
+            append_pattern(self, &mut first, child);
+        });
+        self.out.push(if is_object { '}' } else { ']' });
+    }
+
+    fn write_rest(&mut self, node: Node<'_>) {
+        self.out.push_str("...");
+        if let Some(child) = node.named_child(0) {
+            self.write(child);
+        }
     }
 }
 
-pub fn extract_params<'a>(content: &'a [u8], function: Node<'_>) -> (Vec<&'a str>, String) {
-    let is_async = has_token(content, function, "async");
-    let is_generator = function.kind().contains("generator") || has_token(content, function, "*");
+pub fn extract_params<'a>(text: &'a str, function: Node<'_>, table: &ShapeTable) -> (Vec<&'a str>, String) {
+    let is_async = has_token(text, function, "async");
+    let is_generator = table.kind_name(function.kind_id()).contains("generator") || has_token(text, function, "*");
     let mut names = Vec::new();
     let mut header = String::with_capacity(24);
     header.push_str(if is_async { "async:" } else { "sync:" });
     header.push_str(if is_generator { "gen(" } else { "fn(" });
+    let mut writer = PatternWriter {
+        out: &mut header,
+        text,
+        table,
+        names: &mut names,
+    };
     let mut first = true;
-    if let Some(formal) = function.child_by_field_name("parameters") {
-        for_each_named_child(formal, |child| {
-            append_pattern(&mut header, &mut first, content, child, &mut names);
-        });
-    } else if let Some(single) = function.child_by_field_name("parameter") {
-        append_pattern(&mut header, &mut first, content, single, &mut names);
+    if let Some(formal) = child_by_field_id(function, table.field_parameters) {
+        for_each_named_child(formal, |child| append_pattern(&mut writer, &mut first, child));
+    } else if let Some(single) = child_by_field_id(function, table.field_parameter) {
+        append_pattern(&mut writer, &mut first, single);
     }
     header.push(')');
     (names, header)
 }
 
-fn pattern_child_field(kind: &str) -> Option<&'static str> {
-    match kind {
-        "required_parameter" | "optional_parameter" => Some("pattern"),
-        "assignment_pattern" | "object_assignment_pattern" => Some("left"),
-        "pair_pattern" => Some("value"),
-        _ => None,
-    }
-}
-
-pub fn collect_pattern_names_into<'a>(content: &'a [u8], node: Option<Node<'_>>, out: &mut FxHashSet<&'a str>) {
-    let Some(node) = node else {
-        return;
-    };
-    let kind = node.kind();
-    if let Some(field) = pattern_child_field(kind) {
-        collect_pattern_names_into(content, node.child_by_field_name(field), out);
-        return;
-    }
-    match kind {
-        "identifier" => {
-            let text = node_str(content, node);
-            if text != "this" {
-                out.insert(text);
-            }
-        }
-        "shorthand_property_identifier_pattern" => {
-            out.insert(node_str(content, node));
-        }
-        "object_pattern" | "array_pattern" => {
-            for_each_named_child(node, |child| collect_pattern_names_into(content, Some(child), out));
-        }
-        "rest_pattern" if node.named_child_count() > 0 => {
-            collect_pattern_names_into(content, node.named_child(0), out);
-        }
-        _ => {}
-    }
-}
-
-pub fn collect_pattern_names<'a>(content: &'a [u8], node: Option<Node<'_>>) -> FxHashSet<&'a str> {
-    let mut out = FxHashSet::default();
-    collect_pattern_names_into(content, node, &mut out);
-    out
-}
-
-fn write_identifier<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    let text = node_str(content, node);
-    if text == "this" {
-        put(out, "this");
-        return;
-    }
-    names.push(text);
-    put_index(out, "", names.len() - 1);
-}
-
-fn write_parameter<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    if let Some(pattern) = node.child_by_field_name("pattern") {
-        write_pattern(out, content, pattern, names);
-    }
-    if node.kind() == "optional_parameter" {
-        put(out, "?");
-    }
-}
-
-fn write_assignment_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    if let Some(left) = node.child_by_field_name("left") {
-        write_pattern(out, content, left, names);
-        put(out, "=");
-    }
-}
-
-fn write_pair_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    if let Some(key) = node.child_by_field_name("key") {
-        put(out, node_str(content, key));
-    }
-    put(out, ":");
-    if let Some(value) = node.child_by_field_name("value") {
-        write_pattern(out, content, value, names);
-    }
-}
-
-fn write_group_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    let (open, close) = if node.kind() == "object_pattern" {
-        ("{", "}")
-    } else {
-        ("[", "]")
-    };
-    put(out, open);
-    let mut first = true;
-    for_each_named_child(node, |child| {
-        if !first {
-            put(out, ",");
-        }
-        first = false;
-        write_pattern(out, content, child, names);
-    });
-    put(out, close);
-}
-
-fn write_rest_pattern<'a>(out: &mut String, content: &'a [u8], node: Node<'_>, names: &mut Vec<&'a str>) {
-    put(out, "...");
-    if let Some(child) = node.named_child(0) {
-        write_pattern(out, content, child, names);
-    }
-}
-
-fn append_pattern<'a>(
-    header: &mut String,
-    first: &mut bool,
-    content: &'a [u8],
-    node: Node<'_>,
-    names: &mut Vec<&'a str>,
-) {
+fn append_pattern(writer: &mut PatternWriter<'_, '_>, first: &mut bool, node: Node<'_>) {
     if *first {
         *first = false;
     } else {
-        header.push(',');
+        writer.out.push(',');
     }
-    write_pattern(header, content, node, names);
+    writer.write(node);
 }
 
-fn has_token(content: &[u8], node: Node<'_>, token: &str) -> bool {
-    (0..node.child_count()).any(|index| {
-        node.child(index)
-            .is_some_and(|child| !child.is_named() && node_str(content, child) == token)
-    })
-}
-
-fn put(out: &mut String, text: &str) {
-    out.push_str(text);
+fn has_token(text: &str, node: Node<'_>, token: &str) -> bool {
+    let mut cursor = node.walk();
+    if !cursor.goto_first_child() {
+        return false;
+    }
+    loop {
+        let child = cursor.node();
+        if !child.is_named() && node_str(text, child) == token {
+            return true;
+        }
+        if !cursor.goto_next_sibling() {
+            return false;
+        }
+    }
 }
 
 fn put_index(out: &mut String, prefix: &str, index: usize) {

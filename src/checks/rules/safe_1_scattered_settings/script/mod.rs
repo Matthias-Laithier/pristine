@@ -44,7 +44,7 @@ fn script_binding_map(parsed: &ParsedFile, nodes: &NodeCache<'_>) -> Bindings {
 }
 
 fn has_process_source(parsed: &ParsedFile, bindings: &Bindings, has_env: bool) -> bool {
-    (has_env && parsed.text.contains("process"))
+    (has_env && super::has_process_ident(&parsed.text))
         || bindings
             .values()
             .any(|value| matches!(value.as_str(), "process/env" | "node:process/env"))
@@ -67,32 +67,89 @@ fn member_lines(
         .collect()
 }
 
-fn collect_script_reads(
-    parsed: &ParsedFile,
-    bindings: &Bindings,
-    scopes: &mut ScriptScopes,
-    table: &model::ScopeTable,
-    nodes: &NodeCache<'_>,
+struct ScriptReadInput<'a> {
+    parsed: &'a ParsedFile,
+    bindings: &'a Bindings,
+    table: &'a model::ScopeTable,
+    nodes: &'a NodeCache<'a>,
     has_env_vars: bool,
-) -> FxHashSet<usize> {
-    let (env_names, proc_names) = scope_record::all_script_env_names(table);
-    let constants = module_script_string_constants(parsed, nodes);
-    let context = ScriptReadContext {
-        has_env_vars,
-        env_names: &env_names,
-        proc_names: &proc_names,
-    };
-    let mut lines: FxHashSet<usize> =
-        flow::forwarded_process_env_lines(parsed, bindings, scopes, table, nodes, &env_names, &proc_names)
-            .into_iter()
-            .collect();
-    lines.extend(destructured_env_lines(parsed, bindings, scopes, table, nodes));
-    lines.extend(map_get_lines(parsed, bindings, scopes, table, &constants, nodes));
-    lines.extend(in_operator_lines(parsed, bindings, scopes, table, &constants, nodes));
-    lines.extend(member_lines(
-        parsed, bindings, scopes, table, nodes, &constants, context,
-    ));
-    lines
+}
+
+impl ScriptReadInput<'_> {
+    fn collect_lookup_reads(&self, scopes: &mut ScriptScopes, constants: &Bindings) -> FxHashSet<usize> {
+        let mut lines: FxHashSet<usize> = destructured_env_lines(
+            self.parsed,
+            self.bindings,
+            scopes,
+            self.table,
+            self.nodes,
+            self.has_env_vars,
+        )
+        .into_iter()
+        .collect();
+        lines.extend(map_get_lines(
+            self.parsed,
+            self.bindings,
+            scopes,
+            self.table,
+            constants,
+            self.nodes,
+            self.has_env_vars,
+        ));
+        lines
+    }
+
+    fn collect_operator_reads(&self, scopes: &mut ScriptScopes, constants: &Bindings) -> Vec<usize> {
+        in_operator_lines(
+            self.parsed,
+            self.bindings,
+            scopes,
+            self.table,
+            constants,
+            self.nodes,
+            self.has_env_vars,
+        )
+    }
+
+    fn collect_forwarded_reads(
+        &self,
+        scopes: &mut ScriptScopes,
+        env_names: &FxHashSet<String>,
+        proc_names: &FxHashSet<String>,
+    ) -> Vec<usize> {
+        flow::forwarded_process_env_lines(
+            self.parsed,
+            self.bindings,
+            scopes,
+            (self.table, self.has_env_vars),
+            self.nodes,
+            env_names,
+            proc_names,
+        )
+    }
+
+    fn collect_reads(&self, scopes: &mut ScriptScopes) -> FxHashSet<usize> {
+        let (env_names, proc_names) = scope_record::all_script_env_names(self.table);
+        let constants = module_script_string_constants(self.parsed, self.nodes);
+        let context = ScriptReadContext {
+            has_env_vars: self.has_env_vars,
+            env_names: &env_names,
+            proc_names: &proc_names,
+        };
+        let mut lines = self.collect_lookup_reads(scopes, &constants);
+        lines.extend(self.collect_operator_reads(scopes, &constants));
+        lines.extend(self.collect_forwarded_reads(scopes, &env_names, &proc_names));
+        lines.extend(member_lines(
+            self.parsed,
+            self.bindings,
+            scopes,
+            self.table,
+            self.nodes,
+            &constants,
+            context,
+        ));
+        lines
+    }
 }
 
 pub fn script_read_lines(parsed: &ParsedFile) -> Vec<usize> {
@@ -109,19 +166,19 @@ pub fn script_read_lines(parsed: &ParsedFile) -> Vec<usize> {
     let mut scopes = ScriptScopes::new();
     let table = build_script_scopes(parsed, &bindings, &mut scopes, &nodes);
     let has_env_vars = has_any_env_vars(&table);
-    let mut lines: FxHashSet<usize> = destructured_param_lines(parsed, &bindings, &mut scopes, &table, &nodes)
-        .into_iter()
-        .collect();
-    if !has_process && !has_env_vars {
-        return sorted_lines(lines);
+    let mut lines: FxHashSet<usize> =
+        destructured_param_lines(parsed, &bindings, &mut scopes, &table, &nodes, has_env_vars)
+            .into_iter()
+            .collect();
+    if has_process || has_env_vars {
+        let input = ScriptReadInput {
+            parsed,
+            bindings: &bindings,
+            table: &table,
+            nodes: &nodes,
+            has_env_vars,
+        };
+        lines.extend(input.collect_reads(&mut scopes));
     }
-    lines.extend(collect_script_reads(
-        parsed,
-        &bindings,
-        &mut scopes,
-        &table,
-        &nodes,
-        has_env_vars,
-    ));
     sorted_lines(lines)
 }

@@ -84,3 +84,46 @@ pub(crate) fn atomic_write(target: &Path, payload: &[u8]) -> std::io::Result<()>
     }
     result
 }
+
+pub(crate) fn compress_lz4(raw: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress_prepend_size(raw)
+}
+
+pub(crate) fn decompress_lz4(compressed: &[u8], max_uncompressed: u64) -> Option<Vec<u8>> {
+    let header: [u8; 4] = compressed.get(..4)?.try_into().ok()?;
+    let body = &compressed[4..];
+    let uncompressed_len = u32::from_le_bytes(header);
+    let ratio_cap = (body.len() as u64).saturating_mul(256).saturating_add(256);
+    if u64::from(uncompressed_len) > max_uncompressed.min(ratio_cap) {
+        return None;
+    }
+    lz4_flex::block::decompress(body, uncompressed_len as usize).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compress_lz4, decompress_lz4};
+
+    #[test]
+    fn lz4_roundtrip_preserves_bytes() {
+        let raw = b"pristine cache payload ".repeat(64);
+        let compressed = compress_lz4(&raw);
+        assert!(compressed.len() < raw.len());
+        assert_eq!(decompress_lz4(&compressed, raw.len() as u64), Some(raw));
+    }
+
+    #[test]
+    fn lz4_rejects_short_corrupt_and_oversized_headers() {
+        assert_eq!(decompress_lz4(&[], 1024), None);
+        assert_eq!(decompress_lz4(&[1, 2, 3], 1024), None);
+        let raw = b"hello world hello world hello world";
+        let compressed = compress_lz4(raw);
+        assert_eq!(decompress_lz4(&compressed, raw.len() as u64 - 1), None);
+        let mut forged = u32::MAX.to_le_bytes().to_vec();
+        forged.extend_from_slice(&compressed[4..]);
+        assert_eq!(decompress_lz4(&forged, 1024), None);
+        let forged_gigabyte = [0x00, 0x00, 0x00, 0x40, 0x00];
+        assert_eq!(decompress_lz4(&forged_gigabyte, 1024 * 1024 * 1024), None);
+        assert_eq!(decompress_lz4(&compressed[..compressed.len() - 1], 1024), None);
+    }
+}

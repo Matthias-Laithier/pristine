@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,21 +12,23 @@ use super::codec::{Protocol, encode_binary_batch_request, encode_binary_request,
 use super::codec::{WORKER_BIN_ENV, encode_json_request};
 
 pub(super) type Fresh = (String, Outcome, Option<[u8; 32]>);
-type WireRequest = (Vec<u8>, bool);
 
-const DEADLINE: Duration = Duration::from_secs(70);
+pub(super) const DEADLINE: Duration = Duration::from_secs(70);
+const STDOUT_BUF_CAPACITY: usize = 256 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const UNSTARTABLE_WORKER_REASON: &str = "the worker could not start";
 pub(super) const LOST_FILE_REASON: &str = "the parser crashed or timed out on this file";
 
 pub(super) struct Worker {
     pub(super) child: Child,
-    input: Option<Sender<WireRequest>>,
+    stdin: Option<ChildStdin>,
+    pending: Option<Sender<bool>>,
     replies: Receiver<Vec<Reply>>,
     reader: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     protocol: Protocol,
     configured: Option<(Vec<String>, bool)>,
+    in_flight: usize,
     healthy: bool,
 }
 
@@ -54,7 +56,8 @@ pub(super) fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.input.take();
+        self.stdin.take();
+        self.pending.take();
         if self.healthy
             && self.reader.take().is_none_or(|r| r.join().is_ok())
             && wait_for_exit(&mut self.child, SHUTDOWN_TIMEOUT)
@@ -69,18 +72,9 @@ impl Drop for Worker {
     }
 }
 
-fn exchange(
-    protocol: Protocol,
-    mut stdin: impl Write,
-    mut output: impl BufRead,
-    requests: Receiver<WireRequest>,
-    sender: Sender<Vec<Reply>>,
-) {
-    let mut buf = Vec::new();
-    for (frame, is_batch) in requests {
-        if stdin.write_all(&frame).is_err() {
-            break;
-        }
+fn read_loop(protocol: Protocol, mut output: impl BufRead, pending: Receiver<bool>, sender: Sender<Vec<Reply>>) {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    for is_batch in pending {
         let Some(replies) = read_replies(protocol, is_batch, &mut output, &mut buf) else {
             break;
         };
@@ -99,18 +93,20 @@ impl Worker {
             .spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
-        let (input, requests) = mpsc::channel::<WireRequest>();
+        let (pending, rx) = mpsc::channel::<bool>();
         let (sender, replies) = mpsc::channel();
-        let output = BufReader::new(stdout);
-        let reader = thread::Builder::new().spawn(move || exchange(protocol, stdin, output, requests, sender))?;
+        let output = BufReader::with_capacity(STDOUT_BUF_CAPACITY, stdout);
+        let reader = thread::Builder::new().spawn(move || read_loop(protocol, output, rx, sender))?;
         Ok(Self {
             child,
-            input: Some(input),
+            stdin: Some(stdin),
+            pending: Some(pending),
             replies,
             reader: Some(reader),
             #[cfg(test)]
             protocol,
             configured: None,
+            in_flight: 0,
             healthy: true,
         })
     }
@@ -146,12 +142,34 @@ impl Worker {
         Ok(frame)
     }
 
-    fn send_frame(&mut self, frame: Vec<u8>, is_batch: bool, timeout: Duration) -> io::Result<Vec<Reply>> {
+    fn write_frame(&mut self, frame: &[u8], is_batch: bool) -> io::Result<()> {
         self.healthy = false;
-        let input = self.input.as_ref().ok_or_else(|| io::Error::other("worker closed"))?;
-        input.send((frame, is_batch)).map_err(io::Error::other)?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| io::Error::other("worker closed"))?;
+        stdin.write_all(frame)?;
+        let pending = self.pending.as_ref().ok_or_else(|| io::Error::other("worker closed"))?;
+        pending.send(is_batch).map_err(io::Error::other)?;
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    fn recv_replies(&mut self, timeout: Duration) -> io::Result<Vec<Reply>> {
         let replies = self.replies.recv_timeout(timeout).map_err(io::Error::other)?;
-        self.healthy = true;
+        self.in_flight = self.in_flight.saturating_sub(1);
+        self.healthy = self.in_flight == 0;
+        Ok(replies)
+    }
+
+    pub(super) fn submit_batch(&mut self, paths: &[String], only: &[String], edges: bool) -> io::Result<()> {
+        let frame = self.encode_with_config(only, edges, |cfg| encode_binary_batch_request(paths, cfg))?;
+        self.write_frame(&frame, true)
+    }
+
+    pub(super) fn recv_batch(&mut self, expected_len: usize, timeout: Duration) -> io::Result<Vec<Reply>> {
+        let replies = self.recv_replies(timeout)?;
+        if replies.len() != expected_len {
+            self.healthy = false;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "batch reply count mismatch"));
+        }
         Ok(replies)
     }
 
@@ -165,7 +183,8 @@ impl Worker {
 
     pub(super) fn request(&mut self, path: &str, only: &[String], edges: bool, timeout: Duration) -> io::Result<Reply> {
         let frame = self.encode_single(path, only, edges)?;
-        let mut replies = self.send_frame(frame, false, timeout)?;
+        self.write_frame(&frame, false)?;
+        let mut replies = self.recv_replies(timeout)?;
         replies.pop().ok_or_else(|| io::Error::other("no reply"))
     }
 }
@@ -178,23 +197,4 @@ pub(super) fn inspect(worker: &mut Option<Worker>, path: &str, only: &[String], 
         *worker = None;
         (Outcome::Unchecked(LOST_FILE_REASON.into()), None)
     })
-}
-
-pub(super) fn inspect_batch(
-    worker: &mut Option<Worker>,
-    paths: &[String],
-    only: &[String],
-    edges: bool,
-) -> Option<Vec<Reply>> {
-    let active = worker.as_mut()?;
-    let frame = active
-        .encode_with_config(only, edges, |cfg| encode_binary_batch_request(paths, cfg))
-        .ok()?;
-    match active.send_frame(frame, true, DEADLINE) {
-        Ok(replies) if replies.len() == paths.len() => Some(replies),
-        _ => {
-            *worker = None;
-            None
-        }
-    }
 }

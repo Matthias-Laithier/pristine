@@ -4,14 +4,14 @@ use tree_sitter::Node;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::checks::testing::suite_a::script_scopes::has_script_test_suffix;
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::python_tests::is_python_test_module;
-use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, line_of, named_children};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_name, line_of, named_children};
 
 mod assertions;
 mod raising;
 mod script;
+mod script_visitor;
 #[cfg(test)]
 mod tests;
 
@@ -71,56 +71,30 @@ impl<'a> FileVisitor<'a> for RustTautologyVisitor {
     }
 }
 
-struct NonRustTautologyVisitor;
-
-impl<'a> FileVisitor<'a> for NonRustTautologyVisitor {
-    fn visit(&mut self, _parsed: &'a ParsedFile, _node: Node<'a>) {}
-
-    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        let items = match parsed.language {
-            Language::Python if is_python_test_module(parsed) => raising::dependent_assertions(parsed),
-            language if language.is_script() => script::typescript_dependent_assertions(parsed),
-            _ => Vec::new(),
-        };
-        out.extend(
-            items
-                .into_iter()
-                .map(|(node, problem)| to_finding(parsed, node, problem)),
-        );
-    }
-}
-
 fn visitor_kinds(language: Language) -> &'static [&'static str] {
     match language {
         Language::Rust => &["macro_invocation"],
-        Language::Python => &["module"],
-        lang if lang.is_script() => &["program"],
+        Language::Python => &["function_definition", "class_definition", "assert_statement", "call"],
+        lang if lang.is_script() => &["call_expression", "property_identifier"],
         _ => &[],
     }
 }
 
-fn has_script_marker(parsed: &ParsedFile) -> bool {
-    ["toBe", "toEqual", "equal", "strictEqual"]
-        .iter()
-        .any(|marker| parsed.text.contains(marker))
+fn start_rust<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
+    let bytes = parsed.bytes();
+    let may_test =
+        parsed.is_test || memmem::find(bytes, b"test").is_some() || memmem::find(bytes, b"quickcheck").is_some();
+    (may_test && memmem::find(bytes, b"assert").is_some())
+        .then(|| Box::new(RustTautologyVisitor { findings: Vec::new() }) as Box<dyn FileVisitor<'a> + 'a>)
 }
 
 fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    let bytes = parsed.bytes();
     match parsed.language {
-        Language::Rust => {
-            let may_test = parsed.is_test
-                || memmem::find(bytes, b"test").is_some()
-                || memmem::find(bytes, b"quickcheck").is_some();
-            (may_test && memmem::find(bytes, b"assert").is_some())
-                .then(|| Box::new(RustTautologyVisitor { findings: Vec::new() }) as Box<dyn FileVisitor<'a> + 'a>)
+        Language::Rust => start_rust(parsed),
+        Language::Python if parsed.is_test && memmem::find(parsed.bytes(), b"assert").is_some() => {
+            Some(raising::start_python(parsed))
         }
-        Language::Python => (parsed.is_test && memmem::find(bytes, b"assert").is_some())
-            .then(|| Box::new(NonRustTautologyVisitor) as Box<dyn FileVisitor<'a> + 'a>),
-        language if language.is_script() => {
-            (parsed.is_test && has_script_test_suffix(parsed.pure_path()) && has_script_marker(parsed))
-                .then(|| Box::new(NonRustTautologyVisitor) as Box<dyn FileVisitor<'a> + 'a>)
-        }
+        language if language.is_script() => script_visitor::start_script(parsed),
         _ => None,
     }
 }
@@ -132,12 +106,12 @@ pub fn check_dependent_oracles(parsed: &ParsedFile) -> Vec<Finding> {
 fn macro_arguments<'a>(parsed: &'a ParsedFile, invocation: Node<'_>) -> Option<Vec<&'a str>> {
     let tree = named_children(invocation)
         .into_iter()
-        .find(|node| node.kind() == "token_tree")?;
+        .find(|node| kind_name(Language::Rust, node.kind_id()) == "token_tree")?;
     let mut start = tree.start_byte() + 1;
     let mut arguments = Vec::new();
     let mut cursor = tree.walk();
     for child in tree.children(&mut cursor) {
-        if child.kind() == "," {
+        if kind_name(Language::Rust, child.kind_id()) == "," {
             arguments.push(parsed.text.get(start..child.start_byte())?.trim());
             start = child.end_byte();
         }
@@ -147,7 +121,7 @@ fn macro_arguments<'a>(parsed: &'a ParsedFile, invocation: Node<'_>) -> Option<V
 }
 
 fn rust_tautology(parsed: &ParsedFile, invocation: Node<'_>) -> Option<String> {
-    let macro_name = parsed.text_of(invocation.child_by_field_name("macro"))?;
+    let macro_name = parsed.text_of(child_by_field_id(invocation, field_ids(Language::Rust).macro_field))?;
     let name = macro_name.rsplit("::").next().unwrap_or(macro_name);
     if !matches!(name, "assert" | "debug_assert" | "assert_eq" | "debug_assert_eq") {
         return None;

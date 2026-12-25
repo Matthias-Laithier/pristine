@@ -17,7 +17,7 @@ The distributed CLI is the Cargo binary in `src/main.rs` (library root `src/lib.
 
 ## Runtime contracts
 
-- Workers run at most `--jobs N` processes, half the CPU cores by default, with binary IPC (`PRISTINE_WORKER_BIN=1`) and JSON-line `--inspect-worker` support. A crash or timeout leaves only the current file unchecked; replacement workers continue the scan.
+- Workers run at most `--jobs N` processes, matching the available CPU cores by default, with binary IPC (`PRISTINE_WORKER_BIN=1`) and JSON-line `--inspect-worker` support. A crash or timeout leaves only the current file unchecked; replacement workers continue the scan.
 - Tree-sitter grammars are bundled statically into the binary. Discovery respects exclusions and leaves out vendored directories. Missing paths are report evidence, not an aborted run.
 - Text and JSON describe the same report. `--max N` caps displayed findings while totals and triage retain full counts. Complete verification covers only enabled detected patterns; unsupported inputs and failed boundaries remain explicit verification gaps.
 - Native tools prefer exactly compatible installed binaries, otherwise verified pinned releases in a private cache. Provisioning and scanner failures are incomplete verification, never clean scans. Preserve input/output limits, finite deadlines, integrity checks, and advisory source evidence.

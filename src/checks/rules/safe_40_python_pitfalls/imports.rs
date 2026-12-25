@@ -119,8 +119,8 @@ fn inline_finding(parsed: &ParsedFile, node: Node<'_>) -> Option<Finding> {
     Some(error(parsed, CHECK_ID, line_of(node), message))
 }
 
-pub(super) fn import_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if !parsed.text.contains("import") {
+pub(super) fn import_findings(parsed: &ParsedFile, imports: &[Node<'_>]) -> Vec<Finding> {
+    if imports.is_empty() {
         return Vec::new();
     }
     let legacy = LEGACY_PACKAGES.iter().any(|package| parsed.text.contains(package));
@@ -129,7 +129,7 @@ pub(super) fn import_findings(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     let mut findings = Vec::new();
-    for node in parsed.nodes_of(&["import_statement", "import_from_statement"]) {
+    for &node in imports {
         if legacy {
             findings.extend(legacy_findings(parsed, node));
         }
