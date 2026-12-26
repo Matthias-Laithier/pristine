@@ -99,19 +99,19 @@ reason = "centralize filesystem paths"
 
 ## Performance
 
-Pristine inspects files in isolated worker processes by default. `--jobs N` limits concurrency to N file workers and defaults to the available CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Repository checks run on every scan, including when files are cached. Pass `--no-cache` to recheck every selected file.
+Pristine inspects files in isolated worker processes by default. `--jobs N` limits concurrency to N file workers and defaults to the available CPU cores, with a minimum of one. A failed or timed-out worker leaves its current file unchecked. File results in `.pristine_cache/` depend on the effective contract. Pass `--no-cache` to recheck every selected file.
 
-For trusted local sources, `pristine check --in-process --jobs 4 .` runs file checks on threads and avoids worker startup and JSON transfer. Rust panics that unwind leave the affected file unchecked. Threads share a process: a native crash or stack overflow can terminate the scan, and a blocked read or parser has no per-file timeout. Use the default workers when you need fault isolation.
+For trusted local sources, `pristine check --in-process --jobs 4 .` runs file checks on threads and avoids worker startup and binary IPC transfer. Rust panics that unwind leave the affected file unchecked. Threads share a process: a native crash or stack overflow can terminate the scan, and a blocked read or parser has no per-file timeout. Use the default workers when you need fault isolation.
 
-`--only` reuses complete cached results where available. On a miss it runs just the selected rules and their required analysis, leaving the full file cache untouched. Full scans save small edits in a bounded delta and periodically compact the cache. The import graph reuses resolved edges when the import records and resolution inputs still match. Pass `--no-cache` to bypass both stores.
+`--only` reuses complete cached results where available. On a miss it runs just the selected rules and their required analysis, leaving the full file cache untouched. Full scans save small edits in a bounded delta and periodically compact the cache. The import graph reuses resolved edges when the import records and resolution inputs still match, and unchanged full git-root scans reuse cached repository path-check results. Pass `--no-cache` to bypass all caches.
 
 | Repository | Language | Files | Lines | First run | Repeat run |
 | --- | --- | ---: | ---: | ---: | ---: |
-| requests | Python | 37 | 12k | 0.36 s | 0.19 s |
-| HTTPX | Python | 60 | 18k | 0.33 s | 0.20 s |
-| Zod | TypeScript | 520 | 92k | 0.86 s | 0.78 s |
-| TanStack Query | TypeScript | 2,225 | 253k | 1.66 s | 1.60 s |
-| Django | Python | 2,985 | 538k | 2.62 s | 2.04 s |
+| requests | Python | 37 | 12k | 0.22 s | 0.03 s |
+| HTTPX | Python | 60 | 18k | 0.13 s | 0.03 s |
+| Zod | TypeScript | 527 | 108k | 0.47 s | 0.07 s |
+| TanStack Query | TypeScript | 2,306 | 279k | 1.44 s | 0.19 s |
+| Django | Python | 2,985 | 564k | 2.51 s | 0.24 s |
 
 ## License
 
