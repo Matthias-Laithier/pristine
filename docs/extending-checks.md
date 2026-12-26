@@ -96,11 +96,23 @@ checks can borrow `import_bindings_ref()` and `all_parameter_names_ref()`.
 Rust checks can use `RustResolver` for scoped imports. JavaScript and TypeScript
 test rules share `script_test_semantics()`.
 
+Keep `prefilter`, `start`, and `visit` free of `parsed.has_kind(...)`,
+`parsed.nodes_of(...)`, and lazy semantic queries that initialize `CsrIndex`:
+the shared visitor walk populates `CsrIndex` at the end of the pass, so defer
+index-backed or binding-backed work to `finish()` (`src/engine/visitor_csr_tests.rs`
+enforces this). In hot loops, prefer `parsed.kind_of(node)` / `kind_id_for`,
+`field_ids(lang)` + `child_by_field_id`, and `kind_table(lang).is_leaf(id)` over
+`node.kind()`, `child_by_field_name`, and repeated `node.parent()` walks, and
+let `AhoCorasick` pick its default SIMD engine rather than forcing `DFA` on
+small pattern sets.
+
 ## A rule for paths or multiple files
 
-A `PathCheck` runs once per scan, including on cache hits. Its language list
-informs the catalog. Use `SOURCE_LANGUAGES` or a slice of lowercase names:
-`python`, `javascript`, `typescript`, `rust`, `sql`. The check itself selects relevant paths from `ctx.files`.
+A `PathCheck` runs once per scan (reused from `PathCheckCache` on unchanged full
+git-root warm scans). Its language list informs the catalog. Use `SOURCE_LANGUAGES`
+or a slice of lowercase names: `python`, `javascript`, `typescript`, `rust`, `sql`.
+The check itself selects relevant paths from `ctx.files`. Memoize repeated
+filesystem probes across files so monorepos do not trigger per-file `stat` storms.
 Use `&[]` for language-independent checks, as in [asset placement](../src/checks/rules/str_7_asset_placement/mod.rs).
 
 ```rust

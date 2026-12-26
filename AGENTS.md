@@ -28,6 +28,11 @@ The distributed CLI is the Cargo binary in `src/main.rs` (library root `src/lib.
 2. Metadata names actual languages, patterns, and exemptions; it does not claim whole-field coverage.
 3. Test observable behavior and boundaries through colocated Rust unit tests, `RUST_COVERAGE`, and end-to-end CLI integration tests in `tests/cli/`. Keep tests deterministic, with independent expected results.
 4. For new detection behavior, run it on several real repositories and inspect every finding. Favor precision over recall; uncertain cases remain unverified rather than becoming false positives.
+5. Keep hot-path performance invariants intact:
+   - `VisitorFileCheck` `prefilter`, `start`, and `visit` must not call `parsed.has_kind(...)`, `parsed.nodes_of(...)`, or lazy semantic queries that initialize `CsrIndex` — defer those to `finish()` so `VisitorPlan::dispatch_walk` seeds `CsrIndex` in one pass (enforced by `src/engine/visitor_csr_tests.rs`).
+   - Prefer `parsed.kind_of(node)` / `kind_id_for`, `field_ids(lang)` + `child_by_field_id`, and `kind_table(lang).is_leaf(id)` over `node.kind()`, `child_by_field_name`, and blind `goto_first_child()` in hot loops; avoid `node.parent()` root walks inside per-node loops (track ancestors in DFS preorder or gate cheaply first).
+   - Leave `AhoCorasick` on default kind selection (do not force `AhoCorasickKind::DFA` on small pattern sets so it uses SIMD `Teddy` and avoids per-worker DFA startup cost).
+   - Memoize repeated filesystem probes across files in `PathCheck`s, and bump cache format versions when changing persisted `OutcomeCache` / `PathCheckCache` / `GraphEdgeCache` schemas.
 
 ## Quality gate and pins
 
