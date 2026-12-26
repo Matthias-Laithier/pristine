@@ -4,7 +4,8 @@ use std::num::NonZeroU16;
 use tree_sitter::{Node, TreeCursor};
 
 use super::collect_import_nodes;
-use crate::syntax::{ParsedFile, node_text};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{Language, ParsedFile, node_text};
 
 struct ImportFields {
     name: Option<NonZeroU16>,
@@ -15,14 +16,14 @@ struct ImportFields {
 }
 
 impl ImportFields {
-    fn for_node(node: Node<'_>) -> Self {
-        let language = node.language();
+    fn for_node(_node: Node<'_>) -> Self {
+        let ids = field_ids(Language::Python);
         Self {
-            name: language.field_id_for_name("name"),
-            alias: language.field_id_for_name("alias"),
-            module_name: language.field_id_for_name("module_name"),
-            import_statement_kind: language.id_for_node_kind("import_statement", true),
-            dotted_name_kind: language.id_for_node_kind("dotted_name", true),
+            name: ids.name,
+            alias: ids.alias,
+            module_name: ids.module_name,
+            import_statement_kind: crate::syntax::kind_id_for(Language::Python, "import_statement"),
+            dotted_name_kind: crate::syntax::kind_id_for(Language::Python, "dotted_name"),
         }
     }
 }
@@ -112,6 +113,9 @@ fn compute_import_bindings(text: &str, imports: Vec<Node<'_>>) -> HashMap<String
 
 pub fn import_bindings_ref(source: &ParsedFile) -> &HashMap<String, String> {
     source.import_bindings.get_or_init(|| {
+        if !source.text.contains("import") {
+            return HashMap::new();
+        }
         let nodes = if source.csr.get().is_some() {
             source.nodes_of(super::IMPORT_KINDS)
         } else {
@@ -164,6 +168,9 @@ fn compute_imported_names(text: &str, imports: Vec<Node<'_>>) -> HashSet<String>
 
 pub fn imported_names_ref(source: &ParsedFile) -> &HashSet<String> {
     source.imported_names.get_or_init(|| {
+        if !source.text.contains("import") {
+            return HashSet::new();
+        }
         let nodes = if source.csr.get().is_some() {
             source.nodes_of(super::IMPORT_KINDS)
         } else {
@@ -182,9 +189,9 @@ pub fn imported_names_in(text: &str, source: Node<'_>) -> HashSet<String> {
 }
 
 pub fn local_name(text: &str, name: Node<'_>) -> String {
-    let bound = name
-        .child_by_field_name("alias")
-        .or_else(|| name.child_by_field_name("name"))
+    let ids = field_ids(Language::Python);
+    let bound = child_by_field_id(name, ids.alias)
+        .or_else(|| child_by_field_id(name, ids.name))
         .unwrap_or(name);
     node_text(text, bound).split('.').next().unwrap_or("").to_string()
 }

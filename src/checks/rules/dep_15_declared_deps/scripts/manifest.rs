@@ -4,9 +4,9 @@ use std::sync::{Arc, LazyLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::imports::paths::{dirname, join, normpath};
-use crate::imports::script_imports::targets::candidate_paths;
-use crate::imports::script_imports::tsconfig_loader::{TsPathConfig, TsPathRule};
+use super::alias::LocalTargetCache;
+use crate::imports::paths::{dirname, join};
+use crate::imports::script_imports::tsconfig_loader::TsPathConfig;
 
 const NODE_BUILTIN_NAMES: &str = concat!(
     "assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks ",
@@ -25,6 +25,7 @@ pub(super) struct PackageDeps {
 pub(super) struct ScriptContext {
     pub(super) deps: Arc<PackageDeps>,
     pub(super) config: Option<TsPathConfig>,
+    pub(super) local_targets: LocalTargetCache,
 }
 
 fn dep_keys(data: &serde_json::Map<String, serde_json::Value>, key: &str) -> FxHashSet<String> {
@@ -162,37 +163,4 @@ pub(super) fn unresolved_package<'a>(specifier: &'a str, context: &ScriptContext
     let package_ref: &str = package.as_ref();
     let deps = context.deps.as_ref();
     (package_ref != deps.name.as_str() && !deps.runtime.contains(package_ref)).then_some(package)
-}
-
-fn has_local_target(base: &str, targets: impl IntoIterator<Item = String>) -> bool {
-    targets.into_iter().any(|target| {
-        let candidate = normpath(&join(base, &target));
-        candidate_paths(&candidate).iter().any(|path| Path::new(path).is_file())
-    })
-}
-
-fn matches_ts_rule(specifier: &str, rule: &TsPathRule) -> bool {
-    if rule.pattern == "*" {
-        return has_local_target(
-            &rule.base_dir,
-            rule.targets.iter().map(|target| target.replacen('*', specifier, 1)),
-        );
-    }
-    if !rule.has_wildcard {
-        return specifier == rule.pattern;
-    }
-    specifier.starts_with(&rule.prefix)
-        && specifier.ends_with(&rule.suffix)
-        && specifier.chars().count() >= rule.prefix.chars().count() + rule.suffix.chars().count()
-}
-
-pub(super) fn is_alias(specifier: &str, context: &ScriptContext) -> bool {
-    let Some(config) = context.config.as_ref() else {
-        return false;
-    };
-    config.rules.iter().any(|rule| matches_ts_rule(specifier, rule))
-        || config
-            .base_dirs
-            .iter()
-            .any(|base| has_local_target(base, [specifier.to_string()]))
 }

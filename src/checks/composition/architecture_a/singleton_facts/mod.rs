@@ -33,13 +33,15 @@ pub(crate) use file_facts::{Outcomes, is_skipped};
 pub(crate) use rust_facts::is_rust_eligible;
 pub(crate) use sites::{InputLanguages, SCRIPT_SUFFIXES, Sites, collect_sites};
 
+fn script_facts(parsed: &ParsedFile) -> Option<SingletonFacts> {
+    is_script_eligible(&parsed.path).then(|| extract_script_singletons(&parsed.text))
+}
+
 pub fn extract_singleton_facts_from_parsed(parsed: &ParsedFile) -> Option<SingletonFacts> {
     match parsed.language {
         Language::Python => is_eligible(&parsed.path).then(|| extract_parsed(parsed)),
         Language::Rust => (is_rust_eligible(&parsed.path) && !parsed.is_test).then(|| extract_rust_singletons(parsed)),
-        language if language.is_script() => {
-            is_script_eligible(&parsed.path).then(|| extract_script_singletons(&parsed.text))
-        }
+        language if language.is_script() => script_facts(parsed),
         _ => None,
     }
 }

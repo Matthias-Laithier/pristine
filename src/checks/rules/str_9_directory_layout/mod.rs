@@ -1,5 +1,6 @@
 mod cache;
 mod counts;
+mod fast_root;
 mod repository;
 #[cfg(test)]
 mod repository_tests;

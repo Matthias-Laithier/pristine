@@ -71,14 +71,13 @@ fn record_pipe(parsed: &ParsedFile, call: Node<'_>, arguments: &[Node<'_>], pipe
     }
 }
 
-pub(super) fn subprocess_findings(parsed: &ParsedFile, bindings: &Bindings) -> Vec<Finding> {
+pub(super) fn subprocess_findings(parsed: &ParsedFile, bindings: &Bindings, calls: &[Node<'_>]) -> Vec<Finding> {
     if !parsed.text.contains("subprocess") && !parsed.text.contains("Popen") {
         return Vec::new();
     }
-    let calls = parsed.nodes_of(&["call"]);
     let mut findings = Vec::new();
     let mut pipes: PipeVariables = FxHashMap::default();
-    for &call in &calls {
+    for &call in calls {
         let raw = callee_of(parsed, call);
         let qualified = qualified_callee(raw.as_ref(), bindings).unwrap_or_else(|| raw.into_owned());
         if qualified == "subprocess.run" {

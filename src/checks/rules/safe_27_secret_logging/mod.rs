@@ -8,11 +8,12 @@ mod tests;
 
 use std::sync::LazyLock;
 
+use memchr::{memchr, memmem};
 use regex::Regex;
 use tree_sitter::Node;
 
 use crate::checks::boundaries::data_flow::common::finding_at;
-use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
+use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
@@ -49,6 +50,9 @@ const PY_LOG_METHODS: &[&str] = &[
 ];
 const SCRIPT_LOG_RECEIVERS: &[&str] = &["console", "logger", "log"];
 const SCRIPT_LOG_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
+const PY_KINDS: &[&str] = &["call"];
+const RUST_KINDS: &[&str] = &["macro_invocation"];
+const SCRIPT_KINDS: &[&str] = &["call_expression"];
 
 static SECRET_HINT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
@@ -57,15 +61,22 @@ static SECRET_HINT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-pub const CHECK: FileCheck = FileCheck {
-    check_id: CHECK_ID,
-    anchor: FindingScope::Line,
-    title: "Sensitive Data in Logs",
-    summary: "Logging full os.environ / process.env / std::env::vars() maps or secret-named identifiers, attributes, \
-              object properties, and method calls via Python logging/print, JS/TS console/logger, or Rust log/tracing \
-              macros. Redaction/boolean/len helpers and tests are exempt.",
-    languages: CheckLanguages::All,
-    run: check_secret_logging,
+pub const CHECK: VisitorFileCheck = VisitorFileCheck {
+    check: FileCheck {
+        check_id: CHECK_ID,
+        anchor: FindingScope::Line,
+        title: "Sensitive Data in Logs",
+        summary: "Logging full os.environ / process.env / std::env::vars() maps or secret-named identifiers, attributes, \
+                  object properties, and method calls via Python logging/print, JS/TS console/logger, or Rust log/tracing \
+                  macros. Redaction/boolean/len helpers and tests are exempt.",
+        languages: CheckLanguages::All,
+        run: check_secret_logging,
+    },
+    visitor: NodeVisitor::Stateless {
+        kinds: visitor_kinds,
+        prefilter: may_have_log_call,
+        visit: visit_node,
+    },
 };
 
 #[cfg(test)]
@@ -78,21 +89,31 @@ type LogMatcher = fn(&ParsedFile, Node<'_>) -> bool;
 type Hint = fn(&str) -> bool;
 type Detector = fn(&ParsedFile, Node<'_>) -> Option<String>;
 
+fn visitor_kinds(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::Python => PY_KINDS,
+        Language::Rust => RUST_KINDS,
+        _ if language.is_script() => SCRIPT_KINDS,
+        _ => &[],
+    }
+}
+
 fn may_have_log_call(parsed: &ParsedFile) -> bool {
     if parsed.is_test {
         return false;
     }
-    let text = &parsed.text;
+    let bytes = parsed.bytes();
     if parsed.language == Language::Python {
-        return parsed.has_kind("call")
-            && (text.contains("logger") || text.contains("logging") || text.contains("print") || text.contains("log"));
+        return memchr(b'(', bytes).is_some()
+            && (memmem::find(bytes, b"log").is_some() || memmem::find(bytes, b"print").is_some());
     }
     if parsed.language == Language::Rust {
-        return parsed.has_kind("macro_invocation") && (text.contains("log") || text.contains("tracing"));
+        return memchr(b'!', bytes).is_some()
+            && (memmem::find(bytes, b"log").is_some() || memmem::find(bytes, b"tracing").is_some());
     }
     parsed.language.is_script()
-        && parsed.has_kind("call_expression")
-        && (text.contains("console") || text.contains("logger") || text.contains("log"))
+        && memchr(b'(', bytes).is_some()
+        && (memmem::find(bytes, b"console").is_some() || memmem::find(bytes, b"log").is_some())
 }
 
 fn call_finding(
@@ -106,10 +127,7 @@ fn call_finding(
         return None;
     }
     let arguments = call.child_by_field_name("arguments")?;
-    if arguments.named_child_count() == 0 {
-        return None;
-    }
-    if !hint(parsed.text_of(Some(arguments)).unwrap_or("")) {
+    if arguments.named_child_count() == 0 || !hint(parsed.text_of(Some(arguments)).unwrap_or("")) {
         return None;
     }
     let leaked = names::iter_arg_values(parsed, arguments)
@@ -124,39 +142,29 @@ fn call_finding(
     ))
 }
 
-fn collect_findings(
-    parsed: &ParsedFile,
-    call_kind: &str,
-    is_log: LogMatcher,
-    hint: Hint,
-    detect: Detector,
-) -> Vec<Finding> {
-    parsed
-        .nodes_of(&[call_kind])
-        .into_iter()
-        .filter_map(|call| call_finding(parsed, call, is_log, hint, detect))
-        .collect()
-}
-
-fn check_secret_logging(parsed: &ParsedFile) -> Vec<Finding> {
-    if !may_have_log_call(parsed) {
-        return Vec::new();
-    }
-    match parsed.language {
-        Language::Python => collect_findings(
+fn visit_node(parsed: &ParsedFile, node: Node<'_>, out: &mut Vec<Finding>) {
+    let found = match parsed.language {
+        Language::Python => call_finding(
             parsed,
-            "call",
+            node,
             python::is_log_call,
             python::args_hint,
             python::node_secret,
         ),
-        Language::Rust => rust::sensitive_logging(parsed),
-        _ => collect_findings(
+        Language::Rust => rust::macro_finding(parsed, node),
+        _ => call_finding(
             parsed,
-            "call_expression",
+            node,
             script::is_log_call,
             script::args_hint,
             script::node_secret,
         ),
+    };
+    if let Some(finding) = found {
+        out.push(finding);
     }
+}
+
+fn check_secret_logging(parsed: &ParsedFile) -> Vec<Finding> {
+    CHECK.visitor.run(parsed)
 }

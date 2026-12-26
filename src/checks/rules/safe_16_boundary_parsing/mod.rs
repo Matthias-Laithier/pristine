@@ -67,27 +67,34 @@ mod zod;
 mod zod_boundaries;
 fn python_may_parse(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
+    if parsed.is_test || !text.contains("def") {
+        return false;
+    }
+    let has_json = text.contains("json");
+    let has_dict = ["dict", "Dict", "Mapping"].iter().any(|token| text.contains(token));
+    if !has_json && !has_dict {
+        return false;
+    }
     let decorated = parsed.has_kind("decorated_definition");
-    let dict_tokens = ["dict", "Dict", "Mapping"].iter().any(|token| text.contains(token));
-    let json_work = text.contains("json") && (parsed.has_kind("assignment") || decorated);
-    parsed.has_kind("function_definition") && !parsed.is_test && (json_work || (decorated && dict_tokens))
+    let json_work = has_json && (decorated || parsed.has_kind("assignment"));
+    (json_work || (decorated && has_dict)) && parsed.has_kind("function_definition")
 }
 fn has_any_findings(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
-    parsed.has_kind("call_expression")
-        && text.contains("any")
+    text.contains("any")
         && (text.contains(".any") || text.contains("z.") || text.contains("zod"))
+        && parsed.has_kind("call_expression")
 }
 fn has_assertion_findings(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
-    (parsed.has_kind("as_expression") || parsed.has_kind("type_assertion"))
-        && SCRIPT_BOUNDARY_TOKENS.iter().any(|token| text.contains(token))
+    SCRIPT_BOUNDARY_TOKENS.iter().any(|token| text.contains(token))
+        && (parsed.has_kind("as_expression") || parsed.has_kind("type_assertion"))
 }
 fn has_typed_json(parsed: &ParsedFile) -> bool {
     let text = &parsed.text;
-    parsed.has_kind("type_annotation") && (text.contains("json") || text.contains("JSON"))
+    (text.contains("json") || text.contains("JSON")) && parsed.has_kind("type_annotation")
 }
-fn parse_callees(parsed: &ParsedFile) -> Vec<usize> {
+fn parse_statements(parsed: &ParsedFile) -> Vec<Node<'_>> {
     if !parsed.text.contains("parse") {
         return Vec::new();
     }
@@ -103,14 +110,13 @@ fn parse_callees(parsed: &ParsedFile) -> Vec<usize> {
                     .contains("parse"))
                 && parse_callee(parsed, *node).is_some()
         })
-        .map(|node| node.start_byte())
         .collect()
 }
-fn scan_flags(parsed: &ParsedFile) -> (bool, ScriptScanFlags) {
+fn scan_flags(parsed: &ParsedFile) -> (bool, ScriptScanFlags<'_>) {
     let flags = ScriptScanFlags {
         has_assertions: has_assertion_findings(parsed),
         has_typed_json: has_typed_json(parsed),
-        parse_callees: parse_callees(parsed),
+        parse_statements: parse_statements(parsed),
     };
     (has_any_findings(parsed), flags)
 }
@@ -119,7 +125,7 @@ fn script_boundary_parsing(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
         return;
     }
     let (has_any, flags) = scan_flags(parsed);
-    let aliases = if has_any || !flags.parse_callees.is_empty() {
+    let aliases = if has_any || !flags.parse_statements.is_empty() {
         zod_aliases(parsed)
     } else {
         Names::default()
@@ -127,7 +133,7 @@ fn script_boundary_parsing(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     if has_any {
         zod_any_findings(parsed, &aliases, findings);
     }
-    if flags.has_assertions || !flags.parse_callees.is_empty() {
+    if flags.has_assertions || !flags.parse_statements.is_empty() {
         scoped_boundary_findings(parsed, &aliases, &flags, findings);
     } else if flags.has_typed_json {
         extend_findings(parsed.nodes_of(&["variable_declarator"]), findings, |node| {
@@ -163,10 +169,10 @@ fn check_boundary_parsing(parsed: &ParsedFile) -> Vec<Finding> {
 
 pub(super) type Bindings = FxHashMap<String, String>;
 pub(super) type Names = FxHashSet<String>;
-pub(super) struct ScriptScanFlags {
+pub(super) struct ScriptScanFlags<'a> {
     pub(super) has_assertions: bool,
     pub(super) has_typed_json: bool,
-    pub(super) parse_callees: Vec<usize>,
+    pub(super) parse_statements: Vec<Node<'a>>,
 }
 pub(super) fn error_at(parsed: &ParsedFile, line: usize, message: impl Into<String>) -> Finding {
     Finding::code(&parsed.path, line, CHECK_ID, Severity::Error, message)

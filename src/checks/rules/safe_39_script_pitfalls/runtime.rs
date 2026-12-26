@@ -40,25 +40,24 @@ fn first_arg(node: Node<'_>) -> Option<Node<'_>> {
         .flatten()
 }
 
-pub(super) fn foreach_findings(parsed: &ParsedFile) -> Vec<Finding> {
+pub(super) fn foreach_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
     if !parsed.text.contains("forEach") || !parsed.text.contains("async") {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["call_expression"])
-        .into_iter()
+    calls
+        .iter()
+        .copied()
         .filter(|call| method_name(parsed, *call) == Some("forEach") && is_async_callback(first_arg(*call)))
         .map(|call| error(parsed, CHECK_ID, line_of(call), FOREACH_MSG))
         .collect()
 }
 
-pub(super) fn promise_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if !parsed.text.contains("Promise") || !parsed.text.contains("async") {
+pub(super) fn promise_findings(parsed: &ParsedFile, news: &[Node<'_>]) -> Vec<Finding> {
+    if news.is_empty() {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["new_expression"])
-        .into_iter()
+    news.iter()
+        .copied()
         .filter(|expression| {
             constructor_name(parsed, *expression) == Some("Promise") && is_async_callback(first_arg(*expression))
         })
@@ -85,13 +84,13 @@ fn is_dynamic_import(parsed: &ParsedFile, call: Node<'_>) -> bool {
         .is_some_and(|object| parsed.node_text(object).contains("import("))
 }
 
-pub(super) fn silent_catch_findings(parsed: &ParsedFile) -> Vec<Finding> {
+pub(super) fn silent_catch_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
     if !parsed.text.contains(".catch(") {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["call_expression"])
-        .into_iter()
+    calls
+        .iter()
+        .copied()
         .filter(|call| method_name(parsed, *call) == Some("catch") && !is_dynamic_import(parsed, *call))
         .filter(|call| is_silent_catch_handler(first_arg(*call)))
         .map(|call| warning(parsed, CHECK_ID, line_of(call), SILENT_CATCH_MSG))
@@ -157,12 +156,12 @@ fn lost_cause_throws(parsed: &ParsedFile, body: Node<'_>, error_name: &str) -> V
         .collect()
 }
 
-pub(super) fn error_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if !parsed.text.contains("catch") {
+pub(super) fn error_findings(parsed: &ParsedFile, catches: &[Node<'_>]) -> Vec<Finding> {
+    if catches.is_empty() {
         return Vec::new();
     }
     let mut findings = Vec::new();
-    for clause in parsed.nodes_of(&["catch_clause"]) {
+    for &clause in catches {
         let Some(parameter) = clause.child_by_field_name("parameter") else {
             continue;
         };

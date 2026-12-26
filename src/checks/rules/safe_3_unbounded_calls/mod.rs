@@ -2,6 +2,7 @@ mod python;
 mod python_calls;
 mod rust;
 mod rust_timeout;
+mod script_browser;
 mod scripts;
 
 #[cfg(test)]

@@ -1,24 +1,60 @@
+use std::num::NonZeroU16;
 use std::sync::OnceLock;
 
 use crate::syntax::Language;
+use crate::syntax::fields::field_ids;
+use crate::syntax::kinds::is_guaranteed_leaf;
 
-use super::{classify, kind_flags};
+use super::super::super::structural::{MINIMUM_FLAT_STATEMENTS, MINIMUM_STATEMENTS};
+use super::{KIND_BOUNDARY, KIND_CONTROL_FLOW, KIND_LEAF, KIND_STATEMENT, classify, kind_flags};
+
+pub enum ChildTag {
+    None,
+    Fixed(Box<[u8]>),
+    Leaf(Box<[u8]>),
+    Branch(Box<[u8]>),
+}
+
+#[derive(Default)]
+pub(in super::super) struct Complexity {
+    statements: usize,
+    has_branch: bool,
+    pub(super) boundary_depth: usize,
+}
+
+impl Complexity {
+    pub(in super::super) fn record(&mut self, flags: u32) {
+        if self.boundary_depth != 0 {
+            return;
+        }
+        if flags & KIND_STATEMENT != 0 {
+            self.statements += 1;
+        }
+        if flags & KIND_CONTROL_FLOW != 0 {
+            self.has_branch = true;
+        }
+    }
+
+    pub(in super::super) fn qualified(&self) -> bool {
+        (self.has_branch && self.statements >= MINIMUM_STATEMENTS) || self.statements >= MINIMUM_FLAT_STATEMENTS
+    }
+}
 
 pub struct ShapeTable {
-    fixed: Vec<Option<Box<[u8]>>>,
-    leaf: Vec<Option<Box<[u8]>>>,
-    branch: Vec<Option<Box<[u8]>>>,
+    tags: Vec<ChildTag>,
     flags: Vec<u32>,
     names: Vec<String>,
     stmt_block_id: i32,
     stmt_tag: Vec<u8>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum TagRef {
-    Fixed(usize),
-    Leaf(usize),
-    Branch(usize),
+    pub field_name: Option<NonZeroU16>,
+    pub field_parameter: Option<NonZeroU16>,
+    pub field_parameters: Option<NonZeroU16>,
+    pub field_body: Option<NonZeroU16>,
+    pub field_left: Option<NonZeroU16>,
+    pub field_key: Option<NonZeroU16>,
+    pub field_value: Option<NonZeroU16>,
+    pub field_pattern: Option<NonZeroU16>,
+    pub field_kind: Option<NonZeroU16>,
 }
 
 impl ShapeTable {
@@ -38,25 +74,8 @@ impl ShapeTable {
         &self.stmt_tag
     }
 
-    pub(super) fn child_tag(&self, kind_id: usize) -> Option<TagRef> {
-        if matches!(self.fixed.get(kind_id), Some(Some(_))) {
-            return Some(TagRef::Fixed(kind_id));
-        }
-        if matches!(self.leaf.get(kind_id), Some(Some(_))) {
-            return Some(TagRef::Leaf(kind_id));
-        }
-        if matches!(self.branch.get(kind_id), Some(Some(_))) {
-            return Some(TagRef::Branch(kind_id));
-        }
-        None
-    }
-
-    pub(super) fn tag(&self, reference: TagRef) -> &[u8] {
-        match reference {
-            TagRef::Fixed(index) => self.fixed[index].as_deref().unwrap_or_default(),
-            TagRef::Leaf(index) => self.leaf[index].as_deref().unwrap_or_default(),
-            TagRef::Branch(index) => self.branch[index].as_deref().unwrap_or_default(),
-        }
+    pub(in super::super) fn child_tag(&self, kind_id: usize) -> &ChildTag {
+        self.tags.get(kind_id).unwrap_or(&ChildTag::None)
     }
 }
 
@@ -81,20 +100,28 @@ fn table_lock(language: Language) -> &'static OnceLock<ShapeTable> {
 
 fn build_table(language: Language) -> ShapeTable {
     let ts_language = language.ts_language();
+    let fields = field_ids(language);
     let count = ts_language.node_kind_count();
     let mut table = ShapeTable {
-        fixed: vec![None; count],
-        leaf: vec![None; count],
-        branch: vec![None; count],
+        tags: (0..count).map(|_| ChildTag::None).collect(),
         flags: vec![0u32; count],
         names: kind_names(&ts_language, count),
         stmt_block_id: -1,
         stmt_tag: Vec::new(),
+        field_name: fields.name,
+        field_parameter: fields.parameter,
+        field_parameters: fields.parameters,
+        field_body: fields.body,
+        field_left: fields.left,
+        field_key: fields.key,
+        field_value: fields.value,
+        field_pattern: fields.pattern,
+        field_kind: fields.kind,
     };
-    classify_kinds(&ts_language, &mut table);
+    classify_kinds(language, &ts_language, &mut table);
     let found = ts_language.id_for_node_kind("statement_block", true);
     table.stmt_block_id = if found == 0 { -1 } else { i32::from(found) };
-    table.stmt_tag = block_tag(&table.branch, table.stmt_block_id);
+    table.stmt_tag = block_tag(&table.tags, table.stmt_block_id);
     table.names.shrink_to_fit();
     table
 }
@@ -110,26 +137,32 @@ fn kind_names(language: &tree_sitter::Language, count: usize) -> Vec<String> {
         .collect()
 }
 
-fn classify_kinds(language: &tree_sitter::Language, table: &mut ShapeTable) {
+fn classify_kinds(lang: Language, language: &tree_sitter::Language, table: &mut ShapeTable) {
+    let leaf_non_meta = KIND_STATEMENT | KIND_CONTROL_FLOW | KIND_BOUNDARY;
     for kind_id in 0..table.flags.len() {
         let Some(kind) = language.node_kind_for_id(kind_id as u16) else {
             continue;
         };
-        table.flags[kind_id] = kind_flags(kind);
-        let (fixed_tag, leaf_tag, branch_tag) = classify(language, kind_id as u16, kind);
-        table.fixed[kind_id] = fixed_tag;
-        table.leaf[kind_id] = leaf_tag;
-        table.branch[kind_id] = branch_tag;
+        let leaf = if is_guaranteed_leaf(lang, kind_id as u16) {
+            KIND_LEAF
+        } else {
+            0
+        };
+        let flags = kind_flags(kind) | leaf;
+        table.flags[kind_id] = flags;
+        table.tags[kind_id] = match classify(language, kind_id as u16, kind) {
+            ChildTag::Branch(bytes) if leaf != 0 && flags & leaf_non_meta == 0 => ChildTag::Leaf(bytes),
+            other => other,
+        };
     }
 }
 
-fn block_tag(branch: &[Option<Box<[u8]>>], stmt_block_id: i32) -> Vec<u8> {
+fn block_tag(tags: &[ChildTag], stmt_block_id: i32) -> Vec<u8> {
     if stmt_block_id < 0 {
         return b"(statement_block\x00".to_vec();
     }
-    branch
-        .get(stmt_block_id as usize)
-        .and_then(|tag| tag.as_ref())
-        .map(|tag| tag.to_vec())
-        .unwrap_or_else(|| b"(statement_block\x00".to_vec())
+    match tags.get(stmt_block_id as usize) {
+        Some(ChildTag::Branch(tag)) => tag.to_vec(),
+        _ => b"(statement_block\x00".to_vec(),
+    }
 }

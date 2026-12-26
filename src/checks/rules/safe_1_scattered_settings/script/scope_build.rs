@@ -1,69 +1,18 @@
 use super::super::branches::script_event_order;
 use super::flow::{env_expr_level, object_assign_target_and_sources};
-use super::imports::owner_scope;
 use super::model::{
     Bindings, BuildContext, DECLARING_SCOPES, ENV_NONE, EnvState, HANDLER_KINDS, ParamContext, ScopeTable,
-    ScopeTimeline, script_state_at,
+    ScopeTimeline, script_state_if_any,
 };
+use super::scope_names::{seed_named_declarations, seed_scope_declarations, seed_variable_names};
 use super::scope_record::{append_to_declaring_scope, record_assignment, record_declarator, record_for_in_clear};
 use super::seed_fn_param_events;
 use crate::checks::rules::safe_1_scattered_settings::shared::NodeCache;
-use crate::clients::script_calls::{ScriptScopes, bound_names};
+use crate::clients::script_calls::ScriptScopes;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
-fn declaration_target(scope: Node<'_>) -> Option<Node<'_>> {
-    if FUNCTION_KINDS.contains(&scope.kind()) {
-        return scope
-            .child_by_field_name("parameters")
-            .or_else(|| scope.child_by_field_name("parameter"));
-    }
-    let field = match scope.kind() {
-        "catch_clause" => "parameter",
-        "for_in_statement" => "left",
-        _ => return None,
-    };
-    scope.child_by_field_name(field)
-}
-fn seed_scope_declarations(parsed: &ParsedFile, table: &mut ScopeTable, scope: Node<'_>) {
-    let for_kind = if scope.kind() == "for_in_statement" {
-        parsed.text_of(scope.child_by_field_name("kind"))
-    } else {
-        Some("")
-    };
-    let owner = if for_kind == Some("var") {
-        owner_scope(scope, true)
-    } else {
-        for_kind.map(|_| scope)
-    };
-    if let Some(timeline) = owner.and_then(|owner| table.get_mut(&owner.id())) {
-        timeline.declared.extend(bound_names(parsed, declaration_target(scope)));
-    }
-}
-fn seed_variable_names(parsed: &ParsedFile, table: &mut ScopeTable, nodes: &NodeCache<'_>) {
-    for declaration in nodes.nodes(&["variable_declarator"]) {
-        let is_var = declaration
-            .parent()
-            .is_some_and(|parent| parent.kind() == "variable_declaration");
-        let Some(timeline) = owner_scope(declaration, is_var).and_then(|owner| table.get_mut(&owner.id())) else {
-            continue;
-        };
-        timeline
-            .declared
-            .extend(bound_names(parsed, declaration.child_by_field_name("name")));
-    }
-}
-fn seed_named_declarations(parsed: &ParsedFile, table: &mut ScopeTable, nodes: &NodeCache<'_>) {
-    for named in nodes.nodes(&["function_declaration", "class_declaration"]) {
-        let Some(timeline) = owner_scope(named, false).and_then(|owner| table.get_mut(&owner.id())) else {
-            continue;
-        };
-        timeline
-            .declared
-            .extend(bound_names(parsed, named.child_by_field_name("name")));
-    }
-}
 fn seed_function_params(
     parsed: &ParsedFile,
     bindings: &Bindings,
@@ -71,7 +20,7 @@ fn seed_function_params(
     table: &mut ScopeTable,
     state: &EnvState,
     node: Node<'_>,
-) {
+) -> bool {
     let (_, proven, proc_vars) = state;
     let mut param_ctx = ParamContext {
         parsed,
@@ -81,29 +30,30 @@ fn seed_function_params(
         proc_vars,
     };
     let seeded = seed_fn_param_events(&mut param_ctx, node);
+    let has_seeded = !seeded.is_empty();
     if let Some(timeline) = table.get_mut(&node.id()) {
         timeline.events.extend(seeded);
     }
+    has_seeded
 }
 fn record_event(
-    parsed: &ParsedFile,
-    bindings: &Bindings,
+    ctx: &mut BuildContext<'_>,
     scopes: &mut ScriptScopes,
-    table: &mut ScopeTable,
     state: &EnvState,
     node: Node<'_>,
-) {
-    let mut ctx = BuildContext {
-        parsed,
-        bindings,
-        table,
-    };
-    match node.kind() {
-        "variable_declarator" => record_declarator(&mut ctx, scopes, node, state),
-        "assignment_expression" | "augmented_assignment_expression" => record_assignment(&mut ctx, scopes, node, state),
-        "call_expression" => record_object_assign(&mut ctx, scopes, node, state),
-        "for_in_statement" => record_for_in_clear(&mut ctx, node, state),
-        _ => {}
+    declarator_owners: &FxHashMap<usize, Node<'_>>,
+) -> bool {
+    match ctx.parsed.kind_of(node) {
+        "variable_declarator" => {
+            record_declarator(ctx, scopes, node, declarator_owners.get(&node.id()).copied(), state)
+        }
+        "assignment_expression" | "augmented_assignment_expression" => record_assignment(ctx, scopes, node, state),
+        "call_expression" => record_object_assign(ctx, scopes, node, state),
+        "for_in_statement" => {
+            record_for_in_clear(ctx, node, state);
+            false
+        }
+        _ => false,
     }
 }
 fn collect_script_events<'tree>(parsed: &ParsedFile, nodes: &NodeCache<'tree>) -> Vec<Node<'tree>> {
@@ -116,10 +66,32 @@ fn collect_script_events<'tree>(parsed: &ParsedFile, nodes: &NodeCache<'tree>) -
     );
     let mut events: Vec<Node<'tree>> = nodes
         .nodes(&kinds)
-        .filter(|node| node.kind() != "call_expression" || object_assign_target_and_sources(parsed, *node).is_some())
+        .filter(|node| {
+            parsed.kind_of(*node) != "call_expression" || object_assign_target_and_sources(parsed, *node).is_some()
+        })
         .collect();
     events.sort_by_key(|node| script_event_order(*node));
     events
+}
+fn process_script_event(
+    parsed: &ParsedFile,
+    bindings: &Bindings,
+    scopes: &mut ScriptScopes,
+    table: &mut ScopeTable,
+    node: Node<'_>,
+    has_entries: bool,
+    owners: &FxHashMap<usize, Node<'_>>,
+) -> bool {
+    let state = script_state_if_any(node, table, has_entries);
+    if FUNCTION_KINDS.contains(&parsed.kind_of(node)) {
+        return seed_function_params(parsed, bindings, scopes, table, &state, node);
+    }
+    let mut ctx = BuildContext {
+        parsed,
+        bindings,
+        table,
+    };
+    record_event(&mut ctx, scopes, &state, node, owners)
 }
 pub(crate) fn build_script_scopes(
     parsed: &ParsedFile,
@@ -134,15 +106,11 @@ pub(crate) fn build_script_scopes(
     for scope in nodes.nodes(DECLARING_SCOPES) {
         seed_scope_declarations(parsed, &mut table, scope);
     }
-    seed_variable_names(parsed, &mut table, nodes);
+    let owners = seed_variable_names(parsed, &mut table, nodes);
     seed_named_declarations(parsed, &mut table, nodes);
+    let mut has_entries = false;
     for node in collect_script_events(parsed, nodes) {
-        let state = script_state_at(node, &table);
-        if FUNCTION_KINDS.contains(&node.kind()) {
-            seed_function_params(parsed, bindings, scopes, &mut table, &state, node);
-        } else {
-            record_event(parsed, bindings, scopes, &mut table, &state, node);
-        }
+        has_entries |= process_script_event(parsed, bindings, scopes, &mut table, node, has_entries, &owners);
     }
     table
 }
@@ -175,12 +143,14 @@ pub(crate) fn record_object_assign(
     scopes: &mut ScriptScopes,
     node: Node<'_>,
     state: &EnvState,
-) {
+) -> bool {
     let Some((name, sources)) = object_assign_target_and_sources(ctx.parsed, node) else {
-        return;
+        return false;
     };
     let level = max_source_level(ctx, scopes, sources, state);
     if level > ENV_NONE {
         append_to_declaring_scope(node, &name, ctx.table, node.end_byte(), level, false);
+        return true;
     }
+    false
 }

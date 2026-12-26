@@ -18,8 +18,7 @@ use crate::imports::paths::dirname;
 use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::Outcome;
 pub(crate) use cached::extract_rust_dep_facts;
-use cached::needs_deps;
-use imports::{findings, is_rust_source};
+use imports::{findings, is_rust_source, needs_deps};
 use manifest::{PackageNames, Workspace, WorkspaceCache};
 use registry::RegistryState;
 

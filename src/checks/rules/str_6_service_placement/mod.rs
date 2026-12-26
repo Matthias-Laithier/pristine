@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::Regex;
 use rustc_hash::FxHashSet;
 
 use crate::checks::core::placement::common::{base_name, finding, parent_parts};
@@ -16,6 +15,7 @@ use crate::syntax::{Language, ParsedFile};
 mod rust;
 #[cfg(test)]
 mod tests;
+mod word_matcher;
 
 const CHECK_ID: &str = "STR-6";
 const SERVICES_DIRECTORY: &str = "services";
@@ -33,11 +33,12 @@ const COMPOSITION_ROOTS: &[&str] = &[
     "lib.rs",
 ];
 
-static PYTHON_CLIENT_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| client_table("python").and_then(|table| package_regex(table.packages, '.')));
+use word_matcher::WordMatcher;
+static PYTHON_CLIENT_MATCHER: LazyLock<Option<WordMatcher>> =
+    LazyLock::new(|| client_table("python").and_then(|table| package_matcher(table.packages, '.')));
 
-static SCRIPT_CLIENT_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| client_table("typescript").and_then(|table| package_regex(table.packages, '/')));
+static SCRIPT_CLIENT_MATCHER: LazyLock<Option<WordMatcher>> =
+    LazyLock::new(|| client_table("typescript").and_then(|table| package_matcher(table.packages, '/')));
 
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
@@ -67,37 +68,29 @@ fn package_root(package: &str, separator: char) -> &str {
     package.split(separator).next().unwrap_or(package)
 }
 
-fn bounded_part(root: &str) -> String {
-    let escaped = regex::escape(root);
-    let lead = root
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    let trail = root
-        .bytes()
-        .last()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    match (lead, trail) {
-        (true, true) => format!(r"\b{escaped}\b"),
-        (true, false) => format!(r"\b{escaped}"),
-        (false, true) => format!(r"{escaped}\b"),
-        (false, false) => escaped,
-    }
+fn is_ascii_word(byte: Option<&u8>) -> bool {
+    byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
 }
 
-fn package_regex(packages: &FxHashSet<String>, separator: char) -> Option<Regex> {
+fn package_matcher(packages: &FxHashSet<String>, separator: char) -> Option<WordMatcher> {
     let mut roots: Vec<&str> = packages
         .iter()
         .map(|package| package_root(package, separator))
         .collect();
     roots.sort_unstable();
     roots.dedup();
-    let parts: Vec<String> = roots.into_iter().map(bounded_part).collect();
-    Regex::new(&parts.join("|")).ok()
+    let patterns: Vec<(&str, bool, bool)> = roots
+        .into_iter()
+        .map(|root| {
+            let bytes = root.as_bytes();
+            (root, is_ascii_word(bytes.first()), is_ascii_word(bytes.last()))
+        })
+        .collect();
+    WordMatcher::new(&patterns)
 }
 
-fn matches_regex(regex: &LazyLock<Option<Regex>>, text: &str) -> bool {
-    regex.as_ref().is_none_or(|pattern| pattern.is_match(text))
+fn matches_client(matcher: &LazyLock<Option<WordMatcher>>, text: &str) -> bool {
+    matcher.as_ref().is_none_or(|matcher| matcher.is_match(text))
 }
 
 fn has_services_parent(path: &str) -> bool {
@@ -155,10 +148,10 @@ fn rust_service_location(parsed: &ParsedFile) -> Vec<Finding> {
 
 fn mentions_client_package(parsed: &ParsedFile) -> bool {
     if parsed.language == Language::Python {
-        return parsed.text.contains("import") && matches_regex(&PYTHON_CLIENT_RE, &parsed.text);
+        return parsed.text.contains("import") && matches_client(&PYTHON_CLIENT_MATCHER, &parsed.text);
     }
     (parsed.text.contains("import") || parsed.text.contains("require"))
-        && matches_regex(&SCRIPT_CLIENT_RE, &parsed.text)
+        && matches_client(&SCRIPT_CLIENT_MATCHER, &parsed.text)
 }
 
 fn non_rust_clients(parsed: &ParsedFile, table: &ClientTable) -> Vec<Finding> {

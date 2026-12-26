@@ -6,7 +6,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::Finding;
-use crate::syntax::{COMMENT_KINDS, Language, ParsedFile, line_of};
+use crate::syntax::{COMMENT_KINDS, Language, ParsedFile, kind_id_for, line_of};
 
 mod entries;
 mod rules;
@@ -15,9 +15,11 @@ mod tests;
 
 use entries::{Entry, build_findings};
 use rules::{
-    CHECK_ID, SCRIPT_METADATA_MARKER, is_documentation, machine_read_docstring_lines, python_docstrings,
+    CHECK_ID, SCRIPT_METADATA_MARKER, could_be_docstring, docstring_of, is_documentation, machine_read_docstring_lines,
     script_metadata_lines,
 };
+
+const PYTHON_VISITOR_KINDS: &[&str] = &["comment", "line_comment", "block_comment", "block"];
 
 pub const CHECK: VisitorFileCheck = VisitorFileCheck {
     check: FileCheck {
@@ -73,26 +75,40 @@ fn collect_entries<'a>(
     (entries, non_doc_lines)
 }
 
-fn visitor_kinds(_language: Language) -> &'static [&'static str] {
-    COMMENT_KINDS
+fn visitor_kinds(language: Language) -> &'static [&'static str] {
+    if language == Language::Python {
+        PYTHON_VISITOR_KINDS
+    } else {
+        COMMENT_KINDS
+    }
 }
 
 struct CommentsVisitor<'a> {
+    block_id: u16,
+    is_ascii: bool,
     comments: Vec<Node<'a>>,
+    docstrings: Vec<Node<'a>>,
 }
 
 impl<'a> FileVisitor<'a> for CommentsVisitor<'a> {
-    fn visit(&mut self, _parsed: &'a ParsedFile, node: Node<'a>) {
-        self.comments.push(node);
+    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
+        if self.block_id == 0 || node.kind_id() != self.block_id {
+            self.comments.push(node);
+            return;
+        }
+        if (self.is_ascii || could_be_docstring(parsed.bytes(), node.start_byte()))
+            && let Some(doc) = docstring_of(node)
+        {
+            self.docstrings.push(doc);
+        }
     }
 
     fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
         let is_python = parsed.language == Language::Python;
-        let docstrings = if is_python {
-            python_docstrings(parsed)
-        } else {
-            Vec::new()
-        };
+        let mut docstrings = self.docstrings;
+        if is_python && let Some(root_doc) = docstring_of(parsed.root()) {
+            docstrings.insert(0, root_doc);
+        }
         if self.comments.is_empty() && docstrings.is_empty() {
             return;
         }
@@ -117,7 +133,17 @@ fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> +
     if !is_python && memchr(b'#', parsed.bytes()).is_none() && memchr(b'/', parsed.bytes()).is_none() {
         return None;
     }
-    Some(Box::new(CommentsVisitor { comments: Vec::new() }))
+    let block_id = if is_python {
+        kind_id_for(Language::Python, "block")
+    } else {
+        0
+    };
+    Some(Box::new(CommentsVisitor {
+        block_id,
+        is_ascii: parsed.is_ascii(),
+        comments: Vec::new(),
+        docstrings: Vec::new(),
+    }))
 }
 
 fn check_comments(parsed: &ParsedFile) -> Vec<Finding> {

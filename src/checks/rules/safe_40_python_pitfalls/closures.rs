@@ -7,7 +7,6 @@ use crate::syntax::parsing::{line_of, owned_nodes, subtree_nodes};
 use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children};
 
 const CHECK_ID: &str = "SAFE-40";
-const COMPREHENSIONS: &[&str] = &["list_comprehension", "dictionary_comprehension", "set_comprehension"];
 pub(super) const CLOSURE_WRAPPERS: &[&str] = &["parenthesized_expression", "tuple", "list", "pair", "dictionary"];
 
 pub(super) fn target_names(parsed: &ParsedFile, node: Option<Node<'_>>, names: &mut FxHashSet<String>) {
@@ -133,21 +132,18 @@ fn comprehension_findings(parsed: &ParsedFile, comprehension: Node<'_>) -> Vec<F
         .collect()
 }
 
-pub(super) fn closure_trap_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    let has_lambda = parsed.text.contains("lambda");
-    let has_for = parsed.text.contains("for");
-    if parsed.is_test || !has_for || (!has_lambda && !parsed.text.contains("def")) {
+pub(super) fn closure_trap_findings(
+    parsed: &ParsedFile,
+    comprehensions: &[Node<'_>],
+    for_loops: &[Node<'_>],
+) -> Vec<Finding> {
+    if comprehensions.is_empty() && for_loops.is_empty() {
         return Vec::new();
     }
-    let mut findings = Vec::new();
-    if has_lambda {
-        findings.extend(
-            parsed
-                .nodes_of(COMPREHENSIONS)
-                .into_iter()
-                .flat_map(|comprehension| comprehension_findings(parsed, comprehension)),
-        );
-    }
-    findings.extend(super::loop_closures::loop_closure_findings(parsed));
+    let mut findings: Vec<Finding> = comprehensions
+        .iter()
+        .flat_map(|comprehension| comprehension_findings(parsed, *comprehension))
+        .collect();
+    findings.extend(super::loop_closures::loop_closure_findings(parsed, for_loops));
     findings
 }

@@ -1,5 +1,4 @@
 use std::io::Read;
-use std::path::Path;
 use std::sync::LazyLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9,10 +8,10 @@ use crate::files::classification::is_generated;
 use crate::imports::paths::path_suffix;
 use crate::imports::repository::files::{UNIGNORED_FILES, is_kept as repository_file_is_kept, ls_files};
 use crate::imports::repository::graph::graph_suffixes;
-use crate::imports::repository::roots::{GIT_ENTRY, PROJECT_MARKERS};
 use crate::reports::outcomes::Outcome;
 
 use super::cache::{DirectoryCache, is_file_at};
+use super::fast_root::fast_root;
 use super::status::CODE_SUFFIXES;
 
 const HEADER_BYTES: u64 = 8192;
@@ -48,24 +47,6 @@ pub(super) fn layout_suffix_set() -> &'static FxHashSet<&'static str> {
     &LAYOUT_SUFFIX_SET
 }
 
-fn unsafe_path(path: &str) -> bool {
-    path.starts_with('/') || path.split('/').any(|part| part == "..")
-}
-
-fn fast_root<'a>(base: &'a str, paths: &[String]) -> Option<&'a Path> {
-    if paths.iter().any(|path| unsafe_path(path)) {
-        return None;
-    }
-    let root = Path::new(base);
-    if std::fs::canonicalize(root).ok()?.as_path() != root
-        || !root.join(GIT_ENTRY).exists()
-        || !PROJECT_MARKERS.iter().any(|marker| root.join(marker).is_file())
-    {
-        return None;
-    }
-    Some(root)
-}
-
 fn listed_directories<'a>(
     listed_names: &'a [String],
     explicit: &FxHashSet<&str>,
@@ -89,33 +70,65 @@ fn listed_directories<'a>(
     listed
 }
 
+fn prefixed(prefix: Option<&str>, relative: &str) -> String {
+    match prefix {
+        Some(root) if relative.is_empty() => root.to_string(),
+        Some(root) => format!("{root}/{relative}"),
+        None => relative.to_string(),
+    }
+}
+
+fn extend_existing_names(
+    base: &str,
+    prefix: Option<&str>,
+    names: &[&str],
+    existing: Option<&FxHashSet<&str>>,
+    files: &mut Vec<String>,
+) {
+    let keep = |name: &&str| match existing {
+        Some(set) => set.contains(base_name(name)),
+        None => is_file_at(base, name),
+    };
+    files.extend(names.iter().copied().filter(keep).map(|name| prefixed(prefix, name)));
+}
+
 fn extend_listed_directory(
     base: &str,
+    prefix: Option<&str>,
     directory: &str,
     names: &[&str],
     cache: &mut DirectoryCache,
     files: &mut Vec<String>,
 ) {
-    match cache.read(base, directory) {
-        Some(entries) => {
-            let existing: FxHashSet<&str> = entries
-                .iter()
-                .filter(|entry| entry.is_file)
-                .map(|entry| entry.name.as_str())
-                .collect();
-            files.extend(
-                names
-                    .iter()
-                    .filter(|name| existing.contains(base_name(name)))
-                    .map(|name| (*name).to_string()),
-            );
-        }
-        None => files.extend(
-            names
-                .iter()
-                .filter(|name| is_file_at(base, name))
-                .map(|name| (*name).to_string()),
-        ),
+    let cache_dir = prefixed(prefix, directory);
+    let entries = cache.read(base, &cache_dir);
+    let existing = entries.as_deref().map(|list| {
+        list.iter()
+            .filter(|e| e.is_file)
+            .map(|e| e.name.as_str())
+            .collect::<FxHashSet<&str>>()
+    });
+    extend_existing_names(base, prefix, names, existing.as_ref(), files);
+}
+
+fn explicit_relative_paths<'a>(paths: &'a [String], prefix: Option<&str>) -> FxHashSet<&'a str> {
+    paths
+        .iter()
+        .filter_map(|p| prefix.map_or(Some(p.as_str()), |root| p.strip_prefix(root)?.strip_prefix('/')))
+        .collect()
+}
+
+fn preload_listed_directories(
+    cache: &mut DirectoryCache,
+    lookup_base: &str,
+    prefix: Option<&str>,
+    listed: &FxHashMap<&str, Vec<&str>>,
+) {
+    if prefix.is_some() {
+        let keys: Vec<String> = listed.keys().map(|dir| prefixed(prefix, dir)).collect();
+        cache.preload(lookup_base, keys.iter().map(String::as_str));
+    } else {
+        cache.preload(lookup_base, listed.keys().copied());
     }
 }
 
@@ -125,18 +138,20 @@ pub(super) fn fast_repository_files(
     suffixes: &FxHashSet<&str>,
     cache: &mut DirectoryCache,
 ) -> Option<Vec<String>> {
-    let root = fast_root(base, paths)?;
-    let explicit: FxHashSet<&str> = paths.iter().map(String::as_str).collect();
-    let listed_names = ls_files(root, UNIGNORED_FILES)?;
+    let fast = fast_root(base, paths)?;
+    let prefix = fast.prefix.as_deref();
+    let lookup_base = prefix.unwrap_or(base);
+    let explicit = explicit_relative_paths(paths, prefix);
+    let listed_names = ls_files(&fast.root, UNIGNORED_FILES)?;
     let listed = listed_directories(&listed_names, &explicit, suffixes);
-    cache.preload(base, listed.keys().copied());
+    preload_listed_directories(cache, lookup_base, prefix, &listed);
     let mut files: Vec<String> = paths
         .iter()
-        .filter(|path| suffixes.contains(path_suffix(path)))
+        .filter(|p| suffixes.contains(path_suffix(p)))
         .cloned()
         .collect();
     for (directory, names) in &listed {
-        extend_listed_directory(base, directory, names, cache, &mut files);
+        extend_listed_directory(lookup_base, prefix, directory, names, cache, &mut files);
     }
     files.sort_unstable();
     files.dedup();

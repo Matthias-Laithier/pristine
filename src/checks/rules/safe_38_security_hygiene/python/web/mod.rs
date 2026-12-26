@@ -91,6 +91,7 @@ fn transport_flags(scope: WebScope, bindings: &HashMap<String, String>) -> (bool
 pub(super) fn scan_python_web_security(
     parsed: &ParsedFile,
     bindings: &HashMap<String, String>,
+    calls: &[Node<'_>],
     findings: &mut Vec<Finding>,
 ) {
     let scope = scoped_bindings(parsed, bindings);
@@ -103,10 +104,11 @@ pub(super) fn scan_python_web_security(
         has_archive,
         ..scope
     };
-    for call in parsed.nodes_of(&["call"]) {
-        let callee = callee_of(&parsed.text, call).to_string();
-        let qualified = qualified_callee(&callee, bindings).unwrap_or_else(|| callee.clone());
-        call_web_findings(parsed, call, &callee, &qualified, scope, findings);
+    for &call in calls {
+        let callee = callee_of(&parsed.text, call);
+        let qualified = qualified_callee(&callee, bindings);
+        let target = qualified.as_deref().unwrap_or(callee.as_ref());
+        call_web_findings(parsed, call, callee.as_ref(), target, scope, findings);
     }
 }
 

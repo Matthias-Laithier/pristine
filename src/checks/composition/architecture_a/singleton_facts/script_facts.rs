@@ -26,8 +26,10 @@ const JS_SINGLETON_PACKAGES: &[(&str, PackageMap)] = singleton_packages![
     "mysql2": ["createPool" => "mysql2.createPool": false],
     "mysql2/promise": ["createPool" => "mysql2.createPool": false],
 ];
-static JS_PACKAGES_AC: LazyLock<Option<AhoCorasick>> =
-    LazyLock::new(|| AhoCorasick::new(JS_SINGLETON_PACKAGES.iter().map(|(package, _)| *package)).ok());
+static JS_PACKAGES_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+    let patterns: Vec<&str> = JS_SINGLETON_PACKAGES.iter().map(|(package, _)| *package).collect();
+    AhoCorasick::new(&patterns).ok()
+});
 static IMPORT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r#"import\s+(?:(?P<def>[A-Za-z_$][\w$]*)\s*(?:,\s*)?)?(?:\{\s*(?P<named>[^}]*)\})?\s*from\s*['"](?P<pkg>[^'"]+)['"]"#,
@@ -148,6 +150,9 @@ fn find_site_line(cleaned: &str, local: &str, is_constructor: bool) -> Option<us
 }
 
 pub fn extract_script_singletons(text: &str) -> Vec<(String, usize)> {
+    if !text.contains("import") || !text.contains("from") {
+        return Vec::new();
+    }
     let may_match = JS_PACKAGES_AC.as_ref().map_or_else(
         || JS_SINGLETON_PACKAGES.iter().any(|(package, _)| text.contains(package)),
         |ac| ac.is_match(text),

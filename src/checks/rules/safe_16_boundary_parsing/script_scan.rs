@@ -13,7 +13,7 @@ struct ScanContext<'a, 'b> {
     raw_vars: &'b mut Bindings,
     zod_vars: &'b mut Names,
     aliases: &'a Names,
-    flags: &'a ScriptScanFlags,
+    flags: &'a ScriptScanFlags<'a>,
 }
 fn track_zod_var(ctx: &mut ScanContext<'_, '_>, value: Option<Node<'_>>, name: String) {
     if is_zod_chain(ctx.parsed, value, ctx.zod_vars, ctx.aliases) {
@@ -29,7 +29,7 @@ fn track_declarator(ctx: &mut ScanContext<'_, '_>, node: Node<'_>) {
         .has_assertions
         .then(|| boundary_source(ctx.parsed, value))
         .flatten();
-    if ctx.flags.parse_callees.is_empty() && source.is_none() {
+    if ctx.flags.parse_statements.is_empty() && source.is_none() {
         return;
     }
     let Some(name_node) = node
@@ -42,7 +42,7 @@ fn track_declarator(ctx: &mut ScanContext<'_, '_>, node: Node<'_>) {
     if let Some(source) = source {
         ctx.raw_vars.insert(name.clone(), source);
     }
-    if !ctx.flags.parse_callees.is_empty() {
+    if !ctx.flags.parse_statements.is_empty() {
         track_zod_var(ctx, value, name);
     }
 }
@@ -60,12 +60,12 @@ fn scan_entry(ctx: &mut ScanContext<'_, '_>, node: Node<'_>) -> Option<Finding> 
         _ => discarded_parse_finding(ctx.parsed, node, ctx.zod_vars, ctx.aliases),
     }
 }
-fn scan_scope_nodes(
-    parsed: &ParsedFile,
-    nodes: &[Node<'_>],
+fn scan_scope_nodes<'a>(
+    parsed: &'a ParsedFile,
+    nodes: &[Node<'a>],
     zod_vars: &mut Names,
-    aliases: &Names,
-    flags: &ScriptScanFlags,
+    aliases: &'a Names,
+    flags: &'a ScriptScanFlags<'a>,
     findings: &mut Vec<Finding>,
 ) {
     let mut raw_vars: Bindings = FxHashMap::default();
@@ -78,21 +78,13 @@ fn scan_scope_nodes(
     };
     findings.extend(nodes.iter().filter_map(|node| scan_entry(&mut ctx, *node)));
 }
-fn parse_statement_nodes<'a>(parsed: &'a ParsedFile, flags: &ScriptScanFlags) -> Vec<Node<'a>> {
-    let statements = parsed.nodes_of(&["expression_statement"]);
-    flags
-        .parse_callees
-        .iter()
-        .filter_map(|offset| statements.iter().find(|node| node.start_byte() == *offset).copied())
-        .collect()
-}
-fn scan_entries<'a>(parsed: &'a ParsedFile, flags: &ScriptScanFlags) -> Vec<Node<'a>> {
+fn scan_entries<'a>(parsed: &'a ParsedFile, flags: &ScriptScanFlags<'a>) -> Vec<Node<'a>> {
     let mut kinds = vec!["variable_declarator"];
     if flags.has_assertions {
         kinds.extend(["as_expression", "type_assertion"]);
     }
     let mut entries = parsed.nodes_of(&kinds);
-    entries.extend(parse_statement_nodes(parsed, flags));
+    entries.extend(flags.parse_statements.iter().copied());
     entries.sort_by_key(|node| (node.start_byte(), std::cmp::Reverse(node.end_byte())));
     entries
 }
@@ -111,10 +103,10 @@ fn group_by_scope<'a>(entries: Vec<Node<'a>>, root: Node<'a>) -> ScopeGroups<'a>
     }
     groups
 }
-pub(super) fn scoped_boundary_findings(
-    parsed: &ParsedFile,
-    aliases: &Names,
-    flags: &ScriptScanFlags,
+pub(super) fn scoped_boundary_findings<'a>(
+    parsed: &'a ParsedFile,
+    aliases: &'a Names,
+    flags: &'a ScriptScanFlags<'a>,
     findings: &mut Vec<Finding>,
 ) {
     let root = parsed.root();

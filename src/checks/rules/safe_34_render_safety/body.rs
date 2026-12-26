@@ -1,7 +1,7 @@
 use super::{
-    ALLOC_FIX, BodyFindings, CALL_ALLOC_TOKENS, CALL_ALLOCATION_CALLEES, EFFECT_FIX, FETCH_CALLEES, FnMap, FxHashMap,
-    INSERTION_CALLEES, INSERTION_FIX, NEW_ALLOCATION_CTORS, NEW_TOKENS, Node, ParsedFile, SIDE_EFFECT_CALLEES,
-    SIDE_EFFECT_TOKENS, ScriptContext, callee_text, compact_text, enclosing_body_function, err, fn_role, is_async,
+    ALLOC_FIX, BodyFindings, CALL_ALLOCATION_CALLEES, EFFECT_FIX, FETCH_CALLEES, FnMap, FxHashMap, INSERTION_CALLEES,
+    INSERTION_FIX, NEW_ALLOCATION_CTORS, Node, ParsedFile, RenderHints, SIDE_EFFECT_CALLEES, ScriptContext,
+    callee_hints, callee_text, compact_text, enclosing_body_function, err, fn_role, is_async,
 };
 fn is_side_effect(callee: &str) -> bool {
     FETCH_CALLEES.contains(&callee)
@@ -27,8 +27,8 @@ fn new_allocation_hit<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> Option<Body
     })
 }
 
-fn new_allocation_hits<'a>(parsed: &'a ParsedFile) -> Vec<BodyHit<'a>> {
-    if !parsed.text.contains("new") || !NEW_TOKENS.iter().any(|token| parsed.text.contains(token)) {
+fn new_allocation_hits<'a>(parsed: &'a ParsedFile, may_new: bool) -> Vec<BodyHit<'a>> {
+    if !may_new {
         return Vec::new();
     }
     parsed
@@ -41,8 +41,9 @@ fn new_allocation_hits<'a>(parsed: &'a ParsedFile) -> Vec<BodyHit<'a>> {
 fn call_hit<'a>(parsed: &'a ParsedFile, node: Node<'a>, alloc: bool, fx: bool) -> Option<BodyHit<'a>> {
     let func = node.child_by_field_name("function")?;
     let func_bytes = &parsed.bytes()[func.start_byte()..func.end_byte()];
-    let may_alloc = alloc && super::CALL_ALLOC_AC.as_ref().is_none_or(|ac| ac.is_match(func_bytes));
-    let may_fx = fx && super::SIDE_EFFECT_AC.as_ref().is_none_or(|ac| ac.is_match(func_bytes));
+    let (fn_alloc, fn_fx) = callee_hints(func_bytes);
+    let may_alloc = alloc && fn_alloc;
+    let may_fx = fx && fn_fx;
     if !may_alloc && !may_fx {
         return None;
     }
@@ -67,9 +68,9 @@ fn call_hit<'a>(parsed: &'a ParsedFile, node: Node<'a>, alloc: bool, fx: bool) -
     })
 }
 
-fn call_hits<'a>(parsed: &'a ParsedFile, has_jsx: bool) -> Vec<BodyHit<'a>> {
-    let alloc = CALL_ALLOC_TOKENS.iter().any(|token| parsed.text.contains(token));
-    let fx = has_jsx && SIDE_EFFECT_TOKENS.iter().any(|token| parsed.text.contains(token));
+fn call_hits<'a>(parsed: &'a ParsedFile, hints: RenderHints, has_jsx: bool) -> Vec<BodyHit<'a>> {
+    let alloc = hints.may_call_alloc;
+    let fx = has_jsx && hints.may_side_effect;
     if !alloc && !fx {
         return Vec::new();
     }
@@ -90,8 +91,8 @@ fn title_hit<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> Option<BodyHit<'a>> 
     })
 }
 
-fn title_hits<'a>(parsed: &'a ParsedFile, has_jsx: bool) -> Vec<BodyHit<'a>> {
-    if !has_jsx || !parsed.text.contains("document") || !parsed.text.contains("title") {
+fn title_hits<'a>(parsed: &'a ParsedFile, may_title: bool, has_jsx: bool) -> Vec<BodyHit<'a>> {
+    if !has_jsx || !may_title {
         return Vec::new();
     }
     parsed
@@ -101,18 +102,22 @@ fn title_hits<'a>(parsed: &'a ParsedFile, has_jsx: bool) -> Vec<BodyHit<'a>> {
         .collect()
 }
 
-fn body_hits<'a>(parsed: &'a ParsedFile, has_jsx: bool) -> Vec<BodyHit<'a>> {
-    let mut hits = new_allocation_hits(parsed);
-    hits.extend(call_hits(parsed, has_jsx));
-    hits.extend(title_hits(parsed, has_jsx));
+fn body_hits<'a>(parsed: &'a ParsedFile, hints: RenderHints, has_jsx: bool) -> Vec<BodyHit<'a>> {
+    let mut hits = new_allocation_hits(parsed, hints.may_new);
+    hits.extend(call_hits(parsed, hints, has_jsx));
+    hits.extend(title_hits(parsed, hints.may_title, has_jsx));
     hits
 }
 
-pub(super) fn collect_body_findings<'a>(cx: &ScriptContext<'a>, has_jsx: bool) -> (FnMap<'a>, BodyFindings) {
+pub(super) fn collect_body_findings<'a>(
+    cx: &ScriptContext<'a>,
+    hints: RenderHints,
+    has_jsx: bool,
+) -> (FnMap<'a>, BodyFindings) {
     let parsed = cx.parsed;
     let mut functions = FxHashMap::default();
     let mut by_function: BodyFindings = FxHashMap::default();
-    for hit in body_hits(parsed, has_jsx) {
+    for hit in body_hits(parsed, hints, has_jsx) {
         let Some(function) = enclosing_body_function(hit.node) else {
             continue;
         };

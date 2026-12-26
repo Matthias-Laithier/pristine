@@ -1,16 +1,36 @@
 mod declarations;
 
+use std::num::NonZeroU16;
+
 use rustc_hash::{FxHashMap, FxHashSet};
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Tree, TreeCursor};
 
 use crate::checks::core::placement::cohesion::shared::MIN_CLUSTER_SIZE;
-use crate::checks::core::placement::common::is_plain_identifier as plain_identifier;
 use crate::imports::python_statements::parse_python_ast;
+use crate::syntax::fields::field_ids;
 use crate::syntax::parsing::module_statements;
+use crate::syntax::{Language, kind_id_for};
 
 use declarations::{Components, Declarations, declarations, public_names};
 
 const MIN_PUBLIC: usize = 4;
+
+#[derive(Clone, Copy)]
+struct PySyntax {
+    identifier: u16,
+    attribute: u16,
+    attr_field: Option<NonZeroU16>,
+}
+
+impl PySyntax {
+    fn python() -> Self {
+        Self {
+            identifier: kind_id_for(Language::Python, "identifier"),
+            attribute: kind_id_for(Language::Python, "attribute"),
+            attr_field: field_ids(Language::Python).attribute,
+        }
+    }
+}
 
 struct Links<'a, 'tree> {
     components: &'a mut Components<'tree>,
@@ -30,17 +50,13 @@ fn link_name(name: &str, reference: &str, reference_index: usize, links: &mut Li
     links.components.link(name_index, reference_index) > links.cluster_limit
 }
 
-fn link_node(
+fn link_identifier(
     node: Node<'_>,
     text: &str,
-    identifier_kind: u16,
     names: &[&str],
     references: &mut FxHashSet<usize>,
     links: &mut Links<'_, '_>,
 ) -> bool {
-    if node.kind_id() != identifier_kind || !plain_identifier(node) {
-        return false;
-    }
     let Some(reference) = text.get(node.byte_range()) else {
         return false;
     };
@@ -50,48 +66,76 @@ fn link_node(
     if !references.insert(reference_index) {
         return false;
     }
-    for name in names {
-        if link_name(name, reference, reference_index, links) {
-            return true;
+    names
+        .iter()
+        .any(|name| link_name(name, reference, reference_index, links))
+}
+
+fn step_cursor(cursor: &mut TreeCursor<'_>, attr_stack: &mut Vec<bool>) -> bool {
+    while !cursor.goto_next_sibling() {
+        attr_stack.pop();
+        if !cursor.goto_parent() {
+            return false;
         }
     }
-    false
+    true
 }
 
 fn scan_statement(
     statement: Node<'_>,
     text: &str,
-    identifier_kind: u16,
+    syntax: PySyntax,
     names: &[&str],
+    references: &mut FxHashSet<usize>,
+    attr_stack: &mut Vec<bool>,
     links: &mut Links<'_, '_>,
 ) -> bool {
-    let mut references = FxHashSet::default();
-    let mut pending = vec![statement];
-    while let Some(node) = pending.pop() {
-        if link_node(node, text, identifier_kind, names, &mut references, links) {
+    references.clear();
+    attr_stack.clear();
+    let mut cursor = statement.walk();
+    loop {
+        let node = cursor.node();
+        let parent_is_attr = attr_stack.last().copied().unwrap_or(false);
+        let skip = parent_is_attr && syntax.attr_field.is_some() && cursor.field_id() == syntax.attr_field;
+        let kind = node.kind_id();
+        if !skip && kind == syntax.identifier && link_identifier(node, text, names, references, links) {
             return true;
         }
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
+        if !skip && kind != syntax.identifier && node.is_named() && cursor.goto_first_child() {
+            attr_stack.push(kind == syntax.attribute);
+            continue;
+        }
+        if !step_cursor(&mut cursor, attr_stack) {
+            return false;
+        }
     }
-    false
 }
 
 fn exceeds_limit(
     declarations: Declarations<'_, '_>,
     text: &str,
-    identifier_kind: u16,
+    syntax: PySyntax,
     components: &mut Components<'_>,
     cluster_limit: usize,
 ) -> bool {
     let mut edges = FxHashSet::default();
+    let mut references = FxHashSet::default();
+    let mut attr_stack = Vec::new();
     let mut links = Links {
         components,
         edges: &mut edges,
         cluster_limit,
     };
     for (statement, names) in declarations {
-        if scan_statement(statement, text, identifier_kind, &names, &mut links) {
+        if scan_statement(
+            statement,
+            text,
+            syntax,
+            &names,
+            &mut references,
+            &mut attr_stack,
+            &mut links,
+        ) {
             return true;
         }
     }
@@ -124,7 +168,7 @@ pub(crate) fn python_clusters_with_tree(text: &str, tree: &Tree) -> String {
     if tree.root_node().has_error() {
         return String::new();
     }
-    let identifier_kind = tree.language().id_for_node_kind("identifier", true);
+    let syntax = PySyntax::python();
     let statements = module_statements(tree.root_node());
     let public_names = public_names(text, &statements);
     if public_names.len() < MIN_PUBLIC {
@@ -137,7 +181,7 @@ pub(crate) fn python_clusters_with_tree(text: &str, tree: &Tree) -> String {
         .collect();
     let mut components = Components::new(&declared, &public_names);
     let cluster_limit = public_names.len().saturating_sub(MIN_CLUSTER_SIZE);
-    if exceeds_limit(declarations, text, identifier_kind, &mut components, cluster_limit) {
+    if exceeds_limit(declarations, text, syntax, &mut components, cluster_limit) {
         return String::new();
     }
     format_clusters(&public_names, &mut components, cluster_limit)

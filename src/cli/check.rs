@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::args::CheckArgs;
 use crate::cli::output::{
@@ -73,12 +73,8 @@ fn scope_error(diff: Option<&str>) -> Report {
     unchecked_report(".".to_string(), format!("could not resolve git changes for {scope}"))
 }
 
-fn changed_scope(args: &CheckArgs) -> bool {
-    args.changed || args.diff.is_some()
-}
-
 fn discover_scope(args: &CheckArgs, excludes: &[String]) -> Option<Vec<String>> {
-    if changed_scope(args) {
+    if args.changed || args.diff.is_some() {
         discover_changed_files(&args.paths, excludes, args.diff.as_deref())
     } else {
         Some(discover_files(&args.paths, excludes))
@@ -86,7 +82,7 @@ fn discover_scope(args: &CheckArgs, excludes: &[String]) -> Option<Vec<String>> 
 }
 
 fn graph_files(args: &CheckArgs, excludes: &[String], files: &[String]) -> Option<Vec<String>> {
-    if !changed_scope(args) || files.is_empty() {
+    if !(args.changed || args.diff.is_some()) || files.is_empty() {
         return None;
     }
     if args.triage != "topo" && !needs_repository_graph(&args.only) {
@@ -117,6 +113,18 @@ fn run_discovered(args: &CheckArgs, excludes: &[String], options: RenderOptions<
     print_checked(args, excludes, &files, line_ranges, options)
 }
 
+fn is_full_repo_root_scan(paths: &[PathBuf], cache_root: &Path) -> bool {
+    let target = match paths {
+        [] => Path::new("."),
+        [single] => single.as_path(),
+        _ => return false,
+    };
+    let (Ok(dir), Ok(root)) = (target.canonicalize(), cache_root.canonicalize()) else {
+        return false;
+    };
+    dir == root && dir.is_dir() && dir.join(".git").exists()
+}
+
 fn file_workers(args: &CheckArgs) -> Workers {
     Workers {
         jobs: args.jobs.unwrap_or_else(default_jobs),
@@ -133,10 +141,14 @@ fn print_checked(
 ) -> i32 {
     let graph_files = graph_files(args, excludes, files);
     let cache_root = (!args.no_cache).then(|| target_root_for_paths(&args.paths)).flatten();
+    let allow = cache_root
+        .as_deref()
+        .is_some_and(|root| excludes.is_empty() && is_full_repo_root_scan(&args.paths, root));
     let exec = execute_checks(
         files,
         file_workers(args),
         cache_root.as_deref(),
+        allow,
         &args.only,
         args.triage == "topo",
         graph_files.as_deref(),
@@ -146,40 +158,10 @@ fn print_checked(
         Some(ranges) => filter_by_diff_lines(report, &ranges),
         None => report,
     };
-    print_report(
-        report,
-        RenderOptions {
-            edges: exec.edges.as_deref(),
-            ..options
-        },
-    )
+    let edges = exec.edges.as_deref();
+    print_report(report, RenderOptions { edges, ..options })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cli::args::{Cli, Commands};
-    use crate::services::test_support::TestDirectory;
-    use clap::Parser;
-
-    #[test]
-    fn changed_file_selection_expands_for_graph_rules_and_topological_triage() {
-        let repo = TestDirectory::new("pristine-changed-selection");
-        let peer = repo.path().join("peer.rs");
-        std::fs::write(&peer, "fn peer() {}\n").unwrap();
-        let cli = Cli::try_parse_from(["pristine", "check", "--changed", "--only", "STR-1"]).unwrap();
-        let Commands::Check(mut args) = cli.command else {
-            panic!("expected check")
-        };
-        args.paths = vec![repo.path().to_owned()];
-        let files = ["changed.rs".into()];
-        assert!(graph_files(&args, &[], &files).is_none());
-        args.triage = "topo".into();
-        let expected = vec![peer.canonicalize().unwrap().to_string_lossy().into_owned()];
-        assert_eq!(graph_files(&args, &[], &files), Some(expected.clone()));
-        args.triage = "density".into();
-        args.only = vec!["DEP-3".into()];
-        assert_eq!(graph_files(&args, &[], &files), Some(expected));
-        assert!(graph_files(&args, &[], &[]).is_none());
-    }
-}
+#[path = "check_tests.rs"]
+mod tests;

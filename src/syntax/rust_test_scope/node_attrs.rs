@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use tree_sitter::Node;
 
 use super::attributes::{TEST_MACRO_NAMES, is_rust_cfg_test_attribute, is_rust_test_attribute};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{Language, ParsedFile, kind_id_for};
 
 pub(super) const INNER_ATTR_CONTAINERS: &[&str] = &["source_file", "declaration_list", "block"];
@@ -141,7 +142,7 @@ pub(super) fn is_test_macro_invocation(parsed: &ParsedFile, node: Node<'_>) -> b
     if node.kind() != "macro_invocation" {
         return false;
     }
-    let Some(macro_node) = node.child_by_field_name("macro") else {
+    let Some(macro_node) = child_by_field_id(node, field_ids(Language::Rust).macro_field) else {
         return false;
     };
     let name = parsed.node_text(macro_node).trim();

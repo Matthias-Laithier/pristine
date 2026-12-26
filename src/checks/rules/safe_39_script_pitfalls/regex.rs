@@ -76,8 +76,10 @@ fn regex_call_name<'text>(parsed: &'text ParsedFile, call: Node<'_>) -> Option<&
     Some(parsed.node_text(object))
 }
 
-pub(super) fn regex_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if !parsed.text.contains("test") && !parsed.text.contains("exec") {
+pub(super) fn regex_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
+    if (!parsed.text.contains("test") && !parsed.text.contains("exec"))
+        || (!parsed.text.contains("RegExp") && !parsed.text.contains('/'))
+    {
         return Vec::new();
     }
     let stateful = module_stateful_regexes(parsed);
@@ -86,7 +88,7 @@ pub(super) fn regex_findings(parsed: &ParsedFile) -> Vec<Finding> {
     }
     let mut seen = FxHashSet::default();
     let mut findings = Vec::new();
-    for call in parsed.nodes_of(&["call_expression"]) {
+    for &call in calls {
         let Some(name) = regex_call_name(parsed, call) else {
             continue;
         };

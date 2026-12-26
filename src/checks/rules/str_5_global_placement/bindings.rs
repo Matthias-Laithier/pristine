@@ -5,7 +5,8 @@ use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
 use crate::checks::core::placement::cohesion::shared::Set;
-use crate::syntax::{ANONYMOUS_FUNCTION_KINDS, CALL_KINDS, ParsedFile, named_children};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{ANONYMOUS_FUNCTION_KINDS, CALL_KINDS, Language, ParsedFile, named_children};
 
 use super::python::module_references;
 use super::references::{collect_identifiers, script_references};
@@ -59,6 +60,10 @@ pub(super) struct Declaration<'tree> {
 }
 
 impl Declaration<'_> {
+    pub(super) fn peek_references(&self) -> Option<&Set> {
+        self.cached_references.get()
+    }
+
     pub(super) fn references(&self, parsed: &ParsedFile) -> &Set {
         self.cached_references.get_or_init(|| {
             let references = match self.kind {
@@ -83,7 +88,7 @@ pub(super) struct ModuleState<'a> {
 
 impl<'a> ModuleState<'a> {
     pub(super) fn new(parsed: &'a ParsedFile) -> Self {
-        let imports = (parsed.language == crate::syntax::Language::Python).then(|| parsed.import_bindings_ref());
+        let imports = (parsed.language == Language::Python).then(|| parsed.import_bindings_ref());
         Self {
             parsed,
             ascii: parsed.is_ascii(),
@@ -131,13 +136,23 @@ pub(super) fn bindings<'tree>(node: Node<'tree>, spec: LanguageSpec) -> Vec<Node
 }
 
 pub(super) fn value_of(binding: Node<'_>) -> Option<Node<'_>> {
-    let value = binding
+    binding
         .child_by_field_name("value")
-        .or_else(|| binding.child_by_field_name("right"))?;
-    if value.kind() == "expression_list" && value.named_child_count() == 1 {
-        value.named_child(0)
-    } else {
-        Some(value)
+        .or_else(|| binding.child_by_field_name("right"))
+        .and_then(unwrap_expression_list)
+}
+
+pub(super) fn value_of_in(binding: Node<'_>, lang: Language) -> Option<Node<'_>> {
+    let fields = field_ids(lang);
+    child_by_field_id(binding, fields.value)
+        .or_else(|| child_by_field_id(binding, fields.right))
+        .and_then(unwrap_expression_list)
+}
+
+fn unwrap_expression_list(value: Node<'_>) -> Option<Node<'_>> {
+    match value.kind() == "expression_list" && value.named_child_count() == 1 {
+        true => value.named_child(0),
+        false => Some(value),
     }
 }
 
@@ -148,50 +163,15 @@ pub(super) fn is_function_valued(value: Option<Node<'_>>) -> bool {
     if ANONYMOUS_FUNCTION_KINDS.contains(&value.kind()) {
         return true;
     }
-    if CALL_KINDS.contains(&value.kind())
-        && let Some(arguments) = value.child_by_field_name("arguments")
-    {
-        return named_children(arguments)
-            .into_iter()
-            .any(|child| ANONYMOUS_FUNCTION_KINDS.contains(&child.kind()));
-    }
-    false
-}
-
-fn item_has_trailing_binding(item: Node<'_>, spec: LanguageSpec, started: &mut bool) -> bool {
-    let kind = item.kind();
-    if spec.binding_kinds().contains(&kind) {
-        let is_fn = is_function_valued(value_of(item));
-        if *started && !is_fn {
-            return true;
-        }
-        *started |= is_fn;
+    let Some(arguments) = CALL_KINDS
+        .contains(&value.kind())
+        .then(|| value.child_by_field_name("arguments"))
+        .flatten()
+    else {
         return false;
-    }
-    if !spec.binding_containers().contains(&kind) {
-        return false;
-    }
-    let mut cursor = item.walk();
-    for child in item.named_children(&mut cursor) {
-        if !spec.binding_kinds().contains(&child.kind()) {
-            continue;
-        }
-        let is_fn = is_function_valued(value_of(child));
-        if *started && !is_fn {
-            return true;
-        }
-        *started |= is_fn;
-    }
-    false
-}
-
-pub(super) fn has_trailing_binding(statements: &[Node<'_>], spec: LanguageSpec) -> bool {
-    let mut started = false;
-    for &item in statements {
-        started |= spec.start_kinds().contains(&item.kind());
-        if item_has_trailing_binding(item, spec, &mut started) {
-            return true;
-        }
-    }
-    false
+    };
+    let mut cursor = arguments.walk();
+    arguments
+        .named_children(&mut cursor)
+        .any(|child| ANONYMOUS_FUNCTION_KINDS.contains(&child.kind()))
 }

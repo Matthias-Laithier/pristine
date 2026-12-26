@@ -3,143 +3,187 @@ use std::cell::RefCell;
 use tree_sitter::{Node, TreeCursor};
 
 use super::super::super::structural::hex_digest;
-use super::build::{ShapeTable, TagRef};
-use super::len_tag;
+use super::build::{Complexity, ShapeTable};
+use super::{ChildTag, KIND_BOUNDARY, KIND_CONTROL_FLOW, KIND_STATEMENT, len_tag};
 
-type SpanKey = ((u32, u32), String);
+struct Scratch {
+    buf: Vec<u8>,
+    marks: Vec<(usize, bool)>,
+}
 
 thread_local! {
-    static EXACT_KEYS: RefCell<Option<(usize, u64, Vec<SpanKey>)>> = const { RefCell::new(None) };
-    static SERIALIZE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<Scratch> = const {
+        RefCell::new(Scratch {
+            buf: Vec::new(),
+            marks: Vec::new(),
+        })
+    };
+}
+
+struct Serializer<'a> {
+    buf: &'a mut Vec<u8>,
+    content: &'a [u8],
+    table: &'a ShapeTable,
+    marks: &'a mut Vec<(usize, bool)>,
+    complexity: Complexity,
 }
 
 pub fn serialize_body_key(body: Node<'_>, content: &[u8], table: &ShapeTable) -> String {
-    SERIALIZE_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
+    serialize_body_key_with_complexity(body, content, table).0
+}
+
+pub fn serialize_body_key_with_complexity(body: Node<'_>, content: &[u8], table: &ShapeTable) -> (String, bool) {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let Scratch { buf, marks } = &mut *scratch;
         buf.clear();
-        serialize_into(&mut buf, body, content, table);
-        hex_digest(blake3::hash(&buf).as_bytes())
+        marks.clear();
+        let qualified = serialize_into(buf, marks, body, content, table);
+        (hex_digest(blake3::hash(buf).as_bytes()), qualified)
     })
 }
 
-pub fn content_fingerprint(content: &[u8]) -> u64 {
-    blake3::hash(content).as_bytes()[..8]
-        .try_into()
-        .map(u64::from_le_bytes)
-        .unwrap_or_default()
-}
-
-pub fn remember_exact_key(table: &ShapeTable, fingerprint: u64, span: (u32, u32), key: String) {
-    let address = std::ptr::from_ref(table) as usize;
-    EXACT_KEYS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let entry = cache.get_or_insert_with(|| (address, fingerprint, Vec::new()));
-        if entry.0 != address || entry.1 != fingerprint {
-            *entry = (address, fingerprint, Vec::new());
-        }
-        entry.2.push((span, key));
-    });
-}
-
-pub fn exact_body_key(body: Node<'_>, content: &[u8], table: &ShapeTable, fingerprint: u64) -> String {
-    let span = (body.start_byte() as u32, body.end_byte() as u32);
-    let address = std::ptr::from_ref(table) as usize;
-    let cached = EXACT_KEYS.with(|cache| {
-        let cache = cache.borrow();
-        let (cached_table, cached_fingerprint, keys) = cache.as_ref()?;
-        if *cached_table != address || *cached_fingerprint != fingerprint {
-            return None;
-        }
-        keys.iter()
-            .find(|(cached_span, _)| *cached_span == span)
-            .map(|(_, key)| key.clone())
-    });
-    cached.unwrap_or_else(|| serialize_body_key(body, content, table))
-}
-
-fn serialize_into(buf: &mut Vec<u8>, body: Node<'_>, content: &[u8], table: &ShapeTable) {
+fn serialize_into(
+    buf: &mut Vec<u8>,
+    marks: &mut Vec<(usize, bool)>,
+    body: Node<'_>,
+    content: &[u8],
+    table: &ShapeTable,
+) -> bool {
     buf.extend_from_slice(table.statement_tag());
     let root_mark = buf.len();
     let mut cursor = body.walk();
     if !cursor.goto_first_child() {
         append_raw(buf, body, content);
         buf.push(b')');
-        return;
+        return false;
     }
-    let mut marks = vec![root_mark];
-    loop {
-        if visit_child(&mut cursor, &mut marks, buf, content, table) {
-            continue;
-        }
-        if !advance_or_close(&mut cursor, &mut marks, buf, content) {
-            return;
-        }
-    }
+    marks.push((root_mark, false));
+    let complexity = Complexity::default();
+    let mut state = Serializer {
+        buf,
+        content,
+        table,
+        marks,
+        complexity,
+    };
+    state.run(&mut cursor)
 }
 
-fn visit_child(
-    cursor: &mut TreeCursor<'_>,
-    marks: &mut Vec<usize>,
+pub(in super::super) fn serialize_child_into(
     buf: &mut Vec<u8>,
+    marks: &mut Vec<(usize, bool)>,
+    complexity: &mut Complexity,
+    cursor: &mut TreeCursor<'_>,
     content: &[u8],
     table: &ShapeTable,
-) -> bool {
-    let child = cursor.node();
-    let Some(reference) = table.child_tag(child.kind_id() as usize) else {
-        return false;
+) {
+    let mut state = Serializer {
+        buf,
+        content,
+        table,
+        marks,
+        complexity: std::mem::take(complexity),
     };
-    buf.extend_from_slice(table.tag(reference));
-    match reference {
-        TagRef::Fixed(_) => false,
-        TagRef::Leaf(_) => {
-            append_raw(buf, child, content);
-            buf.push(b')');
-            false
+    let start_depth = state.marks.len();
+    if state.visit_child(cursor) {
+        state.run_until_depth(cursor, start_depth);
+    }
+    *complexity = state.complexity;
+}
+
+impl Serializer<'_> {
+    fn run(&mut self, cursor: &mut TreeCursor<'_>) -> bool {
+        self.run_until_depth(cursor, 0);
+        self.complexity.qualified()
+    }
+
+    fn run_until_depth(&mut self, cursor: &mut TreeCursor<'_>, start_depth: usize) {
+        loop {
+            if self.visit_child(cursor) {
+                continue;
+            }
+            if !self.advance_or_close(cursor, start_depth) {
+                return;
+            }
         }
-        TagRef::Branch(_) => enter_branch(cursor, marks, buf, content, child),
     }
-}
-
-fn enter_branch(
-    cursor: &mut TreeCursor<'_>,
-    marks: &mut Vec<usize>,
-    buf: &mut Vec<u8>,
-    content: &[u8],
-    node: Node<'_>,
-) -> bool {
-    let mark = buf.len();
-    if cursor.goto_first_child() {
-        marks.push(mark);
-        return true;
+    fn visit_child(&mut self, cursor: &mut TreeCursor<'_>) -> bool {
+        let child = cursor.node();
+        let kind_id = child.kind_id();
+        match self.table.child_tag(kind_id as usize) {
+            ChildTag::None => false,
+            ChildTag::Fixed(tag) => {
+                self.buf.extend_from_slice(tag);
+                false
+            }
+            ChildTag::Leaf(tag) => {
+                self.buf.extend_from_slice(tag);
+                append_raw(self.buf, child, self.content);
+                self.buf.push(b')');
+                false
+            }
+            ChildTag::Branch(tag) => {
+                self.buf.extend_from_slice(tag);
+                self.enter_branch(cursor, child, kind_id)
+            }
+        }
     }
-    append_raw(buf, node, content);
-    buf.push(b')');
-    false
-}
 
-fn advance_or_close(cursor: &mut TreeCursor<'_>, marks: &mut Vec<usize>, buf: &mut Vec<u8>, content: &[u8]) -> bool {
-    loop {
-        if cursor.goto_next_sibling() {
+    fn enter_branch(&mut self, cursor: &mut TreeCursor<'_>, node: Node<'_>, kind_id: u16) -> bool {
+        let flags = self.table.flags(kind_id);
+        if flags & (KIND_STATEMENT | KIND_CONTROL_FLOW) != 0 && node.is_named() {
+            self.complexity.record(flags);
+        }
+        let mark = self.buf.len();
+        if cursor.goto_first_child() {
+            let is_boundary = flags & KIND_BOUNDARY != 0;
+            if is_boundary {
+                self.complexity.boundary_depth += 1;
+            }
+            self.marks.push((mark, is_boundary));
             return true;
         }
-        let Some(mark) = marks.pop() else {
-            return false;
-        };
-        cursor.goto_parent();
-        if buf.len() == mark {
-            append_raw(buf, cursor.node(), content);
-        }
-        buf.push(b')');
-        if marks.is_empty() {
-            return false;
+        append_raw(self.buf, node, self.content);
+        self.buf.push(b')');
+        false
+    }
+
+    fn advance_or_close(&mut self, cursor: &mut TreeCursor<'_>, start_depth: usize) -> bool {
+        loop {
+            if cursor.goto_next_sibling() {
+                return true;
+            }
+            if self.marks.len() <= start_depth {
+                return false;
+            }
+            let Some((mark, is_boundary)) = self.marks.pop() else {
+                return false;
+            };
+            if is_boundary {
+                self.complexity.boundary_depth -= 1;
+            }
+            cursor.goto_parent();
+            if self.buf.len() == mark {
+                append_raw(self.buf, cursor.node(), self.content);
+            }
+            self.buf.push(b')');
+            if self.marks.len() <= start_depth {
+                return false;
+            }
         }
     }
 }
 
-fn append_raw(buf: &mut Vec<u8>, node: Node<'_>, content: &[u8]) {
-    let length = node.end_byte().saturating_sub(node.start_byte());
-    buf.extend_from_slice(&len_tag(length));
-    if let Some(slice) = content.get(node.byte_range()) {
+pub(in super::super) fn append_raw(buf: &mut Vec<u8>, node: Node<'_>, content: &[u8]) {
+    let start = node.start_byte();
+    let end = node.end_byte();
+    buf.extend_from_slice(&len_tag(end.saturating_sub(start)));
+    if let Some(slice) = content.get(start..end) {
         buf.extend_from_slice(slice);
     }
 }
+
+#[cfg(test)]
+#[path = "exact_tests.rs"]
+mod tests;

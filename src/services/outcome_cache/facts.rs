@@ -115,3 +115,39 @@ pub(super) fn record_facts(recorded: &mut FactsMap, path: &str, facts: Option<Ch
         }
     }
 }
+
+impl super::OutcomeCache {
+    pub(crate) fn ensure_facts_loaded(&mut self) {
+        if self.facts_loaded {
+            return;
+        }
+        self.facts_loaded = true;
+        let loaded = match self.base_facts.get_mut().map(Option::take) {
+            Some(existing) => existing,
+            None => self.read_base_facts_from_disk(),
+        };
+        let Some(base) = loaded else {
+            return;
+        };
+        self.facts.reserve(base.len());
+        for (path, fact) in base {
+            let shadowed = self.store_state.delta_upserts.contains(&path)
+                || self.store_state.delta_deletes.contains(&path)
+                || self.dirty_keys.contains(&path);
+            if !shadowed && self.entries.contains_key(&path) {
+                self.facts.entry(path).or_insert(fact);
+            }
+        }
+    }
+
+    pub(super) fn read_base_facts_from_disk(&self) -> Option<FactsMap> {
+        let generation = self.store_state.base_generation?;
+        let signature = self.store_state.base_signature?;
+        super::compact::read_facts(&self.store_path, generation, signature, &self.toolchain_fingerprint)
+    }
+
+    pub(super) fn reset_base_facts(&mut self, loaded: bool) {
+        self.base_facts = std::sync::OnceLock::new();
+        self.facts_loaded = loaded;
+    }
+}

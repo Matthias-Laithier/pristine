@@ -88,48 +88,49 @@ fn call_finding(
     )
 }
 
-struct PythonUnboundedVisitor {
-    known: Bindings,
-    has_http_import: bool,
+struct PythonUnboundedVisitor<'a> {
     check_none: bool,
-    findings: Vec<Finding>,
+    calls: Vec<Node<'a>>,
 }
 
-impl<'a> FileVisitor<'a> for PythonUnboundedVisitor {
-    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
-        if let Some(hit) = call_finding(parsed, node, &self.known, self.has_http_import, self.check_none) {
-            self.findings.push(hit);
-        }
+impl<'a> FileVisitor<'a> for PythonUnboundedVisitor<'a> {
+    fn visit(&mut self, _parsed: &'a ParsedFile, node: Node<'a>) {
+        self.calls.push(node);
     }
 
-    fn finish(self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        out.extend(self.findings);
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if self.calls.is_empty() {
+            return;
+        }
+        let bindings = common::python_bindings(parsed);
+        let roots: FxHashSet<&str> = bindings
+            .values()
+            .map(|target| target.split('.').next().unwrap_or(""))
+            .collect();
+        if !self.check_none && !roots.iter().any(|root| PYTHON_KNOWN_ROOTS.contains(root)) {
+            return;
+        }
+        let has_http_import = roots.iter().any(|root| HTTP_IMPORT_ROOTS.contains(root));
+        let known: Bindings = bindings
+            .iter()
+            .filter(|(_, target)| {
+                let root = target.split('.').next().unwrap_or("");
+                PYTHON_KNOWN_ROOTS.contains(root) || (self.check_none && root == "httpx")
+            })
+            .map(|(name, target)| (name.clone(), target.clone()))
+            .collect();
+        for node in self.calls {
+            if let Some(hit) = call_finding(parsed, node, &known, has_http_import, self.check_none) {
+                out.push(hit);
+            }
+        }
     }
 }
 
 pub(super) fn start_python_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    let bindings = common::python_bindings(parsed);
-    let roots: FxHashSet<&str> = bindings
-        .values()
-        .map(|target| target.split('.').next().unwrap_or(""))
-        .collect();
     let check_none = parsed.text.contains("timeout") && parsed.text.contains("None");
-    if !check_none && !roots.iter().any(|root| PYTHON_KNOWN_ROOTS.contains(root)) {
-        return None;
-    }
-    let has_http_import = roots.iter().any(|root| HTTP_IMPORT_ROOTS.contains(root));
-    let known: Bindings = bindings
-        .iter()
-        .filter(|(_, target)| {
-            let root = target.split('.').next().unwrap_or("");
-            PYTHON_KNOWN_ROOTS.contains(root) || (check_none && root == "httpx")
-        })
-        .map(|(name, target)| (name.clone(), target.clone()))
-        .collect();
     Some(Box::new(PythonUnboundedVisitor {
-        known,
-        has_http_import,
         check_none,
-        findings: Vec::new(),
+        calls: Vec::new(),
     }))
 }

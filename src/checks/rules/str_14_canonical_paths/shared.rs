@@ -137,24 +137,6 @@ pub(super) fn advance_cursor(cursor: &mut TreeCursor<'_>) -> bool {
     }
 }
 
-pub(super) fn collect_nodes_of<'a>(parsed: &'a ParsedFile, kinds: &[&str]) -> Vec<Node<'a>> {
-    let mut out = Vec::new();
-    let mut cursor = parsed.tree.root_node().walk();
-    loop {
-        let node = cursor.node();
-        if kinds.contains(&node.kind()) {
-            out.push(node);
-        }
-        if node.child_count() > 0 && cursor.goto_first_child() {
-            continue;
-        }
-        if !advance_cursor(&mut cursor) {
-            break;
-        }
-    }
-    out
-}
-
 pub(super) fn path_finding(parsed: &ParsedFile, node: Node<'_>, callee: &str) -> Finding {
     finding(
         &parsed.path,

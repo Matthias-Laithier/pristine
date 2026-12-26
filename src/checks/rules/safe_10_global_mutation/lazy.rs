@@ -1,9 +1,12 @@
 use tree_sitter::Node;
 
+use super::LAZY_OPERATORS;
 use super::model::{COMPARISON_KINDS, Mutation, SCOPE_KINDS};
 use crate::checks::core::values::{has_operator, is_name, last_named_child, scope_of, unparenthesized};
-use crate::syntax::named_children;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::typed_subtree_nodes;
+use crate::syntax::{Language, ParsedFile, named_children, node_text};
+use rustc_hash::FxHashSet;
 
 const ASSIGNMENT_KINDS: &[&str] = &["assignment", "assignment_expression", "augmented_assignment_expression"];
 const BLOCK_KINDS: &[&str] = &["block", "statement_block", "module", "program"];
@@ -12,6 +15,24 @@ const EQUALITY_OPERATORS: &[&str] = &["is", "==", "==="];
 const INEQUALITY_OPERATORS: &[&str] = &["is not", "!=", "!=="];
 const NEGATION_KINDS: &[&str] = &["not_operator", "unary_expression"];
 const NEGATION_OPERATORS: &[&str] = &["not", "!"];
+
+pub(super) fn lazily_initialized(parsed: &ParsedFile) -> FxHashSet<&str> {
+    let text = parsed.text.as_str();
+    if parsed.language == Language::Python || (!text.contains("??=") && !text.contains("||=")) {
+        return FxHashSet::default();
+    }
+    let fields = field_ids(parsed.language);
+    parsed
+        .nodes_of(&["augmented_assignment_expression"])
+        .into_iter()
+        .filter(|node| {
+            child_by_field_id(*node, fields.operator)
+                .is_some_and(|operator| LAZY_OPERATORS.contains(&node_text(text, operator)))
+        })
+        .filter_map(|node| child_by_field_id(node, fields.left))
+        .map(|left| node_text(text, left))
+        .collect()
+}
 
 fn compares_with_empty(text: &str, condition: Node<'_>, name: &str, operators: &[&str]) -> bool {
     if !COMPARISON_KINDS.contains(&condition.kind()) || !has_operator(condition, operators) {
@@ -101,7 +122,7 @@ fn earlier_statements<'a>(node: Node<'a>) -> Option<Vec<Node<'a>>> {
     Some(children[..position].to_vec())
 }
 
-pub(super) fn is_lazy_initialization<'a>(text: &'a str, mutation: &Mutation<'a>) -> bool {
+pub(super) fn is_lazy_initialization<'a>(text: &'a str, mutation: &Mutation<'a>, scope: Node<'a>) -> bool {
     let guarded = guarding_conditions(mutation.node);
     if guarded
         .into_iter()
@@ -109,9 +130,6 @@ pub(super) fn is_lazy_initialization<'a>(text: &'a str, mutation: &Mutation<'a>)
     {
         return true;
     }
-    let Some(scope) = scope_of(mutation.node, SCOPE_KINDS) else {
-        return false;
-    };
     let Some(earlier) = earlier_statements(mutation.node) else {
         return false;
     };

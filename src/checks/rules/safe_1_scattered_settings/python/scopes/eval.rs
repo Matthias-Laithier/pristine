@@ -20,7 +20,7 @@ fn may_be_rhs_env_source(ctx: &PyBodyContext<'_, '_>, right: Node<'_>) -> bool {
     let Some(inner) = unwrap_parens(Some(right)) else {
         return false;
     };
-    match inner.kind() {
+    match ctx.parsed.kind_of(inner) {
         "identifier" => {
             let name = ctx.parsed.node_text(inner);
             ctx.events.contains_key(name)

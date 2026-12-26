@@ -1,7 +1,11 @@
+use std::sync::LazyLock;
+
 use tree_sitter::Node;
 
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::kinds::{KindTable, kind_name, kind_name_for_node, kind_table, kind_table_for_ts};
 use crate::syntax::splat::{KindSet, next_bounded};
-use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children, node_text};
+use crate::syntax::{Language, NESTED_SCOPE_KINDS, ParsedFile, named_children, node_text};
 
 mod parameters;
 
@@ -32,17 +36,20 @@ pub fn ancestors<'a>(node: Node<'a>) -> Vec<Node<'a>> {
 pub fn enclosing_functions<'a>(node: Node<'a>) -> Vec<Node<'a>> {
     ancestors(node)
         .into_iter()
-        .filter(|ancestor| ancestor.kind() == FUNCTION_KIND)
+        .filter(|ancestor| kind_name_for_node(*ancestor) == FUNCTION_KIND)
         .collect()
 }
 
 pub fn enclosing_scope<'a>(node: Node<'a>) -> Node<'a> {
     let mut ancestor = node.parent();
     while let Some(current) = ancestor {
-        if NESTED_SCOPE_KINDS.contains(&current.kind()) || current.parent().is_none() {
+        if NESTED_SCOPE_KINDS.contains(&kind_name_for_node(current)) {
             return current;
         }
-        ancestor = current.parent();
+        let Some(parent) = current.parent() else {
+            return current;
+        };
+        ancestor = Some(parent);
     }
     node
 }
@@ -51,27 +58,48 @@ fn accepts_kind(accepted: Option<&KindSet>, id: u16) -> bool {
     accepted.is_none_or(|set| set.contains(id))
 }
 
-pub fn own_nodes<'a>(scope: Node<'a>, boundaries: &[&str], kinds: Option<&[&str]>) -> Vec<Node<'a>> {
+fn kind_set_with_table(table: Option<&KindTable>, language: &tree_sitter::Language, kinds: &[&str]) -> KindSet {
+    let Some(table) = table else {
+        return KindSet::from_kinds(language, kinds);
+    };
+    let ids: Vec<u16> = kinds.iter().map(|kind| table.named_id(kind)).collect();
+    KindSet::from_ids(&ids)
+}
+
+fn python_nested_stops() -> &'static KindSet {
+    static STOPS: LazyLock<KindSet> = LazyLock::new(|| {
+        let table = kind_table(Language::Python);
+        let ids: Vec<u16> = NESTED_SCOPE_KINDS.iter().map(|kind| table.named_id(kind)).collect();
+        KindSet::from_ids(&ids)
+    });
+    &STOPS
+}
+
+fn python_single_kind(kind: &'static str) -> KindSet {
+    KindSet::from_ids(&[kind_table(Language::Python).named_id(kind)])
+}
+
+fn own_nodes_with_sets<'a>(
+    scope: Node<'a>,
+    table: Option<&KindTable>,
+    stops: &KindSet,
+    accepted: Option<&KindSet>,
+) -> Vec<Node<'a>> {
     let mut output = Vec::new();
     let mut cursor = scope.walk();
     if !cursor.goto_first_child() {
         return output;
     }
-    let language = scope.language();
-    let accepted = kinds.map(|list| KindSet::from_kinds(&language, list));
-    if accepted.as_ref().is_some_and(KindSet::is_empty) {
-        return output;
-    }
-    let stops = KindSet::from_kinds(&language, boundaries);
     let mut depth = 1usize;
     loop {
         let node = cursor.node();
         let named = node.is_named();
         let id = node.kind_id();
-        if named && accepts_kind(accepted.as_ref(), id) {
+        if named && accepts_kind(accepted, id) {
             output.push(node);
         }
-        if named && !stops.contains(id) && cursor.goto_first_child() {
+        let descend = named && !stops.contains(id) && !table.is_some_and(|t| t.is_leaf(id));
+        if descend && cursor.goto_first_child() {
             depth += 1;
             continue;
         }
@@ -81,23 +109,49 @@ pub fn own_nodes<'a>(scope: Node<'a>, boundaries: &[&str], kinds: Option<&[&str]
     }
 }
 
+pub fn own_nodes<'a>(scope: Node<'a>, boundaries: &[&str], kinds: Option<&[&str]>) -> Vec<Node<'a>> {
+    if scope.child_count() == 0 {
+        return Vec::new();
+    }
+    let language = scope.language();
+    let table = kind_table_for_ts(&language);
+    let accepted = kinds.map(|list| kind_set_with_table(table, &language, list));
+    if accepted.as_ref().is_some_and(KindSet::is_empty) {
+        return Vec::new();
+    }
+    let stops = kind_set_with_table(table, &language, boundaries);
+    own_nodes_with_sets(scope, table, &stops, accepted.as_ref())
+}
+
+fn python_own_of<'a>(scope: Node<'a>, accepted: Option<&KindSet>) -> Vec<Node<'a>> {
+    own_nodes_with_sets(
+        scope,
+        Some(kind_table(Language::Python)),
+        python_nested_stops(),
+        accepted,
+    )
+}
+
 pub fn own_scope_nodes<'a>(scope: Node<'a>) -> Vec<Node<'a>> {
-    own_nodes(scope, NESTED_SCOPE_KINDS, None)
+    python_own_of(scope, None)
 }
 
 pub fn is_method(function: Node<'_>) -> bool {
     let parent = function.parent();
-    let definition = parent.filter(|node| node.kind() == DECORATED_KIND).unwrap_or(function);
-    definition
-        .parent()
-        .is_some_and(|body| body.parent().is_some_and(|owner| owner.kind() == CLASS_KIND))
+    let definition = parent
+        .filter(|node| kind_name(Language::Python, node.kind_id()) == DECORATED_KIND)
+        .unwrap_or(function);
+    definition.parent().is_some_and(|body| {
+        body.parent()
+            .is_some_and(|owner| kind_name(Language::Python, owner.kind_id()) == CLASS_KIND)
+    })
 }
 
 pub fn receiver_name<'a>(text: &'a str, function: Node<'_>) -> Option<&'a str> {
-    if function.kind() != FUNCTION_KIND || !is_method(function) {
+    if kind_name(Language::Python, function.kind_id()) != FUNCTION_KIND || !is_method(function) {
         return None;
     }
-    let declared = function.child_by_field_name("parameters")?;
+    let declared = child_by_field_id(function, field_ids(Language::Python).parameters)?;
     named_children(declared)
         .into_iter()
         .filter(|group| !is_variadic(*group))
@@ -106,24 +160,29 @@ pub fn receiver_name<'a>(text: &'a str, function: Node<'_>) -> Option<&'a str> {
 }
 
 pub fn assigned_values<'a>(text: &str, scope: Node<'a>, target: &str) -> Vec<Node<'a>> {
-    own_nodes(scope, NESTED_SCOPE_KINDS, Some(&[ASSIGNMENT_KIND]))
+    static ACCEPTED: LazyLock<KindSet> = LazyLock::new(|| python_single_kind(ASSIGNMENT_KIND));
+    let fields = field_ids(Language::Python);
+    python_own_of(scope, Some(&ACCEPTED))
         .into_iter()
         .filter_map(|node| {
-            let left = node.child_by_field_name("left")?;
-            let value = node.child_by_field_name("right")?;
+            let left = child_by_field_id(node, fields.left)?;
+            let value = child_by_field_id(node, fields.right)?;
             (node_text(text, left) == target).then_some(value)
         })
         .collect()
 }
 
 pub fn defined_function<'a>(text: &str, scope: Node<'a>, name: Option<&str>) -> Option<Node<'a>> {
-    own_nodes(scope, NESTED_SCOPE_KINDS, Some(&[FUNCTION_KIND]))
+    static ACCEPTED: LazyLock<KindSet> = LazyLock::new(|| python_single_kind(FUNCTION_KIND));
+    let name_field = field_ids(Language::Python).name;
+    python_own_of(scope, Some(&ACCEPTED))
         .into_iter()
-        .find(|node| node.child_by_field_name("name").map(|found| node_text(text, found)) == name)
+        .find(|node| child_by_field_id(*node, name_field).map(|found| node_text(text, found)) == name)
 }
 
 pub fn returned_values<'a>(definition: Node<'a>) -> Vec<Option<Node<'a>>> {
-    own_nodes(definition, NESTED_SCOPE_KINDS, Some(&[RETURN_KIND]))
+    static ACCEPTED: LazyLock<KindSet> = LazyLock::new(|| python_single_kind(RETURN_KIND));
+    python_own_of(definition, Some(&ACCEPTED))
         .into_iter()
         .map(|node| node.named_child(0))
         .collect()

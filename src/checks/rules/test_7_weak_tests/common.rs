@@ -5,7 +5,9 @@ use tree_sitter::Node;
 
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::calls::callee_of;
-use crate::syntax::{ParsedFile, line_of};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::kinds::{kind_id_for, kind_name};
+use crate::syntax::{Language, ParsedFile, line_of};
 
 pub(super) const CHECK_ID: &str = "TEST-7";
 const WEAK_FIX: &str = "assert the expected value or contract invariant instead of bare existence or truthiness — do NOT add dummy/tautological assertions like assert True or assert x == x";
@@ -65,7 +67,7 @@ pub(super) fn recorded<T>(entries: &FxHashMap<usize, Vec<T>>, id: usize) -> &[T]
 }
 
 fn python_integer(node: Option<Node<'_>>, parsed: &ParsedFile) -> Option<i128> {
-    let integer = node.filter(|node| node.kind() == "integer")?;
+    let integer = node.filter(|node| kind_name(parsed.language, node.kind_id()) == "integer")?;
     let digits: String = parsed
         .node_text(integer)
         .chars()
@@ -90,9 +92,10 @@ fn python_integer(node: Option<Node<'_>>, parsed: &ParsedFile) -> Option<i128> {
 }
 
 fn is_nonempty_call(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    let fields = field_ids(parsed.language);
     let (Some(function), Some(arguments)) = (
-        node.child_by_field_name("function"),
-        node.child_by_field_name("arguments"),
+        child_by_field_id(node, fields.function),
+        child_by_field_id(node, fields.arguments),
     ) else {
         return false;
     };
@@ -118,7 +121,7 @@ fn is_nonempty_iterable(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
     let Some(node) = node else {
         return false;
     };
-    match node.kind() {
+    match kind_name(parsed.language, node.kind_id()) {
         "parenthesized_expression" if node.named_child_count() == 1 => {
             is_nonempty_iterable(parsed, node.named_child(0))
         }
@@ -128,24 +131,33 @@ fn is_nonempty_iterable(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
     }
 }
 
-fn is_effective_guard(parsed: &ParsedFile, parent: Node<'_>, guard_kinds: &[&str]) -> bool {
-    if !guard_kinds.contains(&parent.kind()) {
-        return false;
-    }
-    !(matches!(parent.kind(), "for_statement" | "for_in_statement")
-        && is_nonempty_iterable(parsed, parent.child_by_field_name("right")))
+pub(super) struct GuardIds {
+    if_stmt: u16,
+    for_stmt: u16,
+    for_in_stmt: u16,
+    while_stmt: u16,
+    do_stmt: u16,
 }
 
-pub(super) fn is_guarded(parsed: &ParsedFile, node: Node<'_>, owner_id: usize, guard_kinds: &[&str]) -> bool {
-    let mut parent = node.parent();
-    while let Some(current) = parent {
-        if current.id() == owner_id {
-            break;
+impl GuardIds {
+    pub(super) fn load(language: Language) -> Self {
+        Self {
+            if_stmt: kind_id_for(language, "if_statement"),
+            for_stmt: kind_id_for(language, "for_statement"),
+            for_in_stmt: kind_id_for(language, "for_in_statement"),
+            while_stmt: kind_id_for(language, "while_statement"),
+            do_stmt: kind_id_for(language, "do_statement"),
         }
-        if is_effective_guard(parsed, current, guard_kinds) {
-            return true;
-        }
-        parent = current.parent();
     }
-    false
+
+    pub(super) fn is_effective_guard(&self, parsed: &ParsedFile, node: Node<'_>, include_do: bool) -> bool {
+        let kind = node.kind_id();
+        let is_for = kind == self.for_stmt || (include_do && kind == self.for_in_stmt);
+        let is_guard =
+            kind == self.if_stmt || kind == self.while_stmt || is_for || (include_do && kind == self.do_stmt);
+        if !is_guard {
+            return false;
+        }
+        !(is_for && is_nonempty_iterable(parsed, child_by_field_id(node, field_ids(parsed.language).right)))
+    }
 }

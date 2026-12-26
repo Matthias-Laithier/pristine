@@ -1,8 +1,9 @@
 use tree_sitter::Node;
 
 use super::super::is_constant_reference;
-use super::imports::is_escaping_api;
+use super::escaping::is_escaping_api;
 use crate::clients::script_calls::bound_names;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::module_statements;
 use crate::syntax::python_scopes::ancestors;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, named_children};
@@ -11,20 +12,18 @@ const LITERAL_KINDS: &[&str] = &["string", "number", "true", "false", "null", "u
 const BUILT_KINDS: &[&str] = &["template_string", "binary_expression"];
 const TEXT_KINDS: &[&str] = &["string_fragment", "escape_sequence"];
 fn call_parts<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> (Option<Node<'a>>, Option<&'a str>, Vec<Node<'a>>) {
-    let listed = node
-        .child_by_field_name("arguments")
+    let fields = field_ids(parsed.language);
+    let listed = child_by_field_id(node, fields.arguments)
         .map(named_children)
         .unwrap_or_default();
-    let function = node
-        .child_by_field_name("function")
-        .filter(|function| function.kind() == "member_expression");
+    let function = child_by_field_id(node, fields.function).filter(|function| function.kind() == "member_expression");
     let Some(function) = function else {
         return (None, None, listed);
     };
-    let receiver = function.child_by_field_name("object");
+    let receiver = child_by_field_id(function, fields.object);
     (
         receiver,
-        parsed.text_of(function.child_by_field_name("property")),
+        parsed.text_of(child_by_field_id(function, fields.property)),
         listed,
     )
 }
@@ -41,10 +40,11 @@ fn is_literal_sequence(parsed: &ParsedFile, node: Node<'_>) -> bool {
     if method == Some("fill") {
         return args.into_iter().all(|arg| is_trusted(parsed, arg));
     }
+    let body_field = field_ids(parsed.language).body;
     let bodies: Vec<Node<'_>> = args
         .into_iter()
         .filter(|arg| arg.kind() == "arrow_function")
-        .filter_map(|arg| arg.child_by_field_name("body"))
+        .filter_map(|arg| child_by_field_id(arg, body_field))
         .collect();
     method == Some("map") && bodies.len() == 1 && is_trusted(parsed, bodies[0])
 }
@@ -67,6 +67,7 @@ fn is_literal_composite(parsed: &ParsedFile, node: Node<'_>) -> bool {
 }
 
 fn scope_declarations<'a>(parsed: &ParsedFile, scope: Node<'a>, use_node: Node<'a>) -> Vec<Node<'a>> {
+    let fields = field_ids(parsed.language);
     let use_name = parsed.node_text(use_node);
     named_children(scope)
         .into_iter()
@@ -74,8 +75,8 @@ fn scope_declarations<'a>(parsed: &ParsedFile, scope: Node<'a>, use_node: Node<'
         .filter(|statement| statement.child(0).is_some_and(|child| child.kind() == "const"))
         .filter(|statement| statement.end_byte() < use_node.start_byte())
         .flat_map(named_children)
-        .filter(|declaration| parsed.text_of(declaration.child_by_field_name("name")) == Some(use_name))
-        .filter_map(|declaration| declaration.child_by_field_name("value"))
+        .filter(|declaration| parsed.text_of(child_by_field_id(*declaration, fields.name)) == Some(use_name))
+        .filter_map(|declaration| child_by_field_id(declaration, fields.value))
         .collect()
 }
 
@@ -102,25 +103,25 @@ fn is_pure_literal(node: Option<Node<'_>>) -> bool {
 }
 
 fn is_module_literal_name(parsed: &ParsedFile, name: &str) -> bool {
+    let fields = field_ids(parsed.language);
     let statements = module_statements(parsed.root()).into_iter();
     statements
         .filter(|statement| statement.child(0).is_some_and(|child| child.kind() == "const"))
         .any(|statement| {
             named_children(statement).into_iter().any(|declaration| {
-                parsed.text_of(declaration.child_by_field_name("name")) == Some(name)
-                    && is_pure_literal(declaration.child_by_field_name("value"))
+                parsed.text_of(child_by_field_id(declaration, fields.name)) == Some(name)
+                    && is_pure_literal(child_by_field_id(declaration, fields.value))
             })
         })
 }
 
 fn is_script_param(parsed: &ParsedFile, node: Node<'_>, name: &str) -> bool {
+    let fields = field_ids(parsed.language);
     let scopes = ancestors(node)
         .into_iter()
         .filter(|scope| FUNCTION_KINDS.contains(&scope.kind()));
     scopes.into_iter().any(|scope| {
-        let params = scope
-            .child_by_field_name("parameters")
-            .or_else(|| scope.child_by_field_name("parameter"));
+        let params = child_by_field_id(scope, fields.parameters).or_else(|| child_by_field_id(scope, fields.parameter));
         bound_names(parsed, params).contains(name)
     })
 }

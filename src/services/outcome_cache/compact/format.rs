@@ -14,6 +14,14 @@ pub(super) struct CompactStore<S, E> {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct CompactFacts<S, F> {
+    pub(super) version: u32,
+    pub(super) base_generation: [u8; 16],
+    pub(super) toolchain_fingerprint: S,
+    pub(super) facts: Vec<(S, F)>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) struct CompactDelta<S, E> {
     pub(super) version: u32,
     pub(super) base_generation: [u8; 16],
@@ -36,8 +44,8 @@ pub(super) struct CompactEntry<S, L> {
 #[derive(Serialize, Deserialize)]
 pub(super) enum CompactLight<F> {
     Checked(Vec<CompactFinding>, F),
-    #[allow(dead_code)]
-    Unchecked(u32),
     Unsupported(u32),
     Skipped(u32),
 }
+
+pub(super) type BorrowedLightEntry<'a> = CompactEntry<&'a str, CompactLight<()>>;

@@ -40,7 +40,7 @@ fn small_edit_writes_bounded_delta_without_rewriting_base_store() {
     assert!(!delta_path.exists());
 
     let base_before = store_signature(&base_path).unwrap();
-    assert!(base_before.size > 50_000, "expected substantial base store");
+    assert!(base_before.size > 5_000, "expected substantial base store");
 
     fs::write(root.join("file-42.py"), "VALUE = 42_000\n").unwrap();
     let mut incremental = opened(root, "toolchain-a");

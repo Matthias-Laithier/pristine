@@ -28,6 +28,9 @@ mod delta_tests;
 mod directory_tests;
 
 #[cfg(test)]
+mod sidecar_tests;
+
+#[cfg(test)]
 mod stat_tests;
 
 #[cfg(test)]
@@ -45,6 +48,7 @@ pub use store::{ENTRY_LIMIT, STORE_LIMIT_IN_BYTES, STORE_VERSION};
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -61,6 +65,8 @@ pub struct OutcomeCache {
     store_state: StoreState,
     entries: FxHashMap<String, CacheEntry>,
     facts: FactsMap,
+    base_facts: OnceLock<Option<FactsMap>>,
+    facts_loaded: bool,
     dirty_keys: FxHashSet<String>,
     dirty: bool,
 }
@@ -112,6 +118,7 @@ impl OutcomeCache {
             Some(loaded) => loaded.into_parts(),
             None => (Default::default(), Default::default(), StoreState::default()),
         };
+        let facts_loaded = store_state.base_generation.is_none();
         Self {
             base_directory: canonical_cwd,
             cache_directory,
@@ -120,6 +127,8 @@ impl OutcomeCache {
             store_state,
             entries,
             facts,
+            base_facts: OnceLock::new(),
+            facts_loaded,
             dirty_keys: FxHashSet::default(),
             dirty: false,
         }
@@ -151,6 +160,11 @@ impl OutcomeCache {
 }
 
 pub fn binary_toolchain_fingerprint() -> String {
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    FINGERPRINT.get_or_init(compute_binary_toolchain_fingerprint).clone()
+}
+
+fn compute_binary_toolchain_fingerprint() -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"pristine-outcome-cache-v1\0");
     hasher.update(env!("CARGO_PKG_NAME").as_bytes());

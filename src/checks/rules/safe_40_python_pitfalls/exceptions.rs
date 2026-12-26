@@ -59,26 +59,16 @@ fn redundant_try_finding(parsed: &ParsedFile, try_statement: Node<'_>) -> Option
     bare_raise.then(|| warning(parsed, CHECK_ID, line_of(try_statement), REDUNDANT_TRY_MSG))
 }
 
-pub(super) fn exception_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if parsed.is_test || !parsed.text.contains("raise") {
+pub(super) fn exception_findings(parsed: &ParsedFile, excepts: &[Node<'_>], tries: &[Node<'_>]) -> Vec<Finding> {
+    if excepts.is_empty() && tries.is_empty() {
         return Vec::new();
     }
     let mut findings = Vec::new();
-    if parsed.text.contains("except") {
-        findings.extend(
-            parsed
-                .nodes_of(&["except_clause"])
-                .into_iter()
-                .flat_map(|clause| unchained_raises(parsed, clause)),
-        );
-    }
-    if parsed.text.contains("try") {
-        findings.extend(
-            parsed
-                .nodes_of(&["try_statement"])
-                .into_iter()
-                .filter_map(|statement| redundant_try_finding(parsed, statement)),
-        );
-    }
+    findings.extend(excepts.iter().flat_map(|clause| unchained_raises(parsed, *clause)));
+    findings.extend(
+        tries
+            .iter()
+            .filter_map(|statement| redundant_try_finding(parsed, *statement)),
+    );
     findings
 }

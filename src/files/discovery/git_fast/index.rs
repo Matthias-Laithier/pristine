@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use memchr::memchr;
@@ -43,34 +44,37 @@ fn parse_header(data: &[u8]) -> Option<(u32, usize)> {
     (count <= MAX_INDEX_ENTRIES).then_some((version, count))
 }
 
-fn entry_header_len(data: &[u8], offset: usize, version: u32) -> Option<usize> {
+pub(super) struct IndexEntries {
+    pub tracked: FxHashSet<String>,
+    pub gitlinks: FxHashSet<String>,
+}
+
+fn entry_header_len(data: &[u8], offset: usize, version: u32) -> Option<(usize, bool)> {
     let mode = read_be_u32(data, offset + MODE_OFFSET)?;
-    if (mode & MODE_TYPE_MASK) == GITLINK_MODE {
-        return None;
-    }
+    let is_gitlink = (mode & MODE_TYPE_MASK) == GITLINK_MODE;
     let flags = read_be_u16(data, offset + FLAGS_OFFSET)?;
     if (flags & STAGE_MASK) != 0 {
         return None;
     }
     if (flags & EXTENDED_FLAG) == 0 {
-        return Some(BASE_ENTRY_LEN);
+        return Some((BASE_ENTRY_LEN, is_gitlink));
     }
     if version != 3 {
         return None;
     }
     let extended = read_be_u16(data, offset + BASE_ENTRY_LEN)?;
-    ((extended & EXT_DISALLOWED_MASK) == 0).then_some(EXTENDED_ENTRY_LEN)
+    ((extended & EXT_DISALLOWED_MASK) == 0).then_some((EXTENDED_ENTRY_LEN, is_gitlink))
 }
 
-fn parse_entry(data: &[u8], offset: usize, version: u32) -> Option<(String, usize)> {
-    let header_len = entry_header_len(data, offset, version)?;
+fn parse_entry(data: &[u8], offset: usize, version: u32) -> Option<(String, bool, usize)> {
+    let (header_len, is_gitlink) = entry_header_len(data, offset, version)?;
     let name_start = offset + header_len;
     let remaining = data.get(name_start..)?;
     let name_len = memchr(0, remaining)?;
     let name = std::str::from_utf8(remaining.get(..name_len)?).ok()?;
     let entry_len = (header_len + name_len + 8) & !7;
     let next = offset.checked_add(entry_len)?;
-    (next <= data.len()).then(|| (name.to_string(), next))
+    (next <= data.len()).then(|| (name.to_string(), is_gitlink, next))
 }
 
 fn next_extension_offset(data: &[u8], pos: usize, end: usize) -> Option<usize> {
@@ -100,28 +104,41 @@ fn has_valid_extensions(data: &[u8], start: usize, checksum_len: usize) -> bool 
     true
 }
 
-pub(super) fn parse_index_bytes(data: &[u8]) -> Option<FxHashSet<String>> {
+pub(super) fn parse_index_bytes(data: &[u8]) -> Option<IndexEntries> {
     let (version, count) = parse_header(data)?;
     let mut tracked = FxHashSet::with_capacity_and_hasher(count, Default::default());
+    let mut gitlinks = FxHashSet::default();
     let mut offset = HEADER_LEN;
     for _ in 0..count {
-        let (path, next) = parse_entry(data, offset, version)?;
-        tracked.insert(path);
+        let (path, is_gitlink, next) = parse_entry(data, offset, version)?;
+        if is_gitlink {
+            gitlinks.insert(path);
+        } else {
+            tracked.insert(path);
+        }
         offset = next;
     }
     let valid = has_valid_extensions(data, offset, SHA1_LEN) || has_valid_extensions(data, offset, SHA256_LEN);
-    valid.then_some(tracked)
+    valid.then_some(IndexEntries { tracked, gitlinks })
 }
 
-pub(super) fn read_tracked_paths(git_dir: &Path) -> Option<FxHashSet<String>> {
+pub(super) fn read_index_entries(git_dir: &Path) -> Option<IndexEntries> {
     let index_path = git_dir.join("index");
-    if !index_path.try_exists().ok()? {
-        return Some(FxHashSet::default());
-    }
-    let metadata = fs::metadata(&index_path).ok()?;
+    let mut file = match fs::File::open(&index_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Some(IndexEntries {
+                tracked: FxHashSet::default(),
+                gitlinks: FxHashSet::default(),
+            });
+        }
+        Err(_) => return None,
+    };
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_INDEX_BYTES {
         return None;
     }
-    let data = fs::read(&index_path).ok()?;
+    let mut data = Vec::with_capacity(usize::try_from(metadata.len()).ok()?);
+    file.read_to_end(&mut data).ok()?;
     parse_index_bytes(&data)
 }

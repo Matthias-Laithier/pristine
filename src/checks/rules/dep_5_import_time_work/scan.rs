@@ -38,7 +38,7 @@ fn collect_hits(parsed: &ParsedFile, facts: &ScanFacts<'_>) -> Vec<Hit> {
     let mut bindings = None;
     let mut hits = Vec::new();
     for node in eager_nodes(parsed, facts.active, facts.python, facts.guard) {
-        let Some(specs) = patterns_for(parsed.language, node.kind()) else {
+        let Some(specs) = patterns_for(parsed.language, parsed.kind_of(node)) else {
             continue;
         };
         let Some(work) = match_work(parsed, node, specs, &mut bindings, facts.filter_python) else {

@@ -3,6 +3,7 @@ mod emitter;
 mod names;
 mod qualify;
 mod scope;
+mod shapes;
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;

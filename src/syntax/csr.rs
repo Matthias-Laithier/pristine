@@ -2,7 +2,8 @@ use std::cell::RefCell;
 
 use tree_sitter::{Node, TreeCursor};
 
-use super::splat::advance;
+use super::kinds::{KindTable, kind_table_for_ts};
+use super::splat::{advance, next_sibling_or_up};
 
 pub use super::splat::resolve::NodeRef;
 pub(crate) use super::splat::resolve::{resolve_merged_refs, resolve_preorder_refs};
@@ -12,26 +13,86 @@ thread_local! {
     static NEXT_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn build_csr_index(cursor: &mut TreeCursor<'_>, kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
-    WALK_SCRATCH.with(|cell| {
-        let mut entries = cell.borrow_mut();
-        entries.clear();
-        collect_entries(cursor, &mut entries);
-        group_by_kind(&entries, kind_count)
-    })
+pub(crate) struct CsrBuilder<'a> {
+    entries: &'a mut Vec<(u16, NodeRef)>,
+    offsets: Vec<u32>,
+    kind_count: usize,
+    preorder: u32,
 }
 
-fn collect_entries(cursor: &mut TreeCursor<'_>, entries: &mut Vec<(u16, NodeRef)>) {
-    let mut preorder = 0u32;
+impl CsrBuilder<'_> {
+    #[inline]
+    pub(crate) fn push(&mut self, node: Node<'_>, kind: u16) {
+        record_named_entry(node, kind, &mut self.preorder, self.entries, &mut self.offsets);
+    }
+
+    fn finish(self) -> (Vec<u32>, Vec<NodeRef>) {
+        group_by_kind(self.entries, self.offsets, self.kind_count)
+    }
+}
+
+pub(crate) fn with_csr_builder<R>(
+    kind_count: usize,
+    f: impl FnOnce(&mut CsrBuilder<'_>) -> R,
+) -> (R, (Vec<u32>, Vec<NodeRef>)) {
+    let mut entries = WALK_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    entries.clear();
+    let mut builder = CsrBuilder {
+        entries: &mut entries,
+        offsets: vec![0u32; kind_count + 1],
+        kind_count,
+        preorder: 0,
+    };
+    let output = f(&mut builder);
+    let csr = builder.finish();
+    WALK_SCRATCH.with(|cell| *cell.borrow_mut() = entries);
+    (output, csr)
+}
+
+pub(crate) fn walk_named_nodes<'a>(
+    cursor: &mut TreeCursor<'a>,
+    table: Option<&KindTable>,
+    mut on_named: impl FnMut(Node<'a>, u16),
+) {
     loop {
         let node = cursor.node();
+        let kind = node.kind_id();
         if node.is_named() {
-            entries.push((node.kind_id(), entry(node, preorder)));
-            preorder += 1;
+            on_named(node, kind);
         }
-        if !advance(cursor) {
+        if !advance_or_skip(cursor, table, kind) {
             return;
         }
+    }
+}
+
+pub(crate) fn build_csr_index(cursor: &mut TreeCursor<'_>, kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
+    let table = kind_table_for_ts(&cursor.node().language());
+    with_csr_builder(kind_count, |builder| {
+        walk_named_nodes(cursor, table, |node, kind| builder.push(node, kind));
+    })
+    .1
+}
+
+fn record_named_entry(
+    node: Node<'_>,
+    kind: u16,
+    preorder: &mut u32,
+    entries: &mut Vec<(u16, NodeRef)>,
+    offsets: &mut [u32],
+) {
+    if let Some(count) = offsets.get_mut(kind as usize + 1) {
+        *count += 1;
+    }
+    entries.push((kind, entry(node, *preorder)));
+    *preorder += 1;
+}
+
+fn advance_or_skip(cursor: &mut TreeCursor<'_>, table: Option<&KindTable>, kind: u16) -> bool {
+    if table.is_some_and(|t| t.is_leaf(kind)) {
+        next_sibling_or_up(cursor)
+    } else {
+        advance(cursor)
     }
 }
 
@@ -44,10 +105,9 @@ fn entry(node: Node<'_>, preorder: u32) -> NodeRef {
     }
 }
 
-fn group_by_kind(entries: &[(u16, NodeRef)], kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
-    let mut offsets = vec![0u32; kind_count + 1];
-    for &(kind, _) in entries {
-        offsets[kind as usize + 1] += 1;
+fn group_by_kind(entries: &[(u16, NodeRef)], mut offsets: Vec<u32>, kind_count: usize) -> (Vec<u32>, Vec<NodeRef>) {
+    if entries.is_empty() {
+        return (offsets, Vec::new());
     }
     for index in 1..=kind_count {
         offsets[index] += offsets[index - 1];

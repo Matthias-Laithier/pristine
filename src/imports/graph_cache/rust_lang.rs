@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::probes::{CargoProbe, PROBE_LIMIT, verify_cargo_probes};
@@ -10,6 +11,7 @@ use crate::imports::rust_imports::{
 };
 
 type RustOutcome = LangOutcome<RustEdges, RustEdgeCache>;
+const PARALLEL_THRESHOLD: usize = 64;
 
 fn digest_rust_imports(imports: &[RustImport]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -72,6 +74,22 @@ fn build_rust_entry(
     }
 }
 
+fn resolve_rust_entries(
+    records: &[ModuleRecord],
+    digests: &[[u8; 32]],
+    indices: &[usize],
+    imports: &FxHashMap<String, Vec<RustImport>>,
+) -> Vec<CachedRustFileEdges> {
+    let index = module_index(records);
+    let paths_set: FxHashSet<&str> = records.iter().map(|record| record.path.as_str()).collect();
+    let build = |&idx: &usize| build_rust_entry(&records[idx], digests[idx], imports, records, &index, &paths_set);
+    if indices.len() >= PARALLEL_THRESHOLD {
+        indices.par_iter().map(build).collect()
+    } else {
+        indices.iter().map(build).collect()
+    }
+}
+
 fn resolve_incremental(
     mut prev: RustEdgeCache,
     files: &[SourceFile],
@@ -80,10 +98,9 @@ fn resolve_incremental(
     imports: &FxHashMap<String, Vec<RustImport>>,
 ) -> RustOutcome {
     let (records, _) = module_records_with_probes(files);
-    let index = module_index(&records);
-    let paths_set: FxHashSet<&str> = records.iter().map(|record| record.path.as_str()).collect();
-    for &idx in changed {
-        prev.files[idx] = build_rust_entry(&records[idx], digests[idx], imports, &records, &index, &paths_set);
+    let entries = resolve_rust_entries(&records, digests, changed, imports);
+    for (&idx, entry) in changed.iter().zip(entries) {
+        prev.files[idx] = entry;
     }
     LangOutcome {
         edges: flatten_rust_edges(&prev.files),
@@ -126,13 +143,8 @@ fn resolve_full_rust(
     had_prev: bool,
 ) -> RustOutcome {
     let (records, raw_probes) = module_records_with_probes(files);
-    let index = module_index(&records);
-    let paths_set: FxHashSet<&str> = records.iter().map(|record| record.path.as_str()).collect();
-    let cached_files: Vec<CachedRustFileEdges> = records
-        .iter()
-        .zip(digests)
-        .map(|(record, &digest)| build_rust_entry(record, digest, imports, &records, &index, &paths_set))
-        .collect();
+    let indices: Vec<usize> = (0..records.len()).collect();
+    let cached_files = resolve_rust_entries(&records, digests, &indices, imports);
     let edges = flatten_rust_edges(&cached_files);
     let cache = to_cargo_probes(raw_probes).map(|cargo_probes| RustEdgeCache {
         paths_digest: paths_hash,

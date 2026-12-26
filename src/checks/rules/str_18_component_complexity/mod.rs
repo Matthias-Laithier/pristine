@@ -92,7 +92,7 @@ impl<'a> FileVisitor<'a> for ComplexityVisitor<'a> {
         if self.check_state && id == self.ids.call {
             self.state.record_call(parsed, node);
         } else if self.check_ternary && id == self.ids.ternary {
-            if let Some(hit) = nested_jsx_ternary_finding(parsed, node) {
+            if let Some(hit) = nested_jsx_ternary_finding(parsed, node, self.ids.ternary) {
                 self.ternaries.push(hit);
             }
         } else if self.check_props

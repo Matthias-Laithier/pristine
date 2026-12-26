@@ -16,7 +16,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::parsing::{function_name, typed_subtree_nodes};
+use crate::syntax::parsing::function_name;
 use crate::syntax::{Language, ParsedFile, named_children, node_text};
 
 pub const CHECK_ID: &str = "SAFE-10";
@@ -60,15 +60,16 @@ pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::production(
     "static mut STATE: usize = 0;\nfn bump() { unsafe { STATE += 1; } }\n",
 ));
 
-fn is_test_setup(text: &str, scope: Node<'_>) -> bool {
+fn is_test_setup(parsed: &ParsedFile, scope: Node<'_>) -> bool {
+    let text = parsed.text.as_str();
     let Some(parent) = scope.parent() else {
         return false;
     };
     if parent.kind() == "arguments"
         && let Some(call) = parent.parent()
     {
-        return call
-            .child_by_field_name("function")
+        let func_field = crate::syntax::fields::field_ids(parsed.language).function;
+        return crate::syntax::fields::child_by_field_id(call, func_field)
             .is_some_and(|function| TEST_HOOKS.contains(&node_text(text, function)));
     }
     parent.kind() == "decorated_definition"
@@ -78,7 +79,7 @@ fn is_test_setup(text: &str, scope: Node<'_>) -> bool {
 }
 
 fn mutation_finding(parsed: &ParsedFile, mutation: &Mutation<'_>, scope: Node<'_>) -> Finding {
-    let hint = if ownership::is_registration(parsed.text.as_str(), mutation) {
+    let hint = if ownership::is_registration(parsed.text.as_str(), mutation, scope) {
         REGISTRY_HINT
     } else {
         FIX_HINT
@@ -117,20 +118,23 @@ fn global_finding(parsed: &ParsedFile, statement: Node<'_>) -> Finding {
 }
 
 fn mutated_globals(parsed: &ParsedFile) -> Globals<'_> {
-    let collected = globals::module_globals(parsed);
+    let mut collected = globals::module_globals(parsed);
     if collected.is_empty() {
         return collected;
     }
     let text = parsed.text.as_str();
-    let lazy_names = candidates::lazily_initialized(parsed);
-    let is_ascii = parsed.is_ascii();
+    if parsed.is_ascii() {
+        collected
+            .retain(|name, _| text.matches(name).take(MIN_MUTATION_OCCURRENCES).count() >= MIN_MUTATION_OCCURRENCES);
+        if collected.is_empty() {
+            return collected;
+        }
+    }
+    let lazy_names = lazy::lazily_initialized(parsed);
+    if !lazy_names.is_empty() {
+        collected.retain(|name, _| !lazy_names.contains(name));
+    }
     collected
-        .into_iter()
-        .filter(|(name, _)| {
-            !lazy_names.contains(name)
-                && (!is_ascii || text.matches(name).take(MIN_MUTATION_OCCURRENCES).count() >= MIN_MUTATION_OCCURRENCES)
-        })
-        .collect()
 }
 
 fn mutation_findings(parsed: &ParsedFile, globals: &Globals<'_>) -> Vec<Finding> {
@@ -140,8 +144,8 @@ fn mutation_findings(parsed: &ParsedFile, globals: &Globals<'_>) -> Vec<Finding>
     let mut findings = Vec::new();
     for (mutation, scopes) in &candidates {
         let exempt = owned.contains(mutation.name)
-            || lazy::is_lazy_initialization(text, mutation)
-            || scopes.iter().any(|scope| is_test_setup(text, *scope));
+            || lazy::is_lazy_initialization(text, mutation, scopes[0])
+            || scopes.iter().any(|scope| is_test_setup(parsed, *scope));
         if !exempt {
             findings.push(mutation_finding(parsed, mutation, scopes[0]));
         }
@@ -171,7 +175,7 @@ pub fn check_global_mutation(parsed: &ParsedFile) -> Vec<Finding> {
     }
     let globals = mutated_globals(parsed);
     let statements = if parsed.language == Language::Python && parsed.text.contains("global") {
-        typed_subtree_nodes(parsed.root(), &["global_statement"])
+        parsed.nodes_of(&["global_statement"])
     } else {
         Vec::new()
     };

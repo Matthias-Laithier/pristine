@@ -1,25 +1,13 @@
 use super::{DEFAULT, NAMESPACE};
 use crate::clients::literals::string_content;
 use crate::clients::script_imports::{binding_targets, import_bindings, is_type_only_import};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{ParsedFile, named_children, node_text};
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
 const CHILD_PROCESS_MODULES: &[&str] = &["child_process", "node:child_process"];
 const PROMISIFIERS: &[&str] = &["promisify", "util.promisify"];
-const NUMBER_CONVERSIONS: &[&str] = &["Number", "parseInt", "parseFloat"];
-const DEFAULT_OBJECT_PACKAGES: &[&str] = &["dompurify", "isomorphic-dompurify", "lodash", "he"];
-const ESCAPING_EXPORTS: &[(&str, &str)] = &[
-    ("dompurify", "sanitize"),
-    ("isomorphic-dompurify", "sanitize"),
-    ("sanitize-html", DEFAULT),
-    ("escape-html", DEFAULT),
-    ("lodash", "escape"),
-    ("lodash-es", "escape"),
-    ("lodash/escape", DEFAULT),
-    ("he", "escape"),
-    ("he", "encode"),
-];
 pub(super) type Imports = FxHashMap<String, (String, String)>;
 
 fn binding_member(source: &str, target: &str, namespace: bool) -> String {
@@ -40,8 +28,9 @@ fn absorb_bindings(parsed: &ParsedFile, statement: Node<'_>, source: &str, impor
 }
 
 fn statement_imports(parsed: &ParsedFile, imports: &mut Imports) {
+    let source_field = field_ids(parsed.language).source;
     for node in parsed.nodes_of(&["import_statement"]) {
-        let Some(source) = string_content(parsed, node.child_by_field_name("source")) else {
+        let Some(source) = string_content(parsed, child_by_field_id(node, source_field)) else {
             continue;
         };
         if !is_type_only_import(node) {
@@ -51,24 +40,24 @@ fn statement_imports(parsed: &ParsedFile, imports: &mut Imports) {
 }
 
 fn require_target<'a>(parsed: &ParsedFile, declarator: Node<'a>) -> Option<(String, Node<'a>)> {
-    let value = declarator.child_by_field_name("value")?;
-    let function = value.child_by_field_name("function")?;
+    let fields = field_ids(parsed.language);
+    let value = child_by_field_id(declarator, fields.value)?;
+    let function = child_by_field_id(value, fields.function)?;
     if value.kind() != "call_expression" || node_text(&parsed.text, function) != "require" {
         return None;
     }
-    let first = named_children(value.child_by_field_name("arguments")?)
-        .into_iter()
-        .next()?;
+    let first = child_by_field_id(value, fields.arguments)?.named_child(0)?;
     Some((
         string_content(parsed, Some(first))?,
-        declarator.child_by_field_name("name")?,
+        child_by_field_id(declarator, fields.name)?,
     ))
 }
 
 fn absorb_pattern(parsed: &ParsedFile, pattern: Node<'_>, source: &str, imports: &mut Imports) {
+    let fields = field_ids(parsed.language);
     for child in named_children(pattern) {
-        let local = child.child_by_field_name("value").unwrap_or(child);
-        let key = child.child_by_field_name("key").unwrap_or(child);
+        let local = child_by_field_id(child, fields.value).unwrap_or(child);
+        let key = child_by_field_id(child, fields.key).unwrap_or(child);
         let target = (source.to_string(), parsed.node_text(key).to_string());
         imports.insert(parsed.node_text(local).to_string(), target);
     }
@@ -102,20 +91,18 @@ pub(super) fn script_import_map(parsed: &ParsedFile) -> Imports {
 }
 
 fn promisified_binding(parsed: &ParsedFile, declarator: Node<'_>, bindings: &mut FxHashMap<String, String>) {
-    let Some(value) = declarator.child_by_field_name("value") else {
+    let fields = field_ids(parsed.language);
+    let Some(value) = child_by_field_id(declarator, fields.value) else {
         return;
     };
-    let callee = parsed.text_of(value.child_by_field_name("function")).unwrap_or("");
+    let callee = parsed.text_of(child_by_field_id(value, fields.function)).unwrap_or("");
     if value.kind() != "call_expression" || !PROMISIFIERS.contains(&callee) {
         return;
     }
-    let Some(arguments) = value.child_by_field_name("arguments") else {
+    let Some(first) = child_by_field_id(value, fields.arguments).and_then(|args| args.named_child(0)) else {
         return;
     };
-    let Some(first) = named_children(arguments).into_iter().next() else {
-        return;
-    };
-    let name = declarator.child_by_field_name("name");
+    let name = child_by_field_id(declarator, fields.name);
     let (Some(target), Some(name)) = (bindings.get(parsed.node_text(first)).cloned(), name) else {
         return;
     };
@@ -142,31 +129,4 @@ pub(super) fn child_process_bindings(parsed: &ParsedFile) -> FxHashMap<String, S
         promisified_binding(parsed, node, &mut bindings);
     }
     bindings
-}
-
-pub(super) fn is_escaping_api(parsed: &ParsedFile, call: Node<'_>) -> bool {
-    let Some(function) = call.child_by_field_name("function") else {
-        return false;
-    };
-    if NUMBER_CONVERSIONS.contains(&parsed.text_of(Some(function)).unwrap_or("")) {
-        return true;
-    }
-    let property = parsed.text_of(function.child_by_field_name("property")).unwrap_or("");
-    if function.kind() == "member_expression" && !["sanitize", "escape", "encode", DEFAULT].contains(&property) {
-        return false;
-    }
-    let imports = script_import_map(parsed);
-    if function.kind() == "identifier" {
-        let name = parsed.text_of(Some(function)).unwrap_or("");
-        return imports
-            .get(name)
-            .is_some_and(|(source, member)| ESCAPING_EXPORTS.contains(&(source.as_str(), member.as_str())));
-    }
-    let object = parsed.text_of(function.child_by_field_name("object")).unwrap_or("");
-    let Some((source, imported)) = imports.get(object) else {
-        return false;
-    };
-    let is_object =
-        imported == NAMESPACE || (imported == DEFAULT && DEFAULT_OBJECT_PACKAGES.contains(&source.as_str()));
-    is_object && ESCAPING_EXPORTS.contains(&(source.as_str(), property))
 }

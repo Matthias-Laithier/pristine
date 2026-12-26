@@ -1,10 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::contract::{CONTRACT_FILE, PYPROJECT_FILE};
+use crate::files::paths::fresh_dir_markers_snapshot;
+use crate::files::paths::markers::CONTRACT_BOUNDARY_BITS;
 
 use super::super::OutcomeCache;
 use super::super::stats::StatLookup;
@@ -77,15 +80,20 @@ impl OutcomeCache {
     }
 
     fn find_contract_boundaries<'a>(&self, dirs: &[&'a Path]) -> Vec<&'a Path> {
+        let markers = fresh_dir_markers_snapshot();
+        let guard = markers
+            .as_ref()
+            .map(|shared| shared.lock().unwrap_or_else(PoisonError::into_inner));
+        let marker_map = guard.as_deref();
         if dirs.len() >= CONTRACT_DIR_PARALLEL_MIN {
             dirs.par_iter()
                 .copied()
-                .filter(|dir| self.is_contract_boundary(dir))
+                .filter(|dir| self.is_contract_boundary(dir, marker_map))
                 .collect()
         } else {
             dirs.iter()
                 .copied()
-                .filter(|dir| self.is_contract_boundary(dir))
+                .filter(|dir| self.is_contract_boundary(dir, marker_map))
                 .collect()
         }
     }
@@ -101,11 +109,14 @@ impl OutcomeCache {
         self.contract_hash_for_dir(dir)
     }
 
-    fn is_contract_boundary(&self, dir: &Path) -> bool {
+    fn is_contract_boundary(&self, dir: &Path, markers: Option<&FxHashMap<PathBuf, u32>>) -> bool {
         if dir.as_os_str().is_empty() || dir == Path::new(".") || dir.parent().is_none() {
             return true;
         }
         let mut probe = self.resolve_dir(dir);
+        if let Some(mask) = markers.and_then(|map| map.get(&probe).copied()) {
+            return mask & CONTRACT_BOUNDARY_BITS != 0;
+        }
         let Ok(meta) = fs::symlink_metadata(&probe) else {
             return true;
         };

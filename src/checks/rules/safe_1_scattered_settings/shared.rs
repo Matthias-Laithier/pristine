@@ -1,64 +1,13 @@
-use crate::syntax::{ParsedFile, named_children};
+mod node_cache;
+pub use node_cache::NodeCache;
+
+use crate::syntax::ParsedFile;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use aho_corasick::AhoCorasick;
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
 static ENV_MARKER_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
-
-type NodeKinds = Vec<&'static str>;
-type CachedNodes<'tree> = Rc<Vec<Node<'tree>>>;
-pub struct NodeBatch<'tree> {
-    nodes: CachedNodes<'tree>,
-    index: usize,
-}
-impl<'tree> NodeBatch<'tree> {
-    fn new(nodes: CachedNodes<'tree>) -> Self {
-        Self { nodes, index: 0 }
-    }
-    fn len(&self) -> usize {
-        self.nodes.len().saturating_sub(self.index)
-    }
-}
-impl<'tree> Iterator for NodeBatch<'tree> {
-    type Item = Node<'tree>;
-    fn next(&mut self) -> Option<Self::Item> {
-        let node = self.nodes.get(self.index).copied()?;
-        self.index += 1;
-        Some(node)
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.len();
-        (len, Some(len))
-    }
-}
-impl ExactSizeIterator for NodeBatch<'_> {}
-pub struct NodeCache<'tree> {
-    parsed: &'tree ParsedFile,
-    cache: RefCell<FxHashMap<NodeKinds, CachedNodes<'tree>>>,
-}
-impl<'tree> NodeCache<'tree> {
-    pub fn new(parsed: &'tree ParsedFile) -> Self {
-        Self {
-            parsed,
-            cache: RefCell::new(FxHashMap::default()),
-        }
-    }
-    pub fn nodes(&self, kinds: &[&'static str]) -> NodeBatch<'tree> {
-        let cached = self.cache.borrow().get(kinds).cloned();
-        let nodes = cached.unwrap_or_else(|| {
-            let nodes = Rc::new(self.parsed.nodes_of(kinds));
-            self.cache.borrow_mut().insert(kinds.to_vec(), Rc::clone(&nodes));
-            nodes
-        });
-        NodeBatch::new(nodes)
-    }
-    pub fn has_kind(&self, kind: &str) -> bool {
-        self.parsed.has_kind(kind)
-    }
-}
 pub(crate) fn ancestors<'tree>(node: Node<'tree>) -> impl Iterator<Item = Node<'tree>> {
     std::iter::successors(node.parent(), |ancestor| ancestor.parent())
 }
@@ -99,24 +48,39 @@ pub(crate) fn has_env_marker(text: &str) -> bool {
     }
     false
 }
-fn mentions_environment_param(parsed: &ParsedFile, params: Node<'_>) -> bool {
-    let children = named_children(params);
-    if children.is_empty() && params.kind() == "identifier" {
-        return has_env_marker(parsed.node_text(params));
+fn child_mentions_env(parsed: &ParsedFile, child: Node<'_>, saw_named: &mut bool) -> bool {
+    if !child.is_named() {
+        return false;
     }
-    children
-        .into_iter()
-        .any(|param| has_env_marker(parsed.node_text(param)))
+    *saw_named = true;
+    has_env_marker(parsed.node_text(child))
+}
+
+fn mentions_environment_param(parsed: &ParsedFile, params: Node<'_>) -> bool {
+    let mut cursor = params.walk();
+    if !cursor.goto_first_child() {
+        return parsed.kind_of(params) == "identifier" && has_env_marker(parsed.node_text(params));
+    }
+    let mut saw_named = false;
+    loop {
+        if child_mentions_env(parsed, cursor.node(), &mut saw_named) {
+            return true;
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+    !saw_named && parsed.kind_of(params) == "identifier" && has_env_marker(parsed.node_text(params))
 }
 pub(crate) fn params_mention_environment(
     parsed: &ParsedFile,
     nodes: &NodeCache<'_>,
     function_kinds: &[&'static str],
 ) -> bool {
+    let fields = field_ids(parsed.language);
     nodes.nodes(function_kinds).any(|function| {
-        function
-            .child_by_field_name("parameters")
-            .or_else(|| function.child_by_field_name("parameter"))
+        child_by_field_id(function, fields.parameters)
+            .or_else(|| child_by_field_id(function, fields.parameter))
             .is_some_and(|params| mentions_environment_param(parsed, params))
     })
 }

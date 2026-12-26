@@ -6,18 +6,20 @@ use super::patterns::{
     JS_CALL, JS_EXPRESSION, JS_IMPORT, JS_MEMBER, JS_NEW, JS_SUBSCRIPT, JS_VARIABLE, PY_ATTRIBUTE, PY_CALL, PY_TAILS,
     PatternSpec, WorkSpec,
 };
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::compact_str;
 use crate::syntax::python_calls::{import_bindings_in, qualified_callee};
 use crate::syntax::{Language, ParsedFile, named_children};
 
 fn subject<'a>(parsed: &ParsedFile, node: Node<'a>) -> Option<(Node<'a>, String)> {
-    let kind = node.kind();
+    let fields = field_ids(parsed.language);
+    let kind = parsed.kind_of(node);
     let function = match kind {
-        "call" | "call_expression" => node.child_by_field_name("function"),
+        "call" | "call_expression" => child_by_field_id(node, fields.function),
         "new_expression" => node.child_by_field_name("constructor"),
         _ => Some(node),
     }?;
-    if kind == "attribute" && parsed.text_of(node.child_by_field_name("attribute")) != Some("environ") {
+    if kind == "attribute" && parsed.text_of(child_by_field_id(node, fields.attribute)) != Some("environ") {
         return None;
     }
     if kind == "variable_declarator" && exempt_destructure(parsed, node) {
@@ -43,18 +45,17 @@ fn public_env(subject: &str) -> bool {
 }
 
 fn exempt_destructure(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    let Some(pattern) = node
-        .child_by_field_name("name")
-        .filter(|node| node.kind() == "object_pattern")
+    let fields = field_ids(parsed.language);
+    let Some(pattern) = child_by_field_id(node, fields.name).filter(|node| parsed.kind_of(*node) == "object_pattern")
     else {
         return false;
     };
     pattern.named_child_count() > 0
         && named_children(pattern).into_iter().all(|child| {
-            let name = match child.kind() {
+            let name = match parsed.kind_of(child) {
                 "shorthand_property_identifier_pattern" => Some(child),
-                "object_assignment_pattern" => child.child_by_field_name("left"),
-                "pair_pattern" => child.child_by_field_name("key"),
+                "object_assignment_pattern" => child_by_field_id(child, fields.left),
+                "pair_pattern" => child_by_field_id(child, fields.key),
                 _ => None,
             };
             name.is_some_and(|name| {
@@ -104,13 +105,14 @@ pub(super) fn match_work(
     filter_python: bool,
 ) -> Option<WorkSpec> {
     let (function, subject) = subject(parsed, node)?;
-    if filter_python && node.kind() == "call" {
-        let tail = function.child_by_field_name("attribute").unwrap_or(function);
-        if tail.kind() == "identifier" && !PY_TAILS.contains(parsed.node_text(tail)) {
+    let is_call = parsed.kind_of(node) == "call";
+    if filter_python && is_call {
+        let tail = child_by_field_id(function, field_ids(Language::Python).attribute).unwrap_or(function);
+        if parsed.kind_of(tail) == "identifier" && !PY_TAILS.contains(parsed.node_text(tail)) {
             return None;
         }
     }
-    let qualified = (node.kind() == "call").then(|| {
+    let qualified = is_call.then(|| {
         qualified_callee(
             &subject,
             bindings.get_or_insert_with(|| import_bindings_in(&parsed.text, parsed.root())),

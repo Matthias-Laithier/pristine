@@ -2,23 +2,13 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use super::CHECK_ID;
+use super::script_browser::is_browser_code;
 use crate::checks::boundaries::execution_a::common::{self, compact_node};
 use crate::checks::definitions::FileVisitor;
-use crate::clients::literals::string_content;
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::calls::{BoundedCall, has_unknown_argument};
-use crate::syntax::parsing::JSX_KINDS;
 use crate::syntax::{ParsedFile, line_of, named_children};
 
-const BROWSER_FRAMEWORKS: &[&str] = &[
-    "react",
-    "react-dom",
-    "preact",
-    "vue",
-    "svelte",
-    "solid-js",
-    "@angular/core",
-];
 const BROWSER_ONLY_KEYS: &[&str] = &["credentials", "keepalive", "mode"];
 const QUOTES: &[char] = &['\'', '"', '`'];
 const AXIOS: &str = "axios";
@@ -53,51 +43,6 @@ const fn script_spec(
             fix,
         },
     )
-}
-
-fn is_browser_module(module: &str) -> bool {
-    BROWSER_FRAMEWORKS.iter().any(|framework| {
-        module
-            .strip_prefix(framework)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
-}
-
-fn is_require_browser(parsed: &ParsedFile, call: Node<'_>) -> bool {
-    if common::text(parsed, call.child_by_field_name("function")) != "require" {
-        return false;
-    }
-    let Some(arguments) = call.child_by_field_name("arguments") else {
-        return false;
-    };
-    named_children(arguments)
-        .first()
-        .and_then(|argument| string_content(parsed, Some(*argument)))
-        .is_some_and(|module| is_browser_module(&module))
-}
-
-fn is_browser_code(parsed: &ParsedFile) -> bool {
-    let first = named_children(parsed.root())
-        .into_iter()
-        .find(|child| child.kind() != "comment");
-    let directive = first.filter(|child| child.kind() == "expression_statement" && child.named_child_count() > 0);
-    let directive = directive.and_then(|child| named_children(child).into_iter().next());
-    if string_content(parsed, directive).as_deref() == Some("use client") || !parsed.nodes_of(JSX_KINDS).is_empty() {
-        return true;
-    }
-    if parsed
-        .nodes_of(&["import_statement"])
-        .into_iter()
-        .filter_map(|node| string_content(parsed, node.child_by_field_name("source")))
-        .any(|module| is_browser_module(&module))
-    {
-        return true;
-    }
-    parsed.text.contains("require")
-        && parsed
-            .nodes_of(&["call_expression"])
-            .into_iter()
-            .any(|call| is_require_browser(parsed, call))
 }
 
 fn script_call(callee: &str, arguments: &[Node<'_>]) -> Option<BoundedCall> {
@@ -145,6 +90,11 @@ fn unknown_or_relative(parsed: &ParsedFile, arguments: &[Node<'_>]) -> bool {
             .starts_with('/')
 }
 
+fn is_script_candidate(parsed: &ParsedFile, node: Node<'_>) -> bool {
+    let callee = compact_node(parsed, node.child_by_field_name("function").unwrap_or(node));
+    callee == AXIOS || SCRIPT_CALLS.iter().any(|(name, _)| *name == callee)
+}
+
 fn script_finding(parsed: &ParsedFile, node: Node<'_>, has_axios_default: bool) -> Option<Finding> {
     let callee = compact_node(parsed, node.child_by_field_name("function").unwrap_or(node));
     if callee != AXIOS && !SCRIPT_CALLS.iter().any(|(name, _)| *name == callee) {
@@ -172,29 +122,33 @@ fn script_finding(parsed: &ParsedFile, node: Node<'_>, has_axios_default: bool) 
     ))
 }
 
-struct ScriptUnboundedVisitor {
+struct ScriptUnboundedVisitor<'a> {
     has_axios_default: bool,
-    findings: Vec<Finding>,
+    candidates: Vec<Node<'a>>,
 }
 
-impl<'a> FileVisitor<'a> for ScriptUnboundedVisitor {
+impl<'a> FileVisitor<'a> for ScriptUnboundedVisitor<'a> {
     fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
-        if let Some(hit) = script_finding(parsed, node, self.has_axios_default) {
-            self.findings.push(hit);
+        if is_script_candidate(parsed, node) {
+            self.candidates.push(node);
         }
     }
 
-    fn finish(self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        out.extend(self.findings);
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if self.candidates.is_empty() || is_browser_code(parsed) {
+            return;
+        }
+        out.extend(
+            self.candidates
+                .into_iter()
+                .filter_map(|n| script_finding(parsed, n, self.has_axios_default)),
+        );
     }
 }
 
 pub(super) fn start_script_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    if is_browser_code(parsed) {
-        return None;
-    }
     Some(Box::new(ScriptUnboundedVisitor {
         has_axios_default: parsed.text.contains(AXIOS_DEFAULT_TIMEOUT),
-        findings: Vec::new(),
+        candidates: Vec::new(),
     }))
 }

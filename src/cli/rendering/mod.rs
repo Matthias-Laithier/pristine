@@ -6,11 +6,12 @@ use crate::reports::triage::{DependencyEdge, RankedGroups, ranked_groups};
 pub mod document;
 pub mod format;
 mod json_encode;
+mod json_escape;
 mod json_writer;
 pub mod text;
 
 pub use format::counted;
-pub use text::render_text;
+pub use text::{render_text, write_text};
 
 use json_encode::JsonParts;
 use json_writer::{build_parallel_json_parts, write_findings, write_footer, write_header};

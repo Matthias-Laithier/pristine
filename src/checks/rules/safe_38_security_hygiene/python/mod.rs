@@ -6,38 +6,90 @@ mod settings;
 mod web;
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use aho_corasick::AhoCorasick;
+use tree_sitter::Node;
 
 use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use errors::scan_python_http_errors;
 
+const PY_PATTERNS: &[&str] = &[
+    "getenv",
+    "environ",
+    "BaseSettings",
+    "HTTPException",
+    "format_exc",
+    "except",
+    "Response",
+    "jsonify",
+    "make_response",
+    "random",
+    "jwt",
+    "verify",
+    "ssl",
+    "extractall",
+    "md5",
+    "sha1",
+    "set_cookie",
+    "==",
+    "!=",
+    "Path",
+    "join",
+];
+
+const GETENV: u32 = 1 << 0;
+const ENVIRON: u32 = 1 << 1;
+const BASE_SETTINGS: u32 = 1 << 2;
+const HTTP_EXC: u32 = 1 << 3;
+const FORMAT_EXC: u32 = 1 << 4;
+const EXCEPT: u32 = 1 << 5;
+const RESPONSE: u32 = 1 << 6;
+const JSONIFY: u32 = 1 << 7;
+const MAKE_RESPONSE: u32 = 1 << 8;
+const CALL_MASK: u32 = GETENV | ENVIRON | (0b1111_1111 << 9);
+
+static PY_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(PY_PATTERNS).ok());
+
+pub(super) fn python_hints(text: &str) -> u32 {
+    super::hint_mask(PY_AC.as_ref(), PY_PATTERNS, text)
+}
+
 fn scan_python_defaults_and_errors(
     parsed: &ParsedFile,
     bindings: &HashMap<String, String>,
+    calls: &[Node<'_>],
+    bits: u32,
     findings: &mut Vec<Finding>,
 ) {
-    let text = &parsed.text;
-    if text.contains("getenv") || text.contains("environ") {
-        env::py_env_fallback_findings(parsed, bindings, findings);
+    if bits & (GETENV | ENVIRON) != 0 {
+        env::py_env_fallback_findings(parsed, bindings, calls, findings);
     }
-    if text.contains("BaseSettings") {
+    if bits & BASE_SETTINGS != 0 {
         settings::py_settings_fallback_findings(parsed, bindings, findings);
     }
-    if text.contains("HTTPException")
-        || text.contains("format_exc")
-        || (text.contains("except")
-            && ["Response", "jsonify", "make_response"]
-                .iter()
-                .any(|token| text.contains(token)))
-    {
+    let has_error_resp = bits & EXCEPT != 0 && bits & (RESPONSE | JSONIFY | MAKE_RESPONSE) != 0;
+    if bits & (HTTP_EXC | FORMAT_EXC) != 0 || has_error_resp {
         scan_python_http_errors(parsed, bindings, findings);
     }
 }
 
-pub(super) fn scan_python(parsed: &ParsedFile, bindings: &HashMap<String, String>, findings: &mut Vec<Finding>) {
-    scan_python_defaults_and_errors(parsed, bindings, findings);
-    routes::scan_python_crypto(parsed, bindings, findings);
+pub(super) fn scan_python(
+    parsed: &ParsedFile,
+    bindings: &HashMap<String, String>,
+    bits: u32,
+    findings: &mut Vec<Finding>,
+) {
+    let needs_calls = bits & CALL_MASK != 0 || bindings.values().any(|value| value.starts_with("random."));
+    let calls = if needs_calls {
+        parsed.nodes_of(&["call"])
+    } else {
+        Vec::new()
+    };
+    scan_python_defaults_and_errors(parsed, bindings, &calls, bits, findings);
+    routes::scan_python_crypto(parsed, bindings, &calls, findings);
     paths::scan_python_paths(parsed, bindings, findings);
-    web::scan_python_web_security(parsed, bindings, findings);
+    web::scan_python_web_security(parsed, bindings, &calls, findings);
     findings.sort_by_key(|finding| finding.line);
 }

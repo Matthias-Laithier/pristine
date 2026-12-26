@@ -1,13 +1,14 @@
 use super::super::context::is_browser_client_file;
 use super::super::context::{comparison_secret, script_random_context};
-use super::super::secret_names::has_comparison_hint;
 use super::super::{error_finding, warning_finding};
+use super::call_hints::CallHints;
 use super::tls;
 use crate::checks::boundaries::data_flow::common::{extend_findings, regex_matches};
 use crate::clients::literals::string_content;
 use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::calls::callee_of;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use regex::Regex;
 use std::sync::LazyLock;
 use tree_sitter::Node;
@@ -42,22 +43,26 @@ static JWT_NONE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?i)algorithms\s*:\s*\[[^\]]*['"]none['"]"#).ok());
 
 fn is_trivial_script_operand(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    if TRIVIAL_SCRIPT_KINDS.contains(&node.kind()) || node.kind() == "unary_expression" {
+    let kind = parsed.kind_of(node);
+    if TRIVIAL_SCRIPT_KINDS.contains(&kind) || kind == "unary_expression" {
         return true;
     }
-    if node.kind() == "identifier" {
+    if kind == "identifier" {
         return parsed.node_text(node) == "undefined";
     }
-    node.kind() == "string" && string_content(parsed, Some(node)).is_some_and(|content| content.is_empty())
+    kind == "string" && string_content(parsed, Some(node)).is_some_and(|content| content.is_empty())
 }
 
 fn comparison_finding(parsed: &ParsedFile, expression: Node<'_>) -> Option<Finding> {
-    let operator = parsed.text_of(expression.child_by_field_name("operator")).unwrap_or("");
+    let ids = field_ids(parsed.language);
+    let operator = parsed
+        .text_of(child_by_field_id(expression, ids.operator))
+        .unwrap_or("");
     if !SCRIPT_EQ_OPS.contains(&operator) {
         return None;
     }
-    let left = expression.child_by_field_name("left")?;
-    let right = expression.child_by_field_name("right")?;
+    let left = child_by_field_id(expression, ids.left)?;
+    let right = child_by_field_id(expression, ids.right)?;
     if is_trivial_script_operand(parsed, left) || is_trivial_script_operand(parsed, right) {
         return None;
     }
@@ -69,14 +74,14 @@ fn comparison_finding(parsed: &ParsedFile, expression: Node<'_>) -> Option<Findi
     ))
 }
 
-fn script_comparison_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    extend_findings(parsed.nodes_of(&["binary_expression"]), findings, |expression| {
+fn script_comparison_findings(parsed: &ParsedFile, binaries: &[Node<'_>], findings: &mut Vec<Finding>) {
+    extend_findings(binaries.iter().copied(), findings, |expression| {
         comparison_finding(parsed, expression)
     });
 }
 
-fn script_random_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    extend_findings(parsed.nodes_of(&["call_expression"]), findings, |call| {
+fn script_random_findings(parsed: &ParsedFile, calls: &[Node<'_>], findings: &mut Vec<Finding>) {
+    extend_findings(calls.iter().copied(), findings, |call| {
         if callee_of(&parsed.text, call) != "Math.random" {
             return None;
         }
@@ -86,15 +91,19 @@ fn script_random_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     });
 }
 
-pub(super) fn scan_script_crypto(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    if (parsed.text.contains("==") || parsed.text.contains("!="))
-        && has_comparison_hint(&parsed.text)
-        && !is_browser_client_file(parsed)
-    {
-        script_comparison_findings(parsed, findings);
+pub(super) fn scan_script_crypto(
+    parsed: &ParsedFile,
+    binaries: &[Node<'_>],
+    calls: &[Node<'_>],
+    hints: CallHints,
+    needs_cmp: bool,
+    findings: &mut Vec<Finding>,
+) {
+    if needs_cmp && !is_browser_client_file(parsed) {
+        script_comparison_findings(parsed, binaries, findings);
     }
-    if parsed.text.contains("Math.random") {
-        script_random_findings(parsed, findings);
+    if hints.math_random() {
+        script_random_findings(parsed, calls, findings);
     }
 }
 
@@ -121,7 +130,7 @@ fn message_listener_finding(
         return None;
     }
     let handler = args.named_child(1)?;
-    if !matches!(handler.kind(), "arrow_function" | "function_expression") {
+    if !matches!(parsed.kind_of(handler), "arrow_function" | "function_expression") {
         return None;
     }
     let body_text = parsed.text_of(Some(handler)).unwrap_or("");
@@ -147,34 +156,44 @@ fn create_hash_finding(parsed: &ParsedFile, call: Node<'_>, callee: &str, args: 
     ))
 }
 
-fn script_call_findings(parsed: &ParsedFile, call: Node<'_>, findings: &mut Vec<Finding>) {
+fn script_call_findings(parsed: &ParsedFile, call: Node<'_>, hints: CallHints, findings: &mut Vec<Finding>) {
     let callee = callee_of(&parsed.text, call);
-    let args = call.child_by_field_name("arguments");
-    let args_text = parsed.text_of(args).unwrap_or("");
-    if args_text.contains("algorithms") && regex_matches(&JWT_NONE_RE, args_text) {
+    let args = child_by_field_id(call, field_ids(parsed.language).arguments);
+    if hints.algorithms()
+        && parsed
+            .text_of(args)
+            .is_some_and(|text| text.contains("algorithms") && regex_matches(&JWT_NONE_RE, text))
+    {
         findings.push(error_finding(parsed, call, JWT_MSG));
     }
-    if let Some(found) = storage_finding(parsed, call, &callee, args) {
+    if hints.storage()
+        && let Some(found) = storage_finding(parsed, call, &callee, args)
+    {
         findings.push(found);
     }
-    if let Some(found) = message_listener_finding(parsed, call, &callee, args) {
+    if hints.listener()
+        && let Some(found) = message_listener_finding(parsed, call, &callee, args)
+    {
         findings.push(found);
     }
-    if let Some(found) = create_hash_finding(parsed, call, &callee, args) {
+    if hints.hash()
+        && let Some(found) = create_hash_finding(parsed, call, &callee, args)
+    {
         findings.push(found);
     }
 }
 
-pub(super) fn scan_script_web_security(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    let text = &parsed.text;
-    tls::tls_findings(parsed, findings);
-    if !["Storage.setItem", "addEventListener", "createHash", "algorithms"]
-        .iter()
-        .any(|token| text.contains(token))
-    {
+pub(super) fn scan_script_web_security(
+    parsed: &ParsedFile,
+    calls: &[Node<'_>],
+    hints: CallHints,
+    findings: &mut Vec<Finding>,
+) {
+    tls::tls_findings(parsed, hints, findings);
+    if !hints.any_web_call() {
         return;
     }
-    for call in parsed.nodes_of(&["call_expression"]) {
-        script_call_findings(parsed, call, findings);
+    for &call in calls {
+        script_call_findings(parsed, call, hints, findings);
     }
 }

@@ -168,9 +168,9 @@ impl<'a> FileVisitor<'a> for DispatchVisitor<'a> {
     }
 
     fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        if parsed.language == Language::Python {
+        if parsed.language == Language::Python && parsed.has_kind("elif_clause") {
             out.extend(python_chain_findings(parsed, &self.if_nodes));
-        } else if self.if_nodes.len() >= CASE_MINIMUM {
+        } else if parsed.language != Language::Python && self.if_nodes.len() >= CASE_MINIMUM {
             out.extend(general_chain_findings(parsed, &self.if_nodes));
         }
         out.extend(self.switch_findings);
@@ -178,12 +178,13 @@ impl<'a> FileVisitor<'a> for DispatchVisitor<'a> {
 }
 
 fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
+    let text = parsed.text.as_str();
     let check_ifs = match parsed.language {
-        Language::Rust => parsed.has_kind("if_expression"),
-        Language::Python => parsed.has_kind("elif_clause"),
-        Language::JavaScript | Language::TypeScript | Language::Tsx => parsed.has_kind("else_clause"),
+        Language::Rust => text.contains("if"),
+        Language::Python => text.contains("elif"),
+        Language::JavaScript | Language::TypeScript | Language::Tsx => text.contains("else"),
     };
-    let check_switches = parsed.language.is_script() && parsed.has_kind("switch_statement");
+    let check_switches = parsed.language.is_script() && text.contains("switch");
     if !check_ifs && !check_switches {
         return None;
     }

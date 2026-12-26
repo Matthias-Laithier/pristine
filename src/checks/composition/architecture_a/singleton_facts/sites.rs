@@ -1,30 +1,14 @@
-use super::file_facts::{Facts, Outcomes, PACKED_LINE, Sources, is_exempt_directory, is_skipped, outcome_facts};
+use super::file_facts::{Facts, Outcomes, PACKED_LINE, Sources, is_skipped, outcome_facts};
+pub use super::file_facts::{SCRIPT_SUFFIXES, is_script_eligible};
 use super::python_collect::{KnownSettings, collect, settings, settings_rows};
 use super::rust_facts::{extract_rust_singletons, is_rust_eligible, may_contain_rust_singleton};
 use super::script_facts::extract_script_singletons;
-use crate::files::path_roles::TEST_FILE_NAME;
 use crate::imports::paths::split;
-use crate::imports::repository::roots::nearest_manifest_root;
+use crate::imports::repository::roots::{RootCaches, nearest_manifest_root_with};
 use crate::syntax::{Language, ParsedFile};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-pub const SCRIPT_SUFFIXES: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
-const EXEMPT_DIRS: &[&str] = &["tests", "migrations", "scripts", "stories", "storybook"];
-const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 pub type Sites = FxHashMap<(String, (String, bool)), FxHashMap<String, usize>>;
-pub fn is_script_eligible(path: &str) -> bool {
-    let (directory, name) = split(path);
-    let lowered = name.to_lowercase();
-    if !SCRIPT_SUFFIXES.iter().any(|suffix| lowered.ends_with(suffix))
-        || DECLARATION_SUFFIXES.iter().any(|suffix| lowered.ends_with(suffix))
-    {
-        return false;
-    }
-    if lowered.contains(".config.") || lowered.contains(".stories.") || TEST_FILE_NAME.is_match(name) {
-        return false;
-    }
-    !is_exempt_directory(directory, EXEMPT_DIRS)
-}
 fn upsert_site(sites: &mut Sites, root: &str, path: &str, key: (String, bool), line: usize) {
     let modules = sites.entry((root.to_string(), key)).or_default();
     if modules.get(path).is_some_and(|existing| *existing <= line) {
@@ -38,13 +22,27 @@ fn script_facts_for(path: &str, sources: &Sources, outcomes: &Outcomes) -> (Stri
 }
 type FactsFor = fn(&str, &Sources, &Outcomes) -> (String, Facts);
 
+fn manifest_root_for(
+    path: &str,
+    manifests: &[&str],
+    roots: &mut FxHashMap<String, String>,
+    caches: &mut RootCaches,
+) -> String {
+    let (dir, _) = split(path);
+    if let Some(root) = roots.get(dir) {
+        return root.clone();
+    }
+    let root = nearest_manifest_root_with(path, manifests, Some(caches));
+    roots.insert(dir.to_string(), root.clone());
+    root
+}
 fn grouped_sites(scanned: Vec<(String, Facts)>, manifests: &[&str]) -> Sites {
-    let mut sites = Sites::default();
+    let (mut sites, mut roots, mut caches) = (Sites::default(), FxHashMap::default(), RootCaches::default());
     for (path, calls) in scanned {
         if calls.is_empty() {
             continue;
         }
-        let root = nearest_manifest_root(&path, manifests);
+        let root = manifest_root_for(&path, manifests, &mut roots, &mut caches);
         for (key, line) in calls {
             upsert_site(&mut sites, &root, &path, (key, false), line);
         }
@@ -147,17 +145,13 @@ fn calls_for(
 }
 fn python_sites(facts: &FxHashMap<String, Facts>) -> Sites {
     let (names, known) = settings(&settings_rows(facts));
-    let mut sites = Sites::default();
-    let mut roots: FxHashMap<String, String> = FxHashMap::default();
+    let (mut sites, mut roots, mut caches) = (Sites::default(), FxHashMap::default(), RootCaches::default());
     for (path, items) in facts {
         let calls = calls_for(path, items, &names, &known);
         if calls.is_empty() {
             continue;
         }
-        let root = roots
-            .entry(path.clone())
-            .or_insert_with(|| nearest_manifest_root(path, &["pyproject.toml"]))
-            .clone();
+        let root = manifest_root_for(path, &["pyproject.toml"], &mut roots, &mut caches);
         for (key, is_settings, line) in calls {
             upsert_site(&mut sites, &root, path, (key, is_settings), line);
         }

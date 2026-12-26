@@ -31,9 +31,8 @@ impl Suffixes {
 
     pub(super) fn key(self) -> u8 {
         match self {
-            Self::Compared => 0,
-            Self::Clones { rust: false } => 1,
-            Self::Clones { rust: true } => 2,
+            Self::Compared | Self::Clones { rust: false } => 0,
+            Self::Clones { rust: true } => 1,
         }
     }
 

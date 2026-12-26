@@ -1,7 +1,8 @@
 use tree_sitter::Node;
 
 use crate::checks::testing::suite_a::in_rust_test_context;
-use crate::syntax::{ParsedFile, named_children};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{Language, ParsedFile, kind_name, named_children};
 
 const LOG_MACROS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 const IGNORED_TOKENS: &[&str] = &["(", ")", "[", "]", "{", "}", "line_comment", "block_comment"];
@@ -71,7 +72,7 @@ fn imported_flavor(parsed: &ParsedFile, macro_name: &str) -> Option<LogFlavor> {
         return None;
     }
     for declaration in parsed.nodes_of(&["use_declaration"]) {
-        let Some(argument) = declaration.child_by_field_name("argument") else {
+        let Some(argument) = child_by_field_id(declaration, field_ids(Language::Rust).argument) else {
             continue;
         };
         let clause = compact(parsed, argument);
@@ -86,7 +87,7 @@ fn imported_flavor(parsed: &ParsedFile, macro_name: &str) -> Option<LogFlavor> {
 }
 
 fn log_flavor(parsed: &ParsedFile, node: Node<'_>) -> Option<LogFlavor> {
-    let name = compact(parsed, node.child_by_field_name("macro")?);
+    let name = compact(parsed, child_by_field_id(node, field_ids(Language::Rust).macro_field)?);
     qualified_flavor(&name).or_else(|| imported_flavor(parsed, &name))
 }
 
@@ -95,10 +96,11 @@ fn token_arguments<'tree>(tokens: Node<'tree>) -> Vec<Vec<Node<'tree>>> {
     let mut current = Vec::new();
     let mut cursor = tokens.walk();
     for child in tokens.children(&mut cursor) {
-        if child.kind() == "," {
+        let kind = kind_name(Language::Rust, child.kind_id());
+        if kind == "," {
             arguments.push(current);
             current = Vec::new();
-        } else if !IGNORED_TOKENS.contains(&child.kind()) {
+        } else if !IGNORED_TOKENS.contains(&kind) {
             current.push(child);
         }
     }

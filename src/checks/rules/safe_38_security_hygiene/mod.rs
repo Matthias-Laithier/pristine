@@ -8,6 +8,7 @@ mod secret_names;
 #[cfg(test)]
 mod tests;
 
+use aho_corasick::AhoCorasick;
 use tree_sitter::Node;
 
 use crate::checks::boundaries::data_flow::common::finding_at;
@@ -20,45 +21,6 @@ use crate::syntax::{Language, ParsedFile};
 pub(crate) use secret_names::is_secret_env_key;
 
 pub const CHECK_ID: &str = "SAFE-38";
-const PYTHON_HINTS: &[&str] = &[
-    "getenv",
-    "environ",
-    "BaseSettings",
-    "HTTPException",
-    "Response",
-    "jsonify",
-    "make_response",
-    "format_exc",
-    "==",
-    "!=",
-    "random",
-    "Path",
-    "join",
-    "jwt",
-    "verify=",
-    "ssl=",
-    "extractall",
-    "md5",
-    "sha1",
-    "set_cookie",
-];
-const SCRIPT_HINTS: &[&str] = &[
-    "process.env",
-    "catch",
-    "==",
-    "!=",
-    "Math.random",
-    "join",
-    "resolve",
-    "rejectUnauthorized",
-    "NODE_TLS_REJECT_UNAUTHORIZED",
-    "Storage.setItem",
-    "addEventListener",
-    "createHash",
-    "httpOnly",
-    "secure",
-    "algorithms",
-];
 
 pub const CHECK: FileCheck = FileCheck {
     check_id: CHECK_ID,
@@ -87,47 +49,57 @@ pub(super) fn warning_finding(parsed: &ParsedFile, node: Node<'_>, message: impl
     finding_at(parsed, node, CHECK_ID, Severity::Warning, message)
 }
 
+pub(super) fn hint_mask(ac: Option<&AhoCorasick>, patterns: &[&str], text: &str) -> u32 {
+    let mut bits = 0u32;
+    if let Some(ac) = ac {
+        for mat in ac.find_iter(text) {
+            bits |= 1u32 << mat.pattern().as_usize();
+        }
+        return bits;
+    }
+    for (idx, pat) in patterns.iter().enumerate() {
+        bits |= u32::from(text.contains(pat)) << idx;
+    }
+    bits
+}
+
 fn may_have_rust_security_hygiene_issue(text: &str) -> bool {
     (text.contains("unwrap_or") && text.contains("env") && text.contains("var") && text.contains('"'))
         || text.contains("md5")
         || text.contains("sha1")
 }
 
-fn may_have_security_hygiene_issue(parsed: &ParsedFile) -> bool {
-    if parsed.is_test
+fn is_exempt(parsed: &ParsedFile) -> bool {
+    parsed.is_test
         || secret_names::DECLARATION_SUFFIXES
             .iter()
             .any(|suffix| parsed.path.ends_with(suffix))
-    {
-        return false;
-    }
-    let text = &parsed.text;
-    if parsed.language == Language::Python {
-        return PYTHON_HINTS.iter().any(|token| text.contains(token));
-    }
-    if parsed.language.is_rust() {
-        return may_have_rust_security_hygiene_issue(text);
-    }
-    parsed.language.is_script() && SCRIPT_HINTS.iter().any(|token| text.contains(token))
-}
-
-fn python_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    let bindings = crate::syntax::python_calls::import_bindings_ref(parsed);
-    python::scan_python(parsed, bindings, findings);
 }
 
 fn check_security_hygiene(parsed: &ParsedFile) -> Vec<Finding> {
-    if !may_have_security_hygiene_issue(parsed) {
+    if is_exempt(parsed) {
         return Vec::new();
     }
     let mut findings = Vec::new();
     if parsed.language == Language::Python {
-        python_findings(parsed, &mut findings);
-    } else if parsed.language.is_rust() {
+        let bits = python::python_hints(&parsed.text);
+        if bits != 0 {
+            let bindings = crate::syntax::python_calls::import_bindings_ref(parsed);
+            python::scan_python(parsed, bindings, bits, &mut findings);
+        }
+        return findings;
+    }
+    if parsed.language.is_rust() && may_have_rust_security_hygiene_issue(&parsed.text) {
         rust::scan_rust(parsed, &mut findings);
         findings.sort_by_key(|finding| finding.line);
-    } else if parsed.language.is_script() {
-        script::scan_script(parsed, &mut findings);
+        return findings;
+    }
+    if !parsed.language.is_script() {
+        return findings;
+    }
+    let hints = script::CallHints::from_text(&parsed.text);
+    if hints.any() {
+        script::scan_script(parsed, hints, &mut findings);
         findings.sort_by_key(|finding| finding.line);
     }
     findings

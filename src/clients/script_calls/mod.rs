@@ -3,7 +3,8 @@ use tree_sitter::Node;
 
 use crate::clients::script_imports::{binding_targets, import_bindings, is_type_only_import};
 use crate::clients::syntax::string_content;
-use crate::clients::syntax::{ancestors, node_text, typed_nodes};
+use crate::clients::syntax::{node_text, typed_nodes};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
 
 pub const LEXICAL_SCOPES: &[&str] = &[
@@ -66,8 +67,9 @@ pub use scopes::{ScriptScopes, scope_names};
 
 pub fn script_bindings(parsed: &ParsedFile) -> FxHashMap<String, String> {
     let mut targets: FxHashMap<String, String> = FxHashMap::default();
+    let source_field = field_ids(parsed.language).source;
     for statement in typed_nodes(parsed, &["import_statement"]) {
-        let Some(source) = string_content(parsed, statement.child_by_field_name("source")) else {
+        let Some(source) = string_content(parsed, child_by_field_id(statement, source_field)) else {
             continue;
         };
         if is_type_only_import(statement) {
@@ -81,8 +83,7 @@ pub fn script_bindings(parsed: &ParsedFile) -> FxHashMap<String, String> {
 }
 
 pub fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
-    ancestors(node)
-        .into_iter()
+    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
         .find(|ancestor| FUNCTION_KINDS.contains(&ancestor.kind()))
 }
 
@@ -92,8 +93,8 @@ pub fn qualified_script_call(
     bindings: &FxHashMap<String, String>,
     scopes: &mut ScriptScopes,
 ) -> Option<String> {
-    let callee = call
-        .child_by_field_name("function")
+    let fn_field = field_ids(parsed.language).function;
+    let callee = child_by_field_id(call, fn_field)
         .map(|function| node_text(parsed, function))
         .unwrap_or("");
     let (head, tail) = callee.split_once('.').unwrap_or((callee, ""));

@@ -138,12 +138,16 @@ fn class_body_findings(
     }
 }
 
-pub(in super::super) fn class_attribute_findings(parsed: &ParsedFile, bindings: &Bindings) -> Vec<Finding> {
-    if parsed.is_test || !parsed.text.contains("class") {
+pub(in super::super) fn class_attribute_findings(
+    parsed: &ParsedFile,
+    bindings: &Bindings,
+    classes: &[Node<'_>],
+) -> Vec<Finding> {
+    if classes.is_empty() {
         return Vec::new();
     }
     let mut findings = Vec::new();
-    for class in parsed.nodes_of(&["class_definition"]) {
+    for &class in classes {
         let Some(body) = class.child_by_field_name("body") else {
             continue;
         };

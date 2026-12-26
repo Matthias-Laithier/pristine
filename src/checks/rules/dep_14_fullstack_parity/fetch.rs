@@ -36,7 +36,7 @@ pub(super) fn is_script(path: &str) -> bool {
 }
 
 fn line_at(cleaned: &str, start: usize) -> usize {
-    cleaned[..start].matches('\n').count() + 1
+    memchr::memchr_iter(b'\n', &cleaned.as_bytes()[..start]).count() + 1
 }
 
 fn capture_call(cleaned: &str, captures: &Captures<'_>) -> Option<(String, usize)> {
@@ -139,6 +139,12 @@ pub(super) fn script_findings(
         .filter(|path| checked.contains(*path) && is_script(path) && !is_test_path(path))
         .collect();
     scripts.sort_unstable();
+    if scripts.len() < 32 {
+        return scripts
+            .iter()
+            .flat_map(|path| fetch_mismatches(path, graph.sources[*path].text(), backend_paths, has_python_routes))
+            .collect();
+    }
     scripts
         .par_iter()
         .flat_map_iter(|path| {

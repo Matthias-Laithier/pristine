@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::files::git::GIT_ENTRY;
-use crate::files::paths::realpath;
 
 const DISALLOWED_ENV_VARS: &[&str] = &[
     "GIT_DIR",
@@ -34,22 +33,18 @@ fn has_disallowed_git_env() -> bool {
     DISALLOWED_ENV_VARS.iter().any(|name| env::var_os(name).is_some())
 }
 
-fn find_repo_root(directory: &Path) -> Option<PathBuf> {
-    let resolved = PathBuf::from(realpath(&directory.to_string_lossy()));
-    resolved
+fn find_repo_root(dir_real: &Path) -> Option<PathBuf> {
+    dir_real
         .ancestors()
         .find(|folder| folder.join(GIT_ENTRY).exists())
         .map(Path::to_path_buf)
 }
 
-fn is_standard_git_layout(repo_root: &Path, git_dir: &Path) -> bool {
+fn is_standard_git_layout(_repo_root: &Path, git_dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(git_dir) else {
         return false;
     };
-    meta.is_dir()
-        && !git_dir.join("commondir").exists()
-        && !git_dir.join("info/sparse-checkout").exists()
-        && !repo_root.join(".gitmodules").exists()
+    meta.is_dir() && !git_dir.join("commondir").exists() && !git_dir.join("info/sparse-checkout").exists()
 }
 
 fn strip_inline_comment(value: &str) -> &str {
@@ -121,10 +116,11 @@ pub(super) fn parse_git_config(content: &str) -> Option<Option<bool>> {
 }
 
 fn read_optional_config(path: &Path) -> Option<Option<bool>> {
-    if !path.try_exists().ok()? {
-        return Some(None);
-    }
-    let content = fs::read_to_string(path).ok()?;
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
     parse_git_config(&content)
 }
 

@@ -10,7 +10,10 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 pub type Facts = Vec<(String, usize)>;
 pub const PACKED_LINE: usize = usize::MAX;
+pub const SCRIPT_SUFFIXES: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
 const EXEMPT_DIRS: &[&str] = &["tests", "migrations", "alembic", "scripts"];
+const SCRIPT_EXEMPT_DIRS: &[&str] = &["tests", "migrations", "scripts", "stories", "storybook"];
+const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 pub fn is_skipped(outcomes: &Outcomes, path: &str) -> bool {
     matches!(
         outcomes.get(path),
@@ -41,6 +44,19 @@ pub fn is_eligible(path: &str) -> bool {
         && name != "__main__.py"
         && !is_exempt_directory(directory, EXEMPT_DIRS)
         && !TEST_FILE_NAME.is_match(name)
+}
+pub fn is_script_eligible(path: &str) -> bool {
+    let (directory, name) = split(path);
+    let lowered = name.to_lowercase();
+    if !SCRIPT_SUFFIXES.iter().any(|suffix| lowered.ends_with(suffix))
+        || DECLARATION_SUFFIXES.iter().any(|suffix| lowered.ends_with(suffix))
+    {
+        return false;
+    }
+    if lowered.contains(".config.") || lowered.contains(".stories.") || TEST_FILE_NAME.is_match(name) {
+        return false;
+    }
+    !is_exempt_directory(directory, SCRIPT_EXEMPT_DIRS)
 }
 pub fn local_class_names<'a>(text: &'a str, classes: &[Node<'_>]) -> FxHashSet<&'a str> {
     classes

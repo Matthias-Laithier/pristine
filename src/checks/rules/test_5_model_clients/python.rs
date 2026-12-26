@@ -2,10 +2,12 @@ use super::{all_environment_reads, is_within};
 use crate::clients::libraries::PYTHON_MODEL_CLIENTS;
 use crate::clients::syntax::{import_bindings, qualified_callee};
 use crate::syntax::calls::callee_of;
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::python_calls::keyword_values;
 use crate::syntax::python_strings::is_constant_string;
-use crate::syntax::{ParsedFile, line_of, named_children};
+use crate::syntax::{Language, ParsedFile, line_of, named_children};
 use rustc_hash::FxHashMap;
+use std::cell::OnceCell;
 use tree_sitter::Node;
 const PYTHON_ENV_READERS: &[&str] = &["os.getenv", "os.environ.get"];
 const IMPLICIT_ENV_PY_CLIENTS: &[&str] = &[
@@ -50,17 +52,18 @@ fn call_key(parsed: &ParsedFile, value: Node<'_>, bindings: &FxHashMap<String, S
     )
 }
 fn identifier_reads<'a>(
-    parsed: &ParsedFile,
+    parsed: &'a ParsedFile,
     value: Node<'a>,
     bindings: &FxHashMap<String, String>,
-    assigned: &FxHashMap<String, Vec<Node<'a>>>,
+    assigned: &OnceCell<FxHashMap<String, Vec<Node<'a>>>>,
 ) -> (bool, Option<String>) {
-    let reads: Vec<(bool, Option<String>)> = assigned
+    let map = assigned.get_or_init(|| super::declared_values(parsed, ASSIGNMENT, "left", "right"));
+    let reads: Vec<(bool, Option<String>)> = map
         .get(parsed.node_text(value))
         .map(|sources| {
             sources
                 .iter()
-                .filter(|source| source.kind() != IDENTIFIER)
+                .filter(|source| parsed.kind_of(**source) != IDENTIFIER)
                 .map(|source| read_python_key(parsed, *source, bindings, assigned))
                 .collect()
         })
@@ -68,12 +71,12 @@ fn identifier_reads<'a>(
     all_environment_reads(&reads)
 }
 fn read_python_key<'a>(
-    parsed: &ParsedFile,
+    parsed: &'a ParsedFile,
     value: Node<'a>,
     bindings: &FxHashMap<String, String>,
-    assigned: &FxHashMap<String, Vec<Node<'a>>>,
+    assigned: &OnceCell<FxHashMap<String, Vec<Node<'a>>>>,
 ) -> (bool, Option<String>) {
-    match value.kind() {
+    match parsed.kind_of(value) {
         IDENTIFIER => identifier_reads(parsed, value, bindings, assigned),
         SUBSCRIPT => subscript_key(parsed, value, bindings),
         CALL => call_key(parsed, value, bindings),
@@ -85,7 +88,10 @@ fn is_implicit_py_live_client(parsed: &ParsedFile, qualified: &str, arguments: O
         return false;
     }
     let arguments = arguments.map_or_else(Vec::new, named_children);
-    if arguments.iter().any(|argument| argument.kind() != "keyword_argument") {
+    if arguments
+        .iter()
+        .any(|argument| parsed.kind_of(*argument) != "keyword_argument")
+    {
         return false;
     }
     let keywords = keyword_values(&parsed.text, &arguments);
@@ -93,20 +99,22 @@ fn is_implicit_py_live_client(parsed: &ParsedFile, qualified: &str, arguments: O
 }
 pub(super) fn live_clients(parsed: &ParsedFile) -> Option<(usize, Option<String>)> {
     let bindings = import_bindings(parsed);
-    let assigned = super::declared_values(parsed, ASSIGNMENT, "left", "right");
+    let assigned = OnceCell::new();
+    let args_field = field_ids(Language::Python).arguments;
     parsed.nodes_of(&[CALL]).into_iter().find_map(|call| {
         let callee = callee_of(&parsed.text, call);
         let qualified = qualified_callee(&callee, &bindings).unwrap_or_default();
         if !is_within(&qualified, PYTHON_MODEL_CLIENTS, '.') {
             return None;
         }
-        let key = call.child_by_field_name("arguments").and_then(|arguments| {
+        let args = child_by_field_id(call, args_field);
+        let key = args.and_then(|arguments| {
             keyword_values(&parsed.text, &named_children(arguments))
                 .get(API_KEY)
                 .copied()
         });
         let Some(key) = key else {
-            return is_implicit_py_live_client(parsed, &qualified, call.child_by_field_name("arguments"))
+            return is_implicit_py_live_client(parsed, &qualified, args)
                 .then_some(None)
                 .map(|key| (line_of(call), key));
         };

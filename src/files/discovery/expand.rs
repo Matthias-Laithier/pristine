@@ -9,9 +9,10 @@ use crate::files::paths::{
 };
 
 use super::glob::exclude_matcher;
-use super::listing::listed_file_strings;
+use super::listing::{listed_file_strings, listed_file_strings_resolved};
 use super::walk::{walked_file_strings, walked_files};
 
+const PARALLEL_FILTER_THRESHOLD: usize = 2048;
 const PARALLEL_SORT_THRESHOLD: usize = 4096;
 
 fn path_string(path: &Path) -> String {
@@ -129,7 +130,7 @@ fn expand_all(paths: &[PathBuf], current: &str) -> Vec<String> {
     let resolver = discovery_resolver(current);
     let mut resolved: Vec<String> = Vec::new();
     for (root, entries) in groups {
-        match listed_file_strings(&root, &group_targets(&entries), Some(&resolver), current) {
+        match listed_file_strings_resolved(&root, &root, &group_targets(&entries), Some(&resolver), current) {
             Some(listed) => resolved.extend(listed),
             None => extend_ungrouped(&mut ungrouped, entries),
         }
@@ -151,7 +152,7 @@ pub fn expand(path: &Path) -> Vec<PathBuf> {
         return vec![PathBuf::from(pure_path_string(&path_string(path)))];
     }
     let listed = if is_dir(path) {
-        listed_file_strings(path, &[], None, "")
+        listed_file_strings(path, &[])
     } else {
         Some(Vec::new())
     };
@@ -179,13 +180,15 @@ pub fn discover_files(paths: &[PathBuf], excludes: &[String]) -> Vec<String> {
     let prefix = format!("{}/", current.trim_end_matches('/'));
     let matcher = exclude_matcher(excludes);
     let files = expand_all(paths, &current);
-    let mut shown: Vec<String> = Vec::with_capacity(files.len());
-    for file in files {
+    let filter = |file: String| {
         let shown_path = shown_name(file, &current, &prefix);
-        if !matcher.is_match(&shown_path) {
-            shown.push(shown_path);
-        }
-    }
+        (!matcher.is_match(&shown_path)).then_some(shown_path)
+    };
+    let mut shown: Vec<String> = if files.len() >= PARALLEL_FILTER_THRESHOLD {
+        files.into_par_iter().filter_map(filter).collect()
+    } else {
+        files.into_iter().filter_map(filter).collect()
+    };
     if shown.len() >= PARALLEL_SORT_THRESHOLD {
         shown.par_sort_unstable();
     } else {

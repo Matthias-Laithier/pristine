@@ -18,10 +18,11 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, Finding
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::Finding;
+use crate::syntax::kinds::kind_id_for;
 use crate::syntax::{Language, ParsedFile};
 
 const CHECK_ID: &str = "SAFE-5";
-const PYTHON_KINDS: &[&str] = &["call", "except_clause"];
+const PYTHON_KINDS: &[&str] = &["module", "block", "except_clause"];
 const SCRIPT_KINDS: &[&str] = &["expression_statement"];
 const RUST_KINDS: &[&str] = &["call_expression", "async_block"];
 
@@ -67,22 +68,65 @@ fn visitor_kinds(language: Language) -> &'static [&'static str] {
     }
 }
 
+struct PythonIds {
+    module: u16,
+    block: u16,
+    except_clause: u16,
+    call: u16,
+    expression_statement: u16,
+}
+
+impl PythonIds {
+    fn load() -> Self {
+        Self {
+            module: kind_id_for(Language::Python, "module"),
+            block: kind_id_for(Language::Python, "block"),
+            except_clause: kind_id_for(Language::Python, "except_clause"),
+            call: kind_id_for(Language::Python, "call"),
+            expression_statement: kind_id_for(Language::Python, "expression_statement"),
+        }
+    }
+}
+
 struct PythonTaskVisitor<'a> {
     has_tasks: bool,
     has_cancel: bool,
+    ids: PythonIds,
     bindings: &'a HashMap<String, String>,
     findings: Vec<Finding>,
 }
 
+impl<'a> PythonTaskVisitor<'a> {
+    fn visit_container(&mut self, parsed: &'a ParsedFile, container: Node<'a>) {
+        let mut cursor = container.walk();
+        for child in container.named_children(&mut cursor) {
+            let kind = child.kind_id();
+            if kind == self.ids.call {
+                self.findings.extend(python::dropped_task(parsed, child, self.bindings));
+            } else if kind == self.ids.expression_statement {
+                self.visit_expr_stmt(parsed, child);
+            }
+        }
+    }
+
+    fn visit_expr_stmt(&mut self, parsed: &'a ParsedFile, stmt: Node<'a>) {
+        let mut cursor = stmt.walk();
+        for inner in stmt.named_children(&mut cursor) {
+            if inner.kind_id() == self.ids.call {
+                self.findings.extend(python::dropped_task(parsed, inner, self.bindings));
+            }
+        }
+    }
+}
+
 impl<'a> FileVisitor<'a> for PythonTaskVisitor<'a> {
     fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
-        let hit = match node.kind() {
-            "call" if self.has_tasks => python::dropped_task(parsed, node, self.bindings),
-            "except_clause" if self.has_cancel => python::cancellation_finding(parsed, node, self.bindings),
-            _ => None,
-        };
-        if let Some(finding) = hit {
-            self.findings.push(finding);
+        let kind = node.kind_id();
+        if (kind == self.ids.module || kind == self.ids.block) && self.has_tasks {
+            self.visit_container(parsed, node);
+        } else if kind == self.ids.except_clause && self.has_cancel {
+            self.findings
+                .extend(python::cancellation_finding(parsed, node, self.bindings));
         }
     }
 
@@ -112,6 +156,7 @@ fn start_python<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 
     Some(Box::new(PythonTaskVisitor {
         has_tasks,
         has_cancel,
+        ids: PythonIds::load(),
         bindings: parsed.import_bindings_ref(),
         findings: Vec::new(),
     }))

@@ -2,13 +2,14 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use super::super::super::super::python_dump::{
-    body_block, decorator_expressions, default_expressions, for_each_named_child, has_token, parameter_names,
-    signature_header, text_of,
+    body_block, decorator_expressions, default_expressions, for_each_named_child, parameter_names, signature_header,
+    text_of,
 };
 use super::super::emitter::PyEmitter;
 use super::super::names::collect_target_names;
 use super::super::qualify::collect_statements;
-use super::statements::emit_binding;
+use super::super::shapes::{FLAG_IF_CLAUSE, PyTag, has_unnamed_token};
+use super::statements::emit_binding_node;
 
 struct Clause<'a> {
     node: Node<'a>,
@@ -42,7 +43,7 @@ fn emit_function_header(
     emitter
         .out
         .pieces(&["(function_definition:", &signature_header(function)]);
-    if let Some(name) = function.child_by_field_name("name") {
+    if let Some(name) = emitter.table.child(function, emitter.table.fields.name) {
         emitter.bound(outer, text_of(emitter.text, name));
     }
     if let Some(wrapper) = wrapper {
@@ -50,26 +51,24 @@ fn emit_function_header(
             emitter.emit(decorator, outer, depth + 1);
         }
     }
-    if let Some(parameters) = function.child_by_field_name("parameters") {
+    if let Some(parameters) = emitter.table.child(function, emitter.table.fields.parameters) {
         for default in default_expressions(parameters) {
             emitter.emit(default, outer, depth + 1);
         }
     }
-    emitter.emit_fields(function, &["return_type"], outer, depth);
+    emitter.emit_field(function, emitter.table.fields.return_type, outer, depth);
 }
 
 pub fn emit_lambda(emitter: &mut PyEmitter<'_>, node: Node<'_>, outer: Option<usize>, depth: usize) {
     emitter.out.push("(lambda");
-    if let Some(parameters) = node.child_by_field_name("parameters") {
+    if let Some(parameters) = emitter.table.child(node, emitter.table.fields.parameters) {
         for default in default_expressions(parameters) {
             emitter.emit(default, outer, depth + 1);
         }
     }
     let parameters = parameter_names(emitter.text, node);
     let child = emitter.push_scope(&parameters, FxHashSet::default(), FxHashSet::default(), outer);
-    if let Some(body) = node.child_by_field_name("body") {
-        emitter.emit(body, Some(child), depth + 1);
-    }
+    emitter.emit_field(node, emitter.table.fields.body, Some(child), depth);
     emitter.out.push(")");
 }
 
@@ -81,7 +80,7 @@ pub fn emit_class(
     depth: usize,
 ) {
     emitter.out.push("(class_definition");
-    if let Some(name) = class.child_by_field_name("name") {
+    if let Some(name) = emitter.table.child(class, emitter.table.fields.name) {
         emitter.bound(outer, text_of(emitter.text, name));
     }
     if let Some(wrapper) = wrapper {
@@ -89,7 +88,7 @@ pub fn emit_class(
             emitter.emit(decorator, outer, depth + 1);
         }
     }
-    emitter.emit_fields(class, &["superclasses"], outer, depth);
+    emitter.emit_field(class, emitter.table.fields.superclasses, outer, depth);
     if let Some(block) = body_block(class) {
         emit_class_body(emitter, block, depth);
     }
@@ -106,11 +105,12 @@ fn emit_class_body(emitter: &mut PyEmitter<'_>, block: Node<'_>, depth: usize) {
 }
 
 pub fn emit_comprehension(emitter: &mut PyEmitter<'_>, node: Node<'_>, outer: Option<usize>, depth: usize) {
-    let element = node.child_by_field_name("body");
-    let clauses = collect_clauses(node);
-    emitter.out.pieces(&["(", node.kind()]);
+    let fields = &emitter.table.fields;
+    let element = emitter.table.child(node, fields.body);
+    let clauses = collect_clauses(emitter, node);
+    emitter.out.pieces(&["(", emitter.table.kind_name(node.kind_id())]);
     if let Some(first) = clauses.first()
-        && let Some(iterable) = first.node.child_by_field_name("right")
+        && let Some(iterable) = emitter.table.child(first.node, fields.right)
     {
         emitter.emit(iterable, outer, depth + 1);
     }
@@ -122,15 +122,18 @@ pub fn emit_comprehension(emitter: &mut PyEmitter<'_>, node: Node<'_>, outer: Op
     emitter.out.push(")");
 }
 
-fn collect_clauses<'a>(node: Node<'a>) -> Vec<Clause<'a>> {
+fn collect_clauses<'a>(emitter: &PyEmitter<'_>, node: Node<'a>) -> Vec<Clause<'a>> {
     let mut clauses: Vec<Clause<'a>> = Vec::new();
-    for_each_named_child(node, |child| match child.kind() {
-        "for_in_clause" => clauses.push(Clause {
-            node: child,
-            conditions: Vec::new(),
-        }),
-        "if_clause" => push_condition(child, &mut clauses),
-        _ => {}
+    for_each_named_child(node, |child| {
+        let kind_id = child.kind_id();
+        if emitter.table.tag(kind_id) == PyTag::ForInClause {
+            clauses.push(Clause {
+                node: child,
+                conditions: Vec::new(),
+            });
+        } else if emitter.table.flags(kind_id) & FLAG_IF_CLAUSE != 0 {
+            push_condition(child, &mut clauses);
+        }
     });
     clauses
 }
@@ -148,8 +151,9 @@ fn push_condition<'a>(child: Node<'a>, clauses: &mut [Clause<'a>]) {
 
 fn comprehension_scope(emitter: &mut PyEmitter<'_>, clauses: &[Clause<'_>], outer: Option<usize>) -> usize {
     let mut targets: FxHashSet<&str> = FxHashSet::default();
+    let left_field = emitter.table.fields.left;
     for clause in clauses {
-        if let Some(left) = clause.node.child_by_field_name("left") {
+        if let Some(left) = emitter.table.child(clause.node, left_field) {
             collect_target_names(emitter.text, left, &mut targets);
         }
     }
@@ -157,18 +161,21 @@ fn comprehension_scope(emitter: &mut PyEmitter<'_>, clauses: &[Clause<'_>], oute
 }
 
 fn emit_clauses(emitter: &mut PyEmitter<'_>, clauses: &[Clause<'_>], child: usize, depth: usize) {
+    let fields = &emitter.table.fields;
+    let async_token = emitter.table.async_token;
     for (index, clause) in clauses.iter().enumerate() {
-        let asynchronous = if has_token(clause.node, "async") {
+        let mut cursor = clause.node.walk();
+        let asynchronous = if has_unnamed_token(&mut cursor, async_token) {
             "true"
         } else {
             "false"
         };
         emitter.out.pieces(&["(G:", asynchronous, ")"]);
-        if let Some(left) = clause.node.child_by_field_name("left") {
-            emit_binding(emitter, left, Some(child), depth + 1);
+        if let Some(left) = emitter.table.child(clause.node, fields.left) {
+            emit_binding_node(emitter, left, Some(child), depth + 1);
         }
         if index > 0
-            && let Some(iterable) = clause.node.child_by_field_name("right")
+            && let Some(iterable) = emitter.table.child(clause.node, fields.right)
         {
             emitter.emit(iterable, Some(child), depth + 1);
         }

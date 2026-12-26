@@ -138,23 +138,23 @@ fn collect_findings(
     group_findings: usize,
     path_findings: Vec<Finding>,
 ) -> Vec<Finding> {
-    groups.sort_by(|left, right| left.0.cmp(&right.0));
+    groups.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let mut findings = Vec::with_capacity(group_findings + path_findings.len());
-    let mut aligned = true;
+    let has_extra = !path_findings.is_empty();
+    let mut aligned = !has_extra;
     for (path, mut group) in groups {
-        let same_path = group.iter().all(|finding| finding.path == path);
+        let same_path = !has_extra && group.iter().all(|finding| finding.path == path);
         aligned &= same_path;
         if same_path && group.len() > 1 {
             group.sort_by(line_order);
         }
         findings.extend(group);
     }
-    let extra = path_findings.len();
     findings.extend(path_findings);
-    if aligned && extra == 0 {
+    if aligned {
         return findings;
     }
-    if (!aligned || extra >= PARALLEL_SORT_MINIMUM) && findings.len() >= PARALLEL_SORT_MINIMUM {
+    if findings.len() >= PARALLEL_SORT_MINIMUM {
         findings.par_sort_by(finding_order);
     } else {
         findings.sort_by(finding_order);

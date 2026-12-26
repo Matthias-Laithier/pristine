@@ -29,20 +29,27 @@ struct FactContext<'a> {
 type Normalized<'a> = Option<Cow<'a, str>>;
 
 fn normalize_newlines(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Cow::Borrowed(text)
+    let bytes = text.as_bytes();
+    let Some(mut cr) = memchr::memchr(b'\r', bytes) else {
+        return Cow::Borrowed(text);
+    };
+    let (mut out, mut pos) = (String::with_capacity(bytes.len()), 0);
+    loop {
+        out.push_str(&text[pos..cr]);
+        out.push('\n');
+        pos = cr + 1 + usize::from(bytes.get(cr + 1) == Some(&b'\n'));
+        let Some(off) = memchr::memchr(b'\r', &bytes[pos..]) else {
+            out.push_str(&text[pos..]);
+            return Cow::Owned(out);
+        };
+        cr = pos + off;
     }
 }
 
 fn normalized_text<'a>(ctx: FactContext<'a>) -> Normalized<'a> {
-    let need_script_cohesion = ctx.parsed.language.is_script() && ctx.needs.contains(Fact::Cohesion);
-    if ctx.needs.contains(Fact::Contracts) || need_script_cohesion {
-        Some(normalize_newlines(&ctx.parsed.text))
-    } else {
-        None
-    }
+    let need =
+        ctx.needs.contains(Fact::Contracts) || (ctx.parsed.language.is_script() && ctx.needs.contains(Fact::Cohesion));
+    need.then(|| normalize_newlines(&ctx.parsed.text))
 }
 
 fn extract_reused_facts(ctx: FactContext<'_>, checked: &mut CheckedOutcome) {
@@ -58,28 +65,25 @@ fn extract_reused_facts(ctx: FactContext<'_>, checked: &mut CheckedOutcome) {
 }
 
 fn extract_contracts(ctx: FactContext<'_>, normalized: Option<&Cow<'_, str>>, checked: &mut CheckedOutcome) {
-    if ctx.needs.contains(Fact::Contracts)
-        && let Some(text) = normalized
-    {
-        checked.contract_hits = Some(
-            if ctx.parsed.language == Language::Rust && matches!(text, Cow::Borrowed(_)) {
-                contract_strings::extract_rust_contract_hits_with_tree(ctx.shown_path, text.as_ref(), &ctx.parsed.tree)
-            } else {
-                extract_contract_hits(ctx.shown_path, text.as_ref())
-            },
-        );
-    }
+    let Some(text) = normalized.filter(|_| ctx.needs.contains(Fact::Contracts)) else {
+        return;
+    };
+    let is_borrowed_rust = ctx.parsed.language == Language::Rust && matches!(text, Cow::Borrowed(_));
+    let hits = if is_borrowed_rust {
+        contract_strings::extract_rust_contract_hits_with_tree(ctx.shown_path, text.as_ref(), &ctx.parsed.tree)
+    } else {
+        extract_contract_hits(ctx.shown_path, text.as_ref())
+    };
+    checked.contract_hits = Some(hits);
 }
 
 fn extract_python_blocks_into(ctx: FactContext<'_>, checked: &mut CheckedOutcome) {
     if ctx.parsed.is_test || !ctx.parsed.text.contains("def ") {
         return;
     }
-    let (need_clones, need_structural) = (ctx.needs.contains(Fact::Clones), ctx.needs.contains(Fact::Structural));
-    if need_clones || need_structural {
-        let (py_blocks, structural_blocks) = extract_python_blocks(ctx.parsed, need_clones, need_structural);
-        checked.py_blocks = py_blocks;
-        checked.structural_blocks = structural_blocks;
+    let (clones, structural) = (ctx.needs.contains(Fact::Clones), ctx.needs.contains(Fact::Structural));
+    if clones || structural {
+        (checked.py_blocks, checked.structural_blocks) = extract_python_blocks(ctx.parsed, clones, structural);
     }
 }
 
@@ -101,15 +105,11 @@ fn extract_script_blocks_into(ctx: FactContext<'_>, normalized: Option<&Cow<'_, 
     if ctx.parsed.is_test {
         return;
     }
-    let (need_clones, need_structural) = (ctx.needs.contains(Fact::Clones), ctx.needs.contains(Fact::Structural));
-    if need_clones || need_structural {
-        let (clone_blocks, structural_blocks) = extract_script_blocks(ctx.parsed, need_clones, need_structural);
-        checked.clone_blocks = clone_blocks;
-        checked.structural_blocks = structural_blocks;
+    let (clones, structural) = (ctx.needs.contains(Fact::Clones), ctx.needs.contains(Fact::Structural));
+    if clones || structural {
+        (checked.clone_blocks, checked.structural_blocks) = extract_script_blocks(ctx.parsed, clones, structural);
     }
-    if ctx.needs.contains(Fact::Cohesion)
-        && let Some(text) = normalized
-    {
+    if let Some(text) = normalized.filter(|_| ctx.needs.contains(Fact::Cohesion)) {
         checked.cohesion_facts = if matches!(text, Cow::Borrowed(_)) {
             extract_cohesion_facts_with_script_specs(ctx.shown_path, text.as_ref(), &checked.script_specs)
         } else {
@@ -127,19 +127,17 @@ fn extract_script(ctx: FactContext<'_>, normalized: Normalized<'_>, checked: &mu
 }
 
 fn extract_rust_blocks_into(ctx: FactContext<'_>, checked: &mut CheckedOutcome) {
-    let (need_clones, need_structural) = (ctx.needs.contains(Fact::Clones), ctx.needs.contains(Fact::Structural));
-    if ctx.parsed.is_test || (!need_clones && !need_structural) {
+    let (clones, structural) = (ctx.needs.contains(Fact::Clones), ctx.needs.contains(Fact::Structural));
+    if ctx.parsed.is_test || (!clones && !structural) {
         return;
     }
-    let (clones, structural) = extract_rust_blocks(ctx.parsed, need_clones, need_structural);
+    let (clones, structural) = extract_rust_blocks(ctx.parsed, clones, structural);
     checked.clone_blocks = clones
         .into_iter()
         .map(|(name, line, digest)| (line, format!("{digest}\u{1f}{name}")))
         .collect();
-    checked.structural_blocks = structural
-        .into_iter()
-        .map(|(name, line, struct_h, exact_h, _)| (line, format!("{struct_h}\u{1f}{exact_h}\u{1f}{name}\u{1f}")))
-        .collect();
+    let fmt = |(name, line, struct_h, exact_h, _)| (line, format!("{struct_h}\u{1f}{exact_h}\u{1f}{name}\u{1f}"));
+    checked.structural_blocks = structural.into_iter().map(fmt).collect();
 }
 
 fn extract_rust(ctx: FactContext<'_>, normalized: Normalized<'_>, checked: &mut CheckedOutcome) {
@@ -187,14 +185,15 @@ mod tests {
     fn python_and_rust_cohesion_preserve_crlf_offsets_with_tree() {
         let needs = FactNeeds::from_facts(&[Fact::Cohesion, Fact::Contracts], false);
         let py = "def a1():\r\n    return 1\r\ndef a2():\r\n    return a1()\r\ndef b1():\r\n    return 2\r\ndef b2():\r\n    return b1()\r\n";
-        let py_parsed = ParsedFile::parse("src/mixed.py".into(), Language::Python, py.into(), false).expect("py");
-        let mut py_out = CheckedOutcome::new(Vec::new());
-        extract_facts("src/mixed.py", &py_parsed, needs, &mut py_out);
-        assert_eq!(py_out.cohesion_facts, Some(("a1,a2|b1,b2".into(), String::new())));
         let rs = "pub fn a1() -> i32 { 1 }\r\npub fn a2() -> i32 { a1() }\r\npub fn b1() -> i32 { 2 }\r\npub fn b2() -> i32 { b1() }\r\n";
-        let rs_parsed = ParsedFile::parse("src/mixed.rs".into(), Language::Rust, rs.into(), false).expect("rs");
-        let mut rs_out = CheckedOutcome::new(Vec::new());
-        extract_facts("src/mixed.rs", &rs_parsed, needs, &mut rs_out);
-        assert_eq!(rs_out.cohesion_facts, Some(("a1,a2|b1,b2".into(), String::new())));
+        for (path, lang, src) in [
+            ("src/mixed.py", Language::Python, py),
+            ("src/mixed.rs", Language::Rust, rs),
+        ] {
+            let parsed = ParsedFile::parse(path.into(), lang, src.into(), false).expect("parse");
+            let mut out = CheckedOutcome::new(Vec::new());
+            extract_facts(path, &parsed, needs, &mut out);
+            assert_eq!(out.cohesion_facts, Some(("a1,a2|b1,b2".into(), String::new())));
+        }
     }
 }

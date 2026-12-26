@@ -1,7 +1,7 @@
 use super::super::rules::{is_app_setting, is_upper_app_setting};
 use super::env_state_at;
 use super::flow_sources::is_env_source_expr;
-use super::read_parts::read_subject_and_key;
+use super::read_parts::{is_written_subscript, read_subject_and_key};
 use super::syntax::{is_locally_shadowed, resolved_constant_key};
 use super::types::Bindings;
 use crate::checks::boundaries::data_flow::common::unwrap_parens;
@@ -18,7 +18,7 @@ fn resolved_py_key(ctx: &ReadCtx<'_, '_>, node: Node<'_>, key_node: Option<Node<
         .flatten()
 }
 
-fn python_key_may_be_app_setting(
+pub(super) fn python_key_may_be_app_setting(
     parsed: &ParsedFile,
     key: Option<Node<'_>>,
     constants: &FxHashMap<String, Node<'_>>,
@@ -61,9 +61,9 @@ fn early_read<'tree>(
     let no_shadowing = FxHashSet::default();
     let read = read_subject_and_key(ctx.parsed, node, bindings, &no_shadowing);
     let (subject, key_node, is_direct_call) = read;
-    (python_key_may_be_app_setting(ctx.parsed, key_node, ctx.constants)
-        && (is_direct_call || subject_is_env(ctx.parsed, subject, bindings, ctx.env_names, true, &no_shadowing)))
-    .then_some(read)
+    let may_read = python_key_may_be_app_setting(ctx.parsed, key_node, ctx.constants)
+        && (is_direct_call || subject_is_env(ctx.parsed, subject, bindings, ctx.env_names, true, &no_shadowing));
+    (may_read && (node.kind() != "subscript" || !is_written_subscript(node))).then_some(read)
 }
 
 pub(crate) fn node_read_line(
@@ -71,10 +71,11 @@ pub(crate) fn node_read_line(
     node: Node<'_>,
     bindings: &Bindings,
     availability: PythonReadAvailability,
+    has_pytest: bool,
 ) -> Option<usize> {
     let (subject, key_node, is_direct_call) = early_read(ctx, node, bindings)?;
-    let (active, proven, shadowed) = env_state_at(ctx.parsed, node, ctx.scopes);
-    let (subject, key_node, is_direct_call) = if is_direct_call {
+    let (active, proven, shadowed) = env_state_at(ctx.parsed, node, ctx.scopes, has_pytest);
+    let (subject, key_node, is_direct_call) = if is_direct_call && !shadowed.is_empty() {
         read_subject_and_key(ctx.parsed, node, bindings, &shadowed)
     } else {
         (subject, key_node, is_direct_call)

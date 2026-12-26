@@ -24,7 +24,10 @@ impl OutcomeCache {
 
     fn merge_full_on_disk(&mut self) {
         let Some(loaded) = super::super::compact::read_entries(&self.store_path, &self.toolchain_fingerprint) else {
+            self.entries.retain(|key, _| self.dirty_keys.contains(key));
+            self.facts.retain(|key, _| self.dirty_keys.contains(key));
             self.store_state.clear();
+            self.reset_base_facts(true);
             return;
         };
         let (mut disk_entries, mut disk_facts, state) = loaded.into_parts();
@@ -42,16 +45,19 @@ impl OutcomeCache {
         self.entries = disk_entries;
         self.facts = disk_facts;
         self.store_state = state;
+        self.reset_base_facts(self.store_state.base_generation.is_none());
     }
 
     fn merge_delta_on_disk(&mut self, delta_path: &Path, current_delta: Option<StatSignature>) {
         let (Some(base_generation), Some(_)) = (self.store_state.base_generation, current_delta) else {
+            self.ensure_facts_loaded();
             self.store_state.clear();
             return;
         };
         let Some(disk_delta) =
             super::super::compact::read_delta(delta_path, base_generation, &self.toolchain_fingerprint)
         else {
+            self.ensure_facts_loaded();
             self.store_state.clear();
             return;
         };

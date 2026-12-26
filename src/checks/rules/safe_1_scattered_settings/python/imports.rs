@@ -12,6 +12,18 @@ pub(crate) fn any_os_binding(module_bindings: &Bindings, local_bindings: &LocalB
         .any(|value| value == "os" || value.starts_with("os."))
 }
 
+pub(crate) fn os_binding_heads<'a>(
+    module_bindings: &'a Bindings,
+    local_bindings: &'a LocalBindings,
+) -> FxHashSet<&'a str> {
+    module_bindings
+        .iter()
+        .chain(local_bindings.values().flat_map(|bindings| bindings.iter()))
+        .filter(|(_, value)| *value == "os" || value.starts_with("os."))
+        .map(|(key, _)| key.as_str())
+        .collect()
+}
+
 fn plain_import_pair(parsed: &ParsedFile, child: Node<'_>) -> Option<(String, String)> {
     match child.kind() {
         "dotted_name" => {
@@ -117,7 +129,7 @@ pub(crate) fn bindings_at<'a>(
     }
     let mut merged = module_bindings.clone();
     for scope_id in chain_scopes.into_iter().rev() {
-        merged.extend(local_bindings[&scope_id].clone());
+        merged.extend(local_bindings[&scope_id].iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     std::borrow::Cow::Owned(merged)
 }

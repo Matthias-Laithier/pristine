@@ -81,17 +81,12 @@ fn rust_expectations(names: &[&str], timed: bool) -> String {
 #[test]
 fn flags_unspecced_python_mocks_and_patches() {
     let parsed = parse("tests/test_mocks.py", PYTHON_UNSPECCED, Language::Python);
+    let expected = [5, 7, 8, 9, 10, 11, 12].map(|line| (line, "warning"));
+    assert_eq!(lines(&run(&parsed)), expected);
+    let aliased = "from unittest.mock import MagicMock as M, patch as p\ndef test_a():\n    m = M()\n    with p(\"pkg.fetch\"):\n        assert m\n";
     assert_eq!(
-        lines(&run(&parsed)),
-        [
-            (5, "warning"),
-            (7, "warning"),
-            (8, "warning"),
-            (9, "warning"),
-            (10, "warning"),
-            (11, "warning"),
-            (12, "warning")
-        ]
+        lines(&run(&parse("tests/test_alias.py", aliased, Language::Python))),
+        [(3, "warning"), (4, "warning")]
     );
 }
 

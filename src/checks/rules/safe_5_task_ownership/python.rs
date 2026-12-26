@@ -7,10 +7,11 @@ use tree_sitter::Node;
 use super::CHECK_ID;
 use crate::checks::boundaries::execution_a::common::{self, compact, first_child_if, text};
 use crate::reports::findings::{Finding, Severity};
+use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::is_async;
 use crate::syntax::python_calls::qualified_callee;
 use crate::syntax::python_scopes::{ancestors, own_nodes};
-use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, line_of, named_children};
+use crate::syntax::{Language, NESTED_SCOPE_KINDS, ParsedFile, line_of, named_children};
 
 type PythonBindings = HashMap<String, String>;
 
@@ -20,16 +21,7 @@ const STR_CALLS: &[&str] = &["str", "repr", "type"];
 static LOOP_RECEIVER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)\A([\w.]*\.)?\w*loop(\(\))?\z").ok());
 
 pub(super) fn dropped_task(parsed: &ParsedFile, call: Node<'_>, bindings: &PythonBindings) -> Option<Finding> {
-    let parent = call.parent()?;
-    let statement = if parent.kind() == "expression_statement" {
-        parent.parent().unwrap_or(parent)
-    } else {
-        parent
-    };
-    if !matches!(statement.kind(), "module" | "block") {
-        return None;
-    }
-    let callee = compact(parsed, call.child_by_field_name("function"));
+    let callee = compact(parsed, child_by_field_id(call, field_ids(Language::Python).function));
     let (receiver, method) = callee.rsplit_once('.').unwrap_or(("", callee.as_str()));
     let is_spawn = (method == "create_task"
         && LOOP_RECEIVER.as_ref().is_some_and(|pattern| pattern.is_match(receiver)))

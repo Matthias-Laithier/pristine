@@ -1,6 +1,7 @@
 use tree_sitter::{Node, TreeCursor};
 
 use crate::syntax::ParsedFile;
+use crate::syntax::fields::child_by_field_id;
 
 use super::build::ShapeTable;
 use super::{KIND_CONTAINER, KIND_FUNCTION, KIND_STATEMENT, SCRIPT_FUNCTIONS};
@@ -40,17 +41,6 @@ fn visit_current<'a>(cursor: &TreeCursor<'a>, visit: &mut impl FnMut(Node<'a>) -
     }
 }
 
-pub fn for_each_named_child<'a>(node: Node<'a>, mut visit: impl FnMut(Node<'a>)) {
-    let mut cursor = node.walk();
-    let mut advanced = cursor.goto_first_child();
-    while advanced {
-        if cursor.node().is_named() {
-            visit(cursor.node());
-        }
-        advanced = cursor.goto_next_sibling();
-    }
-}
-
 pub fn long_script_functions<'a>(parsed: &'a ParsedFile, table: &ShapeTable) -> Vec<(Node<'a>, Node<'a>)> {
     if parsed.total_named() == 0 {
         return long_script_functions_in_tree(parsed.root(), table);
@@ -87,7 +77,7 @@ fn advance(cursor: &mut TreeCursor<'_>) -> bool {
 }
 
 fn long_body_of<'a>(function: Node<'a>, table: &ShapeTable) -> Option<Node<'a>> {
-    let body = function.child_by_field_name("body")?;
+    let body = child_by_field_id(function, table.field_body)?;
     if i32::from(body.kind_id()) != table.block_id() || body.named_child_count() == 0 {
         return None;
     }

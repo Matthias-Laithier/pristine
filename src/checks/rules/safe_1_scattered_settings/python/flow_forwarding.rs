@@ -72,7 +72,7 @@ fn forwarded_call_line(
     local_bindings: &LocalBindings,
     scopes: &EnvScopes<'_>,
     env_names: &FxHashSet<String>,
-    has_os: bool,
+    (has_os, has_pytest): (bool, bool),
 ) -> Option<usize> {
     let callee = call_callee(parsed, call);
     let values = forwarded_arg_values(parsed, call, is_command_runner_callee(&callee));
@@ -82,7 +82,7 @@ fn forwarded_call_line(
         .iter()
         .any(|value| is_env_source_expr(parsed, *value, &bindings, env_names, true, &no_shadowing))
         .then_some(())?;
-    let (_, proven, shadowed) = env_state_at(parsed, call, scopes);
+    let (_, proven, shadowed) = env_state_at(parsed, call, scopes, has_pytest);
     let qualified = forward_qualified_callee(&callee, &bindings, &shadowed);
     (!is_exempt_forward(&callee, qualified.as_deref(), &shadowed)).then_some(())?;
     values
@@ -97,15 +97,13 @@ pub(crate) fn forwarded_environ_lines(
     local_bindings: &LocalBindings,
     scopes: &EnvScopes<'_>,
     env_names: &FxHashSet<String>,
-    has_os: bool,
+    flags: (bool, bool),
     nodes: &NodeCache<'_>,
 ) -> Vec<usize> {
-    let has_pytest = parsed.text.contains("pytest_");
+    let (_, has_pytest) = flags;
     nodes
         .nodes(&["call"])
         .filter(|call| !has_pytest || !is_in_pytest_hook(parsed, *call))
-        .filter_map(|call| {
-            forwarded_call_line(parsed, call, module_bindings, local_bindings, scopes, env_names, has_os)
-        })
+        .filter_map(|call| forwarded_call_line(parsed, call, module_bindings, local_bindings, scopes, env_names, flags))
         .collect()
 }

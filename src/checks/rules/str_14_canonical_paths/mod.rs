@@ -1,4 +1,5 @@
 mod python;
+mod python_literals;
 mod rust;
 mod script;
 mod shared;
@@ -28,10 +29,19 @@ pub(crate) fn check_path_ownership(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     let findings = match parsed.language {
-        Language::Python => python::python_findings(parsed),
+        Language::Python => {
+            if !parsed.text.contains("open") && !parsed.text.contains("import") {
+                return Vec::new();
+            }
+            python::python_findings(parsed)
+        }
         Language::Rust => rust::rust_findings(parsed),
         language if language.is_script() => {
-            if !(parsed.text.contains("path") && (parsed.text.contains("join") || parsed.text.contains("resolve"))) {
+            let text = parsed.text.as_str();
+            if !(text.contains("path")
+                && (text.contains("join") || text.contains("resolve"))
+                && (text.contains("import") || text.contains("require")))
+            {
                 return Vec::new();
             }
             script::script_findings(parsed)

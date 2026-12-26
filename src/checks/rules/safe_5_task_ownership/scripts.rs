@@ -76,24 +76,45 @@ fn operation_finding(
     ))
 }
 
-struct ScriptTaskVisitor {
-    bindings: Bindings,
-    scopes: ScriptScopes,
-    findings: Vec<Finding>,
+struct ScriptTaskVisitor<'a> {
+    statements: Vec<Node<'a>>,
 }
 
-impl<'a> FileVisitor<'a> for ScriptTaskVisitor {
-    fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
-        let mut cursor = node.walk();
-        for call in node.named_children(&mut cursor) {
-            if let Some(finding) = operation_finding(parsed, call, &self.bindings, &mut self.scopes) {
-                self.findings.push(finding);
-            }
+fn collect_statement_findings(
+    parsed: &ParsedFile,
+    node: Node<'_>,
+    bindings: &Bindings,
+    scopes: &mut ScriptScopes,
+    out: &mut Vec<Finding>,
+) {
+    let mut cursor = node.walk();
+    for call in node.named_children(&mut cursor) {
+        if let Some(finding) = operation_finding(parsed, call, bindings, scopes) {
+            out.push(finding);
         }
     }
+}
 
-    fn finish(self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        out.extend(self.findings);
+impl<'a> FileVisitor<'a> for ScriptTaskVisitor<'a> {
+    fn visit(&mut self, _parsed: &'a ParsedFile, node: Node<'a>) {
+        self.statements.push(node);
+    }
+
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if self.statements.is_empty() {
+            return;
+        }
+        let bindings: Bindings = script_bindings(parsed)
+            .into_iter()
+            .filter(|(_, target)| SCRIPT_ASYNC_PREFIXES.iter().any(|prefix| target.starts_with(prefix)))
+            .collect();
+        if bindings.is_empty() {
+            return;
+        }
+        let mut scopes = ScriptScopes::new();
+        for node in self.statements {
+            collect_statement_findings(parsed, node, &bindings, &mut scopes, out);
+        }
     }
 }
 
@@ -103,19 +124,5 @@ pub(super) fn start_script_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn
             || parsed.text.contains("node-fetch")
             || parsed.text.contains("undici")
             || parsed.text.contains("promises"));
-    if !may_match {
-        return None;
-    }
-    let bindings: Bindings = script_bindings(parsed)
-        .into_iter()
-        .filter(|(_, target)| SCRIPT_ASYNC_PREFIXES.iter().any(|prefix| target.starts_with(prefix)))
-        .collect();
-    if bindings.is_empty() {
-        return None;
-    }
-    Some(Box::new(ScriptTaskVisitor {
-        bindings,
-        scopes: ScriptScopes::new(),
-        findings: Vec::new(),
-    }))
+    may_match.then(|| Box::new(ScriptTaskVisitor { statements: Vec::new() }) as Box<dyn FileVisitor<'a> + 'a>)
 }

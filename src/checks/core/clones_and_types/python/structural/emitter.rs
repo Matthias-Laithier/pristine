@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::num::NonZeroU16;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
@@ -11,6 +12,7 @@ use super::super::super::python_dump::{
 use super::super::super::structural::{Binding, Scopes, Slot, Tokens, encode_record, sha256_hex, slot_for};
 use super::qualify::{collect_statements, qualifies_complexity};
 use super::scope::collect_scope_bindings;
+use super::shapes::{PyShapeTable, python_shapes};
 
 pub use super::names::{Symbols, python_symbols};
 
@@ -25,6 +27,7 @@ pub struct Scope<'a> {
 pub struct PyEmitter<'a> {
     pub text: &'a str,
     pub symbols: Symbols,
+    pub table: &'static PyShapeTable,
     pub scopes: Vec<Scope<'a>>,
     pub out: Tokens,
     pub str_buf: String,
@@ -57,6 +60,7 @@ impl<'a> PyEmitter<'a> {
         Self {
             text,
             symbols,
+            table: python_shapes(),
             scopes: Vec::new(),
             out: Tokens::default(),
             str_buf: String::new(),
@@ -80,11 +84,9 @@ impl<'a> PyEmitter<'a> {
         }
     }
 
-    pub fn emit_fields(&mut self, node: Node<'_>, fields: &[&str], scope: Option<usize>, depth: usize) {
-        for field in fields {
-            if let Some(child) = node.child_by_field_name(field) {
-                self.emit(child, scope, depth + 1);
-            }
+    pub fn emit_field(&mut self, node: Node<'_>, field: Option<NonZeroU16>, scope: Option<usize>, depth: usize) {
+        if let Some(child) = self.table.child(node, field) {
+            self.emit(child, scope, depth + 1);
         }
     }
 
@@ -148,7 +150,7 @@ impl<'a> PyEmitter<'a> {
         if !qualifies_complexity(statements) {
             return None;
         }
-        let name = text_of(self.text, definition.child_by_field_name("name")?);
+        let name = text_of(self.text, self.table.child(definition, self.table.fields.name)?);
         let scope = self.begin_body(definition, statements);
         for statement in statements.iter() {
             self.emit(*statement, Some(scope), 0);

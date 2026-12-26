@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use rustc_hash::FxHashMap;
 use tree_sitter::{Node, TreeCursor};
 
-use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_id_for};
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_id_for, kind_name};
 
 pub type RustUseBindings = FxHashMap<String, String>;
 
@@ -103,15 +104,16 @@ pub(super) fn advance_sibling_or_pop(cursor: &mut TreeCursor<'_>, stack: &mut Ve
 }
 
 pub fn is_module_container(node: Node<'_>) -> bool {
-    node.kind() == "source_file"
-        || (node.kind() == "declaration_list" && node.parent().is_some_and(|parent| parent.kind() == "mod_item"))
+    let is_kind = |n: Node<'_>, kind: &str| kind_name(Language::Rust, n.kind_id()) == kind;
+    is_kind(node, "source_file")
+        || (is_kind(node, "declaration_list") && node.parent().is_some_and(|p| is_kind(p, "mod_item")))
 }
 
 pub fn collect_use_declaration(parsed: &ParsedFile, child: Node<'_>, bindings: &mut RustUseBindings) {
     if is_in_rust_test_scope(parsed, child) {
         return;
     }
-    let Some(argument) = child.child_by_field_name("argument") else {
+    let Some(argument) = child_by_field_id(child, field_ids(Language::Rust).argument) else {
         return;
     };
     let mut prefix = Vec::new();
@@ -119,17 +121,18 @@ pub fn collect_use_declaration(parsed: &ParsedFile, child: Node<'_>, bindings: &
 }
 
 fn collect_use_alias<'a>(parsed: &'a ParsedFile, node: Node<'_>, prefix: &mut Vec<&'a str>, out: &mut RustUseBindings) {
-    let Some(path) = node.child_by_field_name("path") else {
+    let fields = field_ids(Language::Rust);
+    let Some(path) = child_by_field_id(node, fields.path) else {
         return;
     };
-    let Some(alias) = node.child_by_field_name("alias") else {
+    let Some(alias) = child_by_field_id(node, fields.alias) else {
         return;
     };
     let alias_name = parsed.node_text(alias).trim_start_matches("r#");
     if alias_name == "_" || alias_name.is_empty() {
         return;
     }
-    if path.kind() != "self" {
+    if kind_name(Language::Rust, path.kind_id()) != "self" {
         push_path_segments(parsed, path, prefix);
     }
     if !prefix.is_empty() {
@@ -138,10 +141,7 @@ fn collect_use_alias<'a>(parsed: &'a ParsedFile, node: Node<'_>, prefix: &mut Ve
 }
 
 fn collect_use_list<'a>(parsed: &'a ParsedFile, node: Node<'_>, prefix: &mut Vec<&'a str>, out: &mut RustUseBindings) {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_use(parsed, child, prefix, out);
-    }
+    crate::syntax::splat::for_each_named_child(node, |child| collect_use(parsed, child, prefix, out));
 }
 
 fn collect_scoped_use_list<'a>(
@@ -150,17 +150,18 @@ fn collect_scoped_use_list<'a>(
     prefix: &mut Vec<&'a str>,
     out: &mut RustUseBindings,
 ) {
-    if let Some(path) = node.child_by_field_name("path") {
+    let fields = field_ids(Language::Rust);
+    if let Some(path) = child_by_field_id(node, fields.path) {
         push_path_segments(parsed, path, prefix);
     }
-    if let Some(list) = node.child_by_field_name("list") {
+    if let Some(list) = child_by_field_id(node, fields.list) {
         collect_use(parsed, list, prefix, out);
     }
 }
 
 fn collect_use<'a>(parsed: &'a ParsedFile, node: Node<'_>, prefix: &mut Vec<&'a str>, out: &mut RustUseBindings) {
     let base = prefix.len();
-    match node.kind() {
+    match kind_name(Language::Rust, node.kind_id()) {
         "use_list" => collect_use_list(parsed, node, prefix, out),
         "scoped_use_list" => collect_scoped_use_list(parsed, node, prefix, out),
         "use_as_clause" => collect_use_alias(parsed, node, prefix, out),
@@ -181,11 +182,12 @@ fn collect_use<'a>(parsed: &'a ParsedFile, node: Node<'_>, prefix: &mut Vec<&'a 
 }
 
 fn push_path_segments<'a>(parsed: &'a ParsedFile, node: Node<'_>, segments: &mut Vec<&'a str>) {
-    if node.kind() == "scoped_identifier" {
-        if let Some(path) = node.child_by_field_name("path") {
+    if kind_name(Language::Rust, node.kind_id()) == "scoped_identifier" {
+        let fields = field_ids(Language::Rust);
+        if let Some(path) = child_by_field_id(node, fields.path) {
             push_path_segments(parsed, path, segments);
         }
-        if let Some(name) = node.child_by_field_name("name") {
+        if let Some(name) = child_by_field_id(node, fields.name) {
             push_path_segments(parsed, name, segments);
         }
         return;

@@ -1,22 +1,15 @@
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use super::common::{SCRIPT_EMPTY_FIX, Weakness, fast_callee, finding, has_identifier, is_guarded, recorded};
-use super::script_evidence::{
-    HelperSpans, MatcherChain, ScriptEvidence, ScriptScan, Span, candidate_script_helpers, script_call_kind,
-};
+use super::common::{SCRIPT_EMPTY_FIX, Weakness, finding, has_identifier, recorded};
+use super::script_evidence::{ScriptEvidence, index_script_evidence};
+use super::script_matchers::{HelperMap, MatcherChain, candidate_script_helpers_from};
 use crate::checks::testing::suite_b::script_scopes;
 use crate::clients::literals::string_content;
 use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
-
-const SCRIPT_GUARD_KINDS: &[&str] = &[
-    "if_statement",
-    "for_statement",
-    "for_in_statement",
-    "while_statement",
-    "do_statement",
-];
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::kinds::kind_id_for;
 
 fn is_existence_matcher(chain: &MatcherChain<'_>) -> bool {
     (matches!(chain.last, "toBeDefined" | "toBeTruthy") && !chain.negated)
@@ -30,9 +23,11 @@ fn is_existence_expect(parsed: &ParsedFile, call: Node<'_>, chain: &MatcherChain
     if !matches!(chain.last, "toEqual" | "toStrictEqual" | "toMatchObject") {
         return false;
     }
+    let call_id = kind_id_for(parsed.language, "call_expression");
+    let args_field = field_ids(parsed.language).arguments;
     let outer = std::iter::successors(call.parent(), |current| current.parent())
-        .find(|current| current.kind() == "call_expression")
-        .and_then(|outer| outer.child_by_field_name("arguments"));
+        .find(|current| current.kind_id() == call_id)
+        .and_then(|outer| child_by_field_id(outer, args_field));
     outer.is_some_and(|arguments| {
         arguments.named_child_count() == 1
             && arguments
@@ -46,17 +41,17 @@ fn is_mock_matcher(chain: &MatcherChain<'_>) -> bool {
 }
 
 struct CallbackEvidence<'a, 'tree> {
-    expects: &'a [(Node<'tree>, MatcherChain<'tree>)],
-    others: &'a [Node<'tree>],
-    locals: Vec<Node<'tree>>,
+    expects: &'a [(Node<'tree>, MatcherChain<'tree>, bool)],
+    others: &'a [(Node<'tree>, bool)],
+    locals: Vec<bool>,
 }
 
 impl<'a, 'tree> CallbackEvidence<'a, 'tree> {
     fn read(evidence: &'a ScriptEvidence<'tree>, id: usize) -> Self {
         let locals = recorded(&evidence.callback_local_calls, id)
             .iter()
-            .filter(|(_, name)| evidence.asserting_locals.contains(name.as_ref()))
-            .map(|(node, _)| *node)
+            .filter(|(_, name, _)| evidence.asserting_locals.contains(name.as_ref()))
+            .map(|(_, _, guarded)| *guarded)
             .collect();
         Self {
             expects: recorded(&evidence.callback_expects, id),
@@ -76,33 +71,28 @@ impl<'a, 'tree> CallbackEvidence<'a, 'tree> {
         if self
             .expects
             .iter()
-            .all(|(call, chain)| is_existence_expect(parsed, *call, chain))
+            .all(|(call, chain, _)| is_existence_expect(parsed, *call, chain))
         {
             return Some(Weakness::Existence);
         }
         self.expects
             .iter()
-            .all(|(_, chain)| is_mock_matcher(chain))
+            .all(|(_, chain, _)| is_mock_matcher(chain))
             .then_some(Weakness::Mock)
     }
 
-    fn all_guarded(&self, parsed: &ParsedFile, owner: usize) -> bool {
-        self.expects
-            .iter()
-            .map(|(node, _)| *node)
-            .chain(self.others.iter().copied())
-            .chain(self.locals.iter().copied())
-            .all(|node| is_guarded(parsed, node, owner, SCRIPT_GUARD_KINDS))
+    fn all_guarded(&self) -> bool {
+        self.expects.iter().all(|(_, _, guarded)| *guarded)
+            && self.others.iter().all(|(_, guarded)| *guarded)
+            && self.locals.iter().all(|guarded| *guarded)
     }
 }
 
 fn evaluate_script_callback(parsed: &ParsedFile, callback: Node<'_>, evidence: &ScriptEvidence<'_>) -> Option<Finding> {
     let callback_evidence = CallbackEvidence::read(evidence, callback.id());
-    let weakness = callback_evidence.weakness(parsed).or_else(|| {
-        callback_evidence
-            .all_guarded(parsed, callback.id())
-            .then_some(Weakness::Guarded)
-    })?;
+    let weakness = callback_evidence
+        .weakness(parsed)
+        .or_else(|| callback_evidence.all_guarded().then_some(Weakness::Guarded))?;
     Some(finding(
         parsed,
         callback,
@@ -111,26 +101,31 @@ fn evaluate_script_callback(parsed: &ParsedFile, callback: Node<'_>, evidence: &
     ))
 }
 
-fn may_resolve_test(parsed: &ParsedFile) -> bool {
+pub(super) fn is_script_candidate(parsed: &ParsedFile) -> bool {
+    if !parsed.text.contains("test") && !parsed.text.contains("it") {
+        return false;
+    }
     let name = parsed
         .pure_path()
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    if !script_scopes::is_test_suffix(name) {
-        return false;
-    }
+    script_scopes::is_test_suffix(name)
+}
+
+fn may_resolve_test(parsed: &ParsedFile, imports: &[Node<'_>]) -> bool {
     let mut globals: FxHashSet<&str> = script_scopes::TEST_NAMES.iter().copied().collect();
-    if parsed.text.contains("import") && imports_resolve_framework(parsed, &mut globals) {
+    if parsed.text.contains("import") && imports_resolve_framework(parsed, imports, &mut globals) {
         return true;
     }
     globals.iter().any(|name| has_identifier(&parsed.text, name))
 }
 
-fn imports_resolve_framework(parsed: &ParsedFile, globals: &mut FxHashSet<&str>) -> bool {
+fn imports_resolve_framework(parsed: &ParsedFile, imports: &[Node<'_>], globals: &mut FxHashSet<&str>) -> bool {
     let root = parsed.root();
-    for statement in parsed.nodes_of(&["import_statement"]) {
-        let module = string_content(parsed, statement.child_by_field_name("source")).unwrap_or_default();
+    let source_field = field_ids(parsed.language).source;
+    for &statement in imports {
+        let module = string_content(parsed, child_by_field_id(statement, source_field)).unwrap_or_default();
         let name = module.split('.').next().unwrap_or("");
         if script_scopes::FRAMEWORKS.contains(&name) || script_scopes::TEST_NAMES.contains(&name) {
             return true;
@@ -144,40 +139,42 @@ fn imports_resolve_framework(parsed: &ParsedFile, globals: &mut FxHashSet<&str>)
     false
 }
 
-fn scan_calls<'tree>(
-    parsed: &'tree ParsedFile,
-    calls: &[Node<'tree>],
-    callbacks: &[Node<'tree>],
-) -> ScriptEvidence<'tree> {
-    let spans: Vec<Span> = callbacks
+fn top_level_callbacks<'t>(callbacks: &[Node<'t>], callback_ids: &FxHashSet<usize>) -> Vec<Node<'t>> {
+    callbacks
         .iter()
-        .map(|callback| (callback.id(), callback.start_byte(), callback.end_byte()))
-        .collect();
-    let helpers = match parsed.text.contains("function") || parsed.text.contains("=>") {
-        true => candidate_script_helpers(parsed),
-        false => HelperSpans::default(),
-    };
-    let helper_names = helpers.names();
-    let mut scan = ScriptScan::new(parsed, &helpers, &spans);
-    for &call in calls {
-        let callee = fast_callee(parsed, call);
-        if let Some(kind) = script_call_kind(&callee, &helper_names) {
-            scan.record(call, callee, kind);
-        }
-    }
-    scan.evidence
+        .copied()
+        .filter(|cb| !std::iter::successors(cb.parent(), |n| n.parent()).any(|p| callback_ids.contains(&p.id())))
+        .collect()
 }
 
-pub(super) fn weak_tests(parsed: &ParsedFile) -> Vec<Finding> {
-    if (!parsed.text.contains("test") && !parsed.text.contains("it")) || !may_resolve_test(parsed) {
+fn scan_calls<'tree>(
+    parsed: &'tree ParsedFile,
+    callbacks: &[Node<'tree>],
+    helper_nodes: &[Node<'tree>],
+) -> ScriptEvidence<'tree> {
+    let callback_ids: FxHashSet<usize> = callbacks.iter().map(|cb| cb.id()).collect();
+    let top_level = top_level_callbacks(callbacks, &callback_ids);
+    let helpers = match parsed.text.contains("function") || parsed.text.contains("=>") {
+        true => candidate_script_helpers_from(parsed, helper_nodes),
+        false => HelperMap::default(),
+    };
+    index_script_evidence(parsed, &helpers, &top_level, &callback_ids)
+}
+
+pub(super) fn weak_tests_from_nodes(
+    parsed: &ParsedFile,
+    imports: &[Node<'_>],
+    calls: &[Node<'_>],
+    helper_nodes: &[Node<'_>],
+) -> Vec<Finding> {
+    if !may_resolve_test(parsed, imports) {
         return Vec::new();
     }
-    let calls = parsed.nodes_of(&["call_expression"]);
-    let callbacks = script_scopes::resolved_tests(parsed, &calls);
+    let callbacks = script_scopes::resolved_tests(parsed, calls);
     if callbacks.is_empty() {
         return Vec::new();
     }
-    let evidence = scan_calls(parsed, &calls, &callbacks);
+    let evidence = scan_calls(parsed, &callbacks, helper_nodes);
     callbacks
         .into_iter()
         .filter_map(|callback| evaluate_script_callback(parsed, callback, &evidence))

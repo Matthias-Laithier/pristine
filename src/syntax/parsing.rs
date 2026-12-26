@@ -60,15 +60,15 @@ impl ParsedFile {
     }
 
     pub fn function_name<'a>(&'a self, node: Node<'_>) -> &'a str {
-        function_name(&self.text, node)
+        naming::function_name_for_language(&self.text, node, self.language)
     }
 
     pub fn script_function_name<'a>(&'a self, node: Node<'_>) -> Option<&'a str> {
-        script_function_name(&self.text, node)
+        naming::script_function_name_for_language(&self.text, node, self.language)
     }
 
     pub fn function_span(&self, node: Node<'_>) -> FunctionSpan {
-        function_span(&self.text, node)
+        naming::function_span_for_language(&self.text, node, self.language)
     }
 
     pub fn comment_text(&self, node: Node<'_>) -> CommentText {

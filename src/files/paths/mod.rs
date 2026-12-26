@@ -1,12 +1,15 @@
 use std::cell::RefCell;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use rustc_hash::FxHashMap;
 
+pub(crate) mod markers;
 mod ops;
 mod resolve;
 mod stat;
 
+pub(crate) use markers::SharedDirMarkers;
 pub use ops::{
     abspath, basename, current_dir, dirname, exists, is_ancestor, is_dir, is_file, is_symlink, join_path, normpath,
     pure_path_string, pure_posix_parts, python_name, python_suffix, rpartition, rsplit_once,
@@ -18,17 +21,20 @@ pub(crate) type SharedFileStats = Arc<RwLock<FxHashMap<String, FileStat>>>;
 
 thread_local! {
     static FRESH_STATS: RefCell<Option<SharedFileStats>> = const { RefCell::new(None) };
+    static FRESH_DIR_MARKERS: RefCell<Option<SharedDirMarkers>> = const { RefCell::new(None) };
     static RESOLVER: RefCell<Option<(String, PathResolver)>> = const { RefCell::new(None) };
 }
 
 pub struct FreshFileStatsGuard {
     previous_stats: Option<SharedFileStats>,
+    previous_markers: Option<SharedDirMarkers>,
     previous_resolver: Option<(String, PathResolver)>,
 }
 
 impl Drop for FreshFileStatsGuard {
     fn drop(&mut self) {
         FRESH_STATS.with(|cell| *cell.borrow_mut() = self.previous_stats.take());
+        FRESH_DIR_MARKERS.with(|cell| *cell.borrow_mut() = self.previous_markers.take());
         RESOLVER.with(|cell| *cell.borrow_mut() = self.previous_resolver.take());
     }
 }
@@ -45,12 +51,15 @@ impl Drop for FreshStatsScopeGuard {
 
 pub fn fresh_file_stats() -> FreshFileStatsGuard {
     let fresh = Arc::new(RwLock::new(FxHashMap::default()));
+    let markers = Arc::new(Mutex::new(FxHashMap::default()));
     let previous_stats = FRESH_STATS.with(|cell| cell.borrow_mut().replace(fresh));
+    let previous_markers = FRESH_DIR_MARKERS.with(|cell| cell.borrow_mut().replace(markers));
     let cwd = current_dir();
     let previous_resolver =
         RESOLVER.with(|cell| cell.borrow_mut().replace((cwd.clone(), PathResolver::canonical(&cwd))));
     FreshFileStatsGuard {
         previous_stats,
+        previous_markers,
         previous_resolver,
     }
 }
@@ -114,6 +123,18 @@ pub(crate) fn record_discovered_file_stats(entries: impl IntoIterator<Item = (St
             shared.write().unwrap_or_else(PoisonError::into_inner).extend(entries);
         }
     });
+}
+
+pub(crate) fn record_discovered_dir_markers(entries: impl IntoIterator<Item = (PathBuf, u32)>) {
+    FRESH_DIR_MARKERS.with(|cell| {
+        if let Some(shared) = cell.borrow().as_ref() {
+            shared.lock().unwrap_or_else(PoisonError::into_inner).extend(entries);
+        }
+    });
+}
+
+pub(crate) fn fresh_dir_markers_snapshot() -> Option<SharedDirMarkers> {
+    FRESH_DIR_MARKERS.with(|cell| cell.borrow().clone())
 }
 
 pub fn discovery_resolver(cwd: &str) -> PathResolver {

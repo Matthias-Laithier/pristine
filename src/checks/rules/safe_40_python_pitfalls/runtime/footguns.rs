@@ -29,19 +29,21 @@ const FINALLY_SCOPE_BREAK: &[&str] = &[
 ];
 const FINALLY_RETURN_BREAK: &[&str] = &["function_definition", "class_definition", "lambda"];
 
-pub(in super::super) fn runtime_footgun_findings(parsed: &ParsedFile, bindings: &Bindings) -> Vec<Finding> {
+pub(in super::super) fn runtime_footgun_findings(
+    parsed: &ParsedFile,
+    bindings: &Bindings,
+    calls: &[Node<'_>],
+    finallies: &[Node<'_>],
+) -> Vec<Finding> {
     if parsed.is_test {
         return Vec::new();
     }
-    let mut findings = subprocess_findings(parsed, bindings);
-    let has_jump = parsed.text.contains("return") || parsed.text.contains("break") || parsed.text.contains("continue");
-    if has_jump && parsed.text.contains("finally") {
-        for clause in parsed.nodes_of(&["finally_clause"]) {
-            findings.extend(clause_findings(parsed, clause));
-        }
+    let mut findings = subprocess_findings(parsed, bindings, calls);
+    for &clause in finallies {
+        findings.extend(clause_findings(parsed, clause));
     }
-    findings.extend(module_level_asyncio_findings(parsed, bindings));
-    findings.extend(alembic_add_column_findings(parsed));
+    findings.extend(module_level_asyncio_findings(parsed, bindings, calls));
+    findings.extend(alembic_add_column_findings(parsed, calls));
     findings
 }
 
@@ -64,7 +66,7 @@ fn clause_findings(parsed: &ParsedFile, clause: Node<'_>) -> Vec<Finding> {
     findings
 }
 
-fn module_level_asyncio_findings(parsed: &ParsedFile, bindings: &Bindings) -> Vec<Finding> {
+fn module_level_asyncio_findings(parsed: &ParsedFile, bindings: &Bindings, calls: &[Node<'_>]) -> Vec<Finding> {
     let mentions = ["Lock", "Semaphore", "Event", "Condition"]
         .iter()
         .any(|name| parsed.text.contains(name));
@@ -72,9 +74,9 @@ fn module_level_asyncio_findings(parsed: &ParsedFile, bindings: &Bindings) -> Ve
     {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["call"])
-        .into_iter()
+    calls
+        .iter()
+        .copied()
         .filter_map(|call| {
             let qualified = qualified_call(parsed, call, bindings)?;
             if !ASYNCIO_SYNC_PRIMITIVES.contains(&qualified.as_str()) {
@@ -102,13 +104,13 @@ fn added_column<'tree>(parsed: &ParsedFile, call: Node<'tree>) -> Option<Node<'t
     (column.kind() == "call" && tail(callee_of(parsed, column).as_ref()) == "Column").then_some(column)
 }
 
-fn alembic_add_column_findings(parsed: &ParsedFile) -> Vec<Finding> {
+fn alembic_add_column_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
     if !parsed.text.contains("add_column") || !parsed.text.contains("nullable") {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["call"])
-        .into_iter()
+    calls
+        .iter()
+        .copied()
         .filter(|call| callee_of(parsed, *call) == "op.add_column")
         .filter_map(|call| added_column(parsed, call).map(|column| (call, column)))
         .filter(|(_, column)| {

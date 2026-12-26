@@ -1,6 +1,11 @@
 use super::super::shared::{TimelineEntry, ancestors};
-use super::model::{DECLARING_SCOPES, ENV_NONE, NameSet, ScopeTable, ScopeTimeline};
-use rustc_hash::FxHashSet;
+use super::imports::owner_scope;
+use super::model::{ENV_NONE, NameSet, ScopeTable, ScopeTimeline};
+use crate::checks::rules::safe_1_scattered_settings::shared::NodeCache;
+use crate::clients::script_calls::bound_names;
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{FUNCTION_KINDS, ParsedFile};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 pub(crate) fn declaring_scope<'tree, 'a>(
@@ -8,12 +13,10 @@ pub(crate) fn declaring_scope<'tree, 'a>(
     name: &str,
     table: &'a ScopeTable,
 ) -> Option<(Node<'tree>, &'a ScopeTimeline)> {
-    ancestors(node)
-        .filter(|scope| DECLARING_SCOPES.contains(&scope.kind()))
-        .find_map(|scope| {
-            let timeline = table.get(&scope.id())?;
-            timeline.declared.contains(name).then_some((scope, timeline))
-        })
+    ancestors(node).find_map(|scope| {
+        let timeline = table.get(&scope.id())?;
+        timeline.declared.contains(name).then_some((scope, timeline))
+    })
 }
 
 pub(crate) fn record_loop_scoped_clear(
@@ -102,11 +105,78 @@ pub(crate) fn all_script_env_names(table: &ScopeTable) -> (NameSet, NameSet) {
 }
 
 pub(crate) fn is_script_locally_shadowed(node: Node<'_>, name: &str, table: &ScopeTable) -> bool {
-    ancestors(node).into_iter().any(|scope| {
-        DECLARING_SCOPES.contains(&scope.kind())
-            && scope.kind() != "program"
-            && table
-                .get(&scope.id())
-                .is_some_and(|timeline| timeline.declared.contains(name))
+    ancestors(node).any(|scope| {
+        let Some(timeline) = table.get(&scope.id()) else {
+            return false;
+        };
+        timeline.declared.contains(name) && scope.kind() != "program"
     })
+}
+
+fn declaration_target<'tree>(parsed: &ParsedFile, scope: Node<'tree>) -> Option<Node<'tree>> {
+    let fields = field_ids(parsed.language);
+    let kind = parsed.kind_of(scope);
+    if FUNCTION_KINDS.contains(&kind) {
+        return child_by_field_id(scope, fields.parameters).or_else(|| child_by_field_id(scope, fields.parameter));
+    }
+    let field = match kind {
+        "catch_clause" => fields.parameter,
+        "for_in_statement" => fields.left,
+        _ => return None,
+    };
+    child_by_field_id(scope, field)
+}
+
+pub(crate) fn seed_scope_declarations(parsed: &ParsedFile, table: &mut ScopeTable, scope: Node<'_>) {
+    let for_kind = if parsed.kind_of(scope) == "for_in_statement" {
+        parsed.text_of(child_by_field_id(scope, field_ids(parsed.language).kind))
+    } else {
+        Some("")
+    };
+    let owner = if for_kind == Some("var") {
+        owner_scope(scope, true)
+    } else {
+        for_kind.map(|_| scope)
+    };
+    if let Some(timeline) = owner.and_then(|owner| table.get_mut(&owner.id())) {
+        timeline
+            .declared
+            .extend(bound_names(parsed, declaration_target(parsed, scope)));
+    }
+}
+
+pub(crate) fn seed_variable_names<'tree>(
+    parsed: &ParsedFile,
+    table: &mut ScopeTable,
+    nodes: &NodeCache<'tree>,
+) -> FxHashMap<usize, Node<'tree>> {
+    let name_field = field_ids(parsed.language).name;
+    let mut owners = FxHashMap::default();
+    for declaration in nodes.nodes(&["variable_declarator"]) {
+        let is_var = declaration
+            .parent()
+            .is_some_and(|parent| parsed.kind_of(parent) == "variable_declaration");
+        let Some(owner) = owner_scope(declaration, is_var) else {
+            continue;
+        };
+        owners.insert(declaration.id(), owner);
+        if let Some(timeline) = table.get_mut(&owner.id()) {
+            timeline
+                .declared
+                .extend(bound_names(parsed, child_by_field_id(declaration, name_field)));
+        }
+    }
+    owners
+}
+
+pub(crate) fn seed_named_declarations(parsed: &ParsedFile, table: &mut ScopeTable, nodes: &NodeCache<'_>) {
+    let name_field = field_ids(parsed.language).name;
+    for named in nodes.nodes(&["function_declaration", "class_declaration"]) {
+        let Some(timeline) = owner_scope(named, false).and_then(|owner| table.get_mut(&owner.id())) else {
+            continue;
+        };
+        timeline
+            .declared
+            .extend(bound_names(parsed, child_by_field_id(named, name_field)));
+    }
 }

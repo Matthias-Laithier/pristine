@@ -1,6 +1,6 @@
 use super::super::super::rules::is_script_app_setting;
 use super::super::flow::{could_be_process_env, is_env_value_expr, real_process_env};
-use super::super::model::{Bindings, EnvState, MAP_LOOKUP_METHODS, NameSet, ScopeTable, script_state_at};
+use super::super::model::{Bindings, EnvState, MAP_LOOKUP_METHODS, NameSet, ScopeTable, script_state_if_any};
 use super::super::scope_record::is_script_locally_shadowed;
 use super::super::syntax::{member_or_subscript_key, unwrap_script_expr};
 use crate::checks::boundaries::data_flow::common::{first_non_comment_child, script_string_literal};
@@ -19,9 +19,11 @@ pub(crate) fn resolved_script_key(
     let inner = unwrap_script_expr(key_node)?;
     script_string_literal(parsed, Some(inner)).or_else(|| {
         let name = parsed.node_text(inner);
-        (inner.kind() == "identifier" && !is_script_locally_shadowed(inner, name, table))
-            .then(|| constants.get(name).cloned())
-            .flatten()
+        (inner.kind() == "identifier"
+            && constants.contains_key(name)
+            && !is_script_locally_shadowed(inner, name, table))
+        .then(|| constants.get(name).cloned())
+        .flatten()
     })
 }
 fn map_call_subject_and_key<'tree>(
@@ -47,12 +49,13 @@ pub(crate) fn map_get_lines(
     table: &ScopeTable,
     constants: &Bindings,
     nodes: &NodeCache<'_>,
+    has_env_vars: bool,
 ) -> Vec<usize> {
     nodes
         .nodes(&["call_expression"])
         .filter_map(|call| {
             let (object, key) = map_call_subject_and_key(parsed, call, constants, table)?;
-            let (active, _, proc_vars) = script_state_at(call, table);
+            let (active, _, proc_vars) = script_state_if_any(call, table, has_env_vars);
             (is_script_app_setting(&key, true)
                 && is_env_value_expr(parsed, Some(object), bindings, scopes, &active, &proc_vars))
             .then(|| line_of(call))
@@ -65,12 +68,15 @@ pub(crate) struct ScriptReadContext<'a> {
     pub(crate) env_names: &'a NameSet,
     pub(crate) proc_names: &'a NameSet,
 }
-fn shadowed_index(node: Node<'_>, parsed: &ParsedFile, table: &ScopeTable) -> bool {
+fn shadowed_index(node: Node<'_>, parsed: &ParsedFile, table: &ScopeTable, constants: &Bindings) -> bool {
     (node.kind() == "subscript_expression")
         .then(|| unwrap_script_expr(node.child_by_field_name("index")))
         .flatten()
         .filter(|index| index.kind() == "identifier")
-        .is_some_and(|index| is_script_locally_shadowed(index, parsed.node_text(index), table))
+        .is_some_and(|index| {
+            let name = parsed.node_text(index);
+            constants.contains_key(name) && is_script_locally_shadowed(index, name, table)
+        })
 }
 fn read_source_ok(
     parsed: &ParsedFile,
@@ -107,7 +113,7 @@ pub(crate) fn is_script_node_read(
     constants: &Bindings,
     context: ScriptReadContext<'_>,
 ) -> bool {
-    let is_shadowed_key = shadowed_index(node, parsed, table);
+    let is_shadowed_key = shadowed_index(node, parsed, table, constants);
     let Some((object, key)) = member_or_subscript_key(parsed, node, Some(constants), is_shadowed_key) else {
         return false;
     };
@@ -124,7 +130,7 @@ pub(crate) fn is_script_node_read(
     {
         return false;
     }
-    let state = script_state_at(node, table);
+    let state = script_state_if_any(node, table, context.has_env_vars);
     deep_read(parsed, object, &key, bindings, scopes, &state, true)
 }
 pub(crate) fn in_operator_lines(
@@ -134,6 +140,7 @@ pub(crate) fn in_operator_lines(
     table: &ScopeTable,
     constants: &Bindings,
     nodes: &NodeCache<'_>,
+    has_env_vars: bool,
 ) -> Vec<usize> {
     nodes
         .nodes(&["binary_expression"])
@@ -142,7 +149,7 @@ pub(crate) fn in_operator_lines(
                 return None;
             }
             let key = resolved_script_key(parsed, expression.child_by_field_name("left"), constants, table)?;
-            let (active, _, proc_vars) = script_state_at(expression, table);
+            let (active, _, proc_vars) = script_state_if_any(expression, table, has_env_vars);
             let right = expression.child_by_field_name("right");
             ((real_process_env(parsed, right, bindings, scopes, &proc_vars) && is_script_app_setting(&key, false))
                 || (is_script_app_setting(&key, true)

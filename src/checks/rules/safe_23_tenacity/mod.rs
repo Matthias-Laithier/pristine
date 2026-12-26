@@ -46,7 +46,13 @@ pub const CHECK: FileCheck = FileCheck {
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
 
 pub fn check_tenacity_bounds(parsed: &ParsedFile) -> Vec<Finding> {
-    if parsed.language != Language::Python || parsed.is_test || !parsed.text.contains("tenacity") {
+    let text = &parsed.text;
+    if parsed.language != Language::Python
+        || parsed.is_test
+        || !text.contains("tenacity")
+        || !text.contains("import")
+        || (!text.contains("retry") && !text.contains("Retrying"))
+    {
         return Vec::new();
     }
     let bindings = crate::clients::syntax::import_bindings(parsed);

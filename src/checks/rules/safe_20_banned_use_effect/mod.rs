@@ -14,6 +14,9 @@ use crate::reports::findings::{Finding, Severity};
 use crate::syntax::ParsedFile;
 use crate::syntax::parsing::subtree_nodes;
 
+#[cfg(test)]
+mod tests;
+
 const CHECK_ID: &str = "SAFE-20";
 const REACT_MODULES: &[&str] = &["react", "preact/hooks", "preact/compat"];
 const BANNED_EFFECTS: &[&str] = &["useEffect", "useLayoutEffect"];
@@ -31,9 +34,6 @@ pub const CHECK: FileCheck = FileCheck {
 
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
-
-type Banned<'a> = (Cow<'a, str>, String);
-type Candidates<'a> = Vec<(Node<'a>, Banned<'a>)>;
 
 #[derive(Default)]
 struct EffectBindings<'a> {
@@ -72,6 +72,9 @@ impl<'a> EffectBindings<'a> {
 
     fn of(parsed: &'a ParsedFile) -> Self {
         let mut bindings = Self::default();
+        if !parsed.text.contains("import") {
+            return bindings;
+        }
         for statement in parsed.nodes_of(&["import_statement"]) {
             let source = text_of(parsed, statement.child_by_field_name("source")).trim_matches(['"', '\'']);
             let raw = parsed.node_text(statement);
@@ -101,16 +104,17 @@ impl<'a> EffectBindings<'a> {
 
 fn report_calls(
     parsed: &ParsedFile,
-    candidates: Candidates<'_>,
+    candidates: Vec<(Node<'_>, Cow<'_, str>)>,
     counts: &FxHashMap<String, usize>,
     imported: &FxHashSet<&str>,
 ) -> Vec<Finding> {
     let mut scopes = ScriptScopes::new();
     let mut found = Vec::new();
-    for (call, (callee, head)) in candidates {
-        let accounted = counts[&head] + usize::from(imported.contains(head.as_str()));
-        if parsed.text.matches(head.as_str()).take(accounted + 1).count() > accounted
-            && scopes.is_shadowed(parsed, call, &head, false)
+    for (call, callee) in candidates {
+        let head = call_head(callee.as_ref());
+        let accounted = counts[head] + usize::from(imported.contains(head));
+        if parsed.text.matches(head).take(accounted + 1).count() > accounted
+            && scopes.is_shadowed(parsed, call, head, false)
         {
             continue;
         }
@@ -120,23 +124,51 @@ fn report_calls(
     found
 }
 
-fn use_effect_calls(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<Finding> {
+fn callee_name<'a>(parsed: &'a ParsedFile, call: Node<'_>) -> Cow<'a, str> {
+    let callee = callee_text(parsed, call);
+    if !callee.contains('/') || callee.contains("?.") {
+        return callee;
+    }
+    let Some(member) = call
+        .child_by_field_name("function")
+        .filter(|n| n.kind() == "member_expression")
+    else {
+        return callee;
+    };
+    let (Some(obj), Some(prop)) = (
+        parsed.text_of(member.child_by_field_name("object")),
+        parsed.text_of(member.child_by_field_name("property")),
+    ) else {
+        return callee;
+    };
+    Cow::Owned(format!("{obj}.{prop}"))
+}
+
+fn call_head(callee: &str) -> &str {
+    callee.split('.').next().unwrap_or("")
+}
+
+fn use_effect_calls<'a>(parsed: &'a ParsedFile, context: &ScriptContext<'a>) -> Vec<Finding> {
     let mut bindings = EffectBindings::of(parsed);
     let imported: FxHashSet<&str> = bindings.direct.iter().chain(&bindings.namespaces).copied().collect();
-    bindings.assume_react(context.has_jsx());
-    let mut counts: FxHashMap<String, usize> = FxHashMap::default();
-    let mut candidates = Vec::new();
+    bindings.assume_react(!bindings.has_react_import && context.has_jsx());
+    let (mut counts, mut candidates) = (FxHashMap::<String, usize>::default(), Vec::new());
     for call in parsed.nodes_of(&["call_expression"]) {
-        let callee = callee_text(parsed, call);
+        let callee = callee_name(parsed, call);
         let qualified = callee
             .split_once('.')
             .is_some_and(|(space, effect)| bindings.namespaces.contains(space) && BANNED_EFFECTS.contains(&effect));
         if !bindings.direct.contains(callee.as_ref()) && !qualified {
             continue;
         }
-        let head = callee.split('.').next().unwrap_or("").to_string();
-        *counts.entry(head.clone()).or_default() += 1;
-        candidates.push((call, (callee, head)));
+        let head = call_head(callee.as_ref());
+        match counts.get_mut(head) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(head.to_string(), 1);
+            }
+        }
+        candidates.push((call, callee));
     }
     report_calls(parsed, candidates, &counts, &imported)
 }
@@ -147,44 +179,4 @@ pub fn check_banned_use_effect(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     }
     use_effect_calls(parsed, &ScriptContext::new(parsed))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::checks::boundaries::frontend_a::common::tests::{lines, parse};
-    use crate::syntax::Language;
-
-    fn run(path: &str, language: Language, source: &str) -> Vec<Finding> {
-        check_banned_use_effect(&parse(path, language, source))
-    }
-
-    #[test]
-    fn bans_use_effect_direct_aliased_and_namespace_calls() {
-        let source = "import React, { useEffect, useEffect as runEffect } from \"react\";\nexport function Panel() {\n  useEffect(() => {}, []);\n  runEffect(() => {}, []);\n  React.useEffect(() => {}, []);\n  return <div />;\n}\n";
-        let found = lines(&run("Panel.tsx", Language::Tsx, source));
-        assert_eq!(
-            found,
-            [(3, Severity::Error), (4, Severity::Error), (5, Severity::Error)]
-        );
-    }
-
-    #[test]
-    fn bans_use_effect_and_use_layout_effect_in_typescript() {
-        let source = "import * as ReactLib from \"react\";\nimport { useLayoutEffect } from \"react\";\nexport function useBadSync(fn: () => void): void {\n  ReactLib.useEffect(fn, [fn]);\n  useLayoutEffect(fn, [fn]);\n  ReactLib.useLayoutEffect(fn, [fn]);\n}\n";
-        let findings = run("useBadSync.ts", Language::TypeScript, source);
-        assert_eq!(
-            lines(&findings),
-            [(4, Severity::Error), (5, Severity::Error), (6, Severity::Error)]
-        );
-        assert!(findings[0].message.starts_with("do not use 'ReactLib.useEffect';"));
-    }
-
-    #[test]
-    fn ignores_shadowed_and_non_react_unqualified_use_effect() {
-        let plain = "export function run(useEffect: () => void) {\n  useEffect();\n}\ndeclare function useLayoutEffect(fn: () => void): void;\nexport function plain() { useLayoutEffect(() => {}); }\n";
-        assert!(run("plain.ts", Language::TypeScript, plain).is_empty());
-        let shadowed = "import { useEffect } from \"react\";\nexport function helper(useEffect: () => void) {\n  useEffect();\n}\nexport function Box() {\n  return <div />;\n}\n";
-        assert!(run("Box.tsx", Language::Tsx, shadowed).is_empty());
-    }
 }

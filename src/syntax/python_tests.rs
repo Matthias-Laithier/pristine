@@ -2,33 +2,33 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
+use super::fields::{child_by_field_id, field_ids};
 use super::parsing::typed_subtree_nodes;
 use super::{Language, ParsedFile, node_text};
 
 pub const TEST_PREFIXES: &[(&str, &str)] = &[("function_definition", "test"), ("class_definition", "Test")];
+const TEST_KINDS: &[&str] = &["function_definition", "class_definition"];
 pub const PYTEST_CONFTEST: &str = "conftest.py";
 
 pub fn is_test_definition(text: &str, node: Node<'_>) -> bool {
     let Some((_, prefix)) = TEST_PREFIXES.iter().find(|(kind, _)| *kind == node.kind()) else {
         return false;
     };
-    node.child_by_field_name("name")
+    child_by_field_id(node, field_ids(Language::Python).name)
         .map(|name| node_text(text, name))
         .unwrap_or("")
         .starts_with(prefix)
 }
 
 pub fn defines_tests(source: &ParsedFile) -> bool {
-    let kinds: Vec<_> = TEST_PREFIXES.iter().map(|(kind, _)| *kind).collect();
     source
-        .nodes_of(&kinds)
+        .nodes_of(TEST_KINDS)
         .into_iter()
         .any(|node| is_test_definition(&source.text, node))
 }
 
 pub fn defines_tests_in(text: &str, source: Node<'_>) -> bool {
-    let kinds: Vec<_> = TEST_PREFIXES.iter().map(|(kind, _)| *kind).collect();
-    typed_subtree_nodes(source, &kinds)
+    typed_subtree_nodes(source, TEST_KINDS)
         .into_iter()
         .any(|node| is_test_definition(text, node))
 }

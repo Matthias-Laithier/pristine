@@ -1,3 +1,4 @@
+mod escaping;
 mod imports;
 mod injections;
 mod trust;

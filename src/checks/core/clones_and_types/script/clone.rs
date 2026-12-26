@@ -10,10 +10,9 @@ use crate::syntax::{ParsedFile, parsing::function_name};
 
 use super::super::structural::FunctionBody;
 use super::shapes::{
-    ShapeTable, content_fingerprint, long_script_functions, long_script_functions_in_tree, remember_exact_key,
-    serialize_body_key, table_for,
+    ShapeTable, content_fingerprint, long_script_functions, remember_exact_key, serialize_body_key, table_for,
 };
-use super::source::{self, ScriptSource};
+use super::source;
 
 pub fn extract_script_clone_blocks(parsed: &ParsedFile) -> Vec<CloneBlockRecord> {
     if parsed.text.is_empty() {
@@ -37,22 +36,12 @@ pub fn script_groups(paths: &[&str], outcomes: &FxHashMap<String, Outcome>) -> (
     (groups_from(by_shape), failures)
 }
 
-fn records_from_source(source: &ScriptSource) -> Vec<CloneBlockRecord> {
-    let table = source.table();
-    let longs = sorted_longs(long_script_functions_in_tree(source.root(), table));
-    if longs.is_empty() {
-        return Vec::new();
-    }
-    let fingerprint = content_fingerprint(source.bytes());
-    script_body_records(&longs, source.bytes(), table, &source.text, fingerprint)
-}
-
 fn records_for<'a>(path: &str, outcome: Option<&'a Outcome>) -> Result<Cow<'a, [CloneBlockRecord]>, String> {
     if let Some(Outcome::Checked(checked)) = outcome {
         return Ok(Cow::Borrowed(checked.clone_blocks.as_slice()));
     }
-    match source::load(path, outcome)? {
-        Some(found) => Ok(Cow::Owned(records_from_source(&found))),
+    match source::load_blocks(path, outcome)? {
+        Some((clones, _)) => Ok(Cow::Owned(clones)),
         None => Ok(Cow::Borrowed(&[])),
     }
 }

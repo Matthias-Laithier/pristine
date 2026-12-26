@@ -1,8 +1,8 @@
 use std::sync::LazyLock;
 
-use regex::Regex;
 use tree_sitter::{Node, TreeCursor};
 
+use super::word_matcher::WordMatcher;
 use crate::clients::tables::ClientImport;
 use crate::syntax::{ParsedFile, is_in_rust_test_scope, line_of};
 
@@ -26,14 +26,16 @@ const RUST_CLIENT_CRATES: &[&str] = &[
 ];
 const RUST_CLIENT_PREFIXES: &[&str] = &["aws_sdk_", "google_cloud_"];
 
-static RUST_CLIENT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    let exact = RUST_CLIENT_CRATES.join("|");
-    let prefixes = RUST_CLIENT_PREFIXES.join("|");
-    Regex::new(&format!(r"\b(?:{exact})\b|\b(?:{prefixes})")).ok()
+static RUST_CLIENT_MATCHER: LazyLock<Option<WordMatcher>> = LazyLock::new(|| {
+    let mut patterns: Vec<(&str, bool, bool)> = RUST_CLIENT_CRATES.iter().map(|name| (*name, true, true)).collect();
+    patterns.extend(RUST_CLIENT_PREFIXES.iter().map(|name| (*name, true, false)));
+    WordMatcher::new(&patterns)
 });
 
 fn mentions_rust_client(text: &str) -> bool {
-    RUST_CLIENT_RE.as_ref().is_none_or(|pattern| pattern.is_match(text))
+    RUST_CLIENT_MATCHER
+        .as_ref()
+        .is_none_or(|matcher| matcher.is_match(text))
 }
 
 fn rust_client_crate(argument: &str) -> Option<String> {

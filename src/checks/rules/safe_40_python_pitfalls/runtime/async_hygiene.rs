@@ -107,13 +107,13 @@ fn has_async_operation(body: Node<'_>) -> bool {
     false
 }
 
-pub(in super::super) fn cargo_cult_async_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    if parsed.is_test || !parsed.text.contains("async") {
+pub(in super::super) fn cargo_cult_async_findings(parsed: &ParsedFile, functions: &[Node<'_>]) -> Vec<Finding> {
+    if functions.is_empty() {
         return Vec::new();
     }
-    parsed
-        .nodes_of(&["function_definition"])
-        .into_iter()
+    functions
+        .iter()
+        .copied()
         .filter(|function| is_async(*function))
         .filter_map(|function| {
             let body = function.child_by_field_name("body")?;

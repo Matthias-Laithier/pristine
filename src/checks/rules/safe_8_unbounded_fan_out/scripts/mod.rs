@@ -136,35 +136,37 @@ fn script_finding(
     ))
 }
 
-struct ScriptFanOutVisitor {
-    bindings: Bindings,
-    scopes: ScriptScopes,
-    findings: Vec<Finding>,
+struct ScriptFanOutVisitor<'a> {
+    calls: Vec<Node<'a>>,
 }
 
-impl<'a> FileVisitor<'a> for ScriptFanOutVisitor {
+impl<'a> FileVisitor<'a> for ScriptFanOutVisitor<'a> {
     fn visit(&mut self, parsed: &'a ParsedFile, node: Node<'a>) {
-        if let Some(finding) = script_finding(parsed, node, &self.bindings, &mut self.scopes) {
-            self.findings.push(finding);
+        if common::callee(parsed, node) == PROMISE_ALL {
+            self.calls.push(node);
         }
     }
 
-    fn finish(self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
-        out.extend(self.findings);
+    fn finish(self: Box<Self>, parsed: &'a ParsedFile, out: &mut Vec<Finding>) {
+        if self.calls.is_empty() {
+            return;
+        }
+        let bindings = script_bindings(parsed);
+        let durable = bindings
+            .values()
+            .any(|target| WORKFLOW_PREFIXES.iter().any(|prefix| target.starts_with(prefix)));
+        if bindings.is_empty() || durable {
+            return;
+        }
+        let mut scopes = ScriptScopes::new();
+        for call in self.calls {
+            if let Some(finding) = script_finding(parsed, call, &bindings, &mut scopes) {
+                out.push(finding);
+            }
+        }
     }
 }
 
-pub(super) fn start_script<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
-    let bindings = script_bindings(parsed);
-    let durable = bindings
-        .values()
-        .any(|target| WORKFLOW_PREFIXES.iter().any(|prefix| target.starts_with(prefix)));
-    if bindings.is_empty() || durable {
-        return None;
-    }
-    Some(Box::new(ScriptFanOutVisitor {
-        bindings,
-        scopes: ScriptScopes::new(),
-        findings: Vec::new(),
-    }))
+pub(super) fn start_script<'a>(_parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> + 'a>> {
+    Some(Box::new(ScriptFanOutVisitor { calls: Vec::new() }))
 }

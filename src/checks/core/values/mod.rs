@@ -68,3 +68,18 @@ pub fn names_in<'a>(text: &'a str, node: Node<'_>) -> FxHashSet<&'a str> {
         .map(|each| node_text(text, each))
         .collect()
 }
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+pub fn has_keyword(text: &str, keyword: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = keyword.len();
+    text.match_indices(keyword).any(|(start, _)| {
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let end = start + len;
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        before_ok && after_ok
+    })
+}

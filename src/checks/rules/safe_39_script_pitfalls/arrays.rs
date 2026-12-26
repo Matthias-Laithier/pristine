@@ -156,21 +156,20 @@ fn reduce_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
         .then(|| error(parsed, CHECK_ID, line_of(call), REDUCE_SPREAD_MSG))
 }
 
-fn each_call(parsed: &ParsedFile, finding: impl Fn(Node<'_>) -> Option<Finding>) -> Vec<Finding> {
-    parsed
-        .nodes_of(&["call_expression"])
-        .into_iter()
-        .filter_map(finding)
-        .collect()
-}
-
-pub(super) fn array_findings(parsed: &ParsedFile) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    if parsed.text.contains("sort") || parsed.text.contains("reverse") {
-        findings.extend(each_call(parsed, |call| mutation_finding(parsed, call)));
+pub(super) fn array_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<Finding> {
+    let check_mutation = parsed.text.contains("sort") || parsed.text.contains("reverse");
+    let check_reduce = parsed.text.contains("reduce") && parsed.text.contains("...");
+    if !check_mutation && !check_reduce {
+        return Vec::new();
     }
-    if parsed.text.contains("reduce") && parsed.text.contains("...") {
-        findings.extend(each_call(parsed, |call| reduce_finding(parsed, call)));
+    let mut findings = Vec::new();
+    for &call in calls {
+        if check_mutation && let Some(found) = mutation_finding(parsed, call) {
+            findings.push(found);
+        }
+        if check_reduce && let Some(found) = reduce_finding(parsed, call) {
+            findings.push(found);
+        }
     }
     findings
 }

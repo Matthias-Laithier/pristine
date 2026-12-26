@@ -17,13 +17,15 @@ use std::sync::{Arc, PoisonError};
 use rustc_hash::FxHashSet;
 
 use crate::files::git;
-use crate::files::paths::{FileStat, has_fresh_stats, realpath};
+#[cfg(test)]
+use crate::files::paths::realpath;
+use crate::files::paths::{FileStat, has_fresh_stats, record_discovered_dir_markers};
 
 use self::config::{RepoContext, global_ignore_path, resolve_standard_repo};
 pub(crate) use self::context::FastEntry;
 use self::context::{WalkContext, is_ignored_dir, join_rel};
 use self::ignore::{IgnoreRules, IgnoreStack};
-use self::index::read_tracked_paths;
+use self::index::read_index_entries;
 use self::walk::{DirTask, walk_directory};
 
 fn push_ignore_file(stack: &mut IgnoreStack, path: &Path, prefix: &str, ignore_case: bool) -> Option<()> {
@@ -90,7 +92,8 @@ fn stat_tracked(dir_real: &Path, out_name: &str, want_stats: bool) -> Option<Fas
 }
 
 fn append_unvisited_tracked(entries: &mut Vec<FastEntry>, walk: &WalkContext, dir_real: &Path, dir_rel: &str) {
-    let visited: FxHashSet<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    let visited: FxHashSet<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    let mut unvisited = Vec::new();
     for tracked_path in &walk.tracked {
         let Some(out_name) = tracked_out_name(tracked_path, dir_rel) else {
             continue;
@@ -99,9 +102,10 @@ fn append_unvisited_tracked(entries: &mut Vec<FastEntry>, walk: &WalkContext, di
             continue;
         }
         if let Some(entry) = stat_tracked(dir_real, out_name, walk.want_stats) {
-            entries.push(entry);
+            unvisited.push(entry);
         }
     }
+    entries.extend(unvisited);
 }
 
 fn directory_rel(dir_real: &Path, repo_root: &Path) -> Option<String> {
@@ -111,18 +115,20 @@ fn directory_rel(dir_real: &Path, repo_root: &Path) -> Option<String> {
     Some(dir_real.strip_prefix(repo_root).ok()?.to_str()?.to_string())
 }
 
-pub(crate) fn fast_git_files(directory: &Path) -> Option<Vec<FastEntry>> {
-    let ctx = resolve_standard_repo(directory)?;
-    let dir_real = PathBuf::from(realpath(&directory.to_string_lossy()));
-    let dir_rel = directory_rel(&dir_real, &ctx.repo_root)?;
+pub(crate) fn fast_git_files_resolved(dir_real: &Path) -> Option<Vec<FastEntry>> {
+    let ctx = resolve_standard_repo(dir_real)?;
+    let dir_rel = directory_rel(dir_real, &ctx.repo_root)?;
     let (stack, ancestor_ignored) = build_initial_stack(&ctx, &dir_rel)?;
-    let tracked = read_tracked_paths(&ctx.git_dir)?;
-    let walk = WalkContext::new(tracked, ctx.ignore_case, has_fresh_stats());
-    let mut entries = if ancestor_ignored {
-        Vec::new()
+    let index = read_index_entries(&ctx.git_dir)?;
+    let walk = WalkContext::new(index.tracked, index.gitlinks, ctx.ignore_case, has_fresh_stats());
+    if walk.is_inside_gitlink(&dir_rel) {
+        return None;
+    }
+    let (mut entries, dir_markers) = if ancestor_ignored {
+        (Vec::new(), Vec::new())
     } else {
         let root_task = DirTask {
-            fs_path: dir_real.clone(),
+            fs_path: dir_real.to_path_buf(),
             rel_dir: dir_rel.clone(),
             out_dir: String::new(),
             stack,
@@ -133,25 +139,33 @@ pub(crate) fn fast_git_files(directory: &Path) -> Option<Vec<FastEntry>> {
     if walk.aborted() {
         return None;
     }
-    append_unvisited_tracked(&mut entries, &walk, &dir_real, &dir_rel);
+    if !dir_markers.is_empty() {
+        record_discovered_dir_markers(dir_markers);
+    }
+    append_unvisited_tracked(&mut entries, &walk, dir_real, &dir_rel);
     Some(entries)
 }
 
-fn ls_files_cache_key(directory: &Path) -> (PathBuf, Vec<String>, Vec<String>) {
+#[cfg(test)]
+pub(crate) fn fast_git_files(directory: &Path) -> Option<Vec<FastEntry>> {
+    fast_git_files_resolved(&PathBuf::from(realpath(&directory.to_string_lossy())))
+}
+
+fn ls_files_cache_key_resolved(dir_real: &Path) -> (PathBuf, Vec<String>, Vec<String>) {
     (
-        PathBuf::from(realpath(&directory.to_string_lossy())),
+        dir_real.to_path_buf(),
         git::UNIGNORED_FILES.iter().map(|opt| (*opt).to_string()).collect(),
         Vec::new(),
     )
 }
 
-pub(crate) fn cached_ls_files(directory: &Path) -> Option<Option<Arc<Vec<String>>>> {
+pub(crate) fn cached_ls_files_resolved(dir_real: &Path) -> Option<Option<Arc<Vec<String>>>> {
     let cache = git::current_ls_files_cache()?;
     let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get(&ls_files_cache_key(directory)).cloned()
+    guard.get(&ls_files_cache_key_resolved(dir_real)).cloned()
 }
 
-pub(crate) fn store_ls_files_cache(directory: &Path, entries: &[FastEntry]) {
+pub(crate) fn store_ls_files_cache_resolved(dir_real: &Path, entries: &[FastEntry]) {
     let Some(cache) = git::current_ls_files_cache() else {
         return;
     };
@@ -159,7 +173,12 @@ pub(crate) fn store_ls_files_cache(directory: &Path, entries: &[FastEntry]) {
     cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(ls_files_cache_key(directory), Some(Arc::new(names)));
+        .insert(ls_files_cache_key_resolved(dir_real), Some(Arc::new(names)));
+}
+
+#[cfg(test)]
+pub(crate) fn store_ls_files_cache(directory: &Path, entries: &[FastEntry]) {
+    store_ls_files_cache_resolved(&PathBuf::from(realpath(&directory.to_string_lossy())), entries);
 }
 
 pub(crate) fn filter_entries<'a>(entries: &'a [FastEntry], targets: &[String]) -> Vec<&'a FastEntry> {

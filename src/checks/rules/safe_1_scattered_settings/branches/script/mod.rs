@@ -2,12 +2,11 @@ mod termination;
 
 use super::{
     ExpiryRange, JS_BODY_BRANCHES, JS_SHORT_CIRCUIT_OPS, JS_SWITCH_ARMS, JS_TERMINATING, SkipRanges, ancestors,
-    enclosing_try_clause_end, terminating_expiry_and_skips,
+    any_owned_node, enclosing_try_clause_end, terminating_expiry_and_skips,
 };
 use crate::checks::boundaries::data_flow::common::first_non_comment_child as js_first_non_comment;
 use crate::clients::script_calls::VAR_SCOPES;
 use crate::syntax::FUNCTION_KINDS;
-use crate::syntax::parsing::owned_nodes;
 pub use termination::{js_body_terminates, js_finally_has_jump};
 pub(crate) use termination::{js_exits, js_has_uncaptured_jump, js_try_handlers_terminate};
 use tree_sitter::Node;
@@ -92,9 +91,7 @@ pub fn js_can_cap_branch(ancestor: Node<'_>, branch: Node<'_>, clear_byte: usize
 
 pub fn js_closure_can_cap(node: Node<'_>, closure: Node<'_>) -> bool {
     enclosing_try_clause_end(node, closure, VAR_SCOPES, "finally_clause").is_none()
-        && !owned_nodes(closure, VAR_SCOPES)
-            .into_iter()
-            .any(|child| JS_TERMINATING.contains(&child.kind()))
+        && !any_owned_node(closure, VAR_SCOPES, |child| JS_TERMINATING.contains(&child.kind()))
 }
 
 fn js_sibling_skip(ancestor: Node<'_>, branch: Option<Node<'_>>) -> Option<(usize, usize)> {

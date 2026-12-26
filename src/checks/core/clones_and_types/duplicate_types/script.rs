@@ -6,29 +6,31 @@ use regex::{Captures, Regex};
 use super::script_fields::{body_fields, skip_ws};
 use super::{ExtractedType, MIN_FIELDS};
 
-static NOISE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r#""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|(//[^\n]*|/\*[\s\S]*?\*/)"#).ok()
-});
 static DECLARATION: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?:^|\n)(?:export[ \t]+)?(declare[ \t]+)?(interface|type)[ \t]+([A-Za-z_$][\w$]*)").ok()
 });
+static RAW_DECLARATION_CANDIDATE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\n|\*/|`)(?:export[^\n]*|declare[^\n]*)?(?:interface|type)[ \t]+[A-Za-z_$]").ok()
+});
 static EXTENDS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\Aextends\b").ok());
 
+use crate::checks::composition::architecture_b::common::scan_js_token;
+
 fn strip_noise(text: &str) -> String {
-    let Some(noise) = NOISE.as_ref() else {
-        return text.to_string();
-    };
-    noise
-        .replace_all(text, |captures: &Captures<'_>| {
-            let matched = captures.get(0).map_or("", |found| found.as_str());
-            let newlines = memchr::memchr_iter(b'\n', matched.as_bytes()).count();
-            if newlines == 0 {
-                " ".to_string()
-            } else {
-                "\n".repeat(newlines)
-            }
-        })
-        .into_owned()
+    let bytes = text.as_bytes();
+    let (mut out, mut copied, mut i) = (String::with_capacity(text.len()), 0usize, 0usize);
+    while i < bytes.len() {
+        let Some(end) = scan_js_token(text, i) else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&text[copied..i]);
+        let nl = memchr::memchr_iter(b'\n', &bytes[i..end]).count();
+        out.extend(std::iter::repeat_n(if nl == 0 { ' ' } else { '\n' }, nl.max(1)));
+        (copied, i) = (end, end);
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn skip_balanced(text: &str, position: usize, open: char, close: char) -> isize {
@@ -169,6 +171,12 @@ fn declaration_record(cleaned: &str, captures: &Captures<'_>) -> Option<Extracte
 
 pub fn extract_script_types(text: &str) -> Vec<ExtractedType> {
     if !text.contains("interface ") && !text.contains("type ") {
+        return Vec::new();
+    }
+    if !RAW_DECLARATION_CANDIDATE
+        .as_ref()
+        .is_some_and(|regex| regex.is_match(text))
+    {
         return Vec::new();
     }
     let cleaned = strip_noise(text);

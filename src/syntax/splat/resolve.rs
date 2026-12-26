@@ -28,17 +28,29 @@ fn resolve_node_ref<'a>(root: Node<'a>, reference: NodeRef) -> Option<Node<'a>> 
 }
 
 #[inline]
-fn node_contains_ref(node: Node<'_>, reference: NodeRef) -> bool {
-    node.start_byte() <= reference.start as usize && node.end_byte() >= reference.end as usize
+fn node_containing_end(node: Node<'_>, reference: NodeRef) -> Option<usize> {
+    let end = node.end_byte();
+    (end >= reference.end as usize && node.start_byte() <= reference.start as usize).then_some(end)
 }
 
-fn climb_past_ended<'a>(
+fn advance_container<'a>(cursor: &mut TreeCursor<'a>, depth: &mut usize) -> Option<Node<'a>> {
+    if cursor.goto_next_sibling() {
+        return Some(cursor.node());
+    }
+    if !cursor.goto_parent() {
+        return None;
+    }
+    *depth -= 1;
+    Some(cursor.node())
+}
+
+fn climb_to_container<'a>(
     cursor: &mut TreeCursor<'a>,
-    end_stack: &[usize; CURSOR_STACK_LIMIT],
+    end_stack: &mut [usize; CURSOR_STACK_LIMIT],
     depth: &mut usize,
-    current: Node<'a>,
-    target_end: usize,
+    reference: NodeRef,
 ) -> Option<Node<'a>> {
+    let target_end = reference.end as usize;
     let mut moved = false;
     while *depth >= 2 && end_stack[*depth - 2] < target_end {
         if !cursor.goto_parent() {
@@ -47,41 +59,31 @@ fn climb_past_ended<'a>(
         *depth -= 1;
         moved = true;
     }
-    Some(if moved { cursor.node() } else { current })
-}
-
-fn climb_to_container<'a>(
-    cursor: &mut TreeCursor<'a>,
-    end_stack: &mut [usize; CURSOR_STACK_LIMIT],
-    depth: &mut usize,
-    current: Node<'a>,
-    reference: NodeRef,
-) -> Option<Node<'a>> {
-    let mut current = climb_past_ended(cursor, end_stack, depth, current, reference.end as usize)?;
-    while !node_contains_ref(current, reference) {
-        if cursor.goto_next_sibling() {
-            current = cursor.node();
-            continue;
+    let mut current = if moved {
+        cursor.node()
+    } else {
+        advance_container(cursor, depth)?
+    };
+    loop {
+        if let Some(end) = node_containing_end(current, reference) {
+            end_stack[*depth - 1] = end;
+            return Some(current);
         }
-        if !cursor.goto_parent() {
-            return None;
-        }
-        *depth -= 1;
-        current = cursor.node();
+        current = advance_container(cursor, depth)?;
     }
-    end_stack[*depth - 1] = current.end_byte();
-    Some(current)
 }
 
-fn advance_to_containing_sibling<'a>(cursor: &mut TreeCursor<'a>, reference: NodeRef) -> Option<Node<'a>> {
+fn advance_to_containing_sibling<'a>(cursor: &mut TreeCursor<'a>, reference: NodeRef) -> Option<(Node<'a>, usize)> {
     let mut current = cursor.node();
-    while !node_contains_ref(current, reference) {
+    loop {
+        if let Some(end) = node_containing_end(current, reference) {
+            return Some((current, end));
+        }
         if !cursor.goto_next_sibling() {
             return None;
         }
         current = cursor.node();
     }
-    Some(current)
 }
 
 fn descend_to_ref<'a>(
@@ -94,12 +96,13 @@ fn descend_to_ref<'a>(
     let target_start = reference.start as usize;
     while current.id() != reference.id {
         cursor.goto_first_child_for_byte(target_start)?;
-        current = advance_to_containing_sibling(cursor, reference)?;
+        let (next, end) = advance_to_containing_sibling(cursor, reference)?;
         if *depth >= CURSOR_STACK_LIMIT {
             return None;
         }
-        end_stack[*depth] = current.end_byte();
+        end_stack[*depth] = end;
         *depth += 1;
+        current = next;
     }
     Some(current)
 }
@@ -108,50 +111,75 @@ fn move_cursor_to_ref<'a>(
     cursor: &mut TreeCursor<'a>,
     end_stack: &mut [usize; CURSOR_STACK_LIMIT],
     depth: &mut usize,
-    mut current: Node<'a>,
+    current: &mut (Node<'a>, usize, usize),
     reference: NodeRef,
 ) -> Option<Node<'a>> {
-    if !node_contains_ref(current, reference) {
-        current = climb_to_container(cursor, end_stack, depth, current, reference)?;
-    }
-    descend_to_ref(cursor, end_stack, depth, current, reference)
-}
-
-fn resolve_small_refs<'a>(root: Node<'a>, refs: &[NodeRef]) -> Option<Vec<Node<'a>>> {
-    let mut out = Vec::with_capacity(refs.len());
-    for &reference in refs {
-        out.push(resolve_node_ref(root, reference)?);
-    }
-    Some(out)
+    let contains = current.2 >= reference.end as usize && current.1 <= reference.start as usize;
+    let node = if contains {
+        current.0
+    } else {
+        climb_to_container(cursor, end_stack, depth, reference)?
+    };
+    let found = descend_to_ref(cursor, end_stack, depth, node, reference)?;
+    *current = (found, reference.start as usize, reference.end as usize);
+    Some(found)
 }
 
 pub(crate) fn resolve_preorder_refs<'a>(tree: &'a Tree, refs: &[NodeRef]) -> Option<Vec<Node<'a>>> {
-    if refs.is_empty() {
-        return Some(Vec::new());
-    }
     let root = tree.root_node();
     if refs.len() <= 2 {
-        return resolve_small_refs(root, refs);
+        return refs
+            .iter()
+            .map(|&reference| resolve_node_ref(root, reference))
+            .collect();
     }
+    let root_end = root.end_byte();
     let mut cursor = tree.walk();
     let mut end_stack = [0usize; CURSOR_STACK_LIMIT];
-    end_stack[0] = root.end_byte();
+    end_stack[0] = root_end;
     let mut depth = 1usize;
-    let mut current = root;
+    let mut current = (root, 0usize, root_end);
     let mut out = Vec::with_capacity(refs.len());
     for &reference in refs {
-        if let Some(found) = move_cursor_to_ref(&mut cursor, &mut end_stack, &mut depth, current, reference) {
-            current = found;
+        if let Some(found) = move_cursor_to_ref(&mut cursor, &mut end_stack, &mut depth, &mut current, reference) {
             out.push(found);
             continue;
         }
         out.push(resolve_node_ref(root, reference)?);
         cursor.reset(root);
-        current = root;
-        end_stack[0] = root.end_byte();
+        current = (root, 0, root_end);
+        end_stack[0] = root_end;
         depth = 1;
     }
     Some(out)
+}
+
+fn merge_two_sorted(out: &mut Vec<NodeRef>, left: &[NodeRef], right: &[NodeRef]) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        let take_left = left[i].preorder <= right[j].preorder;
+        out.push(if take_left { left[i] } else { right[j] });
+        i += usize::from(take_left);
+        j += usize::from(!take_left);
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
+}
+
+fn fill_merged_refs<'b>(out: &mut Vec<NodeRef>, slices: impl IntoIterator<Item = &'b [NodeRef]>) {
+    let mut iter = slices.into_iter().filter(|slice| !slice.is_empty());
+    match (iter.next(), iter.next(), iter.next()) {
+        (None, _, _) => {}
+        (Some(first), None, _) => out.extend_from_slice(first),
+        (Some(first), Some(second), None) => merge_two_sorted(out, first, second),
+        (Some(first), Some(second), Some(third)) => {
+            out.extend_from_slice(first);
+            out.extend_from_slice(second);
+            out.extend_from_slice(third);
+            iter.for_each(|slice| out.extend_from_slice(slice));
+            out.sort_unstable_by_key(|reference| reference.preorder);
+        }
+    }
 }
 
 pub(crate) fn resolve_merged_refs<'a, 'b>(
@@ -163,10 +191,7 @@ pub(crate) fn resolve_merged_refs<'a, 'b>(
         let mut refs = cell.borrow_mut();
         refs.clear();
         refs.reserve(capacity);
-        for slice in slices {
-            refs.extend_from_slice(slice);
-        }
-        refs.sort_unstable_by_key(|reference| reference.preorder);
+        fill_merged_refs(&mut refs, slices);
         resolve_preorder_refs(tree, &refs)
     })
 }

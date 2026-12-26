@@ -118,14 +118,14 @@ fn fast_path_bails_out_on_unsupported_pattern_nested_repo_worktree_and_special_c
     std::fs::remove_dir(temp.path().join("nested/.git")).unwrap();
 
     temp.write(".gitmodules", "");
-    assert!(fast_git_files(temp.path()).is_none());
+    assert_eq!(fast_sorted_names(temp.path()), Some(git_expected_files(temp.path())));
     std::fs::remove_file(temp.path().join(".gitmodules")).unwrap();
 
     commit_all(temp.path(), "init");
     let linked = temp.path().join("linked");
     assert!(git(
         temp.path(),
-        &["worktree", "add", "--quiet", "-b", "wt", linked.to_str().unwrap()]
+        &["worktree", "add", "-q", "-b", "wt", linked.to_str().unwrap()]
     ));
     assert!(fast_git_files(&linked).is_none());
 }
@@ -160,16 +160,16 @@ fn ignore_and_config_parsers_reject_unsupported_constructs() {
 }
 
 #[test]
-fn index_parser_rejects_invalid_headers_and_special_entries() {
+fn index_parser_rejects_invalid_headers_and_records_gitlinks() {
     assert!(parse_index_bytes(b"NOPE\x00\x00\x00\x02\x00\x00\x00\x00").is_none());
     assert!(parse_index_bytes(b"DIRC\x00\x00\x00\x04\x00\x00\x00\x00").is_none());
-    let mut gitlink = vec![0u8; 12 + 64];
-    gitlink[0..4].copy_from_slice(b"DIRC");
-    gitlink[7] = 2;
+    let mut gitlink = vec![0u8; 12 + 64 + 20];
+    gitlink[0..8].copy_from_slice(b"DIRC\x00\x00\x00\x02");
     gitlink[11] = 1;
     gitlink[12 + 24..12 + 28].copy_from_slice(&0o160000u32.to_be_bytes());
     gitlink[12 + 62] = b'a';
-    assert!(parse_index_bytes(&gitlink).is_none());
+    let parsed = parse_index_bytes(&gitlink).expect("gitlink index");
+    assert!(parsed.tracked.is_empty() && parsed.gitlinks.contains("a"));
 }
 
 #[test]

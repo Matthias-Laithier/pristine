@@ -5,7 +5,6 @@ use regex::{Captures, Regex};
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use crate::syntax::parsing::is_docstring;
 use crate::syntax::{DOCUMENTATION_PREFIXES, ParsedFile, line_of, named_children};
 
 pub(super) const CHECK_ID: &str = "STR-4";
@@ -138,8 +137,8 @@ fn is_doc_read(parsed: &ParsedFile, node: Node<'_>) -> bool {
     parent.child_by_field_name(field).map(|found| found.id()) != Some(node.id())
 }
 
-fn docstring_of(container: Node<'_>) -> Option<Node<'_>> {
-    let first = named_children(container).first().copied()?;
+pub(super) fn docstring_of(container: Node<'_>) -> Option<Node<'_>> {
+    let first = container.named_child(0)?;
     let candidate = if first.kind() != "expression_statement" {
         first
     } else if first.named_child_count() == 1 {
@@ -147,7 +146,7 @@ fn docstring_of(container: Node<'_>) -> Option<Node<'_>> {
     } else {
         return None;
     };
-    is_docstring(candidate).then_some(candidate)
+    matches!(candidate.kind(), "docstring" | "string").then_some(candidate)
 }
 
 pub(super) fn machine_read_docstring_lines(parsed: &ParsedFile) -> FxHashSet<usize> {
@@ -168,24 +167,9 @@ pub(super) fn machine_read_docstring_lines(parsed: &ParsedFile) -> FxHashSet<usi
     lines
 }
 
-fn could_be_docstring(bytes: &[u8], position: usize) -> bool {
+pub(super) fn could_be_docstring(bytes: &[u8], position: usize) -> bool {
     matches!(
         bytes.get(position),
         Some(b'\'' | b'"' | b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U')
     )
-}
-
-pub(super) fn python_docstrings(parsed: &ParsedFile) -> Vec<Node<'_>> {
-    let is_ascii = parsed.is_ascii();
-    let bytes = parsed.bytes();
-    docstring_of(parsed.root())
-        .into_iter()
-        .chain(
-            parsed
-                .nodes_of(&["block"])
-                .into_iter()
-                .filter(|block| is_ascii || could_be_docstring(bytes, block.start_byte()))
-                .filter_map(docstring_of),
-        )
-        .collect()
 }

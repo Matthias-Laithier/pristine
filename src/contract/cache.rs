@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use rustc_hash::FxHashMap;
@@ -15,7 +14,7 @@ const MAX_CACHE_ENTRIES: usize = 256;
 static CACHE: LazyLock<Mutex<ContractCache>> = LazyLock::new(|| Mutex::new(ContractCache::default()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileStamp {
+pub(super) struct FileStamp {
     device: u64,
     inode: u64,
     size: u64,
@@ -32,25 +31,23 @@ struct ContractCacheKey {
     stamp: FileStamp,
 }
 
+struct CacheEntry {
+    contract: Option<Contract>,
+    last_used: u64,
+}
 #[derive(Default)]
 struct ContractCache {
-    entries: FxHashMap<ContractCacheKey, Option<Contract>>,
-    lru: VecDeque<ContractCacheKey>,
+    entries: FxHashMap<ContractCacheKey, CacheEntry>,
+    tick: u64,
 }
 
 pub(super) fn lock_cache<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn file_metadata(file: &Path) -> Option<fs::Metadata> {
-    fs::metadata(file).ok().filter(|metadata| metadata.is_file())
-}
-
 #[cfg(unix)]
-fn file_stamp(file: &Path) -> Option<FileStamp> {
+fn metadata_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt as _;
-
-    let metadata = file_metadata(file)?;
     Some(FileStamp {
         device: metadata.dev(),
         inode: metadata.ino(),
@@ -61,15 +58,14 @@ fn file_stamp(file: &Path) -> Option<FileStamp> {
 }
 
 #[cfg(not(unix))]
-fn file_stamp(file: &Path) -> Option<FileStamp> {
-    let metadata = file_metadata(file)?;
-    let modified_ns = metadata
+fn metadata_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
+    let ns = metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    let modified_ns = i128::try_from(modified_ns).unwrap_or(i128::MAX);
+    let modified_ns = i128::try_from(ns).unwrap_or(i128::MAX);
     Some(FileStamp {
         device: 0,
         inode: 0,
@@ -79,17 +75,17 @@ fn file_stamp(file: &Path) -> Option<FileStamp> {
     })
 }
 
-fn io_error_text(error: &std::io::Error) -> String {
-    let rendered = error.to_string();
-    rendered
-        .rfind(" (os error ")
-        .map_or(rendered.as_str(), |index| &rendered[..index])
-        .to_string()
+pub(super) fn file_stamp(file: &Path) -> Option<FileStamp> {
+    metadata_stamp(&fs::metadata(file).ok().filter(fs::Metadata::is_file)?)
+}
+
+pub(super) fn dir_stamp(dir: &Path) -> Option<FileStamp> {
+    metadata_stamp(&fs::metadata(dir).ok().filter(fs::Metadata::is_dir)?)
 }
 
 fn utf8_error(shown: &str, bytes: &[u8], error: std::str::Utf8Error) -> ContractError {
-    let position = error.valid_up_to();
-    let byte = bytes.get(position).copied().unwrap_or(0);
+    let pos = error.valid_up_to();
+    let byte = bytes.get(pos).copied().unwrap_or(0);
     let reason = match (error.error_len(), byte) {
         (None, _) => "unexpected end of data",
         (Some(_), 0x80..=0xc1 | 0xf5..=0xff) => "invalid start byte",
@@ -97,20 +93,21 @@ fn utf8_error(shown: &str, bytes: &[u8], error: std::str::Utf8Error) -> Contract
     };
     ContractError::new(
         shown,
-        format!(
-            "invalid UTF-8 in {shown}: 'utf-8' codec can't decode byte 0x{byte:02x} in position {position}: {reason}"
-        ),
+        format!("invalid UTF-8 in {shown}: 'utf-8' codec can't decode byte 0x{byte:02x} in position {pos}: {reason}"),
     )
 }
 
 fn read_toml(file: &Path, shown: &str) -> Result<toml::Table, ContractError> {
-    let bytes = fs::read(file)
-        .map_err(|error| ContractError::new(shown, format!("could not read {shown}: {}", io_error_text(&error))))?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| utf8_error(shown, &bytes, error))?;
-    let document = text
+    let bytes = fs::read(file).map_err(|e| {
+        let s = e.to_string();
+        let clean = s.rfind(" (os error ").map_or(s.as_str(), |i| &s[..i]);
+        ContractError::new(shown, format!("could not read {shown}: {clean}"))
+    })?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| utf8_error(shown, &bytes, e))?;
+    match text
         .parse::<Value>()
-        .map_err(|error| ContractError::new(shown, format!("invalid TOML in {shown}: {error}")))?;
-    match document {
+        .map_err(|e| ContractError::new(shown, format!("invalid TOML in {shown}: {e}")))?
+    {
         Value::Table(document) => Ok(document),
         _ => Err(ContractError::new(shown, "TOML document root is not a table")),
     }
@@ -118,45 +115,50 @@ fn read_toml(file: &Path, shown: &str) -> Result<toml::Table, ContractError> {
 
 fn lookup(key: &ContractCacheKey) -> Option<Option<Contract>> {
     let mut guard = lock_cache(&CACHE);
-    let contract = guard.entries.get(key).cloned()?;
-    guard.lru.retain(|candidate| candidate != key);
-    guard.lru.push_back(key.clone());
-    Some(contract)
+    guard.tick += 1;
+    let tick = guard.tick;
+    let entry = guard.entries.get_mut(key)?;
+    entry.last_used = tick;
+    Some(entry.contract.clone())
 }
 
 fn store(key: ContractCacheKey, contract: &Option<Contract>) {
     let mut guard = lock_cache(&CACHE);
-    guard.lru.retain(|candidate| candidate != &key);
+    guard.tick += 1;
+    let last_used = guard.tick;
     if guard.entries.len() >= MAX_CACHE_ENTRIES
-        && let Some(oldest) = guard.lru.pop_front()
+        && !guard.entries.contains_key(&key)
+        && let Some(oldest) = guard
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(entry_key, _)| entry_key.clone())
     {
         guard.entries.remove(&oldest);
     }
-    guard.entries.insert(key.clone(), contract.clone());
-    guard.lru.push_back(key);
+    let entry = CacheEntry {
+        contract: contract.clone(),
+        last_used,
+    };
+    guard.entries.insert(key, entry);
 }
 
-fn parse_document(
-    file: &Path,
-    shown: &str,
-    root_dir: &str,
-    is_pyproject: bool,
-) -> Result<Option<Contract>, ContractError> {
+fn parse_document(file: &Path, shown: &str, root: &str, is_py: bool) -> Result<Option<Contract>, ContractError> {
     let document = read_toml(file, shown)?;
-    if !is_pyproject {
-        return parse_contract(&document, shown, Some(root_dir)).map(Some);
+    if !is_py {
+        return parse_contract(&document, shown, Some(root)).map(Some);
     }
-    let section = document
+    let Some(section) = document
         .get("tool")
         .and_then(Value::as_table)
-        .and_then(|tool| tool.get("pristine"));
-    let Some(section) = section else {
+        .and_then(|t| t.get("pristine"))
+    else {
         return Ok(None);
     };
     let Some(section) = section.as_table() else {
         return Err(ContractError::new(shown, "[tool.pristine] must be a TOML table"));
     };
-    parse_contract(section, shown, Some(root_dir)).map(Some)
+    parse_contract(section, shown, Some(root)).map(Some)
 }
 
 fn cached_contract(
@@ -184,11 +186,14 @@ fn cached_contract(
     result
 }
 
-pub(super) fn contract_in_directory(directory: &Path, current: &str) -> Result<Option<Contract>, ContractError> {
+pub(super) type DirMatch = (PathBuf, FileStamp, Option<Contract>);
+
+pub(super) fn contract_in_directory(directory: &Path, current: &str) -> Result<Option<DirMatch>, ContractError> {
     for name in [CONTRACT_FILE, PYPROJECT_FILE] {
         let file = directory.join(name);
         if let Some(stamp) = file_stamp(&file) {
-            return cached_contract(&file, current, &path_text(directory), name == PYPROJECT_FILE, stamp);
+            let contract = cached_contract(&file, current, &path_text(directory), name == PYPROJECT_FILE, stamp)?;
+            return Ok(Some((file, stamp, contract)));
         }
     }
     Ok(None)

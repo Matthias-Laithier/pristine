@@ -1,5 +1,7 @@
 use std::path::Component;
 
+use aho_corasick::AhoCorasick;
+
 use super::providers::provider_findings;
 use super::settings::settings_classes;
 use crate::checks::boundaries::backend::common::{
@@ -7,7 +9,6 @@ use crate::checks::boundaries::backend::common::{
     RESOURCES_CHECK_ID, Targets, callee, children, decorator_expr, error, line_of, prefixes, qualified_callee, sorted,
     tail, token_set,
 };
-use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::python_calls::import_bindings_in;
 
 static ROUTE_METHODS: LazyLock<Targets> =
@@ -23,12 +24,15 @@ static HEAVYWEIGHT_FACTORIES: LazyLock<Targets> = LazyLock::new(|| {
          qdrant_client.AsyncQdrantClient boto3.Session boto3.client",
     )
 });
-static HEAVYWEIGHT_PREFIXES: LazyLock<Targets> = LazyLock::new(|| {
-    HEAVYWEIGHT_FACTORIES
-        .iter()
-        .flat_map(|target| prefixes(target))
-        .collect()
+static HEAVY_IMPORT_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+    AhoCorasick::new(
+        "sqlalchemy asyncpg psycopg_pool pymongo motor redis httpx aiohttp requests openai anthropic mistralai qdrant_client boto3"
+            .split(' '),
+    )
+    .ok()
 });
+static HEAVYWEIGHT_PREFIXES: LazyLock<Targets> =
+    LazyLock::new(|| HEAVYWEIGHT_FACTORIES.iter().flat_map(|t| prefixes(t)).collect());
 
 const LOOP_MESSAGE: &str = "heavyweight resource '{call}()' constructed inside a loop; construct once outside the loop or in lifespan and reuse it";
 const ROUTE_MESSAGE: &str = "heavyweight resource '{call}()' constructed inside a route handler; construct once in app lifespan and inject via Depends";
@@ -37,8 +41,10 @@ fn triggers(parsed: &ParsedFile) -> Option<(bool, bool)> {
     if parsed.language != Language::Python || is_exempt_path(parsed) || !parsed.text.contains("import") {
         return None;
     }
-    let has_context = parsed.text.contains("for") || parsed.text.contains("while") || parsed.text.contains('@');
     let has_settings = parsed.text.contains("Settings");
+    let has_heavy = has_settings || HEAVY_IMPORT_AC.as_ref().is_none_or(|ac| ac.is_match(parsed.bytes()));
+    let has_context =
+        has_heavy && (parsed.text.contains("for") || parsed.text.contains("while") || parsed.text.contains('@'));
     (has_settings || has_context).then_some((has_settings, has_context))
 }
 
@@ -74,7 +80,7 @@ fn call_site_findings(parsed: &ParsedFile, bindings: &Bindings, classes: &Names<
     if candidates.is_empty() {
         return findings;
     }
-    for call in typed_subtree_nodes(parsed.root(), &[CALL]) {
+    for call in parsed.nodes_of(&[CALL]) {
         if !candidates.contains(call_head(parsed, call)) {
             continue;
         }

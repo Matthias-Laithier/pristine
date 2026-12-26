@@ -1,14 +1,12 @@
-use std::path::Path;
 use std::sync::LazyLock;
 
 use memchr::memmem;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use super::CargoDeps;
 use super::macro_modules::{self, advance_cursor, is_skipped_kind};
 use crate::imports::rust_imports::RustImport;
-use crate::reports::outcomes::{Outcome, RustDepFacts};
+use crate::reports::outcomes::RustDepFacts;
 use crate::syntax::splat::KindSet;
 use crate::syntax::{Language, ParsedFile, kind_id_for, node_text};
 
@@ -36,7 +34,7 @@ fn dep_kinds() -> &'static DepKinds {
     &KINDS
 }
 
-fn runtime_external_crates(imports: &[RustImport]) -> impl Iterator<Item = &str> {
+pub(super) fn runtime_external_crates(imports: &[RustImport]) -> impl Iterator<Item = &str> {
     imports
         .iter()
         .filter(|i| !i.in_test && !i.is_mod_decl)
@@ -168,30 +166,4 @@ pub(crate) fn extract_rust_dep_facts(parsed: &ParsedFile, imports: &[RustImport]
     let mut list: Vec<String> = shadowed.into_iter().map(str::to_string).collect();
     list.sort_unstable();
     (has_glob, list)
-}
-
-pub(super) fn sibling_module(directory: &str, name: &str) -> bool {
-    let dir = Path::new(directory);
-    dir.join(format!("{name}.rs")).is_file() || dir.join(name).is_dir()
-}
-
-pub(super) fn needs_deps(path: &str, outcomes: &FxHashMap<String, Outcome>) -> bool {
-    !matches!(
-        outcomes.get(path),
-        Some(Outcome::Checked(c)) if runtime_external_crates(&c.rust_imports).next().is_none()
-    )
-}
-
-pub(super) fn cached_clear(imports: &[RustImport], deps: &CargoDeps, directory: &str) -> bool {
-    let mut imported: Option<FxHashSet<&str>> = None;
-    for name in runtime_external_crates(imports) {
-        if deps.own_crates.contains(name) || deps.is_direct_runtime(name) {
-            continue;
-        }
-        let leaves = imported.get_or_insert_with(|| runtime_imported_names(imports));
-        if !leaves.contains(name) && !sibling_module(directory, name) && deps.finding_for(name).is_some() {
-            return false;
-        }
-    }
-    true
 }

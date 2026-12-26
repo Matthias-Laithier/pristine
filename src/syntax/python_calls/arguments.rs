@@ -4,7 +4,8 @@ use tree_sitter::Node;
 
 use super::{KEYWORD_ARGUMENT_KIND, UNKNOWN_ARGUMENT_KINDS};
 use crate::syntax::calls::BoundedCall;
-use crate::syntax::node_text;
+use crate::syntax::fields::{child_by_field_id, field_ids};
+use crate::syntax::{Language, node_text};
 
 pub fn positional_arguments<'a>(arguments: &[Node<'a>]) -> Vec<Node<'a>> {
     arguments
@@ -18,10 +19,10 @@ fn keyword_pair<'a>(text: &str, argument: Node<'a>) -> Option<(String, Node<'a>)
     if argument.kind() != KEYWORD_ARGUMENT_KIND {
         return None;
     }
-    let name = argument
-        .child_by_field_name("name")
-        .map_or_else(String::new, |node| node_text(text, node).to_string());
-    let value = argument.child_by_field_name("value").unwrap_or(argument);
+    let fields = field_ids(Language::Python);
+    let name =
+        child_by_field_id(argument, fields.name).map_or_else(String::new, |node| node_text(text, node).to_string());
+    let value = child_by_field_id(argument, fields.value).unwrap_or(argument);
     Some((name, value))
 }
 
@@ -37,11 +38,12 @@ pub fn keyword_arguments<'a>(text: &str, arguments: &[Node<'a>]) -> HashMap<Stri
 }
 
 fn argument_names_match(text: &str, argument: Node<'_>, call: &BoundedCall) -> Option<bool> {
-    let name = argument.child_by_field_name("name").map(|node| node_text(text, node))?;
+    let fields = field_ids(Language::Python);
+    let name = child_by_field_id(argument, fields.name).map(|node| node_text(text, node))?;
     if name != call.bound {
         return None;
     }
-    let value = argument.child_by_field_name("value").unwrap_or(argument);
+    let value = child_by_field_id(argument, fields.value).unwrap_or(argument);
     Some(node_text(text, value) != "None")
 }
 

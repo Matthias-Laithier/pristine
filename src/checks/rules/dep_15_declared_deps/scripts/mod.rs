@@ -1,4 +1,6 @@
+mod alias;
 mod manifest;
+mod paths;
 
 use std::sync::Arc;
 
@@ -6,65 +8,29 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::CHECK_ID;
-use crate::checks::composition::architecture_b::common::{
-    ends_with_ignore_ascii_case, is_declaration_name, production_text_at,
-};
-use crate::files::path_roles::{TEST_FILE_NAME, holds_test_material};
-use crate::files::paths::{FileStat, PathResolver, discovered_file_stats, discovery_resolver};
+use crate::checks::composition::architecture_b::common::production_text_at;
+use crate::files::paths::{FileStat, PathResolver, discovery_resolver, with_discovered_file_stats};
 use crate::imports::paths::{dirname, join};
 use crate::imports::script_imports::specifiers::script_external_imports;
-use crate::imports::script_imports::targets::SCRIPT_SUFFIXES;
 use crate::imports::script_imports::tsconfig::{TsConfigLookup, active_tsconfig_lookup};
 use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::{Outcome, ScriptSpecifierRecord};
-use manifest::contains_ignore_ascii_case;
-use manifest::{PackageCache, ScriptContext, external_package, find_package_deps_cached, is_alias, unresolved_package};
-
-fn script_directory(path: &str) -> Option<&str> {
-    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
-    if !SCRIPT_SUFFIXES
-        .iter()
-        .any(|suffix| ends_with_ignore_ascii_case(name, suffix))
-        || is_declaration_name(name)
-        || !name.trim_start_matches('.').contains('.')
-        || contains_ignore_ascii_case(name, ".config.")
-        || contains_ignore_ascii_case(name, ".stories.")
-        || (name.contains("test") || name.contains("spec") || name.contains(".cy.")) && TEST_FILE_NAME.is_match(name)
-    {
-        return None;
-    }
-    let trimmed = directory.trim_end_matches('/');
-    Some(if trimmed.is_empty() { directory } else { trimmed })
-}
-
-fn eligible_paths(paths: &[String]) -> Vec<(&str, &str)> {
-    let mut eligible: Vec<(&str, &str)> = paths
-        .iter()
-        .filter_map(|path| script_directory(path).map(|directory| (path.as_str(), directory)))
-        .collect();
-    eligible.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    eligible.dedup_by(|left, right| left.0 == right.0);
-    eligible
-}
+use alias::{LocalTargetCache, is_alias};
+use manifest::{PackageCache, ScriptContext, external_package, find_package_deps_cached, unresolved_package};
+use paths::{eligible_paths, excluded_directory};
 
 struct ContextEnvironment<'a> {
     current: &'a str,
     resolver: PathResolver,
-    stats: Option<FxHashMap<String, FileStat>>,
+    stats: Option<&'a FxHashMap<String, FileStat>>,
     outcomes: &'a FxHashMap<String, Outcome>,
-}
-
-fn excluded_directory(relative_dir: &str) -> bool {
-    relative_dir.split('/').any(|part| {
-        part.eq_ignore_ascii_case("scripts") || part.eq_ignore_ascii_case("vite-plugins") || holds_test_material(part)
-    })
+    local_targets: LocalTargetCache,
 }
 
 fn resolved_directory(path: &str, environment: &ContextEnvironment<'_>) -> Option<String> {
     let absolute = join(environment.current, path);
     let symlink = environment
         .stats
-        .as_ref()
         .is_some_and(|items| items.contains_key(&absolute))
         .then_some(false);
     let resolved = environment.resolver.resolve(&absolute, symlink, None);
@@ -87,12 +53,17 @@ fn context_for(
     let directory = resolved_directory(path, environment)?;
     let deps = find_package_deps_cached(&directory, cache)?;
     let config = lookup.find(&join(environment.current, relative_dir), None);
-    Some(Arc::new(ScriptContext { deps, config }))
+    let local_targets = Arc::clone(&environment.local_targets);
+    Some(Arc::new(ScriptContext {
+        deps,
+        config,
+        local_targets,
+    }))
 }
 
 fn issue_entry(specifier: &str, line: usize, context: &ScriptContext) -> Option<(String, (Severity, String, usize))> {
     let package = unresolved_package(specifier, context)?;
-    if is_alias(specifier, context) {
+    if is_alias(specifier, context.config.as_ref(), &context.local_targets) {
         return None;
     }
     let package_ref: &str = package.as_ref();
@@ -140,9 +111,10 @@ fn skipped_external(specs: Option<&[ScriptSpecifierRecord]>) -> bool {
 
 fn settled(specs: Option<&[ScriptSpecifierRecord]>, context: &ScriptContext) -> bool {
     specs.is_some_and(|specs| {
-        specs
-            .iter()
-            .all(|(specifier, _)| unresolved_package(specifier, context).is_none() || is_alias(specifier, context))
+        specs.iter().all(|(specifier, _)| {
+            unresolved_package(specifier, context).is_none()
+                || is_alias(specifier, context.config.as_ref(), &context.local_targets)
+        })
     })
 }
 
@@ -174,21 +146,33 @@ fn collect_work<'a>(
     work
 }
 
+fn gather_work<'a>(
+    paths: &'a [String],
+    current: &str,
+    outcomes: &FxHashMap<String, Outcome>,
+    lookup: &mut TsConfigLookup,
+) -> Vec<(&'a str, Arc<ScriptContext>)> {
+    with_discovered_file_stats(|stats| {
+        let environment = ContextEnvironment {
+            current,
+            resolver: discovery_resolver(current),
+            stats,
+            outcomes,
+            local_targets: LocalTargetCache::default(),
+        };
+        let mut packages = PackageCache::default();
+        let mut contexts = ContextCache::default();
+        collect_work(paths, &environment, lookup, &mut packages, &mut contexts)
+    })
+}
+
 pub(crate) fn check_at_with_outcomes(
     paths: &[String],
     current: &str,
     outcomes: &FxHashMap<String, Outcome>,
 ) -> Vec<Finding> {
     active_tsconfig_lookup(|lookup| {
-        let environment = ContextEnvironment {
-            current,
-            resolver: discovery_resolver(current),
-            stats: discovered_file_stats(),
-            outcomes,
-        };
-        let mut packages = PackageCache::default();
-        let mut contexts = ContextCache::default();
-        let work = collect_work(paths, &environment, lookup, &mut packages, &mut contexts);
+        let work = gather_work(paths, current, outcomes, lookup);
         work.par_iter()
             .flat_map_iter(|(path, context)| exact_findings(path, context, current).into_iter())
             .collect()

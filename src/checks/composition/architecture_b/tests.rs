@@ -31,3 +31,19 @@ fn exports_all_four_checks_in_id_order() {
     }
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
 }
+
+#[test]
+fn python_string_value_handles_non_ascii_escape_without_panicking() {
+    use super::common::{python_string_value, strip_js_comments};
+    use crate::syntax::{Language, ParsedFile};
+
+    for (src, expected) in [("\"\\é\"", "\\é"), ("\"a\\n\\é\\x41\"", "a\n\\éA")] {
+        let parsed = ParsedFile::parse("a.py".into(), Language::Python, src.into(), false).unwrap();
+        let node = parsed.nodes_of(&["string"])[0];
+        assert_eq!(python_string_value(&parsed.text, node).as_deref(), Some(expected));
+    }
+    assert_eq!(
+        strip_js_comments("const s = \"//keep\"; // drop\n"),
+        "const s = \"//keep\"; \n"
+    );
+}

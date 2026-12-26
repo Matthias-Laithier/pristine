@@ -97,6 +97,36 @@ fn sort_findings(findings: &mut [Finding]) {
     });
 }
 
+fn collect_backend_findings(
+    graph: &crate::imports::repository::session::ImportGraph,
+    facts: &Facts,
+    rust: &mounts::RustFactsMap,
+    checked: &Checked,
+    current: &str,
+    outcomes: &Outcomes,
+) -> Vec<Finding> {
+    let roots = manifest_roots(facts, current);
+    let (registered, barrels) = registered_modules(facts, &graph.sources, &graph.edges, outcomes);
+    let mounted = if facts.is_empty() {
+        Default::default()
+    } else {
+        mount_prefixes(facts, &graph.edges, &barrels)
+    };
+    let (duplicate_routes, mut backend_paths) = route_findings(facts, &mounted, &roots, checked);
+    let has_python_routes = !backend_paths.is_empty();
+    let has_unresolved_rust_mount = rust.values().any(|info| info.has_unresolved_mount);
+    backend_paths.extend(rust_backend_paths(rust));
+    let mut findings = unregistered_routers(facts, &registered, &roots, checked);
+    findings.extend(duplicate_settings(facts, &roots, checked));
+    findings.extend(rust_settings_findings(rust, &rust_roots(rust, current), checked));
+    findings.extend(duplicate_routes);
+    findings.extend(rust_route_findings(rust, checked));
+    if !has_unresolved_rust_mount {
+        findings.extend(script_findings(graph, checked, &backend_paths, has_python_routes));
+    }
+    findings
+}
+
 pub(super) fn run_at_with_outcomes(
     paths: &[String],
     checked_paths: &[String],
@@ -107,23 +137,11 @@ pub(super) fn run_at_with_outcomes(
         return Vec::new();
     };
     let graph = build_import_graph_arc_at(paths, current);
-    let facts = collect_python_facts(&graph.sources, outcomes);
-    let rust = collect_rust_facts(&graph.sources, outcomes);
-    let roots = manifest_roots(&facts, current);
-    let (registered, barrels) = registered_modules(&facts, &graph.sources, &graph.edges, outcomes);
-    let mounted = mount_prefixes(&facts, &graph.edges, &barrels);
-    let (duplicate_routes, mut backend_paths) = route_findings(&facts, &mounted, &roots, &checked);
-    let has_python_routes = !backend_paths.is_empty();
-    let has_unresolved_rust_mount = rust.values().any(|info| info.has_unresolved_mount);
-    backend_paths.extend(rust_backend_paths(&rust));
-    let mut findings = unregistered_routers(&facts, &registered, &roots, &checked);
-    findings.extend(duplicate_settings(&facts, &roots, &checked));
-    findings.extend(rust_settings_findings(&rust, &rust_roots(&rust, current), &checked));
-    findings.extend(duplicate_routes);
-    findings.extend(rust_route_findings(&rust, &checked));
-    if !has_unresolved_rust_mount {
-        findings.extend(script_findings(&graph, &checked, &backend_paths, has_python_routes));
-    }
+    let (facts, rust) = rayon::join(
+        || collect_python_facts(&graph.sources, outcomes),
+        || collect_rust_facts(&graph.sources, outcomes),
+    );
+    let mut findings = collect_backend_findings(&graph, &facts, &rust, &checked, current, outcomes);
     sort_findings(&mut findings);
     findings
 }
