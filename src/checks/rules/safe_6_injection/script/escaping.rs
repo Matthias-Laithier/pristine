@@ -1,12 +1,9 @@
-use std::num::NonZeroU16;
-use std::sync::LazyLock;
-
 use tree_sitter::Node;
 
 use super::imports::script_import_map;
 use super::{DEFAULT, NAMESPACE};
+use crate::syntax::ParsedFile;
 use crate::syntax::fields::{child_by_field_id, field_ids};
-use crate::syntax::{Language, ParsedFile};
 
 const NUMBER_CONVERSIONS: &[&str] = &["Number", "parseInt", "parseFloat"];
 const DEFAULT_OBJECT_PACKAGES: &[&str] = &["dompurify", "isomorphic-dompurify", "lodash", "he"];
@@ -21,23 +18,6 @@ const ESCAPING_EXPORTS: &[(&str, &str)] = &[
     ("he", "escape"),
     ("he", "encode"),
 ];
-
-static PROPERTY_FIELDS: LazyLock<[Option<NonZeroU16>; 3]> = LazyLock::new(|| {
-    [
-        Language::TypeScript.ts_language().field_id_for_name("property"),
-        Language::Tsx.ts_language().field_id_for_name("property"),
-        Language::JavaScript.ts_language().field_id_for_name("property"),
-    ]
-});
-
-pub(super) fn property_field(language: Language) -> Option<NonZeroU16> {
-    match language {
-        Language::TypeScript => PROPERTY_FIELDS[0],
-        Language::Tsx => PROPERTY_FIELDS[1],
-        Language::JavaScript => PROPERTY_FIELDS[2],
-        _ => None,
-    }
-}
 
 fn may_import_escaping_api(text: &str) -> bool {
     const PACKAGES: &[&str] = &[
@@ -82,7 +62,7 @@ pub(super) fn is_escaping_api(parsed: &ParsedFile, call: Node<'_>) -> bool {
         return true;
     }
     let property = parsed
-        .text_of(child_by_field_id(function, property_field(parsed.language)))
+        .text_of(child_by_field_id(function, field_ids(parsed.language).property))
         .unwrap_or("");
     if function.kind() == "member_expression" && !["sanitize", "escape", "encode", DEFAULT].contains(&property) {
         return false;

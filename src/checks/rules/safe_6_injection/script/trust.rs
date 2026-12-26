@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::super::is_constant_reference;
-use super::escaping::{is_escaping_api, property_field};
+use super::escaping::is_escaping_api;
 use crate::clients::script_calls::bound_names;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::module_statements;
@@ -23,7 +23,7 @@ fn call_parts<'a>(parsed: &'a ParsedFile, node: Node<'a>) -> (Option<Node<'a>>, 
     let receiver = child_by_field_id(function, fields.object);
     (
         receiver,
-        parsed.text_of(child_by_field_id(function, property_field(parsed.language))),
+        parsed.text_of(child_by_field_id(function, fields.property)),
         listed,
     )
 }

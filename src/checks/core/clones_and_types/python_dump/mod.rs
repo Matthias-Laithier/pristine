@@ -1,5 +1,7 @@
 use tree_sitter::Node;
 
+pub(crate) use crate::syntax::for_each_named_child;
+
 mod functions;
 mod params;
 mod serialize;
@@ -26,22 +28,6 @@ pub fn named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
     let mut children = Vec::new();
     for_each_named_child(node, |child| children.push(child));
     children
-}
-
-pub fn for_each_named_child<'a>(node: Node<'a>, mut visit: impl FnMut(Node<'a>)) {
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return;
-    }
-    loop {
-        let child = cursor.node();
-        if child.is_named() {
-            visit(child);
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
 }
 
 pub fn for_each_child<'a>(node: Node<'a>, mut visit: impl FnMut(Node<'a>, Option<&'a str>)) {

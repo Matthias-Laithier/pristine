@@ -108,7 +108,7 @@ fn start_visitor<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVisitor<'a> +
     }
     (parsed.language.is_script() && script::has_test_suffix(parsed)).then(|| {
         Box::new(ScriptPrivateVisitor {
-            property_field: script::property_field_id(parsed.language),
+            property_field: crate::syntax::fields::field_ids(parsed.language).property,
             members: Vec::new(),
         }) as Box<dyn FileVisitor<'a> + 'a>
     })

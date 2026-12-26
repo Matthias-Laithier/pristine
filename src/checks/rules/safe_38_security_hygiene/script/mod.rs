@@ -7,7 +7,7 @@ use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::{compact_text, subtree_nodes};
 use crate::syntax::python_scopes::ancestors;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
-use call_hints::{CallHints, extra_fields};
+pub(super) use call_hints::CallHints;
 use crypto::scan_script_crypto;
 use crypto::scan_script_web_security;
 use paths::scan_script_paths;
@@ -24,15 +24,15 @@ mod paths;
 mod tls;
 
 fn process_env_key(parsed: &ParsedFile, node: Option<Node<'_>>) -> Option<String> {
-    let (node, ids, extra) = (node?, field_ids(parsed.language), extra_fields(parsed.language));
+    let (node, ids) = (node?, field_ids(parsed.language));
     if compact_text(&parsed.text, child_by_field_id(node, ids.object)).as_ref() != "process.env" {
         return None;
     }
     match parsed.kind_of(node) {
         "member_expression" => parsed
-            .text_of(child_by_field_id(node, extra.property))
+            .text_of(child_by_field_id(node, ids.property))
             .map(str::to_string),
-        "subscript_expression" => string_content(parsed, child_by_field_id(node, extra.index)),
+        "subscript_expression" => string_content(parsed, child_by_field_id(node, ids.index)),
         _ => None,
     }
 }
@@ -71,8 +71,7 @@ fn scan_script_defaults_and_errors(
     }
 }
 
-pub(super) fn scan_script(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
-    let hints = CallHints::from_text(&parsed.text);
+pub(super) fn scan_script(parsed: &ParsedFile, hints: CallHints, findings: &mut Vec<Finding>) {
     let needs_cmp = hints.has_cmp_op() && super::secret_names::has_comparison_hint(&parsed.text);
     let binaries = if hints.needs_env() || needs_cmp {
         parsed.nodes_of(&["binary_expression"])
@@ -139,15 +138,12 @@ fn member_error_kind(
     if parsed.kind_of(sub) != "member_expression" {
         return None;
     }
-    let object = parsed
-        .text_of(child_by_field_id(sub, field_ids(parsed.language).object))
-        .unwrap_or("");
+    let ids = field_ids(parsed.language);
+    let object = parsed.text_of(child_by_field_id(sub, ids.object)).unwrap_or("");
     if !vars.contains(object) {
         return None;
     }
-    let prop = parsed
-        .text_of(child_by_field_id(sub, extra_fields(parsed.language).property))
-        .unwrap_or("");
+    let prop = parsed.text_of(child_by_field_id(sub, ids.property)).unwrap_or("");
     (prop == "stack")
         .then_some("stack trace")
         .or_else(|| (is_5xx && prop == "message").then_some("raw error message"))

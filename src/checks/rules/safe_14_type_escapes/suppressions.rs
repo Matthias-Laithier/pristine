@@ -5,7 +5,7 @@ use tree_sitter::Node;
 
 use super::contract::{CHECK_ID, SUPPRESSION_FIX};
 use crate::reports::findings::{Finding, Severity};
-use crate::syntax::{Language, ParsedFile};
+use crate::syntax::{CommentText, Language, ParsedFile};
 
 static SCRIPT_SUPPRESSION: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?:^|//|/\*)\s*(?P<directive>@ts-(?:ignore|nocheck))\b").ok());
@@ -22,8 +22,7 @@ fn directive<'a>(regex: &LazyLock<Option<Regex>>, comment: &'a str, skip_coded: 
     })
 }
 
-pub(super) fn comment_suppression_finding(parsed: &ParsedFile, node: Node<'_>, python: bool) -> Option<Finding> {
-    let comment = parsed.comment_text(node);
+fn finding_for_comment(parsed: &ParsedFile, comment: &CommentText, python: bool) -> Option<Finding> {
     let regex = if python {
         &PYTHON_SUPPRESSION
     } else {
@@ -39,6 +38,10 @@ pub(super) fn comment_suppression_finding(parsed: &ParsedFile, node: Node<'_>, p
     ))
 }
 
+pub(super) fn comment_suppression_finding(parsed: &ParsedFile, node: Node<'_>, python: bool) -> Option<Finding> {
+    finding_for_comment(parsed, &parsed.comment_text(node), python)
+}
+
 pub(super) fn suppression_findings(parsed: &ParsedFile) -> Vec<Finding> {
     let python = parsed.language == Language::Python;
     let may_suppress = if python {
@@ -52,20 +55,6 @@ pub(super) fn suppression_findings(parsed: &ParsedFile) -> Vec<Finding> {
     parsed
         .comments()
         .into_iter()
-        .filter_map(|comment| {
-            let regex = if python {
-                &PYTHON_SUPPRESSION
-            } else {
-                &SCRIPT_SUPPRESSION
-            };
-            let directive = directive(regex, &comment.text, python)?;
-            Some(Finding::code(
-                parsed.path.clone(),
-                comment.line,
-                CHECK_ID,
-                Severity::Error,
-                format!("'{directive}' without an error code; {SUPPRESSION_FIX}"),
-            ))
-        })
+        .filter_map(|comment| finding_for_comment(parsed, &comment, python))
         .collect()
 }

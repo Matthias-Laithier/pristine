@@ -9,25 +9,9 @@ use super::model::{
     mutation_lookup,
 };
 use crate::syntax::fields::{FieldIds, child_by_field_id};
-use crate::syntax::{Language, named_children, node_text};
-use std::num::NonZeroU16;
-use std::sync::OnceLock;
+use crate::syntax::{named_children, node_text};
 
 const ITEM_KINDS: &[&str] = &["subscript", "subscript_expression", "member_expression"];
-
-fn property_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: OnceLock<[Option<NonZeroU16>; 5]> = OnceLock::new();
-    let table = IDS.get_or_init(|| {
-        [
-            Language::Python.ts_language().field_id_for_name("property"),
-            Language::TypeScript.ts_language().field_id_for_name("property"),
-            Language::Tsx.ts_language().field_id_for_name("property"),
-            Language::JavaScript.ts_language().field_id_for_name("property"),
-            Language::Rust.ts_language().field_id_for_name("property"),
-        ]
-    });
-    table[language as usize]
-}
 
 fn mutation<'a>(node: Node<'a>, name: &'a str, action: Action<'a>) -> Mutation<'a> {
     Mutation { node, name, action }
@@ -87,7 +71,6 @@ pub(super) fn called_mutation<'a>(
     globals: &Globals<'a>,
     text: &'a str,
     fields: &FieldIds,
-    language: Language,
 ) -> Option<Mutation<'a>> {
     let callee = child_by_field_id(node, fields.function)?;
     if !METHOD_CALLEE_KINDS.contains(&callee.kind()) {
@@ -95,7 +78,7 @@ pub(super) fn called_mutation<'a>(
     }
     let (name, kinds) = mutation_lookup(globals, child_by_field_id(callee, fields.object)?, text)?;
     let attribute = child_by_field_id(callee, fields.attribute);
-    let method = attribute.or_else(|| child_by_field_id(callee, property_field_id(language)))?;
+    let method = attribute.or_else(|| child_by_field_id(callee, fields.property))?;
     let method = node_text(text, method);
     let mutating = kinds.iter().any(|kind| match kind {
         Kind::PythonCollection => PYTHON_COLLECTION_METHODS.contains(&method),

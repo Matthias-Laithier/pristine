@@ -42,7 +42,7 @@ impl AttrMeta {
             ident_id: ts.id_for_node_kind("identifier", true),
             name_field: fields.name,
             left_field: fields.left,
-            alias_field: ts.field_id_for_name("alias"),
+            alias_field: fields.alias,
             is_ident: is_ident.into_boxed_slice(),
             is_mutation_target: is_mutation_target.into_boxed_slice(),
             language,

@@ -1,4 +1,4 @@
-use crate::syntax::{Language, ParsedFile};
+use crate::syntax::{Language, ParsedFile, kind_id_for};
 
 pub(super) const JS_KINDS: &[&str] = &["call_expression", "new_expression", "catch_clause"];
 pub(super) const TS_KINDS: &[&str] = &[
@@ -51,16 +51,15 @@ pub(super) struct KindIds {
 
 impl KindIds {
     pub(super) fn for_language(language: Language) -> Self {
-        let ts = language.ts_language();
         Self {
-            call: ts.id_for_node_kind("call_expression", true),
-            new_expr: ts.id_for_node_kind("new_expression", true),
-            catch_clause: ts.id_for_node_kind("catch_clause", true),
-            enum_decl: ts.id_for_node_kind("enum_declaration", true),
-            internal_module: ts.id_for_node_kind("internal_module", true),
-            module: ts.id_for_node_kind("module", true),
-            as_expr: ts.id_for_node_kind("as_expression", true),
-            type_assertion: ts.id_for_node_kind("type_assertion", true),
+            call: kind_id_for(language, "call_expression"),
+            new_expr: kind_id_for(language, "new_expression"),
+            catch_clause: kind_id_for(language, "catch_clause"),
+            enum_decl: kind_id_for(language, "enum_declaration"),
+            internal_module: kind_id_for(language, "internal_module"),
+            module: kind_id_for(language, "module"),
+            as_expr: kind_id_for(language, "as_expression"),
+            type_assertion: kind_id_for(language, "type_assertion"),
         }
     }
 }

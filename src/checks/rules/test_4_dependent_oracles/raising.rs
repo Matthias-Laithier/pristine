@@ -11,19 +11,12 @@ use crate::syntax::python_scopes::ancestors;
 use crate::syntax::python_tests::{is_python_test_module, is_test_definition};
 use crate::syntax::{Language, ParsedFile, kind_id_for, kind_name, named_children};
 use std::collections::HashMap;
-use std::num::NonZeroU16;
-use std::sync::LazyLock;
 use tree_sitter::Node;
 const RAISING_METHODS: &[&str] = &["self.assertRaises", "self.assertRaisesRegex"];
 const TEST_CASE_CLASSES: &[&str] = &["unittest.TestCase", "unittest.IsolatedAsyncioTestCase"];
 const MAX_SUPERCLASS_DEPTH: usize = 32;
 fn kind(node: Node<'_>) -> &'static str {
     kind_name(Language::Python, node.kind_id())
-}
-fn superclasses_field_id() -> Option<NonZeroU16> {
-    static ID: LazyLock<Option<NonZeroU16>> =
-        LazyLock::new(|| Language::Python.ts_language().field_id_for_name("superclasses"));
-    *ID
 }
 pub(super) struct RaisingContexts<'a> {
     bindings: HashMap<String, String>,
@@ -47,7 +40,7 @@ impl<'a> RaisingContexts<'a> {
         if depth > MAX_SUPERCLASS_DEPTH {
             return false;
         }
-        let Some(superclasses) = child_by_field_id(definition, superclasses_field_id()) else {
+        let Some(superclasses) = child_by_field_id(definition, field_ids(Language::Python).superclasses) else {
             return false;
         };
         named_children(superclasses).into_iter().any(|base| {

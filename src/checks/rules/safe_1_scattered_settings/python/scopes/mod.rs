@@ -13,7 +13,7 @@ use super::types::{
 };
 use crate::checks::rules::safe_1_scattered_settings::shared::NodeCache;
 use crate::syntax::fields::{child_by_field_id, field_ids};
-use crate::syntax::{Language, ParsedFile};
+use crate::syntax::{Language, ParsedFile, for_each_named_child};
 pub(super) use branches::{py_if_branch_partition, py_try_handler_partition};
 pub use context::PyBodyContext;
 use params::seed_fn_params;
@@ -65,22 +65,6 @@ fn collect_child_identifiers(parsed: &ParsedFile, statement: Node<'_>, out: &mut
     }
 }
 
-fn push_named_children<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return;
-    }
-    loop {
-        let child = cursor.node();
-        if child.is_named() {
-            out.push(child);
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
-}
-
 fn body_nonlocals(parsed: &ParsedFile, body: Node<'_>, has_global_or_nonlocal: bool) -> FxHashSet<String> {
     let mut out = FxHashSet::default();
     if !has_global_or_nonlocal {
@@ -92,9 +76,10 @@ fn body_nonlocals(parsed: &ParsedFile, body: Node<'_>, has_global_or_nonlocal: b
         if OUTER_DECL_KINDS.contains(&kind) {
             collect_child_identifiers(parsed, node, &mut out);
         }
-        if node.id() == body.id() || !STOP_SCOPES.contains(&kind) {
-            push_named_children(node, &mut pending);
+        if node.id() != body.id() && STOP_SCOPES.contains(&kind) {
+            continue;
         }
+        for_each_named_child(node, |child| pending.push(child));
     }
     out
 }

@@ -109,10 +109,9 @@ fn extend_field_id(node: Node<'_>, field_id: Option<NonZeroU16>, parsed: &Parsed
 
 fn signature_references(node: Node<'_>, params: &HashMap<String, Node<'_>>, parsed: &ParsedFile) -> Set {
     let fields = field_ids(Language::Python);
-    let ts = Language::Python.ts_language();
     let mut found = Set::default();
-    extend_field_id(node, ts.field_id_for_name("superclasses"), parsed, &mut found);
-    extend_field_id(node, ts.field_id_for_name("return_type"), parsed, &mut found);
+    extend_field_id(node, fields.superclasses, parsed, &mut found);
+    extend_field_id(node, fields.return_type, parsed, &mut found);
     for parameter in params.values() {
         extend_field_id(*parameter, fields.value, parsed, &mut found);
         extend_field_id(*parameter, fields.type_field, parsed, &mut found);

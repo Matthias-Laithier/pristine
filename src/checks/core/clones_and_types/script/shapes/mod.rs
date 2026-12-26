@@ -5,9 +5,10 @@ mod discover;
 mod exact;
 mod exact_cache;
 
+pub(crate) use crate::syntax::for_each_named_child;
 pub(super) use build::Complexity;
 pub use build::{ChildTag, ShapeTable, table_for};
-pub use discover::{Walk, for_each_named_child, long_script_functions, long_script_functions_in_tree, walk_named};
+pub use discover::{Walk, long_script_functions, long_script_functions_in_tree, walk_named};
 pub use exact::serialize_body_key;
 #[cfg(test)]
 pub(super) use exact::serialize_body_key_with_complexity;

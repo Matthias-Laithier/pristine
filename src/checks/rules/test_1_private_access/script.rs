@@ -1,13 +1,12 @@
 use std::num::NonZeroU16;
-use std::sync::LazyLock;
 
 use super::{EFFECTIVELY_PUBLIC, is_private_name, starts_with_mock_or_fake};
 use crate::checks::testing::suite_a::script_scopes::{
     ScriptResolution, has_script_test_suffix, nodes_in_spans, script_tests,
 };
+use crate::syntax::ParsedFile;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::python_scopes::ancestors;
-use crate::syntax::{Language, ParsedFile};
 use tree_sitter::Node;
 
 const SPIES: &[&str] = &["vi.spyOn", "jest.spyOn", "vitest.vi.spyOn", "@jest/globals.jest.spyOn"];
@@ -16,22 +15,6 @@ pub(super) const SCRIPT_KINDS: &[&str] = &["member_expression"];
 
 pub(super) fn has_test_suffix(parsed: &ParsedFile) -> bool {
     has_script_test_suffix(parsed.pure_path())
-}
-
-pub(super) fn property_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: LazyLock<[Option<NonZeroU16>; 3]> = LazyLock::new(|| {
-        [
-            Language::TypeScript.ts_language().field_id_for_name("property"),
-            Language::Tsx.ts_language().field_id_for_name("property"),
-            Language::JavaScript.ts_language().field_id_for_name("property"),
-        ]
-    });
-    match language {
-        Language::TypeScript => IDS[0],
-        Language::Tsx => IDS[1],
-        Language::JavaScript => IDS[2],
-        _ => None,
-    }
 }
 
 pub(super) fn is_private_member(parsed: &ParsedFile, node: Node<'_>, property_field: Option<NonZeroU16>) -> bool {

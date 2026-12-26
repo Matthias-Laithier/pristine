@@ -2,7 +2,7 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use super::marks::{SKIP_FIX, error, first_argument, is_script_const_bool};
-use super::{is_test_file, property_field_id, resolved_name};
+use super::{is_test_file, resolved_name};
 use crate::checks::definitions::FileVisitor;
 use crate::checks::testing::suite_b::script_scopes::{self, ScriptResolution};
 use crate::reports::findings::Finding;
@@ -81,11 +81,11 @@ fn root_identifier<'tree>(parsed: &ParsedFile, function: Node<'tree>) -> Option<
 }
 
 fn each_is_qualified(parsed: &ParsedFile, function: Node<'_>) -> bool {
-    let chained = child_by_field_id(function, field_ids(parsed.language).object);
-    let prop_field = property_field_id(parsed.language);
+    let fields = field_ids(parsed.language);
+    let chained = child_by_field_id(function, fields.object);
     chained.is_some_and(|object| {
         matches!(
-            parsed.text_of(child_by_field_id(object, prop_field)),
+            parsed.text_of(child_by_field_id(object, fields.property)),
             Some("skip" | "only")
         )
     })
@@ -93,7 +93,7 @@ fn each_is_qualified(parsed: &ParsedFile, function: Node<'_>) -> bool {
 
 fn member_candidate(parsed: &ParsedFile, function: Node<'_>, root_names: &FxHashSet<String>) -> bool {
     let property = parsed
-        .text_of(child_by_field_id(function, property_field_id(parsed.language)))
+        .text_of(child_by_field_id(function, field_ids(parsed.language).property))
         .unwrap_or("");
     let member = matches!(property, "skip" | "skipIf" | "runIf" | "only" | "todo" | "each");
     if !member || (property == "each" && !each_is_qualified(parsed, function)) {

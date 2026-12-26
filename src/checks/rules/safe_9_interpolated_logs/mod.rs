@@ -92,22 +92,6 @@ fn is_logger_receiver(receiver: &str, script: bool) -> bool {
     matches!(tail, "logger" | "log" | "LOGGER" | "LOG")
 }
 
-fn script_property_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: LazyLock<[Option<NonZeroU16>; 3]> = LazyLock::new(|| {
-        [
-            Language::TypeScript.ts_language().field_id_for_name("property"),
-            Language::Tsx.ts_language().field_id_for_name("property"),
-            Language::JavaScript.ts_language().field_id_for_name("property"),
-        ]
-    });
-    match language {
-        Language::TypeScript => IDS[0],
-        Language::Tsx => IDS[1],
-        Language::JavaScript => IDS[2],
-        _ => None,
-    }
-}
-
 fn logger_call(parsed: &ParsedFile, function: Node<'_>, field: Option<NonZeroU16>, script: bool) -> bool {
     let Some(method) = parsed.text_of(child_by_field_id(function, field)) else {
         return false;
@@ -161,9 +145,7 @@ fn script_interpolation(parsed: &ParsedFile, message: Node<'_>) -> Option<&'stat
 fn script_message_builder(parsed: &ParsedFile, call: Node<'_>) -> Option<&'static str> {
     let fields = field_ids(parsed.language);
     let function = child_by_field_id(call, fields.function)?;
-    if parsed.kind_of(function) != "member_expression"
-        || !logger_call(parsed, function, script_property_field_id(parsed.language), true)
-    {
+    if parsed.kind_of(function) != "member_expression" || !logger_call(parsed, function, fields.property, true) {
         return None;
     }
     let arguments = child_by_field_id(call, fields.arguments)?;

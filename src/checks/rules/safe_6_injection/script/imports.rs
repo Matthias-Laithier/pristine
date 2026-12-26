@@ -10,21 +10,6 @@ const CHILD_PROCESS_MODULES: &[&str] = &["child_process", "node:child_process"];
 const PROMISIFIERS: &[&str] = &["promisify", "util.promisify"];
 pub(super) type Imports = FxHashMap<String, (String, String)>;
 
-fn first_named_child(node: Node<'_>) -> Option<Node<'_>> {
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return None;
-    }
-    loop {
-        if cursor.node().is_named() {
-            return Some(cursor.node());
-        }
-        if !cursor.goto_next_sibling() {
-            return None;
-        }
-    }
-}
-
 fn binding_member(source: &str, target: &str, namespace: bool) -> String {
     if namespace {
         return NAMESPACE.to_string();
@@ -61,7 +46,7 @@ fn require_target<'a>(parsed: &ParsedFile, declarator: Node<'a>) -> Option<(Stri
     if value.kind() != "call_expression" || node_text(&parsed.text, function) != "require" {
         return None;
     }
-    let first = first_named_child(child_by_field_id(value, fields.arguments)?)?;
+    let first = child_by_field_id(value, fields.arguments)?.named_child(0)?;
     Some((
         string_content(parsed, Some(first))?,
         child_by_field_id(declarator, fields.name)?,
@@ -114,7 +99,7 @@ fn promisified_binding(parsed: &ParsedFile, declarator: Node<'_>, bindings: &mut
     if value.kind() != "call_expression" || !PROMISIFIERS.contains(&callee) {
         return;
     }
-    let Some(first) = child_by_field_id(value, fields.arguments).and_then(first_named_child) else {
+    let Some(first) = child_by_field_id(value, fields.arguments).and_then(|args| args.named_child(0)) else {
         return;
     };
     let name = child_by_field_id(declarator, fields.name);

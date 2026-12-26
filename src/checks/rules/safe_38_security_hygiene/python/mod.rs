@@ -33,6 +33,10 @@ const PY_PATTERNS: &[&str] = &[
     "md5",
     "sha1",
     "set_cookie",
+    "==",
+    "!=",
+    "Path",
+    "join",
 ];
 
 const GETENV: u32 = 1 << 0;
@@ -48,18 +52,8 @@ const CALL_MASK: u32 = GETENV | ENVIRON | (0b1111_1111 << 9);
 
 static PY_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(PY_PATTERNS).ok());
 
-fn python_hints(text: &str) -> u32 {
-    let mut bits = 0u32;
-    if let Some(ac) = PY_AC.as_ref() {
-        for mat in ac.find_overlapping_iter(text) {
-            bits |= 1u32 << mat.pattern().as_usize();
-        }
-        return bits;
-    }
-    for (idx, pat) in PY_PATTERNS.iter().enumerate() {
-        bits |= u32::from(text.contains(pat)) << idx;
-    }
-    bits
+pub(super) fn python_hints(text: &str) -> u32 {
+    super::hint_mask(PY_AC.as_ref(), PY_PATTERNS, text)
 }
 
 fn scan_python_defaults_and_errors(
@@ -81,8 +75,12 @@ fn scan_python_defaults_and_errors(
     }
 }
 
-pub(super) fn scan_python(parsed: &ParsedFile, bindings: &HashMap<String, String>, findings: &mut Vec<Finding>) {
-    let bits = python_hints(&parsed.text);
+pub(super) fn scan_python(
+    parsed: &ParsedFile,
+    bindings: &HashMap<String, String>,
+    bits: u32,
+    findings: &mut Vec<Finding>,
+) {
     let needs_calls = bits & CALL_MASK != 0 || bindings.values().any(|value| value.starts_with("random."));
     let calls = if needs_calls {
         parsed.nodes_of(&["call"])

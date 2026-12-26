@@ -1,5 +1,4 @@
 use std::num::NonZeroU16;
-use std::sync::LazyLock;
 
 use tree_sitter::Node;
 
@@ -8,7 +7,8 @@ use super::to_finding;
 use crate::checks::definitions::FileVisitor;
 use crate::checks::testing::suite_a::script_scopes::has_script_test_suffix;
 use crate::reports::findings::Finding;
-use crate::syntax::{Language, ParsedFile, kind_id_for};
+use crate::syntax::fields::field_ids;
+use crate::syntax::{ParsedFile, kind_id_for};
 
 const EXPECT: &[&str] = &["expect", "vitest.expect", "@jest/globals.expect"];
 const COMPARISONS: &[&str] = &["equal", "strictEqual"];
@@ -34,22 +34,6 @@ fn test_call_ids(candidates: &[script::Candidate<'_>], callbacks: &[Node<'_>]) -
 
 pub(super) fn has_assert_source(parsed: &ParsedFile) -> bool {
     parsed.text.contains("assert") && ASSERT_SOURCE_MARKERS.iter().any(|marker| parsed.text.contains(marker))
-}
-
-pub(super) fn property_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: LazyLock<[Option<NonZeroU16>; 3]> = LazyLock::new(|| {
-        [
-            Language::TypeScript.ts_language().field_id_for_name("property"),
-            Language::Tsx.ts_language().field_id_for_name("property"),
-            Language::JavaScript.ts_language().field_id_for_name("property"),
-        ]
-    });
-    match language {
-        Language::TypeScript => IDS[0],
-        Language::Tsx => IDS[1],
-        Language::JavaScript => IDS[2],
-        _ => None,
-    }
 }
 
 struct ScriptTautologyVisitor<'a> {
@@ -102,7 +86,7 @@ pub(super) fn start_script<'a>(parsed: &'a ParsedFile) -> Option<Box<dyn FileVis
         Box::new(ScriptTautologyVisitor {
             call_id: kind_id_for(parsed.language, "call_expression"),
             prop_id: kind_id_for(parsed.language, "property_identifier"),
-            prop_field: property_field_id(parsed.language),
+            prop_field: field_ids(parsed.language).property,
             has_assert: has_assert_source(parsed),
             calls: Vec::new(),
             properties: Vec::new(),

@@ -1,5 +1,4 @@
 use std::num::NonZeroU16;
-use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
@@ -37,20 +36,6 @@ pub(super) const FACTS: Facts = Facts {
 };
 
 type Uses<'a> = FxHashMap<&'a str, Vec<Node<'a>>>;
-
-fn property_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: OnceLock<[Option<NonZeroU16>; 5]> = OnceLock::new();
-    let table = IDS.get_or_init(|| {
-        [
-            Language::Python.ts_language().field_id_for_name("property"),
-            Language::TypeScript.ts_language().field_id_for_name("property"),
-            Language::Tsx.ts_language().field_id_for_name("property"),
-            Language::JavaScript.ts_language().field_id_for_name("property"),
-            Language::Rust.ts_language().field_id_for_name("property"),
-        ]
-    });
-    table[language as usize]
-}
 
 fn candidate(parsed: &ParsedFile) -> bool {
     parsed.text.contains('=')
@@ -132,7 +117,7 @@ fn mutation<'a>(parsed: &'a ParsedFile, node: Node<'_>, params: &Params) -> Opti
     if kind == "call_expression" {
         let callee = child_by_field_id(node, fields.function).filter(|n| parsed.kind_of(*n) == "member_expression")?;
         let receiver = child_by_field_id(callee, fields.object).filter(|n| parsed.kind_of(*n) == "identifier")?;
-        let prop = child_by_field_id(callee, property_field_id(parsed.language));
+        let prop = child_by_field_id(callee, fields.property);
         let property = parsed.text_of(prop).unwrap_or("");
         let name = parsed.node_text(receiver);
         let known = mutators(params.typed.get(name).copied()?).contains(&property);

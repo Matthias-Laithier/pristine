@@ -3,26 +3,10 @@ use tree_sitter::Node;
 
 use crate::clients::script_imports::{binding_targets, import_bindings, is_type_only_import};
 use crate::clients::syntax::node_text;
-use crate::syntax::ParsedFile;
 use crate::syntax::fields::{FieldIds, child_by_field_id, field_ids};
+use crate::syntax::{ParsedFile, for_each_named_child};
 
 use super::{BOUND_IDENTIFIERS, LEXICAL_SCOPES, LOCAL_BOUNDARIES, PATTERN_CONTAINERS};
-
-fn push_named_children<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return;
-    }
-    loop {
-        let child = cursor.node();
-        if child.is_named() {
-            out.push(child);
-        }
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
-}
 
 fn binding_field(kind: &str, fields: &FieldIds) -> Option<Option<std::num::NonZeroU16>> {
     match kind {
@@ -51,7 +35,7 @@ fn push_pattern_children<'t>(current: Node<'t>, kind: &str, fields: &FieldIds, p
         return;
     }
     if PATTERN_CONTAINERS.contains(&kind) {
-        push_named_children(current, pending);
+        for_each_named_child(current, |child| pending.push(child));
     }
 }
 
@@ -75,15 +59,16 @@ pub fn bound_names(parsed: &ParsedFile, pattern: Option<Node<'_>>) -> FxHashSet<
 
 pub fn local_nodes<'t>(parsed: &ParsedFile, scope: Node<'t>, include_blocks: bool) -> Vec<Node<'t>> {
     let mut pending = Vec::new();
-    push_named_children(scope, &mut pending);
+    for_each_named_child(scope, |child| pending.push(child));
     let mut nodes = Vec::new();
     while let Some(node) = pending.pop() {
         nodes.push(node);
         let kind = parsed.kind_of(node);
         let boundary = LOCAL_BOUNDARIES.contains(&kind) || (!include_blocks && LEXICAL_SCOPES.contains(&kind));
-        if !boundary && node.named_child_count() > 0 {
-            push_named_children(node, &mut pending);
+        if boundary || node.named_child_count() == 0 {
+            continue;
         }
+        for_each_named_child(node, |child| pending.push(child));
     }
     nodes
 }

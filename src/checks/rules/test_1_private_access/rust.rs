@@ -1,6 +1,3 @@
-use std::num::NonZeroU16;
-use std::sync::LazyLock;
-
 use memchr::memmem;
 use tree_sitter::Node;
 
@@ -12,10 +9,6 @@ use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::compact_text;
 use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_id_for, kind_name, line_of};
 pub(super) const RUST_KINDS: &[&str] = &["field_expression", "call_expression", "macro_invocation"];
-fn field_field_id() -> Option<NonZeroU16> {
-    static ID: LazyLock<Option<NonZeroU16>> = LazyLock::new(|| Language::Rust.ts_language().field_id_for_name("field"));
-    *ID
-}
 
 #[derive(Clone, Copy)]
 struct RustKindIds {
@@ -38,7 +31,7 @@ impl RustKindIds {
 fn private_field(parsed: &ParsedFile, node: Node<'_>) -> bool {
     kind_name(Language::Rust, node.kind_id()) == "field_expression"
         && parsed
-            .text_of(child_by_field_id(node, field_field_id()))
+            .text_of(child_by_field_id(node, field_ids(Language::Rust).field))
             .is_some_and(rust_private_name)
 }
 

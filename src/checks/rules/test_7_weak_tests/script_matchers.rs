@@ -149,10 +149,7 @@ impl ScriptIds {
             arrow: kind_id_for(language, "arrow_function"),
             fn_expr: kind_id_for(language, "function_expression"),
             fn_decl: kind_id_for(language, "function_declaration"),
-            property_field: language
-                .ts_language()
-                .field_id_for_name("property")
-                .map(std::num::NonZeroU16::get),
+            property_field: field_ids(language).property.map(std::num::NonZeroU16::get),
             guards: super::common::GuardIds::load(language),
         }
     }

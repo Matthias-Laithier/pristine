@@ -1,31 +1,13 @@
-use std::num::NonZeroU16;
-use std::sync::LazyLock;
-
 use crate::checks::testing::suite_a::script_scopes::{ScriptResolution, ScriptTests, owned_calls, script_tests};
+use crate::syntax::ParsedFile;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::python_scopes::ancestors;
-use crate::syntax::{Language, ParsedFile};
 use tree_sitter::Node;
 mod setup;
 use setup::TimerProbe;
 pub const CLOCK_SETUP_TOKENS: &[&str] = &["useFakeTimers", "setSystemTime", "spyOn"];
 pub const HOOKS: &[&str] = &["beforeEach", "beforeAll"];
 pub const SUITES: &[&str] = &["describe"];
-fn constructor_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: LazyLock<[Option<NonZeroU16>; 3]> = LazyLock::new(|| {
-        [
-            Language::TypeScript.ts_language().field_id_for_name("constructor"),
-            Language::Tsx.ts_language().field_id_for_name("constructor"),
-            Language::JavaScript.ts_language().field_id_for_name("constructor"),
-        ]
-    });
-    match language {
-        Language::TypeScript => IDS[0],
-        Language::Tsx => IDS[1],
-        Language::JavaScript => IDS[2],
-        _ => None,
-    }
-}
 pub(super) fn may_be_hook_callee(callee: &str) -> bool {
     let tail = callee.rsplit('.').next().unwrap_or(callee);
     HOOKS.contains(&tail)
@@ -44,9 +26,9 @@ pub(super) fn call_kind(callee: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 pub(super) fn is_zero_arg_new_date(parsed: &ParsedFile, node: Node<'_>) -> bool {
-    parsed.text_of(child_by_field_id(node, constructor_field_id(parsed.language))) == Some("Date")
-        && child_by_field_id(node, field_ids(parsed.language).arguments)
-            .is_none_or(|arguments| arguments.named_child_count() == 0)
+    let fields = field_ids(parsed.language);
+    parsed.text_of(child_by_field_id(node, fields.constructor)) == Some("Date")
+        && child_by_field_id(node, fields.arguments).is_none_or(|arguments| arguments.named_child_count() == 0)
 }
 pub fn nondeterministic_calls<'a>(
     parsed: &'a ParsedFile,

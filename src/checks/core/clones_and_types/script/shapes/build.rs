@@ -2,6 +2,7 @@ use std::num::NonZeroU16;
 use std::sync::OnceLock;
 
 use crate::syntax::Language;
+use crate::syntax::fields::field_ids;
 use crate::syntax::kinds::is_guaranteed_leaf;
 
 use super::super::super::structural::{MINIMUM_FLAT_STATEMENTS, MINIMUM_STATEMENTS};
@@ -99,6 +100,7 @@ fn table_lock(language: Language) -> &'static OnceLock<ShapeTable> {
 
 fn build_table(language: Language) -> ShapeTable {
     let ts_language = language.ts_language();
+    let fields = field_ids(language);
     let count = ts_language.node_kind_count();
     let mut table = ShapeTable {
         tags: (0..count).map(|_| ChildTag::None).collect(),
@@ -106,15 +108,15 @@ fn build_table(language: Language) -> ShapeTable {
         names: kind_names(&ts_language, count),
         stmt_block_id: -1,
         stmt_tag: Vec::new(),
-        field_name: ts_language.field_id_for_name("name"),
-        field_parameter: ts_language.field_id_for_name("parameter"),
-        field_parameters: ts_language.field_id_for_name("parameters"),
-        field_body: ts_language.field_id_for_name("body"),
-        field_left: ts_language.field_id_for_name("left"),
-        field_key: ts_language.field_id_for_name("key"),
-        field_value: ts_language.field_id_for_name("value"),
-        field_pattern: ts_language.field_id_for_name("pattern"),
-        field_kind: ts_language.field_id_for_name("kind"),
+        field_name: fields.name,
+        field_parameter: fields.parameter,
+        field_parameters: fields.parameters,
+        field_body: fields.body,
+        field_left: fields.left,
+        field_key: fields.key,
+        field_value: fields.value,
+        field_pattern: fields.pattern,
+        field_kind: fields.kind,
     };
     classify_kinds(language, &ts_language, &mut table);
     let found = ts_language.id_for_node_kind("statement_block", true);

@@ -1,4 +1,5 @@
 use crate::syntax::Language;
+use crate::syntax::fields::field_ids;
 use crate::syntax::kinds::is_guaranteed_leaf;
 
 use super::{
@@ -111,23 +112,24 @@ fn extra_flag(kind: &str) -> u8 {
     }
 }
 
-fn build_fields(ts: &tree_sitter::Language) -> PyFields {
+fn build_fields() -> PyFields {
+    let fields = field_ids(Language::Python);
     PyFields {
-        name: ts.field_id_for_name("name"),
-        value: ts.field_id_for_name("value"),
-        left: ts.field_id_for_name("left"),
-        right: ts.field_id_for_name("right"),
-        object: ts.field_id_for_name("object"),
-        attribute: ts.field_id_for_name("attribute"),
-        body: ts.field_id_for_name("body"),
-        parameters: ts.field_id_for_name("parameters"),
-        alias: ts.field_id_for_name("alias"),
-        definition: ts.field_id_for_name("definition"),
-        type_field: ts.field_id_for_name("type"),
-        operator: ts.field_id_for_name("operator"),
-        key: ts.field_id_for_name("key"),
-        return_type: ts.field_id_for_name("return_type"),
-        superclasses: ts.field_id_for_name("superclasses"),
+        name: fields.name,
+        value: fields.value,
+        left: fields.left,
+        right: fields.right,
+        object: fields.object,
+        attribute: fields.attribute,
+        body: fields.body,
+        parameters: fields.parameters,
+        alias: fields.alias,
+        definition: fields.definition,
+        type_field: fields.type_field,
+        operator: fields.operator,
+        key: fields.key,
+        return_type: fields.return_type,
+        superclasses: fields.superclasses,
     }
 }
 
@@ -154,6 +156,6 @@ pub(super) fn build_table() -> PyShapeTable {
         is_leaf: is_leaf.into_boxed_slice(),
         async_token: ts.id_for_node_kind("async", false),
         from_token: ts.id_for_node_kind("from", false),
-        fields: build_fields(&ts),
+        fields: build_fields(),
     }
 }

@@ -1,5 +1,4 @@
-use std::num::NonZeroU16;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 
 use aho_corasick::AhoCorasick;
 use tree_sitter::Node;
@@ -58,20 +57,6 @@ const SCRIPT_TOKENS: &[&str] = &[
 ];
 
 static SCRIPT_TOKENS_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(SCRIPT_TOKENS).ok());
-
-pub(super) fn property_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: OnceLock<[Option<NonZeroU16>; 5]> = OnceLock::new();
-    let table = IDS.get_or_init(|| {
-        [
-            Language::Python.ts_language().field_id_for_name("property"),
-            Language::TypeScript.ts_language().field_id_for_name("property"),
-            Language::Tsx.ts_language().field_id_for_name("property"),
-            Language::JavaScript.ts_language().field_id_for_name("property"),
-            Language::Rust.ts_language().field_id_for_name("property"),
-        ]
-    });
-    table[language as usize]
-}
 
 pub(super) fn is_test_file(parsed: &ParsedFile) -> bool {
     parsed

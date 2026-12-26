@@ -2,7 +2,7 @@ use super::{
     BRANCH_OR_LOOP_KINDS, BUILTIN_HOOKS, CHECK, CHECK_ID, Cow, FUNCTION_KINDS, FieldIds, FileVisitor, Finding,
     FxHashMap, HOOK_FIX, HooksVisitor, Language, Node, ParsedFile, SCRIPT_FN_KINDS, SCRIPT_LANGUAGES_SET,
     SHORT_CIRCUIT_OPERATORS, ScriptContext, Severity, callee_text, check_finding, child_by_field_id, field_ids,
-    handler_field_id, has_hook_token, is_eligible, is_hook_name, kind_name, named_children,
+    has_hook_token, is_eligible, is_hook_name, kind_name, named_children,
 };
 pub(super) type ExitCache = FxHashMap<usize, (usize, Option<usize>)>;
 
@@ -12,7 +12,7 @@ fn exit_children<'a>(node: Node<'a>, in_caught_try: bool, lang: Language, fields
     if kind_name(lang, node.kind_id()) != "try_statement" {
         return children.into_iter().map(|child| (child, in_caught_try)).collect();
     }
-    let has_catch = child_by_field_id(node, handler_field_id(lang)).is_some();
+    let has_catch = child_by_field_id(node, fields.handler).is_some();
     let try_body = child_by_field_id(node, fields.body);
     children
         .into_iter()

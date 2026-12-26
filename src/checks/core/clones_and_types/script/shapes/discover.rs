@@ -41,17 +41,6 @@ fn visit_current<'a>(cursor: &TreeCursor<'a>, visit: &mut impl FnMut(Node<'a>) -
     }
 }
 
-pub fn for_each_named_child<'a>(node: Node<'a>, mut visit: impl FnMut(Node<'a>)) {
-    let mut cursor = node.walk();
-    let mut advanced = cursor.goto_first_child();
-    while advanced {
-        if cursor.node().is_named() {
-            visit(cursor.node());
-        }
-        advanced = cursor.goto_next_sibling();
-    }
-}
-
 pub fn long_script_functions<'a>(parsed: &'a ParsedFile, table: &ShapeTable) -> Vec<(Node<'a>, Node<'a>)> {
     if parsed.total_named() == 0 {
         return long_script_functions_in_tree(parsed.root(), table);

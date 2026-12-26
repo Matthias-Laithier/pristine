@@ -1,9 +1,6 @@
-use std::num::NonZeroU16;
 use std::sync::LazyLock;
 
 use aho_corasick::AhoCorasick;
-
-use crate::syntax::Language;
 
 const SCRIPT_PATTERNS: &[&str] = &[
     "process.env",
@@ -59,53 +56,20 @@ const NODE_TLS: u32 = 1 << 23;
 
 static SCRIPT_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| AhoCorasick::new(SCRIPT_PATTERNS).ok());
 
-pub(super) struct ExtraFields {
-    pub(super) property: Option<NonZeroU16>,
-    pub(super) index: Option<NonZeroU16>,
-    pub(super) constructor: Option<NonZeroU16>,
-}
-
-fn extra_for(language: Language) -> ExtraFields {
-    let ts = language.ts_language();
-    ExtraFields {
-        property: ts.field_id_for_name("property"),
-        index: ts.field_id_for_name("index"),
-        constructor: ts.field_id_for_name("constructor"),
-    }
-}
-
-#[inline]
-pub(super) fn extra_fields(language: Language) -> &'static ExtraFields {
-    static TABLES: LazyLock<[ExtraFields; 5]> = LazyLock::new(|| {
-        [
-            extra_for(Language::Python),
-            extra_for(Language::TypeScript),
-            extra_for(Language::Tsx),
-            extra_for(Language::JavaScript),
-            extra_for(Language::Rust),
-        ]
-    });
-    &TABLES[language as usize]
-}
-
 #[derive(Clone, Copy)]
-pub(super) struct CallHints {
+pub(in super::super) struct CallHints {
     bits: u32,
 }
 
 impl CallHints {
-    pub(super) fn from_text(text: &str) -> Self {
-        let mut bits = 0u32;
-        if let Some(ac) = SCRIPT_AC.as_ref() {
-            for mat in ac.find_iter(text) {
-                bits |= 1u32 << mat.pattern().as_usize();
-            }
-            return Self { bits };
+    pub(in super::super) fn from_text(text: &str) -> Self {
+        Self {
+            bits: super::super::hint_mask(SCRIPT_AC.as_ref(), SCRIPT_PATTERNS, text),
         }
-        for (idx, pat) in SCRIPT_PATTERNS.iter().enumerate() {
-            bits |= u32::from(text.contains(pat)) << idx;
-        }
-        Self { bits }
+    }
+
+    pub(in super::super) fn any(self) -> bool {
+        self.bits != 0
     }
 
     pub(super) fn needs_env(self) -> bool {

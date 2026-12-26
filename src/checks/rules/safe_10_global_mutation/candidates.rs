@@ -104,7 +104,6 @@ fn dispatch_mutation<'a>(
     globals: &Globals<'a>,
     text: &'a str,
     fields: &FieldIds,
-    language: Language,
 ) -> Option<Mutation<'a>> {
     match node.kind() {
         "assignment" | "assignment_expression" | "augmented_assignment" | "augmented_assignment_expression" => {
@@ -112,7 +111,7 @@ fn dispatch_mutation<'a>(
         }
         "update_expression" => written_target(node, child_by_field_id(node, fields.argument), globals, text, fields),
         "delete_statement" | "unary_expression" => deleted_mutation(node, globals, text, fields),
-        "call" | "call_expression" => called_mutation(node, globals, text, fields, language),
+        "call" | "call_expression" => called_mutation(node, globals, text, fields),
         _ => None,
     }
 }
@@ -129,7 +128,7 @@ fn raw_mutations<'a>(parsed: &'a ParsedFile, globals: &Globals<'a>) -> Vec<Mutat
     };
     nodes
         .into_iter()
-        .filter_map(|node| dispatch_mutation(node, globals, text, fields, parsed.language))
+        .filter_map(|node| dispatch_mutation(node, globals, text, fields))
         .collect()
 }
 

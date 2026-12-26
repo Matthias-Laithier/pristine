@@ -30,7 +30,7 @@ pub use index::{CommentText, FunctionSpan, NodeRef, ParsedFile};
 pub use kinds::{kind_id_for, kind_name};
 pub use parsing::{is_first_docstring, normalized_script_bytes, parse_file};
 pub use rust_test_scope::{is_in_rust_test_scope, is_rust_cfg_test_attribute, is_rust_test_attribute};
-pub(crate) use splat::{children_by_field, named_children, named_subtree};
+pub(crate) use splat::{children_by_field, for_each_named_child, named_children, named_subtree};
 
 #[cfg(test)]
 mod tests;

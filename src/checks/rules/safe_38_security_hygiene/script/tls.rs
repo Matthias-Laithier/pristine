@@ -1,5 +1,5 @@
 use super::super::{error_finding, warning_finding};
-use super::call_hints::{CallHints, extra_fields};
+use super::call_hints::CallHints;
 use crate::checks::boundaries::data_flow::common::extend_findings;
 use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
@@ -110,11 +110,10 @@ fn second_int_status(parsed: &ParsedFile, args: &[Node<'_>]) -> Option<i64> {
 }
 fn express_chain_status(parsed: &ParsedFile, object: Node<'_>) -> Option<Option<i64>> {
     let ids = field_ids(parsed.language);
-    let extra = extra_fields(parsed.language);
     let inner_function =
         child_by_field_id(object, ids.function).filter(|inner| parsed.kind_of(*inner) == "member_expression")?;
     let inner_method = parsed
-        .text_of(child_by_field_id(inner_function, extra.property))
+        .text_of(child_by_field_id(inner_function, ids.property))
         .unwrap_or("");
     let inner_object = compact_text(&parsed.text, child_by_field_id(inner_function, ids.object))
         .rsplit('.')
@@ -132,15 +131,12 @@ fn express_chain_status(parsed: &ParsedFile, object: Node<'_>) -> Option<Option<
 }
 fn express_response_status(parsed: &ParsedFile, call: Node<'_>) -> (bool, Option<i64>) {
     let ids = field_ids(parsed.language);
-    let extra = extra_fields(parsed.language);
     let Some(function) =
         child_by_field_id(call, ids.function).filter(|fun| parsed.kind_of(*fun) == "member_expression")
     else {
         return (false, None);
     };
-    let method = parsed
-        .text_of(child_by_field_id(function, extra.property))
-        .unwrap_or("");
+    let method = parsed.text_of(child_by_field_id(function, ids.property)).unwrap_or("");
     if !EXPRESS_SEND_METHODS.contains(&method) {
         return (false, None);
     }
@@ -158,7 +154,7 @@ fn express_response_status(parsed: &ParsedFile, call: Node<'_>) -> (bool, Option
 fn new_response_info(parsed: &ParsedFile, node: Node<'_>, args: &[Node<'_>]) -> (bool, Option<i64>) {
     let constructor = compact_text(
         &parsed.text,
-        child_by_field_id(node, extra_fields(parsed.language).constructor),
+        child_by_field_id(node, field_ids(parsed.language).constructor),
     );
     if constructor == "Response" || constructor == "NextResponse" {
         return (true, second_status(parsed, args));

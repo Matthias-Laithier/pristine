@@ -61,6 +61,13 @@ define_fields! {
     macro_field: "macro",
     declaration: "declaration",
     definition: "definition",
+    property: "property",
+    index: "index",
+    constructor: "constructor",
+    handler: "handler",
+    superclasses: "superclasses",
+    return_type: "return_type",
+    field: "field",
 }
 
 struct FieldTable {

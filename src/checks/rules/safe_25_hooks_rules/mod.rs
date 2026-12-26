@@ -12,8 +12,6 @@ use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, kind_name, named_child
 use rules::{check_hooks_rules, classify_hook_call, hook_callee, start_visitor, visitor_kinds};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::num::NonZeroU16;
-use std::sync::OnceLock;
 use tree_sitter::Node;
 
 const CHECK_ID: &str = "SAFE-25";
@@ -45,20 +43,6 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
 
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
-
-fn handler_field_id(language: Language) -> Option<NonZeroU16> {
-    static IDS: OnceLock<[Option<NonZeroU16>; 5]> = OnceLock::new();
-    let table = IDS.get_or_init(|| {
-        [
-            Language::Python.ts_language().field_id_for_name("handler"),
-            Language::TypeScript.ts_language().field_id_for_name("handler"),
-            Language::Tsx.ts_language().field_id_for_name("handler"),
-            Language::JavaScript.ts_language().field_id_for_name("handler"),
-            Language::Rust.ts_language().field_id_for_name("handler"),
-        ]
-    });
-    table[language as usize]
-}
 
 struct HooksVisitor<'a> {
     fields: &'static FieldIds,
