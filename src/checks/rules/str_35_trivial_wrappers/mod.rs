@@ -26,7 +26,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         title: "Trivial Wrapper Indirection",
         summary: concat!(
             "Private Rust functions and inherent methods whose entire body only forwards every parameter unchanged and ",
-            "in order to another non-generic function or method on `self` without discarding its return value (warning). ",
+            "in order to another non-generic function or method on `self` without discarding its return value. ",
             "Public APIs, trait impls, generic/attributed/unsafe/async shims, same-file generic monomorphization wrappers, ",
             "semicolon return-value drops, field delegation (`self.inner.*`), constructors, and test scopes are exempt."
         ),
@@ -111,7 +111,7 @@ fn wrapper_finding(parsed: &ParsedFile, func: Node<'_>, generic_targets: &FxHash
         parsed.path.clone(),
         line_of(func),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

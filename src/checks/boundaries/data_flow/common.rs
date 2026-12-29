@@ -19,14 +19,8 @@ use tree_sitter::Node;
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::{ParsedFile, line_of, named_children};
 
-pub fn finding_at(
-    parsed: &ParsedFile,
-    node: Node<'_>,
-    check_id: &'static str,
-    severity: Severity,
-    message: impl Into<String>,
-) -> Finding {
-    Finding::code(&parsed.path, line_of(node), check_id, severity, message)
+pub fn finding_at(parsed: &ParsedFile, node: Node<'_>, check_id: &'static str, message: impl Into<String>) -> Finding {
+    Finding::code(&parsed.path, line_of(node), check_id, Severity::Error, message)
 }
 
 pub fn push_line(findings: &mut Vec<Finding>, reported: &mut Vec<usize>, finding: Finding) {

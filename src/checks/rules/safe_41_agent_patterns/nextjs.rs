@@ -1,7 +1,7 @@
 use super::{
     CLIENT_ROUTE_MSG, FETCH_CALLEES, Finding, FxHashSet, Node, ParsedFile, SCRIPT_FN_KINDS, SERVER_ACTION_MSG,
-    SERVER_ONLY_MODULES, Severity, agent_finding, callee_text, children, directive_node, file_name, named_children,
-    parent_has, subtree, tail, text, trim_quotes, unwrap_parens,
+    SERVER_ONLY_MODULES, agent_finding, callee_text, children, directive_node, file_name, named_children, parent_has,
+    subtree, tail, text, trim_quotes, unwrap_parens,
 };
 fn is_server_only_module(module: &str) -> bool {
     module.starts_with("node:")
@@ -22,7 +22,6 @@ fn server_import_finding(parsed: &ParsedFile, import: Node<'_>) -> Option<Findin
     Some(agent_finding(
         parsed,
         import,
-        Severity::Error,
         format!(
             "client component imports server-only module '{module}'; move server code to a Server Component or Server Action"
         ),
@@ -37,12 +36,7 @@ pub(super) fn client_boundary_findings(parsed: &ParsedFile, client_directive: No
             "page.tsx" | "page.jsx" | "page.ts" | "page.js" | "layout.tsx" | "layout.jsx" | "layout.ts" | "layout.js"
         )
     {
-        findings.push(agent_finding(
-            parsed,
-            client_directive,
-            Severity::Warning,
-            CLIENT_ROUTE_MSG,
-        ));
+        findings.push(agent_finding(parsed, client_directive, CLIENT_ROUTE_MSG));
     }
     for import in parsed.nodes_of(&["import_statement"]) {
         if let Some(found) = server_import_finding(parsed, import) {
@@ -181,7 +175,7 @@ pub(super) fn server_action_findings(parsed: &ParsedFile, file_level: bool) -> V
             continue;
         }
         if action_needs_validation(parsed, function) {
-            findings.push(agent_finding(parsed, function, Severity::Warning, SERVER_ACTION_MSG));
+            findings.push(agent_finding(parsed, function, SERVER_ACTION_MSG));
         }
     }
     findings

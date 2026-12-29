@@ -2,8 +2,7 @@ use crate::syntax::parsing::owned_nodes;
 
 use crate::checks::boundaries::backend::common::{
     Bindings, CALL, COMMENT, FASTAPI_CHECK_ID, FUNCTION, Finding, FxHashSet, LazyLock, Names, Node, ParsedFile,
-    SCOPE_BREAK, Targets, callee, children, line_of, param_name, qualified_callee, tail, token_set, type_names,
-    warning,
+    SCOPE_BREAK, Targets, callee, children, error, line_of, param_name, qualified_callee, tail, token_set, type_names,
 };
 
 pub static LEGACY_PARAM_FUNCS: LazyLock<Targets> =
@@ -54,7 +53,7 @@ pub fn legacy_param_findings(parsed: &ParsedFile, params: &[ParamInfo<'_, '_>], 
             continue;
         }
         let message = LEGACY_MESSAGE.replace("{name}", name);
-        findings.push(warning(parsed, line_of(default), FASTAPI_CHECK_ID, message));
+        findings.push(error(parsed, line_of(default), FASTAPI_CHECK_ID, message));
     }
     findings
 }

@@ -1,7 +1,7 @@
 use super::check_transport_safety;
 use crate::checks::boundaries::execution_a::common;
 use crate::reports::findings::Finding;
-use crate::reports::findings::Severity::{Error, Warning};
+use crate::reports::findings::Severity::Error;
 use crate::syntax::{Language, ParsedFile};
 
 const BAD_RESOURCES: &str = include_str!("../fixtures/bad_resources.txt");
@@ -46,8 +46,8 @@ fn transport_tls_and_resource_rules_keep_their_severities() {
     assert!(python("services/factories.py", FACTORIES).is_empty());
     let mut found = python("services/bad_res.py", BAD_RESOURCES);
     found.extend(python("services/good_res.py", GOOD_RESOURCES));
-    common::assert_lines(&found, [4, 7, 10, 13], Warning);
-    common::assert_lines(&python("services/pool.py", ACQUIRE), [12, 14], Warning);
+    common::assert_lines(&found, [4, 7, 10, 13], Error);
+    common::assert_lines(&python("services/pool.py", ACQUIRE), [12, 14], Error);
 }
 
 #[test]

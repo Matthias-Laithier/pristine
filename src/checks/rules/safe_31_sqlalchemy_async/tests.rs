@@ -87,7 +87,7 @@ const LOGIN_COMMIT: &str = "async def login(session) -> None:\n    await session
 fn safe_31_engines_require_pre_ping_except_sqlite_and_special_pools() {
     assert_eq!(
         lines_and_severities(&py(run, ENGINES)),
-        [(3, Severity::Warning), (4, Severity::Warning)]
+        [(3, Severity::Error), (4, Severity::Error)]
     );
     assert!(py(run, UNPOOLED_ENGINES).is_empty());
 }
@@ -99,7 +99,7 @@ fn safe_31_relationship_severity_depends_on_async_import() {
     );
     assert_eq!(
         lines_and_severities(&py(run, SYNC_RELATIONSHIPS)),
-        [(3, Severity::Warning)]
+        [(3, Severity::Error)]
     );
 }
 #[test]

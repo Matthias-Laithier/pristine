@@ -1,7 +1,7 @@
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
-use super::common::warning;
+use super::common::error;
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{line_of, owned_nodes, subtree_nodes};
 use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children};
@@ -109,7 +109,7 @@ fn lambda_finding(parsed: &ParsedFile, lambda: Node<'_>, targets: &FxHashSet<Str
     let captured = captured_names(parsed, lambda, &bound, targets);
     let name = captured.first()?;
     let message = format!("closure captures loop variable '{name}' by late binding; bind it via a default argument");
-    Some(warning(parsed, CHECK_ID, line_of(lambda), message))
+    Some(error(parsed, CHECK_ID, line_of(lambda), message))
 }
 
 fn comprehension_findings(parsed: &ParsedFile, comprehension: Node<'_>) -> Vec<Finding> {

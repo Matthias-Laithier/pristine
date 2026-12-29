@@ -3,7 +3,7 @@ use crate::syntax::parsing::owned_nodes;
 use super::params::{ParamInfo, has_upload_guard, is_unbounded_upload_read, param_names};
 use crate::checks::boundaries::backend::common::{
     Bindings, CALL, FASTAPI_CHECK_ID, Finding, Heads, LazyLock, Names, Node, ParsedFile, SCOPE_BREAK, Targets,
-    arg_targets, callee, error, line_of, qualified_callee, tail, token_set, type_names, warning,
+    arg_targets, callee, error, line_of, qualified_callee, tail, token_set, type_names,
 };
 
 static SPECIFIC_SCOPED: LazyLock<Targets> =
@@ -84,7 +84,7 @@ fn call_findings(parsed: &ParsedFile, call: Node<'_>, scope: &RouteScope<'_>) ->
         findings.extend(messages.map(|message| error(parsed, line, FASTAPI_CHECK_ID, message)));
     }
     if scope.unbounded_read(parsed, call, &raw) {
-        findings.push(warning(
+        findings.push(error(
             parsed,
             line,
             FASTAPI_CHECK_ID,

@@ -74,7 +74,7 @@ fn test_only_imports_do_not_activate_prod_rules() {
 fn reqwest_status_code_and_channel_send_do_not_false_positive() {
     assert_eq!(
         lines_and_severities(&rust(loops, REQWEST_STATUS_CODE_AND_CHANNEL_SEND)),
-        [(6, Severity::Warning)]
+        [(6, Severity::Error)]
     );
 }
 
@@ -90,7 +90,7 @@ fn redis_pipeline_exec_inside_loop_is_flagged_while_queuing_is_exempt() {
 fn sqlx_imported_query_direct_tx_execute_and_drop_are_detected() {
     assert_eq!(
         lines_and_severities(&rust(loops, SQLX_IMPORTED_QUERY_DIRECT_EXEC_AND_DROP)),
-        [(4, Severity::Warning), (7, Severity::Error), (13, Severity::Error)]
+        [(4, Severity::Error), (7, Severity::Error), (13, Severity::Error)]
     );
 }
 
@@ -98,6 +98,6 @@ fn sqlx_imported_query_direct_tx_execute_and_drop_are_detected() {
 fn aliases_and_globs_respect_local_bindings_for_sqlx() {
     assert_eq!(
         lines_and_severities(&rust(loops, GLOB_SQLX_AND_ALIAS)),
-        [(4, Severity::Warning), (7, Severity::Error)]
+        [(4, Severity::Error), (7, Severity::Error)]
     );
 }

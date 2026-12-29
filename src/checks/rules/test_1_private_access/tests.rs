@@ -9,7 +9,7 @@ fakeStore._state = 1;\n  mock.client._session = null;\n  this._state = 1;\n  exp
 fn reports_python_private_attribute_access_in_tests() {
     let found = check_private_access_in_tests(&parse("tests/test_billing.py", Language::Python, PYTHON_SOURCE));
     assert_eq!(lines(&found), [16, 17, 18, 19]);
-    assert!(found.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(found.iter().all(|finding| finding.severity == Severity::Error));
     assert_eq!(
         found[0].message,
         "test reaches into private attribute 'result._attempt_count'; assert on the public outcome instead: return values, persisted state, emitted events, or calls to fakes"

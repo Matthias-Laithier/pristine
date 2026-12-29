@@ -5,8 +5,8 @@ use crate::syntax::{ParsedFile, line_of};
 
 pub(super) const CHECK_ID: &str = "TEST-8";
 
-pub(super) fn finding(parsed: &ParsedFile, node: Node<'_>, severity: Severity, message: &'static str) -> Finding {
-    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, severity, message)
+pub(super) fn finding(parsed: &ParsedFile, node: Node<'_>, message: &'static str) -> Finding {
+    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, Severity::Error, message)
 }
 
 pub(super) fn unwrap_expression<'tree>(mut node: Option<Node<'tree>>) -> Option<Node<'tree>> {

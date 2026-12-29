@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use super::ParsedFile;
 use super::calls::{BoundedCall, UNKNOWN_ARGUMENT_KINDS};
-use crate::reports::findings::Severity;
 
 mod arguments;
 mod imports;
@@ -21,7 +20,6 @@ pub const SUBPROCESS_FUNCTIONS: &[&str] = &["run", "call", "check_call", "check_
 pub const KEYWORD_TIMEOUT: BoundedCall = BoundedCall {
     bound: "timeout",
     position: None,
-    severity: Severity::Error,
     fix: TIMEOUT_FIX,
 };
 pub const EXTERNAL_CALLS: &[(&str, BoundedCall)] = &[
@@ -80,7 +78,6 @@ const fn positional_timeout(position: usize) -> BoundedCall {
     BoundedCall {
         bound: "timeout",
         position: Some(position),
-        severity: Severity::Error,
         fix: TIMEOUT_FIX,
     }
 }

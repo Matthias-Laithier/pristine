@@ -87,7 +87,7 @@ fn safe_33_type_adapter_is_hoisted_or_parameter_exempt() {
     let findings = run_at(run, "src/parsers.py", TYPE_ADAPTER_CALLS, Language::Python);
     assert_eq!(
         lines_and_severities(&findings),
-        [(5, Severity::Warning), (7, Severity::Warning)]
+        [(5, Severity::Error), (7, Severity::Error)]
     );
     assert!(findings[0].message.contains("recompiles its Rust schema"));
 }

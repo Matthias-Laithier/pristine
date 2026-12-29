@@ -105,12 +105,7 @@ fn evaluate_python_test(
 ) -> Option<Finding> {
     let stats = classify_calls(parsed, record, pytest_callees, candidates, helpers);
     let weakness = weakness(parsed, record, &stats).or_else(|| stats.all_guarded.then_some(Weakness::Guarded))?;
-    Some(finding(
-        parsed,
-        function,
-        weakness.severity(),
-        weakness.message(Some(name), PY_EMPTY_FIX),
-    ))
+    Some(finding(parsed, function, weakness.message(Some(name), PY_EMPTY_FIX)))
 }
 
 fn evaluate_targets<'tree>(
@@ -149,14 +144,7 @@ fn empty_findings(parsed: &ParsedFile, targets: Vec<super::python_scope::PythonT
     let weakness = Weakness::Empty;
     targets
         .into_iter()
-        .map(|(_, function, name, _, _)| {
-            finding(
-                parsed,
-                function,
-                weakness.severity(),
-                weakness.message(Some(name), PY_EMPTY_FIX),
-            )
-        })
+        .map(|(_, function, name, _, _)| finding(parsed, function, weakness.message(Some(name), PY_EMPTY_FIX)))
         .collect()
 }
 

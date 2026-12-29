@@ -97,8 +97,8 @@ pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::test_file(
     "use mockall::mock;\n#[cfg(test)]\nmod tests {\n    mockall::mock! { pub InternalService {} }\n}\n",
 ));
 
-pub(super) fn warning(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
-    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, Severity::Warning, message)
+pub(super) fn error(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
+    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, Severity::Error, message)
 }
 
 fn mentions_mock(parsed: &ParsedFile) -> bool {

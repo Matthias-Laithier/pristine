@@ -27,13 +27,6 @@ pub(super) enum Weakness {
 }
 
 impl Weakness {
-    pub(super) fn severity(self) -> Severity {
-        match self {
-            Self::Empty => Severity::Error,
-            _ => Severity::Warning,
-        }
-    }
-
     pub(super) fn message(self, subject: Option<&str>, empty_fix: &str) -> String {
         let subject = subject.map_or_else(|| "test".to_string(), |name| format!("test '{name}'"));
         match self {
@@ -45,8 +38,8 @@ impl Weakness {
     }
 }
 
-pub(super) fn finding(parsed: &ParsedFile, node: Node<'_>, severity: Severity, message: impl Into<String>) -> Finding {
-    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, severity, message)
+pub(super) fn finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
+    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, Severity::Error, message)
 }
 
 pub(super) fn fast_callee<'a>(parsed: &'a ParsedFile, call: Node<'_>) -> Cow<'a, str> {

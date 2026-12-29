@@ -7,7 +7,7 @@ use crate::project::repository::manifests::Manifest;
 use crate::project::repository::tools::{Ecosystem, Role, TOOLS, tool};
 use crate::project::strictness::linting::shared::{Arguments, Probe, unverified_finding};
 use crate::project::strictness::python_strictness::PYTHON_PROBES;
-use crate::project::strictness::typescript_strictness::{TYPESCRIPT_PROBES, typescript_advisories};
+use crate::project::strictness::typescript_strictness::{TYPESCRIPT_PROBES, typescript_findings};
 use crate::reports::findings::{Finding, Severity};
 
 const ECOSYSTEMS: &[Ecosystem] = &[Ecosystem::Python, Ecosystem::JavaScript];
@@ -148,15 +148,15 @@ pub(crate) fn strict_type_checking(project: &Project) -> Vec<Finding> {
         .filter(|finding| seen.insert((*finding).clone()))
         .collect()
 }
-pub(crate) fn typescript_strict_advisories(project: &Project) -> Vec<Finding> {
+pub(crate) fn typescript_strict_findings(project: &Project) -> Vec<Finding> {
     let Some(_manifest) = project.root_manifest(Ecosystem::JavaScript) else {
         return Vec::new();
     };
     if !is_typescript(project, project.manifests(Ecosystem::JavaScript)) {
         return Vec::new();
     }
-    typescript_advisories(project)
+    typescript_findings(project)
         .into_iter()
-        .map(|(path, message)| Finding::code(project.shown(&path), 1, CHECK_ID, Severity::Warning, message))
+        .map(|(path, message)| Finding::code(project.shown(&path), 1, CHECK_ID, Severity::Error, message))
         .collect()
 }

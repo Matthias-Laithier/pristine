@@ -18,7 +18,6 @@ pub struct TriageSlice {
     pub end: usize,
     pub fix_counts: BTreeMap<String, usize>,
     pub verify_counts: BTreeMap<String, usize>,
-    pub errors: usize,
 }
 
 pub(super) struct ModuleGraph<'a> {

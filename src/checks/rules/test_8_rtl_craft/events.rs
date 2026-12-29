@@ -2,7 +2,7 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use super::support::{finding, unwrap_expression};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
 use crate::syntax::parsing::owned_nodes;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile};
@@ -101,7 +101,7 @@ fn callback_events(
         }
         if is_event_side_effect(parsed, inner, user_variables) {
             seen.insert(inner.start_byte());
-            findings.push(finding(parsed, inner, Severity::Error, WAITFOR_EVENT_MESSAGE));
+            findings.push(finding(parsed, inner, WAITFOR_EVENT_MESSAGE));
         }
     }
 }

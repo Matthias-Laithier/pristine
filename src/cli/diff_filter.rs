@@ -101,7 +101,7 @@ mod tests {
         assert!(keep("STR-2", 2) && !keep("STR-2", 3));
         assert!(keep("STR-3", 3) && !keep("STR-3", 8));
         assert!(keep("STR-4", 5) && !keep("STR-4", 2));
-        let gap = Finding::verification("other.rs", 1, "DEP-3", Severity::Warning, "gap");
+        let gap = Finding::verification("other.rs", 1, "DEP-3", Severity::Error, "gap");
         assert!(keep_diff_finding(&gap, &lines, &mut spans));
     }
 }

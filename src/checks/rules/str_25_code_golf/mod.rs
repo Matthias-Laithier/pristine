@@ -73,8 +73,8 @@ fn check_code_golf(parsed: &ParsedFile) -> Vec<Finding> {
     CHECK.visitor.run(parsed)
 }
 
-fn line_finding(parsed: &ParsedFile, line: usize, severity: Severity, message: impl Into<String>) -> Finding {
-    Finding::code(parsed.path.clone(), line, "STR-25", severity, message)
+fn line_finding(parsed: &ParsedFile, line: usize, message: impl Into<String>) -> Finding {
+    Finding::code(parsed.path.clone(), line, "STR-25", Severity::Error, message)
 }
 
 fn check_chunk(chunk: &[u8], long_line: &mut bool, dense: &mut bool) {
@@ -146,6 +146,6 @@ fn record_element_count(errors: &mut Errors, line: usize, count: usize) {
 fn ordered_findings(parsed: &ParsedFile, errors: Errors) -> Vec<Finding> {
     errors
         .into_iter()
-        .map(|(line, message)| line_finding(parsed, line, Severity::Error, message))
+        .map(|(line, message)| line_finding(parsed, line, message))
         .collect()
 }

@@ -1,7 +1,7 @@
 use super::{
     CHECK_ID, FUNCTION_KINDS, Finding, JSX_LANGUAGES, JSX_OPENING_KINDS, KEY_FIX, MIN_MAP_PARAMS, Node, ParsedFile,
-    RANDOM_KEY_CALLEES, RANDOM_KEY_PREFIX, RANDOM_KEY_SUFFIX, ScriptContext, Severity, callee_text, check_finding,
-    is_eligible, jsx_attr, named_children, owned_nodes,
+    RANDOM_KEY_CALLEES, RANDOM_KEY_PREFIX, RANDOM_KEY_SUFFIX, ScriptContext, callee_text, check_finding, is_eligible,
+    jsx_attr, named_children, owned_nodes,
 };
 fn second_param_name<'a>(parsed: &'a ParsedFile, callback: Node<'_>) -> Option<&'a str> {
     let params = callback.child_by_field_name("parameters")?;
@@ -95,7 +95,6 @@ fn random_key_findings(parsed: &ParsedFile, context: &ScriptContext<'_>) -> Vec<
                 check_finding!(
                     parsed,
                     *element,
-                    Severity::Error,
                     format!("{RANDOM_KEY_PREFIX}{callee}{RANDOM_KEY_SUFFIX}")
                 )
             })
@@ -114,7 +113,6 @@ fn callback_findings(parsed: &ParsedFile, callback: Node<'_>, index_name: &str) 
             check_finding!(
                 parsed,
                 element,
-                Severity::Error,
                 format!("uses array index '{index_name}' as React key; {KEY_FIX}")
             )
         })

@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::warning;
+use super::error;
 use crate::reports::findings::Finding;
 use crate::syntax::calls::{compact_str, has_unknown_argument};
 use crate::syntax::fields::{child_by_field_id, field_ids};
@@ -99,14 +99,14 @@ pub(super) fn python_discipline(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<
             .as_deref()
             .is_some_and(|name| MOCK_CONSTRUCTORS.contains(&name));
         if constructor && !has_mock_spec(parsed, &arguments) {
-            findings.push(warning(parsed, call, format!("unspecced '{callee}()'; {MOCK_FIX}")));
+            findings.push(error(parsed, call, format!("unspecced '{callee}()'; {MOCK_FIX}")));
             continue;
         }
         let Some(position) = patch_position(qualified.as_deref(), &callee) else {
             continue;
         };
         if !has_patch_spec(parsed, &arguments, position) {
-            findings.push(warning(parsed, call, format!("unspecced '{callee}()'; {PATCH_FIX}")));
+            findings.push(error(parsed, call, format!("unspecced '{callee}()'; {PATCH_FIX}")));
         }
     }
     findings

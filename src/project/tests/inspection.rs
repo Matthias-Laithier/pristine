@@ -23,7 +23,7 @@ fn current_repository_project_check_is_clean() {
     );
 }
 #[test]
-fn stale_contract_globs_are_warnings_in_contract_order() {
+fn stale_contract_globs_are_errors_in_contract_order() {
     let (_project, report) = inspect(&[
         (
             "pristine.toml",
@@ -38,15 +38,15 @@ fn stale_contract_globs_are_warnings_in_contract_order() {
         messages(&report, "PROJ-3"),
         vec![
             expected(
-                Severity::Warning,
+                Severity::Error,
                 "stale contract glob 'src/ghost/**' in boundaries.forbid matches no files in the repository"
             ),
             expected(
-                Severity::Warning,
+                Severity::Error,
                 "stale contract glob 'src/missing_features/*' in isolated matches no files in the repository"
             ),
             expected(
-                Severity::Warning,
+                Severity::Error,
                 "stale contract glob 'src/nowhere/**' in ownership.only_in matches no files in the repository"
             ),
         ]

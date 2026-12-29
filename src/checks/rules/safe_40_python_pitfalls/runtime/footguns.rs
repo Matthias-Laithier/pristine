@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::super::common::{
-    Bindings, call_arguments, callee_of, error, keyword_values, positional_arguments, qualified_call, tail, warning,
+    Bindings, call_arguments, callee_of, error, keyword_values, positional_arguments, qualified_call, tail,
 };
 use super::subprocess::subprocess_findings;
 use crate::reports::findings::Finding;
@@ -118,6 +118,6 @@ fn alembic_add_column_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec<F
             keywords.get("nullable").is_some_and(|value| value.kind() == "false")
                 && !keywords.contains_key("server_default")
         })
-        .map(|(call, _)| warning(parsed, CHECK_ID, line_of(call), ALEMBIC_NULLABLE_MSG))
+        .map(|(call, _)| error(parsed, CHECK_ID, line_of(call), ALEMBIC_NULLABLE_MSG))
         .collect()
 }

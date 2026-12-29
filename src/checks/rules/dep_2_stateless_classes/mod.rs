@@ -125,7 +125,7 @@ fn script_findings(parsed: &ParsedFile) -> Vec<Finding> {
                 parsed.path.clone(),
                 line_of(node),
                 CHECK_ID,
-                Severity::Warning,
+                Severity::Error,
                 MESSAGE.replace("{name}", name),
             )
         })

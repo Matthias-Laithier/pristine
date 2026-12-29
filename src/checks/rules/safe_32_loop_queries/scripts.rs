@@ -2,7 +2,7 @@ use crate::syntax::parsing::{owned_nodes, subtree_nodes};
 
 use super::script_calls::{classify_awaited_call, unbounded_find_many_findings};
 use crate::checks::boundaries::backend::common::{
-    Finding, LOOPS_CHECK_ID, Names, Node, ParsedFile, Severity, children, error, line_of, sorted, warning,
+    Finding, LOOPS_CHECK_ID, Names, Node, ParsedFile, children, error, line_of, sorted,
 };
 
 static LOOP_KINDS: &[&str] = &["for_statement", "for_in_statement", "while_statement"];
@@ -45,19 +45,15 @@ fn loop_findings(parsed: &ParsedFile, loop_node: Node<'_>) -> Vec<Finding> {
     let calls = owned_nodes(body, SCRIPT_STOP).into_iter().filter_map(awaited_call);
     let refs = calls.filter(|call| refs_loop_var(parsed, *call, &targets));
     refs.filter_map(|call| {
-        let (kind, severity) = classify_awaited_call(parsed, call)?;
-        Some(loop_finding(parsed, call, kind, severity))
+        let kind = classify_awaited_call(parsed, call)?;
+        Some(loop_finding(parsed, call, kind))
     })
     .collect()
 }
 
-fn loop_finding(parsed: &ParsedFile, call: Node<'_>, kind: &str, severity: Severity) -> Finding {
+fn loop_finding(parsed: &ParsedFile, call: Node<'_>, kind: &str) -> Finding {
     let message = format!("{kind} runs inside a loop over loop item (N+1); batch or parallelize the read");
-    let line = line_of(call);
-    if severity == Severity::Error {
-        return error(parsed, line, LOOPS_CHECK_ID, message);
-    }
-    warning(parsed, line, LOOPS_CHECK_ID, message)
+    error(parsed, line_of(call), LOOPS_CHECK_ID, message)
 }
 
 fn awaited_call(node: Node<'_>) -> Option<Node<'_>> {

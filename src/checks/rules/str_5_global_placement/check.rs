@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use crate::checks::core::placement::common::{finding, is_cfg_test_attribute, sorted_names};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::top_level_statements;
 use crate::syntax::{Language, ParsedFile, line_of};
@@ -59,7 +59,6 @@ fn check_binding<'tree>(binding: Node<'tree>, state: &mut ModuleState<'tree>) ->
             &state.parsed.path,
             line_of(binding),
             CHECK_ID,
-            Severity::Warning,
             MESSAGE.replace("{names}", &sorted_names(&names).join(", ")),
         )
     });
@@ -79,7 +78,6 @@ fn constant_finding(item: Node<'_>, parsed: &ParsedFile, started: bool, test_ite
         &parsed.path,
         line_of(item),
         CHECK_ID,
-        Severity::Warning,
         RUST_MESSAGE.replace("{names}", parsed.node_text(name)),
     ))
 }

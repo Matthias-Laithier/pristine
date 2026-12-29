@@ -84,7 +84,7 @@ fn candidate_finding(
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

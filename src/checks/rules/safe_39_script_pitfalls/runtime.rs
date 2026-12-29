@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::{CALLBACK_KINDS, CHECK_ID, constructor_name, method_name};
-use crate::checks::boundaries::execution_b::common::{SCRIPT_FUNCTION_KINDS, error, unwrap_parens, warning};
+use crate::checks::boundaries::execution_b::common::{SCRIPT_FUNCTION_KINDS, error, unwrap_parens};
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{line_of, owned_nodes, subtree_nodes};
 use crate::syntax::{ParsedFile, named_children};
@@ -93,7 +93,7 @@ pub(super) fn silent_catch_findings(parsed: &ParsedFile, calls: &[Node<'_>]) -> 
         .copied()
         .filter(|call| method_name(parsed, *call) == Some("catch") && !is_dynamic_import(parsed, *call))
         .filter(|call| is_silent_catch_handler(first_arg(*call)))
-        .map(|call| warning(parsed, CHECK_ID, line_of(call), SILENT_CATCH_MSG))
+        .map(|call| error(parsed, CHECK_ID, line_of(call), SILENT_CATCH_MSG))
         .collect()
 }
 
@@ -146,7 +146,7 @@ fn lost_cause_finding(parsed: &ParsedFile, node: Node<'_>, error_name: &str) -> 
         return None;
     }
     let message = format!("preserve the original error with '{{ cause: {error_name} }}' when wrapping exceptions");
-    Some(warning(parsed, CHECK_ID, line_of(node), message))
+    Some(error(parsed, CHECK_ID, line_of(node), message))
 }
 
 fn lost_cause_throws(parsed: &ParsedFile, body: Node<'_>, error_name: &str) -> Vec<Finding> {
@@ -173,7 +173,7 @@ pub(super) fn error_findings(parsed: &ParsedFile, catches: &[Node<'_>]) -> Vec<F
         }
         let error_name = parsed.node_text(parameter);
         if is_passthrough_catch(parsed, body, error_name) {
-            findings.push(warning(parsed, CHECK_ID, line_of(clause), PASSTHROUGH_MSG));
+            findings.push(error(parsed, CHECK_ID, line_of(clause), PASSTHROUGH_MSG));
         } else {
             findings.extend(lost_cause_throws(parsed, body, error_name));
         }

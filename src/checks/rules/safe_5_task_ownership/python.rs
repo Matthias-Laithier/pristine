@@ -6,7 +6,7 @@ use tree_sitter::Node;
 
 use super::CHECK_ID;
 use crate::checks::boundaries::execution_a::common::{self, compact, first_child_if, text};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::is_async;
 use crate::syntax::python_calls::qualified_callee;
@@ -32,7 +32,6 @@ pub(super) fn dropped_task(parsed: &ParsedFile, call: Node<'_>, bindings: &Pytho
     Some(common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Error,
         format!(
             "'{callee}(...)' creates a task and drops its reference; keep the task and await it, or spawn it in a TaskGroup"
         ),
@@ -164,7 +163,6 @@ pub(super) fn cancellation_finding(
     Some(common::check_finding!(
         parsed,
         line_of(clause),
-        Severity::Error,
         format!("'{head}' swallows the task's cancellation; re-raise it with a bare 'raise' after the cleanup"),
     ))
 }

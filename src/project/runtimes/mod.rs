@@ -27,7 +27,7 @@ fn unpinned(project: &Project, pin: &Pin) -> Vec<Finding> {
         project.shown(&manifest.path),
         1,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("the {runtime} version is not pinned; {locations}"),
     )]
 }
@@ -40,7 +40,7 @@ mod tests {
     use crate::project::tests_support::{TempProject, messages};
 
     #[test]
-    fn unpinned_runtimes_are_warnings() {
+    fn unpinned_runtimes_are_findings() {
         let project = TempProject::with_files(&[("pyproject.toml", "[project]\nname = \"app\"\n")]);
         assert_eq!(
             messages(&project, unpinned_runtimes),

@@ -42,7 +42,6 @@ fn render_options(args: &CheckArgs) -> RenderOptions<'_> {
         max: args.max,
         context: args.context,
         triage: &args.triage,
-        fail_on_warning: args.fail_on_warning,
         edges: None,
     }
 }

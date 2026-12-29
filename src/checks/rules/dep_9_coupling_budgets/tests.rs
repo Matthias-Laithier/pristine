@@ -54,11 +54,11 @@ fn hub_tree(deps: usize, importers: usize, hub: &str) -> Vec<(String, String)> {
     tree
 }
 #[test]
-fn fan_out_thresholds_allow_12_warn_13_and_error_21() {
+fn fan_out_thresholds_flag_over_target_and_hard_limit_errors() {
     assert!(check("dep9-ok", fan_out_tree(12, "src/orchestrator.ts")).is_empty());
-    let findings = check("dep9-warn", fan_out_tree(13, "src/orchestrator.ts"));
+    let findings = check("dep9-over-target", fan_out_tree(13, "src/orchestrator.ts"));
     assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
     assert_eq!(findings[0].path, "src/orchestrator.ts");
     assert_eq!(findings[0].line, 1);
     assert!(
@@ -66,7 +66,7 @@ fn fan_out_thresholds_allow_12_warn_13_and_error_21() {
             .message
             .contains("imports 13 internal modules (target 12, hard limit 20)")
     );
-    let findings = check("dep9-error", fan_out_tree(21, "src/orchestrator.ts"));
+    let findings = check("dep9-hard-limit", fan_out_tree(21, "src/orchestrator.ts"));
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].severity, Severity::Error);
     assert!(findings[0].message.contains("imports 21 internal modules"));
@@ -89,7 +89,7 @@ fn flags_python_fan_out_over_target() {
     let findings = check("dep9-python", files);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].path, "pkg/orchestrator.py");
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
     assert!(findings[0].message.contains("imports 13 internal modules"));
 }
 #[test]
@@ -97,7 +97,7 @@ fn flags_unstable_hub() {
     let findings = check("dep9-unstable", hub_tree(5, 8, "hub"));
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].path, "src/hub.ts");
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
     assert!(
         findings[0]
             .message

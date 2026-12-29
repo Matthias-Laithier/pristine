@@ -37,7 +37,7 @@ fn flags_two_disconnected_feature_clusters() {
     let (repo, paths) = fixture("features", &files);
     let findings = check_feature_cohesion_at(&paths, repo.root());
     assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
 }
 
 #[test]

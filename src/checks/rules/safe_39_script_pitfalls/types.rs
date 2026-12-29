@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::CHECK_ID;
-use crate::checks::boundaries::execution_b::common::{error, warning};
+use crate::checks::boundaries::execution_b::common::error;
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::line_of;
 use crate::syntax::{Language, ParsedFile, named_children};
@@ -28,7 +28,7 @@ fn enum_namespace_findings(parsed: &ParsedFile, runtime_ts: &[Node<'_>]) -> Vec<
                 .parent()
                 .is_some_and(|parent| parent.kind() == "ambient_declaration")
         })
-        .map(|node| warning(parsed, CHECK_ID, line_of(node), ENUM_MSG))
+        .map(|node| error(parsed, CHECK_ID, line_of(node), ENUM_MSG))
         .collect()
 }
 
@@ -115,7 +115,7 @@ fn is_exempt_object_cast(parsed: &ParsedFile, object: Node<'_>, target: Node<'_>
 fn object_cast_finding(parsed: &ParsedFile, node: Node<'_>, expression: Node<'_>, target: Node<'_>) -> Option<Finding> {
     let casts_object = node.kind() == "as_expression" && expression.kind() == "object";
     (casts_object && !is_exempt_object_cast(parsed, expression, target))
-        .then(|| warning(parsed, CHECK_ID, line_of(node), OBJECT_AS_MSG))
+        .then(|| error(parsed, CHECK_ID, line_of(node), OBJECT_AS_MSG))
 }
 
 fn assertion_node_findings(parsed: &ParsedFile, node: Node<'_>) -> Vec<Finding> {

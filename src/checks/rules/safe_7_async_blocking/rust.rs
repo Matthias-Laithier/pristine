@@ -5,7 +5,7 @@ use super::rust_runtime::{TOKIO_RUNTIME_CREATORS, block_on_finding};
 use crate::checks::boundaries::execution_a::common::{self, compact};
 use crate::checks::boundaries::execution_a::rust_imports::{RustResolver, call_function_node, is_non_production};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::is_async;
 use crate::syntax::{ParsedFile, line_of};
 
@@ -136,7 +136,7 @@ impl<'a> RustBlockingVisitor<'a> {
         }
         let callee = compact(parsed, call.child_by_field_name("function"));
         let message = blocking_message(&callee, kind);
-        Some(common::check_finding!(parsed, line_of(call), Severity::Error, message))
+        Some(common::check_finding!(parsed, line_of(call), message))
     }
 }
 

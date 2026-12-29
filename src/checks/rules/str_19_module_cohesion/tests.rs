@@ -76,7 +76,7 @@ fn skips_empty_and_excluded_targets() {
 }
 
 #[test]
-fn flags_python_symbol_groups_with_warning_severity() {
+fn flags_python_symbol_groups_as_errors() {
     let files = python_files(
         "mixed",
         &module(&["a", "b"]),
@@ -88,7 +88,7 @@ fn flags_python_symbol_groups_with_warning_severity() {
     let (repo, paths) = owned_fixture("cohesion-python", &files);
     let findings = run(&repo, &paths);
     assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
     assert_eq!(
         findings[0].message,
         "module 'src/shared/mixed.py' holds 2 unrelated symbol groups used by disjoint directories; split into focused modules"
@@ -181,7 +181,7 @@ fn flags_typescript_mixed_concerns() {
     let findings = run(&repo, &paths);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].path, "src/shared/mixed.ts");
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
 }
 
 #[test]

@@ -107,7 +107,7 @@ fn rust_loops_cover_diesel_tokio_postgres_redis_pipeline_materialization_and_tx(
     assert!(rust(loops, DIESEL_REDIS_LOOPS_NEGATIVE).is_empty());
     assert_eq!(
         lines_and_severities(&rust(loops, ROUTE_MATERIALIZATION)),
-        [(5, Severity::Warning), (6, Severity::Warning), (12, Severity::Warning),]
+        [(5, Severity::Error), (6, Severity::Error), (12, Severity::Error),]
     );
     assert_eq!(
         lines_and_severities(&rust(loops, SQLX_TRANSACTIONS)),

@@ -74,17 +74,11 @@ fn exempts_quickcheck_outcomes_and_expected_test_cases() {
 }
 
 #[test]
-fn warns_on_ignored_known_fallible_setup_and_exempts_cleanup_and_checked_calls() {
+fn flags_ignored_known_fallible_setup_and_exempts_cleanup_and_checked_calls() {
     let found = run(&parse("src/lib.rs", IGNORED_SETUP_FIXTURE, Language::Rust));
     assert_eq!(
         lines(&found),
-        [
-            (6, "warning"),
-            (7, "warning"),
-            (8, "warning"),
-            (9, "warning"),
-            (27, "warning")
-        ]
+        [(6, "error"), (7, "error"), (8, "error"), (9, "error"), (27, "error")]
     );
     assert!(
         found
@@ -94,6 +88,6 @@ fn warns_on_ignored_known_fallible_setup_and_exempts_cleanup_and_checked_calls()
     let quickcheck = "#[quickcheck]\nfn prop(p: std::path::PathBuf) {\n    let _ = fs::write(&p, \"x\");\n}\n";
     assert_eq!(
         lines(&run(&parse("src/lib.rs", quickcheck, Language::Rust))),
-        [(2, "error"), (3, "warning")]
+        [(2, "error"), (3, "error")]
     );
 }

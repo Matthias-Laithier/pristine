@@ -19,7 +19,7 @@ fn reports_python_item_and_collection_mutations() {
     ] {
         let found = mutation("orders.py", source, Language::Python);
         assert_eq!(lines(&found), [2], "{source}");
-        assert_eq!(found[0].severity, Severity::Warning);
+        assert_eq!(found[0].severity, Severity::Error);
     }
 }
 

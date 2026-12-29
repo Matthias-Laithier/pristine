@@ -95,7 +95,7 @@ pub fn resolve_local_relative(
     ))
 }
 pub fn unverified_finding(project: &Project, path: &str, message: impl Into<String>) -> Finding {
-    Finding::verification(project.shown(path), 1, CHECK_ID, Severity::Warning, message.into())
+    Finding::verification(project.shown(path), 1, CHECK_ID, Severity::Error, message.into())
 }
 pub(crate) fn error_finding(project: &Project, path: &str, message: impl Into<String>) -> Finding {
     Finding::code(project.shown(path), 1, CHECK_ID, Severity::Error, message)

@@ -88,7 +88,7 @@ fn flags_json_encoders_and_field_default_none() {
                   \x20   ok_val: int = Field(default=0, ge=0)\n";
     assert_eq!(
         found(&parse("items.py", source)),
-        vec![(4, Severity::Warning), (5, Severity::Error), (6, Severity::Error)]
+        vec![(4, Severity::Error), (5, Severity::Error), (6, Severity::Error)]
     );
 }
 
@@ -99,7 +99,7 @@ fn flags_model_construct_outside_tests() {
                   \x20   name: str\n\
                   def build(payload: dict[str, object]) -> User:\n\
                   \x20   return User.model_construct(**payload)\n";
-    assert_eq!(found(&parse("service.py", source)), vec![(5, Severity::Warning)]);
+    assert_eq!(found(&parse("service.py", source)), vec![(5, Severity::Error)]);
     let test = ParsedFile::parse(
         "tests/test_service.py".to_string(),
         Language::Python,

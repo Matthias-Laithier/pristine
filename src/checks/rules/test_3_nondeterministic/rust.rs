@@ -65,7 +65,7 @@ fn rust_global_state_finding(parsed: &ParsedFile, node: Node<'_>, callee: &str) 
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("test mutates process-global state through '{callee}()'; {RUST_GLOBAL_STATE_FIX}"),
     )
 }

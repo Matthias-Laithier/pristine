@@ -56,11 +56,11 @@ fn run(ids: Vec<i32>) {
 fn reqwest_module_and_blocking_imports_enable_http_loop_detection() {
     assert_eq!(
         lines_and_severities(&rust(loops, REQWEST_MODULE_IMPORTS)),
-        [(4, Severity::Warning)]
+        [(4, Severity::Error)]
     );
     assert_eq!(
         lines_and_severities(&rust(loops, REQWEST_BLOCKING_IMPORT)),
-        [(4, Severity::Warning)]
+        [(4, Severity::Error)]
     );
 }
 

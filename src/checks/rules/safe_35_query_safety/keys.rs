@@ -1,7 +1,7 @@
 use super::props::{bound_names, first_object_props, fn_local_patterns, pattern_names, refs};
 use super::{
     FN_VALUE_KINDS, FUNCTION_KINDS, Finding, IDENT_KINDS, KEY_FIX, Names, Node, ParsedFile, Props, QUERY_CALLS,
-    ScriptContext, Severity, WATERFALL_FIX, callee_text, owned, query_finding, scope_role, tail,
+    ScriptContext, WATERFALL_FIX, callee_text, owned, query_finding, scope_role, tail,
 };
 fn missing_key<'a>(parsed: &'a ParsedFile, call: Node<'a>, props: &Props<'a>, scoped: &Names<'a>) -> Option<Finding> {
     let key_node = props.get("queryKey").copied()?;
@@ -28,7 +28,6 @@ fn missing_key<'a>(parsed: &'a ParsedFile, call: Node<'a>, props: &Props<'a>, sc
         query_finding(
             parsed,
             call,
-            Severity::Error,
             format!("queryFn uses {} missing from queryKey; {KEY_FIX}", missing.join(", ")),
         )
     })
@@ -106,7 +105,6 @@ fn record_query_call<'a>(
             findings.push(query_finding(
                 cx.parsed,
                 node,
-                Severity::Warning,
                 format!("independent serial useSuspenseQuery; {WATERFALL_FIX}"),
             ));
         }

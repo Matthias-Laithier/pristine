@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::super::common::{base_name, expression_head, tail, warning};
+use super::super::common::{base_name, error, expression_head, tail};
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{is_async, is_docstring, line_of};
 use crate::syntax::{NESTED_SCOPE_KINDS, ParsedFile, named_children};
@@ -127,7 +127,7 @@ pub(in super::super) fn cargo_cult_async_findings(parsed: &ParsedFile, functions
                 let message = format!(
                     "async function '{name}' contains no await, async for, async with, or yield; define it as a regular function"
                 );
-                warning(parsed, CHECK_ID, line_of(function), message)
+                error(parsed, CHECK_ID, line_of(function), message)
             })
         })
         .collect()

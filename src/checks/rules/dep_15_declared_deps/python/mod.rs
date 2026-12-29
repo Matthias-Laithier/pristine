@@ -49,7 +49,7 @@ fn context(
         .clone()
 }
 
-fn import_issue(raw_module: &str, context: &PyContext) -> Option<(Severity, String)> {
+fn import_issue(raw_module: &str, context: &PyContext) -> Option<String> {
     let normalized = norm_pkg(raw_module);
     if context.deps.local.contains(&normalized)
         || context.nearby.contains(&normalized)
@@ -58,16 +58,16 @@ fn import_issue(raw_module: &str, context: &PyContext) -> Option<(Severity, Stri
         return None;
     }
     if matches_declared(&normalized, &context.deps.dev) {
-        let message = format!(
+        return Some(format!(
             "production code imports dev dependency '{raw_module}'; move it to [project.dependencies] or remove it"
-        );
-        return Some((Severity::Error, message));
+        ));
     }
     if context.deps.runtime.is_empty() {
         return None;
     }
-    let message = format!("imports undeclared Python package '{raw_module}' not listed in pyproject.toml");
-    Some((Severity::Warning, message))
+    Some(format!(
+        "imports undeclared Python package '{raw_module}' not listed in pyproject.toml"
+    ))
 }
 
 fn root_may_report(root: &str) -> bool {
@@ -120,8 +120,8 @@ fn findings_from_roots<'a>(
         if raw_module.is_empty() || STDLIB.contains(raw_module) || !seen.insert(raw_module) {
             continue;
         }
-        if let Some((severity, message)) = import_issue(raw_module, context) {
-            findings.push(Finding::code(path, line, CHECK_ID, severity, message));
+        if let Some(message) = import_issue(raw_module, context) {
+            findings.push(Finding::code(path, line, CHECK_ID, Severity::Error, message));
         }
     }
     findings

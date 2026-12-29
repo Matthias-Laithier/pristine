@@ -14,7 +14,7 @@ use crate::imports::barrels::{PACKAGE_INIT, SCRIPT_INDEX_NAMES, is_pure_barrel_s
 use crate::imports::edges::{SourceFile, cwd_realpath};
 use crate::imports::paths::basename;
 use crate::imports::repository::graph::build_import_graph_arc_at;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 
 use graph::{
     Neighbors, Nodes, Outgoing, candidate_dirs, clusters_of, dense_dirs, dir_of_path, edge_inits, outgoing_graph,
@@ -24,7 +24,6 @@ use traversal::active_neighbors;
 const CHECK_ID: &str = "STR-12";
 const MIN_CLUSTER_SIZE: usize = 2;
 const MIN_CLUSTERS: usize = 2;
-const ERROR_CLUSTERS: usize = 3;
 const PARALLEL_BARREL_THRESHOLD: usize = 8;
 
 pub const CHECK: PathCheck = PathCheck {
@@ -35,8 +34,7 @@ pub const CHECK: PathCheck = PathCheck {
     title: "Mixed Features in Directory",
     summary: concat!(
         "Non-exempt directories holding two or more disconnected multi-file import clusters (excluding pure ",
-        "barrel re-export files), proving separate features live flat in the same folder. Warning for 2 groups, ",
-        "error for 3 or more."
+        "barrel re-export files), proving separate features live flat in the same folder."
     ),
     run: check_feature_cohesion,
 };
@@ -100,17 +98,11 @@ fn build_finding<'a>(
         .map(|cluster| group_names(cluster))
         .collect::<Vec<_>>()
         .join(", ");
-    let severity = if clusters.len() >= ERROR_CLUSTERS {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
     let path = files.iter().copied().filter(|path| checked.contains(*path)).min()?;
     Some(finding(
         path,
         1,
         CHECK_ID,
-        severity,
         format!(
             "directory '{directory}' holds {} disconnected feature groups {groups}; move each feature into its own subdirectory",
             clusters.len()

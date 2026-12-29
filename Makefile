@@ -39,5 +39,5 @@ test: binaries
 	uv run python -m pytest -q tests benchmarks/tests
 
 selfcheck: binaries
-	target/release/pristine check src build.rs tests benchmarks --fail-on-warning
+	target/release/pristine check src build.rs tests benchmarks
 	target/release/pristine project .

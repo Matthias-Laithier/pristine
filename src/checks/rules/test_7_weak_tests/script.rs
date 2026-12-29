@@ -93,12 +93,7 @@ fn evaluate_script_callback(parsed: &ParsedFile, callback: Node<'_>, evidence: &
     let weakness = callback_evidence
         .weakness(parsed)
         .or_else(|| callback_evidence.all_guarded().then_some(Weakness::Guarded))?;
-    Some(finding(
-        parsed,
-        callback,
-        weakness.severity(),
-        weakness.message(None, SCRIPT_EMPTY_FIX),
-    ))
+    Some(finding(parsed, callback, weakness.message(None, SCRIPT_EMPTY_FIX)))
 }
 
 pub(super) fn is_script_candidate(parsed: &ParsedFile) -> bool {

@@ -1,4 +1,4 @@
-use super::super::{error_finding, warning_finding};
+use super::super::error_finding;
 use super::call_hints::CallHints;
 use crate::checks::boundaries::data_flow::common::extend_findings;
 use crate::reports::findings::Finding;
@@ -40,7 +40,7 @@ fn pair_finding(parsed: &ParsedFile, pair: Node<'_>, key: &str) -> Option<Findin
         ));
     }
     if matches!(key, "httpOnly" | "secure") && in_cookie_call(parsed, pair) {
-        return Some(warning_finding(parsed, pair, COOKIE_MSG.replace("{}", key)));
+        return Some(error_finding(parsed, pair, COOKIE_MSG.replace("{}", key)));
     }
     None
 }

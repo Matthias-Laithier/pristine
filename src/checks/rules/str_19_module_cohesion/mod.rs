@@ -22,7 +22,7 @@ pub const CHECK: PathCheck = PathCheck {
     title: "Mixed-Concern Modules",
     summary: concat!(
         "Production modules with 4+ public top-level symbols whose intra-file and co-import graph splits into ",
-        "2+ multi-symbol clusters consumed by disjoint directories (warning for 2 groups, error for 3+)."
+        "2+ multi-symbol clusters consumed by disjoint directories."
     ),
     run: check_module_cohesion,
 };

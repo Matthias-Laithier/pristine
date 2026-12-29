@@ -24,13 +24,7 @@ fn flags_fragile_dom_queries_and_allows_accessible_queries() {
     let findings = run(&parse("src/Button.test.tsx", source, Language::Tsx));
     assert_eq!(
         lines(&findings),
-        [
-            (4, "warning"),
-            (5, "warning"),
-            (6, "warning"),
-            (7, "warning"),
-            (8, "warning")
-        ]
+        [(4, "error"), (5, "error"), (6, "error"), (7, "error"), (8, "error")]
     );
     assert!(findings.iter().all(|finding| finding.check_id == "TEST-8"));
 }
@@ -77,7 +71,7 @@ fn flags_only_whole_dom_snapshots() {
     );
     assert_eq!(
         flagged("src/Button.test.tsx", source, Language::Tsx),
-        [(4, "warning"), (5, "warning"), (6, "warning"), (7, "warning")]
+        [(4, "error"), (5, "error"), (6, "error"), (7, "error")]
     );
 }
 

@@ -18,7 +18,6 @@ SUMMARY_KEYS = (
     "verification_failures",
     "missing_paths",
     "errors",
-    "warnings",
 )
 INCOMPLETE = 3
 VALID_EXIT_CODES = frozenset({0, 1, INCOMPLETE})

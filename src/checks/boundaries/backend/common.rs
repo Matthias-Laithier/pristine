@@ -171,9 +171,6 @@ pub fn attribute_call<'a>(parsed: &'a ParsedFile, call: Node<'a>) -> Option<(Nod
 pub fn error(parsed: &ParsedFile, line: usize, check_id: &str, message: impl Into<String>) -> Finding {
     Finding::code(parsed.path.clone(), line, check_id, Severity::Error, message)
 }
-pub fn warning(parsed: &ParsedFile, line: usize, check_id: &str, message: impl Into<String>) -> Finding {
-    Finding::code(parsed.path.clone(), line, check_id, Severity::Warning, message)
-}
 pub fn sorted(mut findings: Vec<Finding>) -> Vec<Finding> {
     if findings.len() > 1 {
         findings.sort_by_key(|finding| finding.line);

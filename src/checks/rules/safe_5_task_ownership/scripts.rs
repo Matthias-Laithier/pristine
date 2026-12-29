@@ -4,7 +4,7 @@ use super::CHECK_ID;
 use crate::checks::boundaries::execution_a::common::{self, Bindings};
 use crate::checks::definitions::FileVisitor;
 use crate::clients::script_calls::{ScriptScopes, script_bindings};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 const SCRIPT_ASYNC_PREFIXES: &[&str] = &[
@@ -68,7 +68,6 @@ fn operation_finding(
     Some(common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Error,
         format!(
             "'{}(...)' drops a known asynchronous operation; await, return, or retain and handle its promise",
             common::compact(parsed, call.child_by_field_name("function"))

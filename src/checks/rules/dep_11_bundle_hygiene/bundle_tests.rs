@@ -61,7 +61,7 @@ fn flags_anonymous_default_components_in_jsx_and_tsx() {
         ),
     ];
     for (path, source, line) in cases {
-        assert_eq!(lines(&run(path, source)), [(line, Severity::Warning)]);
+        assert_eq!(lines(&run(path, source)), [(line, Severity::Error)]);
     }
 }
 #[test]
@@ -86,8 +86,8 @@ fn flags_mixed_component_and_non_component_exports_in_jsx_tsx() {
         "export function Card() { return <div />; }\nexport function CardBody() { return <div />; }\n";
     let pure_helpers = "export const API_URL = '/api';\nexport function helper() { return 1; }\n";
     let cases = [
-        ("src/Button.tsx", mixed_cva, vec![(1, Severity::Warning)]),
-        ("src/Auth.tsx", mixed_hook, vec![(1, Severity::Warning)]),
+        ("src/Button.tsx", mixed_cva, vec![(1, Severity::Error)]),
+        ("src/Auth.tsx", mixed_hook, vec![(1, Severity::Error)]),
         ("src/Card.tsx", pure_components, vec![]),
         ("src/helpers.tsx", pure_helpers, vec![]),
         ("src/helpers.ts", mixed_hook, vec![]),

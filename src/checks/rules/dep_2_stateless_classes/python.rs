@@ -159,7 +159,7 @@ fn class_finding<'a>(
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         MESSAGE.replace("{name}", name),
     ))
 }

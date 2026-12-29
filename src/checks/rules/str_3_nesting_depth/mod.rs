@@ -39,7 +39,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         anchor: FindingScope::EnclosingFunction,
         title: "Nesting Depth",
         summary: concat!(
-            "Control-flow nesting depth per function (target 2, hard limit 3); else-if adds no level, a ",
+            "Control-flow nesting depth per function; flags depth above 2. Else-if adds no level, a ",
             "comprehension or lambda adds one."
         ),
         languages: CheckLanguages::All,

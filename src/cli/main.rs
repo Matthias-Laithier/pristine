@@ -56,7 +56,6 @@ pub fn run_project(args: ProjectArgs) -> i32 {
         max: args.max,
         context: false,
         triage: "density",
-        fail_on_warning: args.fail_on_warning,
         edges: None,
     };
     print_report(inspect_project(&args.path), options)

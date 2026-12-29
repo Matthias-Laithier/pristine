@@ -5,7 +5,7 @@ use crate::checks::boundaries::frontend_a::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, named_children};
 use rules::check_vite_tailwind;
 use tree_sitter::Node;
@@ -68,7 +68,7 @@ mod tests {
             "g-[${hex}]`}>{VITE_API_SECRET}{tok}{key}</div>;\n}\n",
         );
         let findings = run("SecretCard.tsx", source);
-        let mut lines: Vec<(usize, Severity)> = lines(&findings);
+        let mut lines = lines(&findings);
         lines.sort();
         assert_eq!(lines, [(2, E), (3, E), (5, E), (6, E)]);
     }

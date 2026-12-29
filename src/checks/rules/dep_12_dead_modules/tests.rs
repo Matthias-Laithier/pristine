@@ -17,7 +17,7 @@ fn cargo_workspace_member_mod_declarations_are_reachable() {
     );
     let paths = repo.code_paths();
     let findings = run_at(&paths, &paths, &repo.current);
-    assert_locations(&findings, &[("axum-macros/src/dead.rs", 1, Severity::Warning)]);
+    assert_locations(&findings, &[("axum-macros/src/dead.rs", 1, Severity::Error)]);
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn rust_test_support_and_non_production_files_are_exempt() {
     );
     let paths = repo.code_paths();
     let findings = run_at(&paths, &paths, &repo.current);
-    assert_locations(&findings, &[("src/dead.rs", 1, Severity::Warning)]);
+    assert_locations(&findings, &[("src/dead.rs", 1, Severity::Error)]);
 }
 
 #[test]

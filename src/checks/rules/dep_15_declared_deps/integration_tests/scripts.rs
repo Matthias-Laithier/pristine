@@ -18,8 +18,8 @@ static SCRIPT_CASES: &[RepoCase<'static>] = cases![
         ],
         &[
             ("src/app.tsx", 5, Severity::Error),
-            ("src/app.tsx", 7, Severity::Warning),
-            ("src/app.tsx", 8, Severity::Warning),
+            ("src/app.tsx", 7, Severity::Error),
+            ("src/app.tsx", 8, Severity::Error),
         ],
     ),
     "dep15-aliases" => (fixtures![

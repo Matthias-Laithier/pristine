@@ -7,7 +7,7 @@ use crate::checks::boundaries::execution_a::rust_imports::{
     RustResolver, call_function_node, chain_methods, is_non_production,
 };
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 const REQWEST_FIX: &str = "use reqwest::Client::builder().timeout(...) and reuse the configured client";
@@ -124,7 +124,6 @@ fn unbounded_call_finding<'a>(
     Some(common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Error,
         format!("'{callee}' runs without a timeout or deadline; {fix}"),
     ))
 }

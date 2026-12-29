@@ -4,7 +4,7 @@ use super::contract::{ANY_FIX, ASSERTION_FIX, ASSERTION_PART_COUNT, CAST_FIX, es
 use super::suppressions::comment_suppression_finding;
 use crate::checks::core::values::{has_keyword, last_named_child};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, kind_id_for, named_children};
 
 pub(super) const SCRIPT_VISITOR_KINDS: &[&str] = &[
@@ -114,24 +114,21 @@ impl ScriptVisitor {
         if double_assertion_through_unknown(parsed, self.ids, node) {
             let message =
                 format!("double assertion through 'unknown' asserts a type the checker cannot verify; {CAST_FIX}");
-            self.double_findings
-                .push(escape_finding(parsed, node, Severity::Warning, message));
+            self.double_findings.push(escape_finding(parsed, node, message));
         }
     }
 
     fn visit_any(&mut self, parsed: &ParsedFile, node: Node<'_>) {
         if self.check_any && parsed.node_text(node) == "any" {
             let message = format!("'any' type; {ANY_FIX}");
-            self.any_findings
-                .push(escape_finding(parsed, node, Severity::Error, message));
+            self.any_findings.push(escape_finding(parsed, node, message));
         }
     }
 
     fn visit_non_null(&mut self, parsed: &ParsedFile, node: Node<'_>) {
         if self.check_non_null {
             let message = format!("non-null assertion '{}'; {ASSERTION_FIX}", parsed.node_text(node));
-            self.non_null_findings
-                .push(escape_finding(parsed, node, Severity::Warning, message));
+            self.non_null_findings.push(escape_finding(parsed, node, message));
         }
     }
 }

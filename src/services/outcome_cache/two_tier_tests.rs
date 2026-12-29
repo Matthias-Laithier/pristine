@@ -136,10 +136,10 @@ fn every_finding_shape_survives_a_compact_round_trip() {
     fs::write(root.join("data.bin"), "binary\n").unwrap();
     let findings = vec![
         Finding::code("app.py", 1, "STR-1", Severity::Error, "file has 210 lines"),
-        Finding::code("app.py", 2, "STR-1", Severity::Warning, "file has 205 lines"),
-        Finding::verification("app.py", 3, "DEP-3", Severity::Warning, "import cycle"),
+        Finding::code("app.py", 2, "STR-1", Severity::Error, "file has 205 lines"),
+        Finding::verification("app.py", 3, "DEP-3", Severity::Error, "import cycle"),
         Finding::verification("app.py", 4, "DEP-3", Severity::Error, "import cycle"),
-        Finding::code("elsewhere.py", 5, "STR-4", Severity::Warning, "comment below code"),
+        Finding::code("elsewhere.py", 5, "STR-4", Severity::Error, "comment below code"),
     ];
     let checked = Outcome::checked(CheckedOutcome::new(findings));
     let mut cache = opened(root, "toolchain-a");

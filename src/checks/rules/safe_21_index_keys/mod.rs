@@ -6,7 +6,7 @@ use crate::checks::boundaries::frontend_a::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::owned_nodes;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, named_children};
 use rules::check_index_keys;

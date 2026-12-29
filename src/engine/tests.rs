@@ -20,7 +20,7 @@ fn lookup(cache: &Option<OutcomeCache>, files: &[String], need_facts: bool) -> L
 
 fn seed_cached_app(root: &Path) -> Outcome {
     fs::write(root.join("app.py"), "import os\n").unwrap();
-    let mut checked = CheckedOutcome::new(vec![Finding::code("app.py", 1, "STR-1", Severity::Warning, "long")]);
+    let mut checked = CheckedOutcome::new(vec![Finding::code("app.py", 1, "STR-1", Severity::Error, "long")]);
     checked.py_imports.push((1, 0, "os".to_string(), Vec::new()));
     let expected = Outcome::checked(checked);
     let mut cache = OutcomeCache::with_cwd_and_fingerprint(root, root, root.join("cache"), "toolchain-a");

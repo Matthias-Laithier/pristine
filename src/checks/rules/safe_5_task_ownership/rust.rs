@@ -6,7 +6,7 @@ use super::rust_futures::{CallMatch, classify_free_call};
 use crate::checks::boundaries::execution_a::common::{self, compact};
 use crate::checks::boundaries::execution_a::rust_imports::{RustResolver, call_function_node, is_wildcard_let_value};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 const DROPPED_SPAWN_MSG: &str = "drops the spawned handle; retain and join/await or abort it, or detach it explicitly";
@@ -45,12 +45,7 @@ fn is_discarded_expr(resolver: &RustResolver<'_>, mut expr: Node<'_>) -> bool {
 
 fn dropped_finding(parsed: &ParsedFile, call: Node<'_>, detail: &str) -> Finding {
     let callee = compact(parsed, call.child_by_field_name("function"));
-    common::check_finding!(
-        parsed,
-        line_of(call),
-        Severity::Error,
-        format!("'{callee}(...)' {detail}")
-    )
+    common::check_finding!(parsed, line_of(call), format!("'{callee}(...)' {detail}"))
 }
 
 fn dropped_timeout_call(resolver: &RustResolver<'_>, call: Node<'_>) -> Option<Finding> {
@@ -114,7 +109,6 @@ fn dropped_async_block(resolver: &RustResolver<'_>, block: Node<'_>) -> Option<F
         common::check_finding!(
             resolver.parsed(),
             line_of(block),
-            Severity::Error,
             "async block is dropped without being awaited or spawned; await or spawn the future",
         )
     })

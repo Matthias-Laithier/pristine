@@ -23,7 +23,7 @@ fn enforces_file_count_thresholds_and_routing_exemption() {
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].severity, Severity::Error);
     assert!(findings[0].message.contains("16 code files"));
-    for (count, expected) in [(8, None), (9, Some(Severity::Warning)), (15, Some(Severity::Warning))] {
+    for (count, expected) in [(8, None), (9, Some(Severity::Error)), (15, Some(Severity::Error))] {
         let paths = numbered(&format!("billing/case{count}/ledger"), count, "py");
         let findings = run(&repo, &paths, "VALUE = 1\n");
         assert_eq!(

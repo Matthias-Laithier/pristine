@@ -39,7 +39,7 @@ const CHAIN_CASES: &[Case] = &[
         "route.js",
         JS,
         "switch (k) { case 'a': a(); break; case Kind.B: case 3: b(); break; case 4: c(); }",
-        &[(1, "warning")],
+        &[(1, "error")],
     ),
     (
         "route.js",

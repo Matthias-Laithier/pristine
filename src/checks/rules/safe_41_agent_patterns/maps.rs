@@ -1,6 +1,6 @@
 use super::state::{inside_component, is_component};
 use super::{
-    Finding, FxHashSet, IMPERATIVE_DOM_MSG, JSX_MAP_MSG, MIN_JSX_MAP_PROPS, Node, ParsedFile, ScriptContext, Severity,
+    Finding, FxHashSet, IMPERATIVE_DOM_MSG, JSX_MAP_MSG, MIN_JSX_MAP_PROPS, Node, ParsedFile, ScriptContext,
     agent_finding, callee_text, enclosing_body_function, jsx_prop_count, outer_nodes, parent_member_call, text,
     unwrap_parens,
 };
@@ -47,7 +47,7 @@ fn collect_map_object<'a>(cx: &ScriptContext<'a>, object: Node<'a>, maps: &mut L
         return None;
     }
     if immediately_indexed(object) {
-        return Some(agent_finding(parsed, object, Severity::Warning, JSX_MAP_MSG));
+        return Some(agent_finding(parsed, object, JSX_MAP_MSG));
     }
     let name = assigned_map_name(parsed, object);
     if !name.is_empty() {
@@ -83,7 +83,7 @@ fn indexed_map_finding<'a>(
     let object = maps.get(&key).copied()?;
     flagged
         .insert(object.id())
-        .then(|| agent_finding(parsed, object, Severity::Warning, JSX_MAP_MSG))
+        .then(|| agent_finding(parsed, object, JSX_MAP_MSG))
 }
 
 pub(super) fn jsx_map_findings<'a>(cx: &ScriptContext<'a>) -> Vec<Finding> {
@@ -105,26 +105,25 @@ fn is_focus_call(parsed: &ParsedFile, call: Node<'_>) -> bool {
         .is_some_and(|(member, _)| text(parsed, member.child_by_field_name("property")) == "focus")
 }
 
-fn dom_call_severity(parsed: &ParsedFile, call: Node<'_>) -> Option<Severity> {
+fn is_flagged_dom_call(parsed: &ParsedFile, call: Node<'_>) -> bool {
     let callee = callee_text(parsed, call);
     if callee == "document.body.appendChild" {
-        return Some(Severity::Error);
+        return true;
     }
     if !matches!(
         callee.as_ref(),
         "document.getElementById" | "document.querySelector" | "document.querySelectorAll"
     ) {
-        return None;
+        return false;
     }
-    if callee == "document.getElementById" && is_focus_call(parsed, call) {
-        return None;
-    }
-    Some(Severity::Warning)
+    !(callee == "document.getElementById" && is_focus_call(parsed, call))
 }
 
 fn dom_call_finding<'a>(cx: &ScriptContext<'a>, call: Node<'a>) -> Option<Finding> {
-    let severity = dom_call_severity(cx.parsed, call)?;
-    inside_component(cx, call).then(|| agent_finding(cx.parsed, call, severity, IMPERATIVE_DOM_MSG))
+    if !is_flagged_dom_call(cx.parsed, call) || !inside_component(cx, call) {
+        return None;
+    }
+    Some(agent_finding(cx.parsed, call, IMPERATIVE_DOM_MSG))
 }
 
 fn inner_html_finding<'a>(cx: &ScriptContext<'a>, assignment: Node<'a>) -> Option<Finding> {
@@ -132,7 +131,7 @@ fn inner_html_finding<'a>(cx: &ScriptContext<'a>, assignment: Node<'a>) -> Optio
     if left.kind() != "member_expression" || text(cx.parsed, left.child_by_field_name("property")) != "innerHTML" {
         return None;
     }
-    inside_component(cx, assignment).then(|| agent_finding(cx.parsed, assignment, Severity::Error, IMPERATIVE_DOM_MSG))
+    inside_component(cx, assignment).then(|| agent_finding(cx.parsed, assignment, IMPERATIVE_DOM_MSG))
 }
 
 pub(super) fn imperative_dom_findings<'a>(cx: &ScriptContext<'a>) -> Vec<Finding> {

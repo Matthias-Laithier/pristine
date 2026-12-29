@@ -2,7 +2,7 @@ use tree_sitter::Node;
 
 use super::{CHECK_ID, Clients, ScopeReads, read_findings};
 use crate::checks::boundaries::execution_a::common::{self, enclosing_function, text, unwrapped};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::owned_nodes;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 
@@ -76,7 +76,6 @@ fn then_fetch_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     Some(common::check_finding!(
         parsed,
         line,
-        Severity::Error,
         format!("reads '{param}.{method}()' without checking '{param}.ok' or '{param}.status'; {FETCH_FIX}"),
     ))
 }
@@ -100,7 +99,6 @@ fn inline_fetch_reads(parsed: &ParsedFile) -> Vec<Finding> {
             findings.push(common::check_finding!(
                 parsed,
                 line_of(call),
-                Severity::Error,
                 format!("reads fetch response '.{member}()' without checking 'response.ok'; {FETCH_FIX}"),
             ));
         } else if let Some(finding) = then_fetch_finding(parsed, call) {

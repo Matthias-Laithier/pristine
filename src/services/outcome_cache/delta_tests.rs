@@ -12,7 +12,7 @@ pub(super) fn opened(root: &Path, fingerprint: &str) -> OutcomeCache {
 }
 
 pub(super) fn checked_with_fact(path: &str, import_name: &str) -> Outcome {
-    let mut outcome = CheckedOutcome::new(vec![Finding::code(path, 1, "STR-1", Severity::Warning, "too long")]);
+    let mut outcome = CheckedOutcome::new(vec![Finding::code(path, 1, "STR-1", Severity::Error, "too long")]);
     outcome.script_specs.push((import_name.to_string(), 1));
     Outcome::checked(outcome)
 }

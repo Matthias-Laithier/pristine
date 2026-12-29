@@ -118,7 +118,6 @@ jobs:
               assert summary["unsupported_files"] == 0, summary
               assert summary["skipped_files"] == 0, summary
               assert summary["errors"] == 0, summary
-              assert summary["warnings"] == 0, summary
               assert summary["verification_failures"] == 0, summary
           PY
           rm -rf .smoke-venv
@@ -172,7 +171,6 @@ jobs:
               assert summary["unsupported_files"] == 0, summary
               assert summary["skipped_files"] == 0, summary
               assert summary["errors"] == 0, summary
-              assert summary["warnings"] == 0, summary
               assert summary["verification_failures"] == 0, summary
           PY
           EOF

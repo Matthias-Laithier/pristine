@@ -71,7 +71,7 @@ fn stale_contract_globs(project: &Project, contract: &RepoContract) -> Vec<Findi
                 source_path.clone(),
                 1,
                 CHECK.check_id,
-                Severity::Warning,
+                Severity::Error,
                 format!("stale contract glob '{pattern}' in {section} matches no files in the repository"),
             )
         })
@@ -124,7 +124,7 @@ mod tests {
         let found = findings(&stale, CHECK.run);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].check_id, "PROJ-3");
-        assert_eq!(found[0].severity, Severity::Warning);
+        assert_eq!(found[0].severity, Severity::Error);
         assert!(found[0].message.contains("stale contract glob 'src/missing/*'"));
 
         let invalid = TempProject::with_files(&[("pristine.toml", "service_dirs = [1]\n")]);

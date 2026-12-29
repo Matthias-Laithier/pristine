@@ -40,20 +40,20 @@ static KEY_FILES: &[(&str, &str)] = fixtures![
 ];
 static FAMILY_CASES: &[RepoCase<'static>] = cases![
     "dep13-scripts" => (SCRIPT_FILES, &[
-        ("src/a.ts", 1, Severity::Warning),
-        ("src/a.ts", 2, Severity::Warning),
-        ("src/a.ts", 3, Severity::Warning),
-        ("src/a.ts", 4, Severity::Warning),
-        ("src/b.tsx", 1, Severity::Warning),
-        ("src/b.tsx", 2, Severity::Warning),
-        ("src/b.tsx", 3, Severity::Warning),
-        ("src/b.tsx", 4, Severity::Warning),
+        ("src/a.ts", 1, Severity::Error),
+        ("src/a.ts", 2, Severity::Error),
+        ("src/a.ts", 3, Severity::Error),
+        ("src/a.ts", 4, Severity::Error),
+        ("src/b.tsx", 1, Severity::Error),
+        ("src/b.tsx", 2, Severity::Error),
+        ("src/b.tsx", 3, Severity::Error),
+        ("src/b.tsx", 4, Severity::Error),
     ]),
     "dep13-python" => (PYTHON_FILES, &[
-        ("app/billing.py", 1, Severity::Warning),
-        ("app/billing.py", 3, Severity::Warning),
-        ("app/orders.py", 1, Severity::Warning),
-        ("app/orders.py", 3, Severity::Warning),
+        ("app/billing.py", 1, Severity::Error),
+        ("app/billing.py", 3, Severity::Error),
+        ("app/orders.py", 1, Severity::Error),
+        ("app/orders.py", 3, Severity::Error),
     ]),
     "dep13-keys" => (KEY_FILES, &[]),
 ];
@@ -111,7 +111,7 @@ fn subset_uses_repository_occurrences_and_cached_hits() {
     );
     let checked = repo.paths(&["src/a.ts"]);
     let findings = run_at(&checked, &repo.current, &FxHashMap::default());
-    assert_locations(&findings, &[("src/a.ts", 1, Severity::Warning)]);
+    assert_locations(&findings, &[("src/a.ts", 1, Severity::Error)]);
     assert!(findings[0].message.contains("hardcoded in 2 files"));
 }
 
@@ -134,6 +134,6 @@ fn cached_hits_match_full_reparse() {
     let findings = run_at(&paths, &cached.current, &outcomes);
     assert_locations(
         &findings,
-        &[("src/a.ts", 7, Severity::Warning), ("src/b.ts", 7, Severity::Warning)],
+        &[("src/a.ts", 7, Severity::Error), ("src/b.ts", 7, Severity::Error)],
     );
 }

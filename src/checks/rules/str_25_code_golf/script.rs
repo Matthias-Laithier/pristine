@@ -5,7 +5,7 @@ use tree_sitter::Node;
 use super::{SEMICOLON_MSG, check_nested_ternary, line_finding};
 use crate::checks::core::readability_python::contract::{SCRIPT_FUNCTION_KINDS, finding};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{Language, ParsedFile, kind_id_for, line_of};
 
@@ -62,8 +62,7 @@ fn check_iife(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     }
     let block_body = child_by_field_id(function, field_ids(parsed.language).body)
         .is_some_and(|body| parsed.kind_of(body) == "statement_block");
-    (block_body && has_enclosing_function(parsed, call))
-        .then(|| finding(parsed, call, "STR-25", Severity::Warning, IIFE_MSG))
+    (block_body && has_enclosing_function(parsed, call)).then(|| finding(parsed, call, "STR-25", IIFE_MSG))
 }
 
 struct ScriptVisitor {
@@ -93,8 +92,7 @@ impl ScriptVisitor {
             }
             let current = line_of(child);
             if previous == Some(current) && self.reported_semi.insert(current) {
-                self.packed
-                    .push(line_finding(parsed, current, Severity::Error, SEMICOLON_MSG));
+                self.packed.push(line_finding(parsed, current, SEMICOLON_MSG));
             }
             previous = Some(current);
         }

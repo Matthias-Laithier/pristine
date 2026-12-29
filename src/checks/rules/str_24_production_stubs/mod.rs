@@ -11,7 +11,7 @@ use crate::checks::core::readability_python::contract::{children, finding, place
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::is_in_rust_test_scope;
 use crate::syntax::{Language, ParsedFile};
 
@@ -104,15 +104,9 @@ fn rust_stub_finding(parsed: &ParsedFile, node: Node<'_>) -> Option<Finding> {
     }
     let macro_name = parsed.node_text(node.child_by_field_name("macro")?);
     let name = macro_name.rsplit("::").next().unwrap_or(macro_name);
-    RUST_STUB_MACROS.contains(&name).then(|| {
-        finding(
-            parsed,
-            node,
-            "STR-24",
-            Severity::Error,
-            RUST_STUB_MSG.replace("{}", name),
-        )
-    })
+    RUST_STUB_MACROS
+        .contains(&name)
+        .then(|| finding(parsed, node, "STR-24", RUST_STUB_MSG.replace("{}", name)))
 }
 
 fn fixture_path(path: &str) -> bool {
@@ -143,7 +137,6 @@ fn throw_finding(parsed: &ParsedFile, function: Node<'_>) -> Option<Finding> {
         parsed,
         throw,
         "STR-24",
-        Severity::Error,
         SCRIPT_THROW_MSG.replace("{}", &shortened),
     ))
 }

@@ -47,7 +47,7 @@ fn record_bounded_work(check_id: &str, line: usize) -> Vec<Finding> {
         "cached.rs",
         line,
         check_id,
-        Severity::Warning,
+        Severity::Error,
         format!("total={total} stat={stat_seen}"),
     )]
 }

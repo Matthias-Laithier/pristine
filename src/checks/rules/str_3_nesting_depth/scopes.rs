@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::Finding;
+use crate::reports::findings::{Finding, Severity};
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{ELSE_CONTAINERS, Language, ParsedFile, kind_name, line_of};
 
@@ -126,7 +126,9 @@ fn record<'a>(
 }
 
 fn nesting_finding(parsed: &ParsedFile, scope: &Scope<'_>, limit: &str) -> Option<Finding> {
-    let severity = NESTING_LIMIT.severity_for(scope.depth)?;
+    if !NESTING_LIMIT.exceeded(scope.depth) {
+        return None;
+    }
     let name = if scope.node.parent().is_none() {
         "module level code".to_string()
     } else {
@@ -141,7 +143,7 @@ fn nesting_finding(parsed: &ParsedFile, scope: &Scope<'_>, limit: &str) -> Optio
         &parsed.path,
         line_of(scope.deepest),
         CHECK_ID,
-        severity,
+        Severity::Error,
         message,
     ))
 }

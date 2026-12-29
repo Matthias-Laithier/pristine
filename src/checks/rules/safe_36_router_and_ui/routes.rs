@@ -1,7 +1,7 @@
 use super::check_finding;
 use super::{
     CHECK_ID, Finding, JSX_OPENING_KINDS, MIN_MEGA_ROUTER_ROUTES, Names, Node, ParsedFile, ROUTER_FACTORIES, SPLIT_FIX,
-    Severity, arguments, callee_text, jsx_attributes, named_children, subtree, tag_name, tail, text, trim_quotes,
+    arguments, callee_text, jsx_attributes, named_children, subtree, tag_name, tail, text, trim_quotes,
 };
 fn references_lazy(parsed: &ParsedFile, node: Node<'_>, lazy_names: &Names<'_>) -> bool {
     !lazy_names.is_empty()
@@ -75,7 +75,6 @@ pub(super) fn router_call_findings<'a>(parsed: &'a ParsedFile, lazy_names: &Name
             findings.push(check_finding!(
                 parsed,
                 call,
-                Severity::Warning,
                 format!("{call_tail} defines {count} routes with no lazy loading; {SPLIT_FIX}"),
             ));
         }
@@ -103,7 +102,6 @@ pub(super) fn routes_jsx_findings<'a>(parsed: &'a ParsedFile, lazy_names: &Names
             findings.push(check_finding!(
                 parsed,
                 element,
-                Severity::Warning,
                 format!(
                     "<Routes> defines {} routes with no lazy loading; {SPLIT_FIX}",
                     routes.len()

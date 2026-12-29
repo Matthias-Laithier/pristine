@@ -24,7 +24,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         anchor: FindingScope::Line,
         title: "Unnecessary Materialization and Redundant Allocations",
         summary: concat!(
-            "Provably redundant Rust materializations and clones discarded immediately (warning): ",
+            "Provably redundant Rust materializations and clones discarded immediately: ",
             "`.collect::<Vec<_>>().len()/is_empty()`, `.collect::<Vec<_>>().into_iter()/iter()` chained through lazy ",
             "adapters into a single-pass terminal `Iterator` consumer, `.to_vec().iter()/len()/is_empty()`, and ",
             "`.clone()`/`.to_owned()` followed immediately by `&self` read-only methods. Ownership-producing ",
@@ -98,7 +98,7 @@ fn call_finding(parsed: &ParsedFile, outer_call: Node<'_>) -> Option<Finding> {
         parsed.path.clone(),
         line_of(outer_call),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

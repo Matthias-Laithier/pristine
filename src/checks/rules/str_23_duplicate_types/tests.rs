@@ -32,7 +32,7 @@ fn typescript_interface_and_alias_duplicates() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].path, "src/a.ts");
     assert_eq!(findings[0].line, 2);
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
     assert!(findings[0].message.contains("type User duplicates User at src/b.tsx:1"));
 }
 

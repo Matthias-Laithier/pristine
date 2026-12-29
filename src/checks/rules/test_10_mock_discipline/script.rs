@@ -5,7 +5,7 @@ use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 
-use super::warning;
+use super::error;
 
 const MODULE_MOCK_FIX: &str = "exercise real internal modules and restrict module mocking to external boundaries";
 const MODULE_MOCK_METHODS: &[&str] = &["mock", "doMock", "unstable_mockModule"];
@@ -79,7 +79,7 @@ pub(super) fn script_module_mocks(parsed: &ParsedFile, calls: &[Node<'_>]) -> Ve
                 return None;
             }
             let message = format!("internal module mock '{callee}(\"{specifier}\")'; {MODULE_MOCK_FIX}");
-            Some(warning(parsed, call, message))
+            Some(error(parsed, call, message))
         })
         .collect()
 }

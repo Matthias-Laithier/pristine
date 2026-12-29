@@ -15,7 +15,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         check_id: "STR-2",
         anchor: FindingScope::Function,
         title: "Function Size",
-        summary: "Function and method length, blank lines excluded (target 30, hard limit 50).",
+        summary: "Function and method length, blank lines excluded; flags functions and methods over 30 non-blank lines.",
         languages: CheckLanguages::All,
         run: check_function_size,
     },
@@ -38,16 +38,14 @@ fn non_blank_lines(parsed: &ParsedFile, start_row: usize, end_row: usize) -> usi
         .count()
 }
 
-fn oversized<'a>(parsed: &ParsedFile, node: Node<'a>) -> Option<(Node<'a>, usize, Severity)> {
+fn oversized<'a>(parsed: &ParsedFile, node: Node<'a>) -> Option<(Node<'a>, usize)> {
     let target = FUNCTION_LINE_LIMIT.target;
     let (start_row, end_row) = (node.start_position().row, node.end_position().row);
     if node.end_byte() - node.start_byte() < target * MIN_FUNCTION_BYTES_PER_LINE || end_row - start_row < target {
         return None;
     }
     let count = non_blank_lines(parsed, start_row, end_row);
-    FUNCTION_LINE_LIMIT
-        .severity_for(count)
-        .map(|severity| (node, count, severity))
+    FUNCTION_LINE_LIMIT.exceeded(count).then_some((node, count))
 }
 
 fn visitor_kinds(language: Language) -> &'static [&'static str] {
@@ -59,7 +57,7 @@ fn visitor_kinds(language: Language) -> &'static [&'static str] {
 }
 
 struct FunctionSizeVisitor<'a> {
-    oversized: Vec<(Node<'a>, usize, Severity)>,
+    oversized: Vec<(Node<'a>, usize)>,
 }
 
 impl<'a> FileVisitor<'a> for FunctionSizeVisitor<'a> {
@@ -74,15 +72,15 @@ impl<'a> FileVisitor<'a> for FunctionSizeVisitor<'a> {
             return;
         }
         self.oversized
-            .sort_by_key(|(node, _, _)| (node.start_byte(), std::cmp::Reverse(node.end_byte())));
+            .sort_by_key(|(node, _)| (node.start_byte(), std::cmp::Reverse(node.end_byte())));
         let limit = FUNCTION_LINE_LIMIT.describe();
-        out.extend(self.oversized.into_iter().map(|(node, count, severity)| {
+        out.extend(self.oversized.into_iter().map(|(node, count)| {
             let name = parsed.function_name(node);
             let message = format!(
                 "function '{name}' has {count} non-blank lines ({limit}); extract cohesive named helpers — do NOT \
                  compress lines, chain statements with ';', or pass 6+ params to mechanical wrappers"
             );
-            Finding::code(&parsed.path, line_of(node), "STR-2", severity, message)
+            Finding::code(&parsed.path, line_of(node), "STR-2", Severity::Error, message)
         }));
     }
 }

@@ -36,7 +36,7 @@ pub(super) fn outcome_for(path: &str, message: &str) -> Outcome {
         path,
         2,
         "STR-4",
-        Severity::Warning,
+        Severity::Error,
         message,
     )]))
 }

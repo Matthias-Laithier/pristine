@@ -59,7 +59,7 @@ pub(super) fn mutation_finding(path: &str, node: Node<'_>, function: &str, param
         path,
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         MESSAGE
             .replace("{function}", function)
             .replace("{parameter}", parameter),

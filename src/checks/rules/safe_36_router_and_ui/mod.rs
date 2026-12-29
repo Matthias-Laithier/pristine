@@ -10,7 +10,7 @@ use crate::checks::boundaries::frontend_b::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, named_children};
 use anchors::anchor_findings;
 use routes::{imports_router, router_call_findings, routes_jsx_findings};
@@ -112,7 +112,6 @@ fn fetch_finding<'a>(cx: &ScriptContext<'a>, call: Node<'a>) -> Option<Finding> 
     Some(check_finding!(
         cx.parsed,
         call,
-        Severity::Error,
         format!("direct '{callee}()' in UI component; {NETWORK_FIX}"),
     ))
 }
@@ -125,7 +124,6 @@ fn constructor_finding<'a>(cx: &ScriptContext<'a>, expression: Node<'a>) -> Opti
     Some(check_finding!(
         cx.parsed,
         expression,
-        Severity::Error,
         format!("direct 'new {ctor}()' in UI component; {NETWORK_FIX}"),
     ))
 }

@@ -31,7 +31,7 @@ fn flags_only_modules_unreachable_from_tests() {
     let findings = evaluate(&graph_paths(&files), &graph(&files, &edges));
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].path, "src/untested.py");
-    assert_eq!((findings[0].line, findings[0].severity), (1, Severity::Warning));
+    assert_eq!((findings[0].line, findings[0].severity), (1, Severity::Error));
     assert_eq!(findings[0].message, MESSAGE);
 }
 

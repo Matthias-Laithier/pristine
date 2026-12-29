@@ -10,7 +10,7 @@ use crate::checks::testing::rust_test_scope_ranges;
 use crate::checks::testing::suite_b::rust_attributes::{
     any_attribute, attribute_name, has_attribute, is_test_function,
 };
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, kind_id_for};
 
 pub(super) const RUST_KINDS: &[&str] = &[
@@ -89,20 +89,10 @@ fn is_exempt_test_contract(parsed: &ParsedFile, function: Node<'_>) -> bool {
 fn test_weakness_finding(parsed: &ParsedFile, function: Node<'_>, debug_only: bool) -> Finding {
     let name = parsed.text_of(function.child_by_field_name("name")).unwrap_or("");
     if debug_only {
-        return finding(
-            parsed,
-            function,
-            Severity::Warning,
-            format!("test '{name}' {DEBUG_ONLY_FIX}"),
-        );
+        return finding(parsed, function, format!("test '{name}' {DEBUG_ONLY_FIX}"));
     }
     let weakness = Weakness::Empty;
-    finding(
-        parsed,
-        function,
-        weakness.severity(),
-        weakness.message(Some(name), PY_EMPTY_FIX),
-    )
+    finding(parsed, function, weakness.message(Some(name), PY_EMPTY_FIX))
 }
 
 struct RustWeakVisitor<'a> {

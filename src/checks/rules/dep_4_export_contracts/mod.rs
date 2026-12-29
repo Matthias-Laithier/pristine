@@ -64,7 +64,7 @@ fn script_findings(parsed: &ParsedFile) -> Vec<Finding> {
                 parsed.path.clone(),
                 line_of(statement),
                 EXPORTS_ID,
-                Severity::Warning,
+                Severity::Error,
                 format!("index re-exports every name of {source}; export the public names explicitly"),
             )
         })

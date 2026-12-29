@@ -8,14 +8,8 @@ use crate::reports::findings::{Finding, Severity};
 use crate::syntax::parsing::typed_subtree_nodes;
 use crate::syntax::{ParsedFile, node_text};
 
-pub fn finding(
-    parsed: &ParsedFile,
-    line: usize,
-    check_id: &str,
-    severity: Severity,
-    message: impl Into<String>,
-) -> Finding {
-    Finding::code(&parsed.path, line, check_id, severity, message)
+pub fn finding(parsed: &ParsedFile, line: usize, check_id: &str, message: impl Into<String>) -> Finding {
+    Finding::code(&parsed.path, line, check_id, Severity::Error, message)
 }
 
 pub fn last_named_child(node: Node<'_>) -> Option<Node<'_>> {

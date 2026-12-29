@@ -2,7 +2,7 @@ use tree_sitter::Node;
 
 use super::CHECK_ID;
 use crate::checks::core::values::finding;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::compact_str;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::is_in_rust_test_scope;
@@ -81,7 +81,7 @@ fn call_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     }
     let (callee, fix) = naive_call(parsed, call)?;
     let message = format!("'{callee}()' creates a naive datetime for an instant; {fix}");
-    Some(finding(parsed, line_of(call), CHECK_ID, Severity::Error, message))
+    Some(finding(parsed, line_of(call), CHECK_ID, message))
 }
 
 pub(super) fn may_have_naive_rust_call(text: &str) -> bool {

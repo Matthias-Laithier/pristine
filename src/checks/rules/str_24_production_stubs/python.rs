@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::calls::callee_of;
 
@@ -105,7 +105,7 @@ pub(super) fn python_function_stub(parsed: &ParsedFile, function: Node<'_>) -> O
     }
     let (kind, node) = stub_kind_of_py_body(parsed, function)?;
     if kind == "NotImplementedError" {
-        return Some(finding(parsed, node, "STR-24", Severity::Error, NOT_IMPL_MSG));
+        return Some(finding(parsed, node, "STR-24", NOT_IMPL_MSG));
     }
     if is_noop_none_method(parsed, function) {
         return None;
@@ -116,5 +116,5 @@ pub(super) fn python_function_stub(parsed: &ParsedFile, function: Node<'_>) -> O
     let message = format!(
         "placeholder stub body ('{kind}') in production function '{name}'; implement it or remove the dead stub"
     );
-    Some(finding(parsed, node, "STR-24", Severity::Warning, message))
+    Some(finding(parsed, node, "STR-24", message))
 }

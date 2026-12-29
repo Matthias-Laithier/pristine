@@ -23,19 +23,13 @@ pub use jsx::{
 pub(crate) use tests::{test_cases, test_empty_cases};
 
 #[inline]
-pub fn finding(
-    parsed: &ParsedFile,
-    node: Node<'_>,
-    check_id: &'static str,
-    severity: Severity,
-    message: impl Into<String>,
-) -> Finding {
-    Finding::code(parsed.path.clone(), line_of(node), check_id, severity, message)
+pub fn finding(parsed: &ParsedFile, node: Node<'_>, check_id: &'static str, message: impl Into<String>) -> Finding {
+    Finding::code(parsed.path.clone(), line_of(node), check_id, Severity::Error, message)
 }
 
 macro_rules! check_finding {
-    ($parsed:expr, $node:expr, $severity:expr, $message:expr $(,)?) => {
-        $crate::checks::boundaries::frontend_a::common::finding($parsed, $node, CHECK_ID, $severity, $message)
+    ($parsed:expr, $node:expr, $message:expr $(,)?) => {
+        $crate::checks::boundaries::frontend_a::common::finding($parsed, $node, CHECK_ID, $message)
     };
 }
 pub(crate) use check_finding;

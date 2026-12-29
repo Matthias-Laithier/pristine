@@ -121,7 +121,7 @@ fn client_findings_list_sorted_libraries() {
     ] {
         let findings = run(path, source, language);
         assert_eq!(findings.len(), 1, "{path}");
-        assert_eq!(findings[0].severity, Severity::Warning, "{path}");
+        assert_eq!(findings[0].severity, Severity::Error, "{path}");
         assert!(findings[0].message.contains(message), "{path}");
     }
 }

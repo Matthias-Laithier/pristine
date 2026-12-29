@@ -1,11 +1,11 @@
 use super::check_unbounded_calls;
 use crate::checks::boundaries::execution_a::common;
 use crate::reports::findings::Finding;
-use crate::reports::findings::Severity::{Error, Warning};
+use crate::reports::findings::Severity::Error;
 
 const PYTHON_CALLS: &str = include_str!("../fixtures/python_calls_without_timeout_are_errors_source.txt");
 const ALIASES: &str = include_str!("../fixtures/python_imports_resolve_aliases_and_nested_imports_source.txt");
-const SERVER: &str = include_str!("../fixtures/server_side_fetch_and_axios_are_warnings_source.txt");
+const SERVER: &str = include_str!("../fixtures/server_side_fetch_and_axios_are_errors_source.txt");
 const SDK_CLIENTS: &str =
     include_str!("../fixtures/sdk_clients_redis_and_asyncpg_require_timeouts_unless_splatted_source.txt");
 const REDIS_URL: &str = include_str!("../fixtures/redis_url_timeout_and_positional_none_are_handled_py_source.txt");
@@ -40,8 +40,8 @@ fn python_calls_and_aliases_without_timeout_are_errors() {
 }
 
 #[test]
-fn server_side_fetch_and_axios_are_warnings() {
-    common::assert_lines(&script("scripts/sync", "ts", SERVER), [2, 7, 9], Warning);
+fn server_side_fetch_and_axios_are_errors() {
+    common::assert_lines(&script("scripts/sync", "ts", SERVER), [2, 7, 9], Error);
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn sdk_redis_and_asyncpg_bounds_are_enforced() {
 #[test]
 fn axios_defaults_only_exempt_axios_calls() {
     let source = "import axios from \"axios\";\naxios.defaults.timeout = 5000;\nawait axios.get(url);\nawait fetch(url);\nawait fetch(url, /* options */ { method: 'POST' });\nawait fetch(url, // trailing comment\n);\n";
-    common::assert_lines(&script("net", "ts", source), [4, 5, 6], Warning);
+    common::assert_lines(&script("net", "ts", source), [4, 5, 6], Error);
 }
 
 #[test]

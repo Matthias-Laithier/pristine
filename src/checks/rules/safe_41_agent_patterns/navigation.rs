@@ -1,6 +1,6 @@
 use super::{
     CLIENT_ENV_EXPOSURE_MSG, CLIENT_SECRET_ENV_RE, FUNCTION_KINDS, Finding, FxHashSet, Node, ParsedFile,
-    REDIRECT_TRY_MSG, Severity, agent_finding, callee_text, line_of, text, trim_quotes,
+    REDIRECT_TRY_MSG, agent_finding, callee_text, line_of, text, trim_quotes,
 };
 fn imports_next_navigation(parsed: &ParsedFile) -> bool {
     parsed.text.contains("next/navigation")
@@ -35,12 +35,7 @@ fn redirect_in_try_findings(parsed: &ParsedFile) -> Vec<Finding> {
     for call in parsed.nodes_of(&["call_expression"]) {
         let callee = callee_text(parsed, call);
         if matches!(callee.as_ref(), "redirect" | "permanentRedirect" | "notFound") && inside_try_with_catch(call) {
-            findings.push(agent_finding(
-                parsed,
-                call,
-                Severity::Error,
-                REDIRECT_TRY_MSG.replace("{}", &callee),
-            ));
+            findings.push(agent_finding(parsed, call, REDIRECT_TRY_MSG.replace("{}", &callee)));
         }
     }
     findings
@@ -71,7 +66,6 @@ fn client_secret_env_findings(parsed: &ParsedFile) -> Vec<Finding> {
             findings.push(agent_finding(
                 parsed,
                 node,
-                Severity::Error,
                 CLIENT_ENV_EXPOSURE_MSG.replace("{}", property),
             ));
         }

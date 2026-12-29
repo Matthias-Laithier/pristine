@@ -6,7 +6,7 @@ use crate::checks::boundaries::frontend_a::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use rules::{
     clickable_finding, image_finding, is_nullish_attr, is_placeholder_href, might_flag_element,
@@ -42,7 +42,6 @@ fn anchor_finding(parsed: &ParsedFile, tag: &str, element: Node<'_>, attrs: &Jsx
         check_finding!(
             parsed,
             element,
-            Severity::Error,
             format!("anchor used as a button or placeholder link; {ANCHOR_FIX}")
         )
     })
@@ -89,7 +88,7 @@ pub fn check_jsx_accessibility(parsed: &ParsedFile) -> Vec<Finding> {
 mod tests {
     use super::*;
     use crate::checks::boundaries::frontend_a::common::test_cases;
-    use crate::checks::boundaries::frontend_a::common::tests::{E, W, lines, parse};
+    use crate::checks::boundaries::frontend_a::common::tests::{E, lines, parse};
     use crate::syntax::Language;
 
     fn run(path: &str, source: &str) -> Vec<Finding> {
@@ -114,7 +113,7 @@ mod tests {
     fn flags_nested_interactive_elements_and_form_buttons_without_type() {
         let source = "export function Form({ onRun }: { onRun: () => void }) {\n  return (\n    <form>\n      <button onClick={onRun}>Submit</button>\n      <a href='/x'><button type='button'>Nested</button></a>\n    </form>\n  );\n}\n";
         let findings = run("Form.tsx", source);
-        assert_eq!(lines(&findings), [(4, W), (5, E)]);
+        assert_eq!(lines(&findings), [(4, E), (5, E)]);
         assert!(findings[0].message.contains("defaults to type=\"submit\""));
     }
 

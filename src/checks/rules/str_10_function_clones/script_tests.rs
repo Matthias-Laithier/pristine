@@ -1,5 +1,7 @@
 use crate::checks::core::clones_and_types::script::SYNTAX_RECOVERY_REASON;
-use crate::checks::core::clones_and_types::tests::support::{SCRIPT_BODY, check_files, only, verification, warnings};
+use crate::checks::core::clones_and_types::tests::support::{
+    SCRIPT_BODY, check_files, code_findings, only, verification,
+};
 
 use super::CHECK;
 
@@ -29,7 +31,7 @@ fn script_requires_exact_syntax_to_report_clones() {
             &[("invoice.ts", &base), ("orders.ts", &variant)],
         );
         let expected = usize::from(index == 1);
-        assert_eq!(warnings(&findings, "STR-10").len(), expected);
+        assert_eq!(code_findings(&findings, "STR-10").len(), expected);
     }
 }
 
@@ -63,6 +65,6 @@ fn script_ignored_paths_and_recovery_gaps() {
             "str10-script-exempt",
             &[("invoice.ts", &invoice), (path, &orders)],
         );
-        assert!(warnings(&findings, "STR-10").is_empty(), "{path}");
+        assert!(code_findings(&findings, "STR-10").is_empty(), "{path}");
     }
 }

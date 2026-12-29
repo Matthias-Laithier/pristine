@@ -1,7 +1,7 @@
 use super::eagerness::{eager_nodes, is_eager};
 use super::matching::{match_work, patterns_for};
 use super::patterns::{CHECK_ID, ENTRYPOINT_PATH, JS_KINDS, PREVIEW_LENGTH, PY_KINDS, WorkSpec};
-use crate::reports::findings::Finding;
+use crate::reports::findings::{Finding, Severity};
 use crate::syntax::{Language, ParsedFile, line_of};
 
 pub(super) type Hit = (usize, usize, WorkSpec);
@@ -67,7 +67,7 @@ pub(super) fn render(parsed: &ParsedFile, mut hits: Vec<Hit>) -> Vec<Finding> {
                 "{} at import time ('{preview}'); move it into a function the entrypoint calls",
                 work.kind
             );
-            Finding::code(parsed.path.clone(), line, CHECK_ID, work.severity, message)
+            Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Error, message)
         })
         .collect()
 }

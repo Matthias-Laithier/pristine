@@ -4,7 +4,6 @@ use crate::reports::findings::{Finding, FindingKind, Severity};
 
 use super::strings::{StringArena, StringInterner};
 
-const WARNING_FLAG: u8 = 1;
 const VERIFICATION_FLAG: u8 = 2;
 
 #[derive(Serialize, Deserialize)]
@@ -22,7 +21,7 @@ pub(super) fn compact_finding(finding: &Finding, path: &str, strings: &mut Strin
     Some(CompactFinding {
         line: u32::try_from(finding.line).unwrap_or(u32::MAX),
         check_id,
-        flags: pack(finding.severity, finding.kind),
+        flags: pack(finding.kind),
         message: strings.intern(&finding.message),
         path: divergent,
     })
@@ -30,7 +29,7 @@ pub(super) fn compact_finding(finding: &Finding, path: &str, strings: &mut Strin
 
 #[inline]
 pub(super) fn expand_finding(finding: CompactFinding, path: &str, strings: &StringArena) -> Option<Finding> {
-    let (severity, kind) = unpack(finding.flags);
+    let kind = unpack(finding.flags);
     let path = match finding.path {
         Some(position) => strings.value(position)?.to_string(),
         None => path.to_string(),
@@ -39,28 +38,21 @@ pub(super) fn expand_finding(finding: CompactFinding, path: &str, strings: &Stri
         path,
         line: finding.line as usize,
         check_id: strings.value(u32::from(finding.check_id))?.to_string(),
-        severity,
+        severity: Severity::Error,
         message: strings.value(finding.message)?.to_string(),
         kind,
     })
 }
 
-fn pack(severity: Severity, kind: FindingKind) -> u8 {
-    (u8::from(severity == Severity::Warning) * WARNING_FLAG)
-        | (u8::from(kind == FindingKind::Verification) * VERIFICATION_FLAG)
+fn pack(kind: FindingKind) -> u8 {
+    u8::from(kind == FindingKind::Verification) * VERIFICATION_FLAG
 }
 
 #[inline]
-fn unpack(flags: u8) -> (Severity, FindingKind) {
-    let severity = if flags & WARNING_FLAG == 0 {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
-    let kind = if flags & VERIFICATION_FLAG == 0 {
+fn unpack(flags: u8) -> FindingKind {
+    if flags & VERIFICATION_FLAG == 0 {
         FindingKind::Code
     } else {
         FindingKind::Verification
-    };
-    (severity, kind)
+    }
 }

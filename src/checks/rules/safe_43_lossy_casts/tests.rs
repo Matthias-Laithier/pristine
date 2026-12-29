@@ -17,7 +17,7 @@ fn safe43_flags_lossy_casts_and_gives_float_specific_advice() {
 "#;
     let findings = run_rust_check(&CHECK, source);
     assert_eq!(finding_lines(&findings), [2, 3, 4, 6, 7, 8]);
-    assert!(findings.iter().all(|f| f.severity == Severity::Warning));
+    assert!(findings.iter().all(|f| f.severity == Severity::Error));
     assert!(findings[2].message.contains("is_finite()"));
     assert!(!findings[2].message.contains("try_from"));
 }

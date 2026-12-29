@@ -5,7 +5,7 @@ use super::CHECK_ID;
 use super::script_browser::is_browser_code;
 use crate::checks::boundaries::execution_a::common::{self, compact_node};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::{BoundedCall, has_unknown_argument};
 use crate::syntax::{ParsedFile, line_of, named_children};
 
@@ -39,7 +39,6 @@ const fn script_spec(
         BoundedCall {
             bound,
             position: Some(position),
-            severity: Severity::Warning,
             fix,
         },
     )
@@ -51,7 +50,6 @@ fn script_call(callee: &str, arguments: &[Node<'_>]) -> Option<BoundedCall> {
         return Some(BoundedCall {
             bound: "timeout",
             position: Some(position),
-            severity: Severity::Warning,
             fix: AXIOS_FIX,
         });
     }
@@ -117,7 +115,6 @@ fn script_finding(parsed: &ParsedFile, node: Node<'_>, has_axios_default: bool) 
     Some(common::check_finding!(
         parsed,
         line_of(node),
-        call.severity,
         format!("'{callee}' runs without a timeout or deadline; {}", call.fix),
     ))
 }

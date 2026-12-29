@@ -90,7 +90,7 @@ pub(crate) fn check_scattered_settings(parsed: &ParsedFile) -> Vec<Finding> {
     };
     lines
         .into_iter()
-        .map(|line| Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Warning, rules::MESSAGE))
+        .map(|line| Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Error, rules::MESSAGE))
         .collect()
 }
 

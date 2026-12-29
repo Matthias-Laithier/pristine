@@ -102,7 +102,7 @@ fn rust_constants_follow_definition_and_test_scope() {
             *expected,
             "{source}"
         );
-        assert!(findings.iter().all(|finding| finding.severity == Severity::Warning));
+        assert!(findings.iter().all(|finding| finding.severity == Severity::Error));
     }
 }
 

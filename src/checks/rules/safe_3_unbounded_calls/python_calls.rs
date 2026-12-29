@@ -5,7 +5,6 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use crate::checks::boundaries::execution_a::common::{self, keyword_values, positional_arguments};
-use crate::reports::findings::Severity;
 use crate::syntax::calls::{BoundedCall, has_unknown_argument};
 use crate::syntax::python_calls::{EXTERNAL_CALLS, HTTP_METHODS, KEYWORD_TIMEOUT};
 use crate::syntax::{ParsedFile, named_children};
@@ -33,13 +32,11 @@ const REDIS_URL_CALLS: &[&str] = &[
 const REDIS_TIMEOUT: BoundedCall = BoundedCall {
     bound: "socket_timeout",
     position: None,
-    severity: Severity::Error,
     fix: "pass socket_timeout=<seconds> sized to the operation's latency budget",
 };
 const ASYNCPG_TIMEOUT: BoundedCall = BoundedCall {
     bound: "timeout",
     position: None,
-    severity: Severity::Error,
     fix: "pass timeout=<seconds> or command_timeout=<seconds> sized to the operation's latency budget",
 };
 

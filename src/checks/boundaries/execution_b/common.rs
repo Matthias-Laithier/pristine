@@ -90,10 +90,6 @@ pub fn error(parsed: &ParsedFile, check_id: &'static str, line: usize, message: 
     Finding::code(parsed.path.clone(), line, check_id, Severity::Error, message)
 }
 
-pub fn warning(parsed: &ParsedFile, check_id: &'static str, line: usize, message: impl Into<String>) -> Finding {
-    Finding::code(parsed.path.clone(), line, check_id, Severity::Warning, message)
-}
-
 pub fn unwrap_parens<'tree>(mut node: Node<'tree>) -> Node<'tree> {
     while node.kind() == "parenthesized_expression" {
         let Some(child) = node.named_child(0) else {

@@ -12,8 +12,8 @@ static CLIENT_CASES: &[RepoCase<'static>] = cases![
             ),
         ],
         &[
-            ("web/client.ts", 2, Severity::Warning),
-            ("web/client.ts", 3, Severity::Warning),
+            ("web/client.ts", 2, Severity::Error),
+            ("web/client.ts", 3, Severity::Error),
         ],
     ),
     "dep14-mounts" => (fixtures![
@@ -55,8 +55,8 @@ static CLIENT_CASES: &[RepoCase<'static>] = cases![
             ),
         ],
         &[
-            ("app/config_a.py", 7, Severity::Warning),
-            ("app/config_b.py", 7, Severity::Warning),
+            ("app/config_a.py", 7, Severity::Error),
+            ("app/config_b.py", 7, Severity::Error),
         ],
     ),
     "dep14-prefixes" => (fixtures![
@@ -122,7 +122,7 @@ static ROUTE_CASES: &[RepoCase<'static>] = cases![
             "export const bad = () => fetch(\"/api/orders\");\n",
             "export const dyn = (res: string) => fetch(`/api/${res}`);\n"
         ),
-    ], &[("web/client.ts", 2, Severity::Warning)]),
+    ], &[("web/client.ts", 2, Severity::Error)]),
     "dep14-empty-route" => (fixtures![
         "backend/users.py" => concat!(
             "from fastapi import APIRouter\nrouter = APIRouter()\n",

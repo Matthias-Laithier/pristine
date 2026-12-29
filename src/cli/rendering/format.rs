@@ -126,11 +126,7 @@ fn extension_key(path: &str) -> String {
 pub(crate) fn summary_lines(report: &Report, totals: &ReportTotals) -> Vec<String> {
     let mut lines = vec![
         "Mechanical checks".to_string(),
-        format!(
-            "summary: {}, {}",
-            counted(totals.errors, "error"),
-            counted(totals.warnings, "warning")
-        ),
+        format!("summary: {}", counted(totals.errors, "error")),
         files_line(report),
     ];
     if !report.findings.is_empty() {

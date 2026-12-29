@@ -12,12 +12,7 @@ use crate::reports::triage::{RankedGroups, TriageSlice};
 
 fn write_summary(out: &mut Vec<u8>, report: &Report, ranked: &RankedGroups<'_>, stop: usize, failures: usize) {
     let by_check = ordered_checks(&ranked.counts);
-    push_num_field(out, b"  \"summary\": {\n    \"errors\": ", ranked.errors);
-    push_num_field(
-        out,
-        b",\n    \"warnings\": ",
-        report.findings.len().saturating_sub(ranked.errors),
-    );
+    push_num_field(out, b"  \"summary\": {\n    \"errors\": ", report.findings.len());
     push_num_field(out, b",\n    \"checked_files\": ", report.checked_files);
     push_num_field(out, b",\n    \"unchecked_files\": ", report.unchecked.len());
     push_num_field(out, b",\n    \"skipped_files\": ", report.skipped.len());

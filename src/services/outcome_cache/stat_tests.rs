@@ -69,7 +69,7 @@ fn opened(root: &Path) -> OutcomeCache {
 }
 
 fn outcome_with_fact(path: &str, module: &str) -> Outcome {
-    let mut checked = CheckedOutcome::new(vec![Finding::code(path, 1, "STR-1", Severity::Warning, "long")]);
+    let mut checked = CheckedOutcome::new(vec![Finding::code(path, 1, "STR-1", Severity::Error, "long")]);
     checked.script_specs.push((module.to_string(), 1));
     Outcome::checked(checked)
 }

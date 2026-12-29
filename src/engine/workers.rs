@@ -85,7 +85,7 @@ fn path_panic(check_id: &str) -> Finding {
         ".",
         1,
         check_id,
-        Severity::Warning,
+        Severity::Error,
         format!("path check {check_id} failed (panic)"),
     )
 }

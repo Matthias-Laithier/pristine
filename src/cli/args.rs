@@ -92,8 +92,6 @@ pub struct CheckArgs {
         help = "Report only findings matching this check ID or group prefix"
     )]
     pub only: Vec<String>,
-    #[arg(long, help = "Exit with code 1 when warnings are reported")]
-    pub fail_on_warning: bool,
     #[arg(long, help = "Print a JSON report instead of text lines")]
     pub json: bool,
     #[arg(
@@ -111,8 +109,6 @@ pub struct ProjectArgs {
     pub path: PathBuf,
     #[arg(long, value_name = "ID", action = ArgAction::Append)]
     pub only: Vec<String>,
-    #[arg(long)]
-    pub fail_on_warning: bool,
     #[arg(long)]
     pub json: bool,
     #[arg(long, value_name = "N", value_parser = parse_positive_usize)]

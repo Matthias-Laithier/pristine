@@ -141,7 +141,7 @@ fn finding(parsed: &ParsedFile, line: usize, library: &str) -> Finding {
     let message = format!(
         "test calls a real model through {library}; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"
     );
-    Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Warning, message)
+    Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Error, message)
 }
 
 fn may_call_live_model(text: &str) -> bool {

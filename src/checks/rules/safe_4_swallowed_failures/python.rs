@@ -7,7 +7,7 @@ use super::{CHECK_ID, HandlerScope, NARROW_HINT, PROPAGATE_HINT};
 use crate::checks::boundaries::execution_a::common::{
     self, body_text, call_function, first_child_if, normalized, statements_of,
 };
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::parsing::subtree_nodes;
 use crate::syntax::{CALL_KINDS, Language, ParsedFile, kind_name, line_of, named_children};
@@ -116,7 +116,7 @@ pub fn python_verdict(
     clause: Node<'_>,
     names: &FxHashSet<String>,
     body: Option<&str>,
-) -> Option<(Severity, String)> {
+) -> Option<String> {
     let body = body?;
     let silent = SILENT_BODIES.contains(&body);
     if (!silent && !EMPTY_RESULT_BODIES.contains(&body)) || asserts_failure(parsed, clause, names) {
@@ -124,18 +124,13 @@ pub fn python_verdict(
     }
     let is_broad = names.iter().any(|name| BROAD_EXCEPTIONS.contains(&name.as_str()));
     match (silent, is_broad) {
-        (true, true) => Some((
-            Severity::Error,
-            format!("swallows every failure with '{body}'; catch only what this code can recover from"),
+        (true, true) => Some(format!(
+            "swallows every failure with '{body}'; catch only what this code can recover from"
         )),
-        (true, false) if discards_unexpected(clause, names) => Some((
-            Severity::Warning,
-            format!("discards the failure with '{body}'; {PROPAGATE_HINT}, or state it with suppress"),
+        (true, false) if discards_unexpected(clause, names) => Some(format!(
+            "discards the failure with '{body}'; {PROPAGATE_HINT}, or state it with suppress"
         )),
-        (false, true) => Some((
-            Severity::Warning,
-            format!("turns every failure into '{body}'; {PROPAGATE_HINT}"),
-        )),
+        (false, true) => Some(format!("turns every failure into '{body}'; {PROPAGATE_HINT}")),
         _ => None,
     }
 }
@@ -147,7 +142,7 @@ pub fn logged_verdict(
     defaults: &FxHashSet<&'static str>,
     returned: &FxHashSet<String>,
     scope: &mut Option<HandlerScope>,
-) -> Option<(Severity, String)> {
+) -> Option<String> {
     if statements.len() <= 1 || !names.iter().any(|name| BROAD_EXCEPTIONS.contains(&name.as_str())) {
         return None;
     }
@@ -159,9 +154,8 @@ pub fn logged_verdict(
         .collect::<Option<_>>()?;
     let scope = scope.get_or_insert_with(|| python_scope(parsed, returned));
     let result = logged_default(parsed, &log_fns, &candidate, defaults, scope)?;
-    Some((
-        Severity::Warning,
-        format!("only logs, then does '{result}', which hides the failure; {NARROW_HINT}"),
+    Some(format!(
+        "only logs, then does '{result}', which hides the failure; {NARROW_HINT}"
     ))
 }
 
@@ -177,14 +171,12 @@ pub(super) fn clause_finding(
     let names = caught_names(parsed, caught);
     let statements = statements_of(block);
     let body = body_text(parsed, &statements);
-    let verdict = python_verdict(parsed, clause, &names, body.as_deref())
+    let detail = python_verdict(parsed, clause, &names, body.as_deref())
         .or_else(|| logged_verdict(parsed, &names, &statements, defaults, returned, scope))?;
-    let (severity, detail) = verdict;
     let head = common::exception_head(parsed, caught);
     Some(common::check_finding!(
         parsed,
         line_of(clause),
-        severity,
         format!("'{head}' {detail}"),
     ))
 }

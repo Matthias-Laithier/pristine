@@ -22,18 +22,13 @@ pub const SUPPRESSION_FIX: &str =
     "fix the type error, or name its error code inside the service wrapping the untyped dependency";
 pub const ASSERTION_FIX: &str = "narrow with an explicit check that handles the missing value";
 pub const SUMMARY: &str = concat!(
-    "Type checker escape hatches: Python Any in annotations and bare type: ignore or pyright: ignore (error), ",
-    "typing.cast (warning); TypeScript any, @ts-ignore, and @ts-nocheck (error), and non-null assertions and ",
-    "double assertions through unknown (warning). Declaration files are skipped."
+    "Type checker escape hatches: Python Any in annotations and bare type: ignore or pyright: ignore, ",
+    "typing.cast; TypeScript any, @ts-ignore, and @ts-nocheck, and non-null assertions and ",
+    "double assertions through unknown. Declaration files are skipped."
 );
 
-pub(super) fn escape_finding(
-    parsed: &ParsedFile,
-    node: Node<'_>,
-    severity: Severity,
-    message: impl Into<String>,
-) -> Finding {
-    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, severity, message)
+pub(super) fn escape_finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
+    Finding::code(parsed.path.clone(), line_of(node), CHECK_ID, Severity::Error, message)
 }
 
 pub(super) fn bound_targets(bindings: &HashMap<String, String>, names: &[&str], attr: &str) -> FxHashSet<String> {
@@ -80,7 +75,6 @@ pub(super) fn push_annotation_findings(
                 escape_finding(
                     parsed,
                     inner,
-                    Severity::Error,
                     format!("'{}' in an annotation; {ANY_FIX}", parsed.node_text(inner)),
                 )
             }),
@@ -99,7 +93,6 @@ pub(super) fn cast_finding(
     Some(escape_finding(
         parsed,
         node,
-        Severity::Warning,
         format!("'cast' asserts a type the checker cannot verify; {CAST_FIX}"),
     ))
 }

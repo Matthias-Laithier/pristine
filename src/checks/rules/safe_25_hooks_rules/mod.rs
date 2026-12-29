@@ -6,7 +6,7 @@ use crate::checks::boundaries::frontend_a::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::fields::{FieldIds, child_by_field_id, field_ids};
 use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, kind_name, named_children};
 use rules::{check_hooks_rules, classify_hook_call, hook_callee, start_visitor, visitor_kinds};

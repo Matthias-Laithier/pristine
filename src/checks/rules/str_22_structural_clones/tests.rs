@@ -1,8 +1,8 @@
 use rustc_hash::FxHashMap;
 
 use crate::checks::core::clones_and_types::tests::support::{
-    INVOICE_FN, ORDER_ARROW, READ_ONE, READ_TWO, SETTLE_INVOICE, SETTLE_ORDER, check_files, check_in_repo, only,
-    parametric_module, warnings,
+    INVOICE_FN, ORDER_ARROW, READ_ONE, READ_TWO, SETTLE_INVOICE, SETTLE_ORDER, check_files, check_in_repo,
+    code_findings, only, parametric_module,
 };
 use crate::checks::core::clones_and_types::{DEFAULT_ADVICE, ISOLATED_ADVICE};
 use crate::checks::definitions::PathCheckContext;
@@ -18,7 +18,7 @@ fn unmatched(pairs: &[(&str, String, String)]) -> Vec<String> {
         .iter()
         .filter_map(|(label, first, second)| {
             let findings = check_files(&CHECK, &format!("str22-{label}"), &[("a.py", first), ("b.py", second)]);
-            (!warnings(&findings, "STR-22").is_empty()).then(|| format!("{label}: {findings:?}"))
+            (!code_findings(&findings, "STR-22").is_empty()).then(|| format!("{label}: {findings:?}"))
         })
         .collect()
 }
@@ -134,7 +134,7 @@ fn exempt_paths_are_never_reported() {
         let first = parametric_module("f", "invoice", SETTLE_INVOICE, "");
         let second = parametric_module("g", "order", SETTLE_ORDER, "");
         let findings = check_files(&CHECK, "str22-exempt-path", &[("a.py", &first), (path, &second)]);
-        assert!(warnings(&findings, "STR-22").is_empty(), "{path}");
+        assert!(code_findings(&findings, "STR-22").is_empty(), "{path}");
     }
 }
 
@@ -152,7 +152,7 @@ fn single_file_check_honors_isolated_contract() {
     let files = [manifest, invoices, orders];
     let fixtures: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
     let findings = check_files(&CHECK, "str22-isolated", &fixtures);
-    let all = warnings(&findings, "STR-22");
+    let all = code_findings(&findings, "STR-22");
     assert_eq!(all.len(), 1, "{findings:?}");
     assert!(all[0].message.ends_with(ISOLATED_ADVICE));
     let scoped = check_in_repo(

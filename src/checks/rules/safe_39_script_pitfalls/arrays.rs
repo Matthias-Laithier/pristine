@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::{CALLBACK_KINDS, CHECK_ID, method_name};
-use crate::checks::boundaries::execution_b::common::{SCRIPT_FUNCTION_KINDS, callee_of, error, unwrap_parens, warning};
+use crate::checks::boundaries::execution_b::common::{SCRIPT_FUNCTION_KINDS, callee_of, error, unwrap_parens};
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{line_of, owned_nodes, returns_jsx};
 use crate::syntax::{Language, ParsedFile, named_children};
@@ -58,7 +58,12 @@ fn is_fresh_copy(parsed: &ParsedFile, object: Node<'_>) -> bool {
     COPY_CALLS.contains(&callee.as_ref()) || COPY_SUFFIXES.iter().any(|suffix| callee.ends_with(suffix))
 }
 
-fn mutation_warning(parsed: &ParsedFile, call: Node<'_>, method: &str, object: Option<Node<'_>>) -> Option<Finding> {
+fn react_mutation_finding(
+    parsed: &ParsedFile,
+    call: Node<'_>,
+    method: &str,
+    object: Option<Node<'_>>,
+) -> Option<Finding> {
     if object.is_none_or(|object| is_fresh_copy(parsed, object)) {
         return None;
     }
@@ -66,7 +71,7 @@ fn mutation_warning(parsed: &ParsedFile, call: Node<'_>, method: &str, object: O
     let message = format!(
         "mutating '{method}()' inside React component/hook '{react_fn}' mutates props or state in place; copy first or use toSorted()/toReversed()"
     );
-    Some(warning(parsed, CHECK_ID, line_of(call), message))
+    Some(error(parsed, CHECK_ID, line_of(call), message))
 }
 
 fn mutation_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
@@ -86,7 +91,7 @@ fn mutation_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     if sorts_lexicographically {
         return Some(error(parsed, CHECK_ID, line_of(call), SORT_NO_CMP_MSG));
     }
-    mutation_warning(parsed, call, method, object)
+    react_mutation_finding(parsed, call, method, object)
 }
 
 fn first_param_name<'text>(parsed: &'text ParsedFile, callback: Node<'_>) -> Option<&'text str> {

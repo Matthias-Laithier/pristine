@@ -17,7 +17,7 @@ fn safe44_flags_deserialization_and_io_silently_defaulted() {
 "#;
     let findings = run_rust_check(&CHECK, source);
     assert_eq!(finding_lines(&findings), [2, 3, 4, 5, 6]);
-    assert!(findings.iter().all(|f| f.severity == Severity::Warning));
+    assert!(findings.iter().all(|f| f.severity == Severity::Error));
 }
 
 #[test]

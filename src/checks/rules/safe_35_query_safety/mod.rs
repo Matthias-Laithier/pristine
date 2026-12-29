@@ -12,7 +12,7 @@ use crate::checks::boundaries::frontend_b::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::has_unknown_argument;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, named_children};
 use keys::fn_findings;
@@ -61,8 +61,8 @@ pub const CHECK: FileCheck = FileCheck {
 
 #[cfg(test)]
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
-fn query_finding(parsed: &ParsedFile, node: Node<'_>, severity: Severity, message: impl Into<String>) -> Finding {
-    check_finding!(parsed, node, severity, message)
+fn query_finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
+    check_finding!(parsed, node, message)
 }
 fn special_call_findings(
     parsed: &ParsedFile,

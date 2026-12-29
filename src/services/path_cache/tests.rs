@@ -10,7 +10,7 @@ use super::fingerprint::{RACY_WINDOW_NS, compute_fingerprint};
 use super::store::collect_ancestor_dirs;
 
 fn sample_finding() -> Finding {
-    Finding::code("src/a.rs", 12, "DEP-6", Severity::Warning, "unused dep")
+    Finding::code("src/a.rs", 12, "DEP-6", Severity::Error, "unused dep")
 }
 
 fn write_file(root: &Path, rel: &str, content: &str) -> String {

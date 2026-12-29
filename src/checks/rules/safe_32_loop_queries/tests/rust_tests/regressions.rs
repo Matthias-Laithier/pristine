@@ -80,6 +80,6 @@ fn safe_32_sqlx_tx_handles_shadowed_bindings_accurately() {
 fn route_extractors_ignore_incidental_substring_types_and_match_real_extractors() {
     assert_eq!(
         lines_and_severities(&rust(loops, INCIDENTAL_EXTRACTOR_SUBSTRINGS)),
-        [(20, Severity::Warning)]
+        [(20, Severity::Error)]
     );
 }

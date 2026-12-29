@@ -54,7 +54,6 @@ fn violation(
     Some(common::check_finding!(
         parsed,
         line_of(node),
-        call.severity,
         format!("'{callee}' runs without a timeout or deadline; {}", call.fix),
     ))
 }

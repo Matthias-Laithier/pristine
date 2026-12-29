@@ -1,5 +1,5 @@
 use super::check_query_safety;
-use crate::checks::boundaries::frontend_a::common::tests::{E, W, lines, parse};
+use crate::checks::boundaries::frontend_a::common::tests::{E, lines, parse};
 use crate::checks::boundaries::frontend_a::common::{test_cases, test_empty_cases};
 use crate::reports::findings::Finding;
 use crate::syntax::Language;
@@ -49,7 +49,7 @@ source, findings;
         "import { useSuspenseQuery } from '@tanstack/react-query';\nexport function Dashboard() {\n  const { data: user } = useSuspenseQuery({\n    queryKey: ['user'],\n    queryFn: ({ signal }) => fetch('/api/user', { signal }),\n  });\n  const stats = useSu",
         "spenseQuery({\n    queryKey: ['stats'],\n    queryFn: ({ signal }) => fetch('/api/stats', { signal }),\n  });\n  const teamId = user.teamId;\n  const team = useSuspenseQuery({\n    queryKey: ['team', teamId],\n    queryFn: ({ signal }) => fetch(`/api",
         "/teams/${teamId}`, { signal }),\n  });\n  return <div>{String(Boolean(stats && team))}</div>;\n}\n",
-        ), [(7, W)], {
+        ), [(7, E)], {
         assert!(findings[0].message.contains("useSuspenseQueries"));
     }),
     safe35_flags_global_cache_invalidations => (|source: &str| run(source, "src/cache.ts", Language::TypeScript), concat!(
@@ -66,7 +66,7 @@ source, findings;
         "import { queryOptions, useInfiniteQuery } from '@tanstack/react-query';\nexport const postsQuery = queryOptions({\n  queryKey: ['posts'],\n  queryFn: () => fetch('/api/posts'),\n});\nexport function useFeed(init: RequestInit) {\n  return useInfiniteQ",
         "uery({\n    queryKey: ['feed', init],\n    queryFn: async ({ signal }) => {\n      await fetch('/api/a', { method: 'GET' });\n      await fetch('/api/b', { signal });\n      await fetch('/api/c', { ...init });\n      return fetch('/api/d', init);\n  ",
         "  },\n  });\n}\n",
-        ), [(4, W), (10, W)], {
+        ), [(4, E), (10, E)], {
         assert!(run(source, "src/hooks/useFeed.test.ts", Language::TypeScript).is_empty());
         assert!(run(source, "src/hooks/useFeed.d.ts", Language::TypeScript).is_empty());
     }),
@@ -75,11 +75,11 @@ source, findings;
         ";\nexport const userOpts = (id: string) =>\n  queryOptions({ queryKey: ['u'], queryFn: ({ signal }) => fetch(new Request(`/api/${id}`, { signal })) });\nexport function useCleanParams(err: string, item: string) {\n  return useQuery({\n    queryKey: [",
         "'items'],\n    queryFn: async () => {\n      try { return [1].map((item) => item); } catch (err) { return String(err); }\n    },\n  });\n}\nexport default memo(() => {\n  const a = useSuspenseQuery({ queryKey: ['a'], queryFn: () => fetch('/api/a') })",
         ";\n  const b = useSuspenseQuery({ queryKey: ['b'], queryFn: () => fetch('/api/b') });\n  return <div>{String(Boolean(a && b))}</div>;\n});\n",
-        ), [(4, E), (6, E), (17, W)]),
+        ), [(4, E), (6, E), (17, E)]),
     safe35_checks_broad_invalidations_and_undefined_signals => (tsx, concat!(
         "import { queryOptions } from '@tanstack/react-query';\nexport function cacheAndSignals(qc: any) {\n  qc.invalidateQueries({ queryKey: undefined });\n  qc.invalidateQueries({ queryKey: [] });\n  qc.invalidateQueries({ queryKey: [], exact: true });\n  ",
         "return queryOptions({\n    queryKey: ['sig'],\n    queryFn: () => Promise.all([\n      fetch('/api/x', { signal: undefined }),\n      fetch(new Request('/api/y', { signal: undefined })),\n    ]),\n  });\n}\n",
-        ), [(3, E), (4, E), (9, W), (10, W),]),
+        ), [(3, E), (4, E), (9, E), (10, E),]),
     safe35_flags_deprecated_v4_callbacks_and_cache_time => (tsx, DEPRECATED_QUERY_SOURCE, [(5, E), (6, E), (7, E), (13, E),], {
         assert!(
                 findings
@@ -94,13 +94,13 @@ source, findings;
                     .all(|finding| finding.message.contains("queryFn must return data"))
             );
     }),
-    safe35_flags_unhandled_mutate_async_and_allows_caught_or_returned => (tsx, UNHANDLED_MUTATE_SOURCE, [(8, W), (9, W), (12, W)]),
+    safe35_flags_unhandled_mutate_async_and_allows_caught_or_returned => (tsx, UNHANDLED_MUTATE_SOURCE, [(8, E), (9, E), (12, E)]),
     safe35_mutate_async_rules_distinguish_dom_handlers => (tsx, concat!(
         "export function Form({ mutation, run }: { mutation: any; run: (fn: () => Promise<void>) => void }) {\n  return (\n    <form onSubmit={(fd) => run(async () => { await mutation.mutateAsync(fd); })}>\n      <button onClick={() => mutation.mutateAsync({ ",
         "a: 1 })} />\n      <button onClick={async () => { await mutation.mutateAsync({ a: 2 }); }} />\n      <button onClick={async () => { const r = await mutation.mutateAsync({ a: 3 }); return r; }} />\n      <button onClick={() => { return mutation.mutate",
         "Async({ a: 4 }); }} />\n      <button onClick={async () => { try { await mutation.mutateAsync({ a: 5 }); } catch {} }} />\n      <button onClick={() => mutation.mutateAsync({ a: 6 }).catch(() => {})} />\n      <Modal onRecordDecision={async () => { a",
         "wait mutation.mutateAsync({ a: 7 }); }} />\n      <Modal onConfirm={() => mutation.mutateAsync({ a: 8 })} />\n      <Modal onConfirm={() => { mutation.mutateAsync({ a: 9 }); }} />\n    </form>\n  );\n}\n",
-        ), [(4, W), (5, W), (6, W), (7, W), (12, W),]),
+        ), [(4, E), (5, E), (6, E), (7, E), (12, E),]),
 }
 
 test_empty_cases! {

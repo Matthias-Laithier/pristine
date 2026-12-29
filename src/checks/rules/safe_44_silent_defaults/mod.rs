@@ -26,7 +26,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
             "Known fallible Rust operations (filesystem/IO, deserialization, `.parse()`, UTF-8, `try_from`/`try_into`, ",
             "locks, `Command::output`/`status`) whose `Result` error is silently replaced with a default or fallback ",
             "via `.unwrap_or_default()`, `.unwrap_or(...)`, `.unwrap_or_else(|_| <default>)`, `.ok().unwrap_or*()`, or ",
-            "an unguarded/unlogged `Err(_)` match arm returning a default/literal (warning). `Option` lookups, ",
+            "an unguarded/unlogged `Err(_)` match arm returning a default/literal. `Option` lookups, ",
             "serialization (`to_*`), `env::var`/`canonicalize`/`duration_since`, lossless best-effort fallbacks ",
             "preserving the original input, explicit boolean fallbacks, guarded `Err(_) if ...`, recovery calls/control flow, ",
             "logged errors, and test scopes are exempt."
@@ -112,7 +112,7 @@ fn call_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
         parsed.path.clone(),
         line_of(call),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }
@@ -136,7 +136,7 @@ fn match_finding(parsed: &ParsedFile, node: Node<'_>) -> Option<Finding> {
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

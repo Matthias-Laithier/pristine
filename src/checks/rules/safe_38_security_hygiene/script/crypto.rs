@@ -1,6 +1,6 @@
 use super::super::context::is_browser_client_file;
 use super::super::context::{comparison_secret, script_random_context};
-use super::super::{error_finding, warning_finding};
+use super::super::error_finding;
 use super::call_hints::CallHints;
 use super::tls;
 use crate::checks::boundaries::data_flow::common::{extend_findings, regex_matches};
@@ -113,7 +113,7 @@ fn storage_finding(parsed: &ParsedFile, call: Node<'_>, callee: &str, args: Opti
     }
     let args = args.filter(|args| args.named_child_count() > 0)?;
     let key = string_content(parsed, args.named_child(0))?;
-    regex_matches(&AUTH_STORAGE_KEY_RE, &key).then(|| warning_finding(parsed, call, STORAGE_MSG.replace("{}", &key)))
+    regex_matches(&AUTH_STORAGE_KEY_RE, &key).then(|| error_finding(parsed, call, STORAGE_MSG.replace("{}", &key)))
 }
 
 fn message_listener_finding(
@@ -134,7 +134,7 @@ fn message_listener_finding(
         return None;
     }
     let body_text = parsed.text_of(Some(handler)).unwrap_or("");
-    (!body_text.contains("origin")).then(|| warning_finding(parsed, call, POSTMSG_MSG))
+    (!body_text.contains("origin")).then(|| error_finding(parsed, call, POSTMSG_MSG))
 }
 
 fn create_hash_finding(parsed: &ParsedFile, call: Node<'_>, callee: &str, args: Option<Node<'_>>) -> Option<Finding> {

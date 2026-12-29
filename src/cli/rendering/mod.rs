@@ -16,7 +16,8 @@ pub use text::{render_text, write_text};
 use json_encode::JsonParts;
 use json_writer::{build_parallel_json_parts, write_findings, write_footer, write_header};
 
-pub const NEXT_STEP: &str = "Resolve errors and verification gaps. Warnings need judgment. A clean scan establishes only the patterns listed by pristine checks.";
+pub const NEXT_STEP: &str =
+    "Resolve errors and verification gaps. A clean scan establishes only the patterns listed by pristine checks.";
 const PARALLEL_FINDINGS_THRESHOLD: usize = 2_000;
 
 fn footer_capacity(report: &Report, ranked_slices: usize) -> usize {
@@ -95,7 +96,7 @@ mod tests {
 
     #[test]
     fn file_anchors_hide_snippets_but_file_wide_line_findings_keep_them() {
-        let file = |id, line| format::is_file_finding(&Finding::code("app.rs", line, id, Severity::Warning, "example"));
+        let file = |id, line| format::is_file_finding(&Finding::code("app.rs", line, id, Severity::Error, "example"));
         assert!(file("STR-1", 1) && file("PROJ-1", 2));
         assert!(!file("DEP-14", 1) && !file("UNKNOWN", 1));
         assert!(file("UNKNOWN", 0));
@@ -120,7 +121,7 @@ mod tests {
             findings: vec![
                 Finding::code(&path_a, 2, "SAFE-44", Severity::Error, "first"),
                 Finding::verification(&path_a, 1, "VER-1", Severity::Error, "verify gap"),
-                Finding::code(&path_b, 1, "STR-2", Severity::Warning, "second"),
+                Finding::code(&path_b, 1, "STR-2", Severity::Error, "second"),
             ],
             unchecked: BTreeMap::from([
                 ("bad.rs".into(), "parse error".into()),
@@ -158,16 +159,11 @@ mod tests {
         let mut findings = Vec::with_capacity(3_400);
         for idx in 0..3_400usize {
             let path = format!("pkg_{}/mod_{}.rs", idx % 17, idx % 53);
-            let severity = if idx % 3 == 0 {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
             let message = format!("issue #{idx} with \"quote\" and \\slash");
             let finding = if idx % 19 == 0 {
-                Finding::verification(&path, (idx % 90) + 1, "VER-1", severity, &message)
+                Finding::verification(&path, (idx % 90) + 1, "VER-1", Severity::Error, &message)
             } else {
-                Finding::code(&path, (idx % 90) + 1, "STR-2", severity, &message)
+                Finding::code(&path, (idx % 90) + 1, "STR-2", Severity::Error, &message)
             };
             findings.push(finding);
         }
@@ -190,7 +186,7 @@ mod tests {
             "/nonexistent-pristine-snippet-path.rs",
             1,
             "SAFE-44",
-            Severity::Warning,
+            Severity::Error,
             "missing file test",
         );
         assert_eq!(cache.for_finding(&finding), None);

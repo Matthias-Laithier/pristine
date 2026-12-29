@@ -40,8 +40,7 @@ pub fn write_text<W: Write>(
 ) -> io::Result<()> {
     let ranked = ranked_groups(&report.findings, edges, triage_order);
     let totals = ReportTotals {
-        errors: ranked.errors,
-        warnings: report.findings.len().saturating_sub(ranked.errors),
+        errors: report.findings.len(),
         verification_failures: report.unchecked_failures() + ranked.verification_findings,
         by_check: ordered_checks(&ranked.counts),
     };
@@ -145,14 +144,12 @@ fn write_finding<'a, W: Write>(finding: &'a Finding, shown: &mut Shown<'a>, out:
 }
 
 fn write_file_overview<W: Write>(slice: &TriageSlice, out: &mut W) -> io::Result<()> {
-    let warnings = (slice.end - slice.start).saturating_sub(slice.errors);
-    write!(out, "\n\n{}\n  ", slice.path)?;
-    match (slice.errors, warnings) {
-        (0, 0) => {}
-        (0, w) => write!(out, "{}", counted(w, "warning"))?,
-        (e, 0) => write!(out, "{}", counted(e, "error"))?,
-        (e, w) => write!(out, "{}, {}", counted(e, "error"), counted(w, "warning"))?,
-    }
+    write!(
+        out,
+        "\n\n{}\n  {}",
+        slice.path,
+        counted(slice.end - slice.start, "error")
+    )?;
     write_check_counts(out, "fix", &slice.fix_counts)?;
     write_check_counts(out, "verify", &slice.verify_counts)
 }

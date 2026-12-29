@@ -13,7 +13,7 @@ use super::work::is_bounded_work;
 use super::{CHECK_ID, FIX, Limiters, PyCtx, durable_workflow};
 use crate::checks::boundaries::execution_a::common::{self, Bindings, compact};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of, named_children};
 
 fn is_bounded(ctx: &PyCtx<'_>, call: Node<'_>, loop_node: Node<'_>, limiters: &Limiters) -> bool {
@@ -52,7 +52,6 @@ fn record_finding(
         common::check_finding!(
             ctx.parsed,
             line,
-            Severity::Warning,
             format!(
                 "'{}' fans out over '{}' with no concurrency bound; {FIX}",
                 compact(ctx.parsed, call.child_by_field_name("function")),

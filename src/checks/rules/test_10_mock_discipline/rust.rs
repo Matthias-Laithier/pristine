@@ -10,7 +10,7 @@ use crate::checks::testing::suite_b::rust_attributes::{attribute_name, is_test_f
 use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope, kind_id_for, named_children};
 
-use super::{over_mocking, warning};
+use super::{error, over_mocking};
 
 pub(super) const RUST_KINDS: &[&str] = &["function_item", "macro_invocation", "attribute_item"];
 
@@ -56,12 +56,12 @@ fn macro_collaborator<'a>(parsed: &'a ParsedFile, invocation: Node<'_>) -> Optio
     parsed.text_of(Some(name))
 }
 
-fn internal_warning(parsed: &ParsedFile, node: Node<'_>, name: &str, kind: &str) -> Option<Finding> {
+fn internal_finding(parsed: &ParsedFile, node: Node<'_>, name: &str, kind: &str) -> Option<Finding> {
     if !INTERNAL_MARKERS.iter().any(|marker| name.contains(marker)) {
         return None;
     }
     let message = format!("internal mock '{name}' with {kind}; {INTERNAL_MOCK_FIX}");
-    Some(warning(parsed, node, message))
+    Some(error(parsed, node, message))
 }
 
 fn internal_macro(parsed: &ParsedFile, invocation: Node<'_>) -> Option<Finding> {
@@ -73,7 +73,7 @@ fn internal_macro(parsed: &ParsedFile, invocation: Node<'_>) -> Option<Finding> 
         return None;
     }
     let name = macro_collaborator(parsed, invocation)?;
-    internal_warning(parsed, invocation, name, "mockall::mock!")
+    internal_finding(parsed, invocation, name, "mockall::mock!")
 }
 
 fn attributed_item<'tree>(attribute: Node<'tree>) -> Option<Node<'tree>> {
@@ -94,7 +94,7 @@ fn internal_automock(parsed: &ParsedFile, attribute: Node<'_>) -> Option<Finding
         .child_by_field_name("name")
         .or_else(|| item.child_by_field_name("type"))?;
     let name = parsed.text_of(Some(collaborator))?;
-    internal_warning(parsed, attribute, name, "#[automock]")
+    internal_finding(parsed, attribute, name, "#[automock]")
 }
 
 struct RustMockVisitor<'a> {

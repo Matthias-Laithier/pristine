@@ -11,8 +11,8 @@ use crate::reports::findings::{Finding, Severity};
 #[cfg(test)]
 pub(crate) use crate::checks::core::placement::test_support;
 
-pub(crate) fn finding(path: &str, line: usize, check_id: &str, severity: Severity, message: String) -> Finding {
-    Finding::code(path, line, check_id, severity, message)
+pub(crate) fn finding(path: &str, line: usize, check_id: &str, message: String) -> Finding {
+    Finding::code(path, line, check_id, Severity::Error, message)
 }
 
 pub(crate) fn dir_of(path: &str) -> &str {

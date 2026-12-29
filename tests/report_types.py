@@ -17,7 +17,6 @@ class ReportedPath(TypedDict):
 
 class ReportSummary(TypedDict):
     errors: int
-    warnings: int
     checked_files: int
     unchecked_files: int
     skipped_files: int

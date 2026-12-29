@@ -1,7 +1,7 @@
 use super::super::check_swallowed_failures;
 use crate::checks::boundaries::execution_a::common;
 use crate::reports::findings::Finding;
-use crate::reports::findings::Severity::{self, Error, Warning};
+use crate::reports::findings::Severity::{self, Error};
 
 type Expected = Option<(usize, Severity)>;
 type Case<'a> = (&'a str, &'a str, &'a str, &'a str, Expected);
@@ -40,10 +40,10 @@ fn python_silent_and_empty_returns_are_reported() {
             "return []",
             "",
             "",
-            Some((4, Warning)),
+            Some((4, Error)),
         ),
-        ("except Exception", "continue", "", "", Some((4, Warning))),
-        ("except Exception", "return False", "", "", Some((4, Warning))),
+        ("except Exception", "continue", "", "", Some((4, Error))),
+        ("except Exception", "return False", "", "", Some((4, Error))),
         ("except Exception", "return True", "", "", None),
         ("except Exception", "log(path)\n        raise", "", "", None),
     ]);
@@ -52,14 +52,14 @@ fn python_silent_and_empty_returns_are_reported() {
 #[test]
 fn python_narrow_silent_handlers_are_classified() {
     assert_cases(&[
-        ("except ValueError", "pass", "", "", Some((4, Warning))),
+        ("except ValueError", "pass", "", "", Some((4, Error))),
         ("except ValueError", "return None", "", "", None),
         (
             "except (FileNotFoundError, DocumentNotFoundError)",
             "pass",
             "",
             "",
-            Some((4, Warning)),
+            Some((4, Error)),
         ),
         (
             "except ValueError",
@@ -86,14 +86,14 @@ fn python_assertions_and_narrow_fallbacks_are_exempt() {
 #[test]
 fn python_logging_that_returns_a_fallback_is_reported() {
     let printed = python_except("except Exception", "print(path)\n        return None", "", "");
-    assert_first(&printed, Some((4, Warning)));
+    assert_first(&printed, Some((4, Error)));
     let logging = python_except(
         "except Exception",
         "logging.exception(path)\n        return None",
         "",
         LOGGING_HEAD,
     );
-    assert_first(&logging, Some((8, Warning)));
+    assert_first(&logging, Some((8, Error)));
     let logger = python_except(
         "except Exception",
         "logger.error(path)\n        return None",
@@ -109,7 +109,7 @@ fn python_logging_that_returns_a_fallback_is_reported() {
     );
     let integer = format!("{LOGGING_HEAD}FALLBACK = 80\n")
         + &python_except("except Exception", "LOG.warning(path)\n        return FALLBACK", "", "");
-    assert_first(&constant, Some((8, Warning)));
+    assert_first(&constant, Some((8, Error)));
     assert!(python("load.py", &integer).is_empty());
 }
 
@@ -128,12 +128,12 @@ fn python_unknown_loggers_are_not_logging() {
         "",
         "from loguru import logger\n",
     );
-    assert_first(&loguru, Some((5, Warning)));
+    assert_first(&loguru, Some((5, Error)));
     let built_up = python_except(
         "except Exception",
         "self.log.bind(path=path).error(path)\n        return []",
         "",
         "import structlog\n\nself.log = structlog.get_logger()\n",
     );
-    assert_first(&built_up, Some((7, Warning)));
+    assert_first(&built_up, Some((7, Error)));
 }

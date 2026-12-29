@@ -1,7 +1,7 @@
 use super::check_unbounded_fan_out;
 use crate::checks::boundaries::execution_a::common;
 use crate::reports::findings::Finding;
-use crate::reports::findings::Severity::Warning;
+use crate::reports::findings::Severity::Error;
 use crate::syntax::Language;
 
 const FAN_OUT: &str = "import asyncio\n\n\nasync def fetch_invoices(client):\n    invoice_ids = await client.list_invoice_ids()\n    return await asyncio.gather(*(client.fetch_invoice(invoice_id) for invoice_id in invoice_ids))\n";
@@ -22,10 +22,10 @@ fn script(stem: &str, extension: &str, source: &str) -> Vec<Finding> {
 
 #[test]
 fn python_fan_outs_over_external_loads_are_reported() {
-    common::assert_lines(&python("invoices.py", UNBOUNDED), [8, 13, 17, 23, 33, 37], Warning);
+    common::assert_lines(&python("invoices.py", UNBOUNDED), [8, 13, 17, 23, 33, 37], Error);
     assert!(python("invoices.py", BOUNDED).is_empty());
     let found = python("invoices.py", FAN_OUT);
-    common::assert_lines(&found, [6], Warning);
+    common::assert_lines(&found, [6], Error);
     assert_eq!(
         found[0].message,
         "'asyncio.gather' fans out over 'invoice_ids' with no concurrency bound; run it through an asyncio.Semaphore or a bounded pool, or iterate a collection with a named fixed bound"
@@ -57,7 +57,7 @@ fn loaded_script_collections_fan_out_in_every_script_language() {
     for extension in ["js", "ts", "tsx"] {
         assert_eq!(
             common::lines(&script("application", extension, source)),
-            [(4, Warning)],
+            [(4, Error)],
             "{extension}"
         );
     }

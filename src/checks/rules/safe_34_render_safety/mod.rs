@@ -18,7 +18,7 @@ use crate::checks::boundaries::frontend_b::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::is_async;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 use body::collect_body_findings;
@@ -70,7 +70,7 @@ pub const CHECK: FileCheck = FileCheck {
 pub const RUST_COVERAGE: Option<RustCoverage> = None;
 
 fn err(parsed: &ParsedFile, node: Node<'_>, message: String) -> Finding {
-    check_finding!(parsed, node, Severity::Error, message)
+    check_finding!(parsed, node, message)
 }
 
 fn fn_role<'a>(cx: &ScriptContext<'a>, function: Node<'a>) -> ScopeRole<'a> {

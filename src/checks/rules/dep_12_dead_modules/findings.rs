@@ -168,7 +168,7 @@ fn collect_findings(
         if is_python_init(path) && is_pure_barrel_source(source) {
             continue;
         }
-        findings.push(Finding::code(*path, 1, CHECK_ID, Severity::Warning, message));
+        findings.push(Finding::code(*path, 1, CHECK_ID, Severity::Error, message));
     }
     findings
 }

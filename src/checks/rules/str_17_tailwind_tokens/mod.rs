@@ -111,7 +111,7 @@ fn exact_conflict_groups() -> FxHashMap<&'static str, &'static str> {
 mod tests {
     use super::*;
     use crate::checks::boundaries::frontend_a::common::test_cases;
-    use crate::checks::boundaries::frontend_a::common::tests::{W, lines, parse};
+    use crate::checks::boundaries::frontend_a::common::tests::{E, lines, parse};
     use crate::syntax::Language;
 
     fn run(path: &str, source: &str) -> Vec<Finding> {
@@ -122,19 +122,19 @@ mod tests {
         flags_arbitrary_raw_colors_and_exempts_css_vars => (|source: &str| run("src/Swatch.tsx", source), concat!(
             "export function Swatch() {\n  return (\n    <div className='bg-[#ff0000] text-[rgb(10,20,30)] border-[rgba(0,0,0,0.5)] fill-[hsl(210,50%,50%)] stroke-[oklch(0.7_0.15_180)]'>\n      <span className='bg-[var(--brand-bg)] text-[var(--fg,#fff)]' />\n    ",
             "  <em className='bg-slate-900' />\n    </div>\n  );\n}\n",
-            ), [(3, W); 5]),
+            ), [(3, E); 5]),
         flags_important_hacks_and_ignores_non_class_strings => (|source: &str| run("src/Banner.tsx", source), concat!(
             "export function Banner({ active, status }: { active: boolean; status: string }) {\n  const note = '!important';\n  return (\n    <div className='!bg-red-500 hover:!p-0 text-sm!'>\n      <span className={cn('md:hover:!text-white', clsx({ 'px-4!': acti",
             "ve }))} />\n      <em className={status === '!bad' ? 'p-2' : 'p-4'}>{note}</em>\n    </div>\n  );\n}\n",
-            ), [(4, W), (4, W), (4, W), (5, W), (5, W)]),
+            ), [(4, E), (4, E), (4, E), (5, E), (5, E)]),
         flags_magic_arbitrary_scale_values_and_exempts_layout_and_css_funcs => (|source: &str| run("src/Spacing.tsx", source), concat!(
             "export function Spacing() {\n  return (\n    <div className='p-[13px] md:px-[1.25rem] text-[15px] rounded-[6px] gap-x-[14px] leading-[18px] tracking-[0.5px]'>\n      <span className='p-[0px] px-[1px] py-[var(--sp)] pt-[calc(1rem+4px)] text-[clamp(1re",
             "m,2vw,1.5rem)] pb-[min(2rem,4vw)] pl-[max(1rem,2vw)]' />\n      <aside className='w-[320px] h-[48px] max-w-[600px] grid-cols-[200px_1fr]' />\n    </div>\n  );\n}\n",
-            ), [(3, W); 7]),
+            ), [(3, E); 7]),
         flags_conflicting_utilities_and_allows_distinct_variants_and_bg_modifiers => (|source: &str| run("src/Conflicts.tsx", source), concat!(
             "export function Conflicts() {\n  return (\n    <div className='px-2 px-4 py-1 py-3 p-2 p-4 bg-red-500 bg-blue-500 hover:bg-red-500 hover:bg-green-500 rounded-md rounded-lg'>\n      <span className='p-4 px-6 bg-cover bg-center bg-no-repeat bg-opacity-",
             "50 bg-slate-900 hover:bg-slate-800 rounded-t-md rounded-b-lg text-sm text-gray-700 text-center' />\n    </div>\n  );\n}\n",
-            ), [(3, W); 6]),
+            ), [(3, E); 6]),
     }
 
     #[test]
@@ -144,7 +144,7 @@ mod tests {
             "px',\n        borderRadius: '8px',\n        gap: 8,\n        boxShadow: '0 1px 2px #000',\n        background: themeColor,\n        margin: active ? 8 : 4,\n        '--brand': '#fff',\n        width: '100%',\n      }}\n    />\n  );\n}\n",
         );
         let findings = run("src/Box.tsx", source);
-        let expected: Vec<(usize, Severity)> = (5..13).map(|line| (line, W)).collect();
+        let expected: Vec<(usize, Severity)> = (5..13).map(|line| (line, E)).collect();
         assert_eq!(lines(&findings), expected);
         assert!(findings[0].message.contains("static inline style 'color'"));
     }

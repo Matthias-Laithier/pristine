@@ -3,7 +3,7 @@ use crate::syntax::parsing::{owned_nodes, subtree_nodes};
 use super::params::ParamInfo;
 use crate::checks::boundaries::backend::common::{
     CALL, FASTAPI_CHECK_ID, Finding, LazyLock, Names, Node, ParsedFile, SCOPE_BREAK, Targets, attribute_call, callee,
-    children, keyword_values, line_of, positional_arguments, tail, text, token_set, unwrap_expr, warning,
+    children, error, keyword_values, line_of, positional_arguments, tail, text, token_set, unwrap_expr,
 };
 
 pub static ORM_TEXT: &[&str] = &[".get(", ".scalar(", ".scalars(", ".scalar_one(", ".scalar_one_or_none("];
@@ -72,7 +72,7 @@ fn return_finding(
     let value = unwrap_expr(statement.named_child(0))?;
     let orm = is_orm_result_call(parsed, Some(value), session_vars)
         || (value.kind() == "identifier" && orm_vars.contains(parsed.node_text(value)));
-    orm.then(|| warning(parsed, line_of(statement), FASTAPI_CHECK_ID, ORM_MESSAGE))
+    orm.then(|| error(parsed, line_of(statement), FASTAPI_CHECK_ID, ORM_MESSAGE))
 }
 
 fn orm_model_names<'a>(parsed: &'a ParsedFile, body: Node<'_>) -> Names<'a> {

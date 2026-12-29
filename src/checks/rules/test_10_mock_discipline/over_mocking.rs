@@ -6,7 +6,7 @@ use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::calls::calls_in;
 
-use super::warning;
+use super::error;
 
 const LIMIT: usize = 4;
 const MOCK_CHAIN_METHODS: &[&str] = &["returning", "return_const", "times", "with", "withf", "once", "never"];
@@ -137,7 +137,7 @@ fn test_finding(parsed: &ParsedFile, function: Node<'_>, mock_context: bool) -> 
     };
     let name = parsed.function_name(function);
     let message = format!("test '{name}': {reason} across {count} mock setups; {OVER_MOCK_FIX}");
-    Some(warning(parsed, function, message))
+    Some(error(parsed, function, message))
 }
 
 pub(super) fn findings_for_candidates(parsed: &ParsedFile, candidates: Vec<Node<'_>>) -> Vec<Finding> {

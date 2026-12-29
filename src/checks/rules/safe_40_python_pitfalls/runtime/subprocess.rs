@@ -1,9 +1,7 @@
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
-use super::super::common::{
-    Bindings, call_arguments, callee_of, error, keyword_values, qualified_callee, tail, warning,
-};
+use super::super::common::{Bindings, call_arguments, callee_of, error, keyword_values, qualified_callee, tail};
 use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::calls::has_unknown_argument;
@@ -62,7 +60,7 @@ fn run_finding(parsed: &ParsedFile, call: Node<'_>, arguments: &[Node<'_>]) -> O
     if !discarded || has_unknown_argument(arguments) || keyword_values(parsed, arguments).contains_key("check") {
         return None;
     }
-    Some(warning(parsed, CHECK_ID, line_of(call), SUBPROCESS_CHECK_MSG))
+    Some(error(parsed, CHECK_ID, line_of(call), SUBPROCESS_CHECK_MSG))
 }
 
 fn record_pipe(parsed: &ParsedFile, call: Node<'_>, arguments: &[Node<'_>], pipes: &mut PipeVariables) {

@@ -1,10 +1,9 @@
 use memchr::memmem;
 
 use super::{
-    BOOL_PROPS_ERROR_THRESHOLD, BOOL_PROPS_FIX, BOOL_PROPS_WARNING_THRESHOLD, BOOL_UNION_PARTS, CHECK_ID, Finding,
-    FxHashMap, Node, NodeMap, ParsedFile, SCRIPT_FN_KINDS, STATE_ERROR_THRESHOLD, STATE_FIX, STATE_WARNING_THRESHOLD,
-    ScriptContext, Severity, USE_STATE_CALLEES, callee_text, check_finding, enclosing_body_function, named_children,
-    non_comment_children, text_of,
+    BOOL_PROPS_FIX, BOOL_PROPS_THRESHOLD, BOOL_UNION_PARTS, CHECK_ID, Finding, FxHashMap, Node, NodeMap, ParsedFile,
+    SCRIPT_FN_KINDS, STATE_FIX, STATE_THRESHOLD, ScriptContext, USE_STATE_CALLEES, callee_text, check_finding,
+    enclosing_body_function, named_children, non_comment_children, text_of,
 };
 
 #[derive(Default)]
@@ -37,7 +36,7 @@ impl<'a> StateTracker<'a> {
     }
 
     pub(super) fn finish(self, parsed: &'a ParsedFile) -> Vec<Finding> {
-        let has_over = self.counts.values().any(|&count| count >= STATE_WARNING_THRESHOLD);
+        let has_over = self.counts.values().any(|&count| count >= STATE_THRESHOLD);
         if !has_over {
             return Vec::new();
         }
@@ -46,20 +45,14 @@ impl<'a> StateTracker<'a> {
             .into_iter()
             .filter_map(|id| {
                 let count = *self.counts.get(&id)?;
-                if count < STATE_WARNING_THRESHOLD {
+                if count < STATE_THRESHOLD {
                     return None;
                 }
                 let function = *self.functions.get(&id)?;
                 let label = context.scope_role(function, false).label?;
-                let severity = if count >= STATE_ERROR_THRESHOLD {
-                    Severity::Error
-                } else {
-                    Severity::Warning
-                };
                 Some(check_finding!(
                     parsed,
                     function,
-                    severity,
                     format!("component or hook '{label}' has {count} useState calls; {STATE_FIX}")
                 ))
             })
@@ -109,18 +102,12 @@ pub(super) fn boolean_props_finding(parsed: &ParsedFile, decl: Node<'_>, is_inte
         .into_iter()
         .filter(|child| child.kind() == "property_signature" && is_optional_boolean_prop(parsed, *child))
         .count();
-    if count < BOOL_PROPS_WARNING_THRESHOLD {
+    if count < BOOL_PROPS_THRESHOLD {
         return None;
     }
-    let severity = if count >= BOOL_PROPS_ERROR_THRESHOLD {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
     Some(check_finding!(
         parsed,
         decl,
-        severity,
         format!("'{name}' declares {count} optional boolean props; {BOOL_PROPS_FIX}")
     ))
 }

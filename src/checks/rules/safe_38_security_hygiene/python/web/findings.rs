@@ -5,7 +5,7 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::super::super::context::python_random_context;
-use super::super::super::{error_finding, warning_finding};
+use super::super::super::error_finding;
 use super::{TLS_CLIENTS, WEAK_HASH_CALLS};
 use crate::checks::boundaries::data_flow::common::regex_matches;
 use crate::reports::findings::Finding;
@@ -106,7 +106,7 @@ pub(super) fn cookie_findings(
     }
     for key in ["httponly", "secure"] {
         if is_false_keyword(kws, key) {
-            findings.push(warning_finding(parsed, call, COOKIE_MSG.replace("{}", key)));
+            findings.push(error_finding(parsed, call, COOKIE_MSG.replace("{}", key)));
         }
     }
 }

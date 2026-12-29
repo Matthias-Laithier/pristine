@@ -113,7 +113,7 @@ fn file_findings(value: &str, by_file: &BTreeMap<&str, usize>, checked: &FxHashS
                 *path,
                 *line,
                 CHECK_ID,
-                Severity::Warning,
+                Severity::Error,
                 format!(
                     "contract literal '{value}' is hardcoded in {} files; define once in a shared contract module and import it",
                     by_file.len()

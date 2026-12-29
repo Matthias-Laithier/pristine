@@ -4,7 +4,7 @@ use crate::catalog::check_listing::{matches_selector, select_entries};
 use crate::cli::architecture::CliOutput;
 pub use crate::cli::diff_filter::{LineRanges, filter_by_diff_lines};
 use crate::cli::rendering::{write_json, write_text};
-use crate::reports::findings::{FindingKind, Severity};
+use crate::reports::findings::FindingKind;
 use crate::reports::report::Report;
 use crate::reports::triage::DependencyEdge;
 
@@ -21,7 +21,6 @@ pub struct RenderOptions<'a> {
     pub max: Option<usize>,
     pub context: bool,
     pub triage: &'a str,
-    pub fail_on_warning: bool,
     pub edges: Option<&'a [DependencyEdge]>,
 }
 
@@ -87,18 +86,12 @@ pub fn print_report(report: Report, options: RenderOptions<'_>) -> i32 {
     };
     let _ = writeln!(output);
     let _ = output.flush();
-    report_exit_code(&filtered, options.fail_on_warning)
+    report_exit_code(&filtered)
 }
 
-fn report_exit_code(report: &Report, fail_on_warning: bool) -> i32 {
-    let (mut ver, mut err) = (report.unchecked_failures() > 0, false);
-    for finding in &report.findings {
-        ver |= finding.kind == FindingKind::Verification;
-        err |= finding.severity == Severity::Error || (fail_on_warning && finding.severity == Severity::Warning);
-        if ver && err {
-            break;
-        }
-    }
+fn report_exit_code(report: &Report) -> i32 {
+    let ver = report.verification_failed();
+    let err = !report.findings.is_empty();
     exit_code(ver, err)
 }
 

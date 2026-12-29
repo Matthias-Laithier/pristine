@@ -70,7 +70,7 @@ fn function_local_imports_resolve_file_and_sibling_modules() {
         "src/sibling.rs" => "",
         "src/child/mod.rs" => ""
     ]);
-    assert_locations(&repo.findings(), &[("src/lib.rs", 11, Severity::Warning)]);
+    assert_locations(&repo.findings(), &[("src/lib.rs", 11, Severity::Error)]);
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn registry_lib_names_resolve_only_direct_locked_dependencies() {
     ]);
     let cargo_home = Path::new(&repo.current).join("cargo-home");
     let findings = findings_with_cargo_home(&repo, "crates/app/src", "crates/app/src/lib.rs", &cargo_home);
-    assert_locations(&findings, &[("crates/app/src/lib.rs", 2, Severity::Warning)]);
+    assert_locations(&findings, &[("crates/app/src/lib.rs", 2, Severity::Error)]);
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn macro_declared_modules_are_local_but_unknown_crates_are_not() {
             "use declared::Foo;\nuse bogus_crate::Foo;\n"
         ),
     );
-    assert_locations(&repo.findings(), &[("src/lib.rs", 11, Severity::Warning)]);
+    assert_locations(&repo.findings(), &[("src/lib.rs", 11, Severity::Error)]);
 }
 
 #[test]
@@ -166,6 +166,6 @@ fn cached_and_uncached_paths_match_on_path_attr_mod_decl() {
     let paths = vec!["src/lib.rs".to_string()];
     let uncached = check_at_with_outcomes(&paths, &repo.current, &FxHashMap::default());
     let cached_out = check_at_with_outcomes(&paths, &repo.current, &outcomes);
-    assert_locations(&uncached, &[("src/lib.rs", 3, Severity::Warning)]);
+    assert_locations(&uncached, &[("src/lib.rs", 3, Severity::Error)]);
     assert_eq!(cached_out, uncached);
 }

@@ -5,7 +5,7 @@ use tree_sitter::Node;
 
 use super::{CHECK_ID, FIX_HINT};
 use crate::checks::core::values::{finding, scope_of};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::function_name;
 use crate::syntax::{ParsedFile, line_of};
 
@@ -109,7 +109,7 @@ fn mutation<'a>(parsed: &'a ParsedFile, call: Node<'_>) -> Option<(&'a str, &'a 
 
 fn static_finding(parsed: &ParsedFile, global: &Global<'_>) -> Finding {
     let message = format!("mutable static '{}' is global mutable state; {FIX_HINT}", global.name);
-    finding(parsed, line_of(global.node), CHECK_ID, Severity::Error, message)
+    finding(parsed, line_of(global.node), CHECK_ID, message)
 }
 
 fn mutation_finding(parsed: &ParsedFile, call: Node<'_>, globals: &[Global<'_>]) -> Option<Finding> {
@@ -124,7 +124,7 @@ fn mutation_finding(parsed: &ParsedFile, call: Node<'_>, globals: &[Global<'_>])
         "function '{owner}' calls .{method}() on module-level '{}'; {FIX_HINT}",
         global.name
     );
-    Some(finding(parsed, line_of(call), CHECK_ID, Severity::Error, message))
+    Some(finding(parsed, line_of(call), CHECK_ID, message))
 }
 
 pub(super) fn findings(parsed: &ParsedFile) -> Vec<Finding> {

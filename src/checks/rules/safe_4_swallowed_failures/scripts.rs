@@ -7,7 +7,7 @@ use crate::checks::boundaries::execution_a::common::{
     self, body_text, call_function, compact_node, statements_of, text,
 };
 use crate::clients::script_calls::{DECLARATION_FIELDS, bound_names, declaration_names};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 const SCRIPT_EMPTY_BODIES: &[&str] = &[
@@ -130,7 +130,6 @@ pub(super) fn clause_finding(
     Some(common::check_finding!(
         parsed,
         line_of(clause),
-        Severity::Warning,
         format!("catch block {shape}, which hides the failure; {NARROW_HINT}"),
     ))
 }

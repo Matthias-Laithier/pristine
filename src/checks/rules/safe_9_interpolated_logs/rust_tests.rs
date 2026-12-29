@@ -28,7 +28,7 @@ fn report(id: u64) {
     let findings = check_interpolated_logs(&parsed);
     let found: Vec<usize> = findings.iter().map(|finding| finding.line).collect();
     assert_eq!(found, vec![4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    assert!(findings.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(findings.iter().all(|finding| finding.severity == Severity::Error));
     assert!(findings[0].message.contains("built with a format! macro"));
 }
 

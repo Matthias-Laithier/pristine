@@ -22,14 +22,14 @@ const TYPESCRIPT_CONFIG: &str = "tsconfig.json";
 const CONFIG_SUFFIXES: &[&str] = &["", ".json", "/tsconfig.json"];
 const TYPESCRIPT_FIX: &str = "set \"strict\": true in compilerOptions";
 const STRICT_SUBFLAGS: &str = "noImplicitAny strictNullChecks strictFunctionTypes strictBindCallApply strictPropertyInitialization noImplicitThis useUnknownInCatchVariables alwaysStrict";
-const UNCHECKED_INDEX_WARNING: &str = "TypeScript does not enable \"noUncheckedIndexedAccess\"; set \"noUncheckedIndexedAccess\": true in compilerOptions";
-const VERBATIM_MODULE_WARNING: &str = "TypeScript explicitly disables \"verbatimModuleSyntax\"; remove \"verbatimModuleSyntax\": false or set it to true in compilerOptions";
-const VITE_MODULE_WARNING: &str = "Vite TypeScript project explicitly disables both \"verbatimModuleSyntax\" and \"isolatedModules\"; enable \"verbatimModuleSyntax\": true in compilerOptions";
-const ERASABLE_SYNTAX_WARNING: &str = "TypeScript explicitly disables \"erasableSyntaxOnly\"; remove \"erasableSyntaxOnly\": false or set it to true in compilerOptions";
-const IMPLICIT_OVERRIDE_WARNING: &str = "TypeScript explicitly disables \"noImplicitOverride\"; remove \"noImplicitOverride\": false or set it to true in compilerOptions";
-const EXPLICIT_FALSE_ADVISORIES: &[(&str, &str)] = &[
-    ("erasableSyntaxOnly", ERASABLE_SYNTAX_WARNING),
-    ("noImplicitOverride", IMPLICIT_OVERRIDE_WARNING),
+const UNCHECKED_INDEX_MESSAGE: &str = "TypeScript does not enable \"noUncheckedIndexedAccess\"; set \"noUncheckedIndexedAccess\": true in compilerOptions";
+const VERBATIM_MODULE_MESSAGE: &str = "TypeScript explicitly disables \"verbatimModuleSyntax\"; remove \"verbatimModuleSyntax\": false or set it to true in compilerOptions";
+const VITE_MODULE_MESSAGE: &str = "Vite TypeScript project explicitly disables both \"verbatimModuleSyntax\" and \"isolatedModules\"; enable \"verbatimModuleSyntax\": true in compilerOptions";
+const ERASABLE_SYNTAX_MESSAGE: &str = "TypeScript explicitly disables \"erasableSyntaxOnly\"; remove \"erasableSyntaxOnly\": false or set it to true in compilerOptions";
+const IMPLICIT_OVERRIDE_MESSAGE: &str = "TypeScript explicitly disables \"noImplicitOverride\"; remove \"noImplicitOverride\": false or set it to true in compilerOptions";
+const EXPLICIT_FALSE_MESSAGES: &[(&str, &str)] = &[
+    ("erasableSyntaxOnly", ERASABLE_SYNTAX_MESSAGE),
+    ("noImplicitOverride", IMPLICIT_OVERRIDE_MESSAGE),
 ];
 fn local_extension(origin: &str, name: &str) -> Result<(), ConfigError> {
     if name.starts_with("./") || name.starts_with("../") {
@@ -131,31 +131,31 @@ fn safe_compiler_option(project: &Project, path: &str, option: &str) -> (Option<
         Err(_) => (None, false),
     }
 }
-fn config_advisories(project: &Project, path: &str, vite: bool) -> Vec<(String, &'static str)> {
+fn config_findings(project: &Project, path: &str, vite: bool) -> Vec<(String, &'static str)> {
     let strict = safe_compiler_option(project, path, "strict").0;
     if strict != Some(true) {
         return Vec::new();
     }
-    let mut advisories: Vec<(String, &'static str)> = Vec::new();
+    let mut findings: Vec<(String, &'static str)> = Vec::new();
     let (unchecked, verified) = safe_compiler_option(project, path, "noUncheckedIndexedAccess");
     if verified && unchecked != Some(true) {
-        advisories.push((path.to_string(), UNCHECKED_INDEX_WARNING));
+        findings.push((path.to_string(), UNCHECKED_INDEX_MESSAGE));
     }
     let verbatim = safe_compiler_option(project, path, "verbatimModuleSyntax").0;
     let isolated = safe_compiler_option(project, path, "isolatedModules").0;
     if vite && verbatim == Some(false) && isolated == Some(false) {
-        advisories.push((path.to_string(), VITE_MODULE_WARNING));
+        findings.push((path.to_string(), VITE_MODULE_MESSAGE));
     } else if verbatim == Some(false) {
-        advisories.push((path.to_string(), VERBATIM_MODULE_WARNING));
+        findings.push((path.to_string(), VERBATIM_MODULE_MESSAGE));
     }
-    for (option, warning) in EXPLICIT_FALSE_ADVISORIES {
+    for (option, message) in EXPLICIT_FALSE_MESSAGES {
         if safe_compiler_option(project, path, option).0 == Some(false) {
-            advisories.push((path.to_string(), warning));
+            findings.push((path.to_string(), message));
         }
     }
-    advisories
+    findings
 }
-pub fn typescript_advisories(project: &Project) -> Vec<(String, &'static str)> {
+pub fn typescript_findings(project: &Project) -> Vec<(String, &'static str)> {
     if !project.entries.contains(TYPESCRIPT_CONFIG) {
         return Vec::new();
     }
@@ -165,6 +165,6 @@ pub fn typescript_advisories(project: &Project) -> Vec<(String, &'static str)> {
     let vite = is_vite_project(project);
     configs
         .iter()
-        .flat_map(|path| config_advisories(project, path, vite))
+        .flat_map(|path| config_findings(project, path, vite))
         .collect()
 }

@@ -1,4 +1,4 @@
-use super::utilities::warn;
+use super::utilities::finding;
 use super::{Finding, MIN_PAIR, Node, ParsedFile, STATIC_STYLE_PROPS, is_static_template, line_of, named_children};
 
 fn is_static_style_value(parsed: &ParsedFile, node: Option<Node<'_>>) -> bool {
@@ -32,7 +32,7 @@ fn style_pair_finding(parsed: &ParsedFile, pair: Node<'_>) -> Option<Finding> {
         ""
     };
     if STATIC_STYLE_PROPS.contains(key) && is_static_style_value(parsed, pair.child_by_field_name("value")) {
-        return Some(warn(
+        return Some(finding(
             &parsed.path,
             line_of(pair),
             format!("static inline style '{key}'; use Tailwind utilities or CSS variables"),

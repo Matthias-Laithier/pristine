@@ -2,7 +2,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 use crate::checks::core::readability_python::contract::{finding, is_ellipsis, sole_statement};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 use super::{SEMICOLON_MSG, line_finding};
@@ -77,7 +77,7 @@ pub(super) fn collect_same_line(
         }
         let current = line_of(child);
         if previous == Some(current) && reported.insert(current) {
-            findings.push(line_finding(parsed, current, Severity::Error, SEMICOLON_MSG));
+            findings.push(line_finding(parsed, current, SEMICOLON_MSG));
         }
         previous = Some(current);
     }
@@ -130,5 +130,5 @@ pub(super) fn check_helper_params(parsed: &ParsedFile, function: Node<'_>) -> Op
         "private helper '{name}' takes {count} parameters; group related inputs into a cohesive type instead of \
          mechanically slicing a long function into a parameter-soup wrapper"
     );
-    Some(finding(parsed, function, "STR-25", Severity::Warning, message))
+    Some(finding(parsed, function, "STR-25", message))
 }

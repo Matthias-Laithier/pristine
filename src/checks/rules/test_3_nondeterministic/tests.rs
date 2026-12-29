@@ -94,7 +94,7 @@ fn reports_rust_sleeps_in_all_test_contexts() {
 std::thread::sleep(delay);\n        thread::sleep(delay);\n        tokio::time::sleep(delay).await;\n        async_std::task::sleep(delay).await;\n    }\n}\n";
     let found = rust("src/lib.rs", source);
     assert_eq!(lines(&found), [3, 7, 8, 9, 10]);
-    assert!(found.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(found.iter().all(|finding| finding.severity == Severity::Error));
 }
 #[test]
 fn rust_standalone_test_files_include_helpers() {
@@ -107,6 +107,6 @@ fn rust_standalone_test_files_include_helpers() {
 fn reports_unguarded_rust_global_state_writes_and_exempts_serialized_restores() {
     let found = rust("src/lib.rs", RUST_GLOBAL_STATE_FIXTURE);
     assert_eq!(lines(&found), [7, 9, 30]);
-    assert!(found.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(found.iter().all(|finding| finding.severity == Severity::Error));
     assert!(found[0].message.contains("process-global state"));
 }

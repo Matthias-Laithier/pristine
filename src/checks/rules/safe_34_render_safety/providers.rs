@@ -1,7 +1,7 @@
 use super::{
     CHECK_ID, CREATE_CONTEXT_CALLEES, Finding, FxHashMap, Names, Node, PROVIDER_FIX, ParsedFile, SCRIPT_FN_KINDS,
-    ScriptContext, Severity, UNSTABLE_KINDS, assigned_call_names, enclosing_body_function, err, finding, fn_role,
-    jsx_attr, named_children, tag_name, text, unwrap_parens,
+    ScriptContext, UNSTABLE_KINDS, assigned_call_names, enclosing_body_function, err, finding, fn_role, jsx_attr,
+    named_children, tag_name, text, unwrap_parens,
 };
 fn unstable_declarator<'a>(
     parsed: &'a ParsedFile,
@@ -134,7 +134,6 @@ fn length_leak_finding(parsed: &ParsedFile, expression: Node<'_>) -> Option<Find
         parsed,
         expression,
         CHECK_ID,
-        Severity::Warning,
         format!("JSX '{value} && ...' renders literal '0' when empty; write '{value} > 0 && ...' or use a ternary"),
     ))
 }

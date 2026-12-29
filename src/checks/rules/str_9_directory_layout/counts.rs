@@ -6,9 +6,9 @@ use regex::{Regex, RegexBuilder};
 
 use crate::checks::core::placement::common::{base_name, dir_of, disk_path, finding, normalized};
 use crate::imports::paths::splitext;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 
-use super::status::{CHECK_ID, HARD_LIMIT_FILES, SCRIPT_SUFFIXES, TARGET_FILES, VAGUE_NAMES, is_code_name};
+use super::status::{CHECK_ID, SCRIPT_SUFFIXES, TARGET_FILES, VAGUE_NAMES, is_code_name};
 use super::{CheckedDirectories, Directories, DirectoryFiles};
 
 const VAGUE_MSG: &str = "vague bucket directory '{}/'; name the directory after the responsibility its files share, or move each file beside the code that uses it";
@@ -54,16 +54,10 @@ pub(super) fn count_finding(base: &str, directory: &str, files: &[String]) -> Op
     if counted <= TARGET_FILES {
         return None;
     }
-    let severity = if counted > HARD_LIMIT_FILES {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
     Some(finding(
         first?,
         1,
         CHECK_ID,
-        severity,
         format!(
             "directory holds {counted} code files, over the target of 8 (hard limit 15); move each set of files that share a responsibility into a subdirectory named after it"
         ),
@@ -112,15 +106,7 @@ pub(super) fn vague_split_files(checked_paths: &[&str]) -> Vec<Finding> {
                 && name.contains('_')
                 && VAGUE_SPLIT_FILE.as_ref().is_some_and(|pattern| pattern.is_match(name))
         })
-        .map(|path| {
-            finding(
-                path,
-                1,
-                CHECK_ID,
-                Severity::Warning,
-                VAGUE_SPLIT_MSG.replace("{}", base_name(path)),
-            )
-        })
+        .map(|path| finding(path, 1, CHECK_ID, VAGUE_SPLIT_MSG.replace("{}", base_name(path))))
         .collect()
 }
 
@@ -141,13 +127,7 @@ fn bucket_finding(bucket: String, files: Vec<&str>) -> Option<Finding> {
         .iter()
         .copied()
         .min_by(|first, second| component_order(first, second))?;
-    Some(finding(
-        path,
-        1,
-        CHECK_ID,
-        Severity::Warning,
-        VAGUE_MSG.replace("{}", base_name(&bucket)),
-    ))
+    Some(finding(path, 1, CHECK_ID, VAGUE_MSG.replace("{}", base_name(&bucket))))
 }
 
 pub(super) fn vague_buckets(directories: &DirectoryFiles<'_>) -> Vec<Finding> {

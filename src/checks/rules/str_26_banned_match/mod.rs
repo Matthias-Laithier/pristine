@@ -7,7 +7,7 @@ use crate::checks::core::readability_python::contract::finding;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 
 const MATCH_MESSAGE: &str =
@@ -42,7 +42,7 @@ fn visitor_prefilter(parsed: &ParsedFile) -> bool {
 }
 
 fn visit_node(parsed: &ParsedFile, node: Node<'_>, out: &mut Vec<Finding>) {
-    out.push(finding(parsed, node, "STR-26", Severity::Error, MATCH_MESSAGE));
+    out.push(finding(parsed, node, "STR-26", MATCH_MESSAGE));
 }
 
 fn check_banned_match(parsed: &ParsedFile) -> Vec<Finding> {

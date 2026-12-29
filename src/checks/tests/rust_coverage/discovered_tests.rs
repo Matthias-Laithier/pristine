@@ -49,7 +49,7 @@ fn path_fixture_extracts_the_requested_backend_facts() {
                     let Outcome::Checked(result) = outcome else { return None };
                     let facts = result.rust_backend.as_ref()?;
                     let (line, _) = facts.env_keys.get("PORT")?;
-                    Some(Finding::code(path, *line, "DEP-901", Severity::Warning, "port"))
+                    Some(Finding::code(path, *line, "DEP-901", Severity::Error, "port"))
                 })
                 .collect()
         },

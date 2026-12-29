@@ -1,7 +1,7 @@
 use crate::checks::boundaries::frontend_b::common::{
     JsxAttrs, ScriptContext, check_finding, is_static_template, jsx_attributes, tag_name, text, trim_quotes,
 };
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use tree_sitter::Node;
 
@@ -52,14 +52,8 @@ pub(super) fn anchor_findings<'a>(cx: &ScriptContext<'a>) -> Vec<Finding> {
         .filter(|element| tag_name(parsed, **element) == "a")
         .filter_map(|element| {
             let attrs = jsx_attributes(parsed, *element);
-            flagged_href(parsed, &attrs).map(|href| {
-                check_finding!(
-                    parsed,
-                    *element,
-                    Severity::Error,
-                    format!("internal anchor href='{href}'; {LINK_FIX}")
-                )
-            })
+            flagged_href(parsed, &attrs)
+                .map(|href| check_finding!(parsed, *element, format!("internal anchor href='{href}'; {LINK_FIX}")))
         })
         .collect()
 }

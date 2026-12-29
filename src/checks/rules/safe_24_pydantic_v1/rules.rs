@@ -7,7 +7,7 @@ use super::types::qualified_or_raw;
 use super::{CHECK_ID, CONSTRUCT_MSG, JSON_ENCODERS_MSG};
 use super::{field_none_finding, model_state};
 use crate::checks::boundaries::data_flow::common::{class_findings, extend_findings, finding_at, method_fix};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
 use crate::syntax::python_calls::keyword_values;
 use crate::syntax::{ParsedFile, named_children};
@@ -42,7 +42,7 @@ pub(super) fn v1_import_findings(parsed: &ParsedFile, findings: &mut Vec<Finding
                 .then(|| {
                     let message =
                         "imports deprecated 'pydantic.v1' compatibility layer; migrate directly to Pydantic v2";
-                    finding_at(parsed, node, CHECK_ID, Severity::Error, message)
+                    finding_at(parsed, node, CHECK_ID, message)
                 })
         },
     );
@@ -61,7 +61,7 @@ pub(super) fn decorator_findings(parsed: &ParsedFile, bindings: &HashMap<String,
         let raw = decorator_name(parsed, expression);
         let fix = method_fix(V1_DECORATORS, &qualified_or_raw(&raw, bindings))?;
         let message = format!("deprecated Pydantic v1 decorator '@{raw}'; {fix}");
-        Some(finding_at(parsed, decorator, CHECK_ID, Severity::Error, message))
+        Some(finding_at(parsed, decorator, CHECK_ID, message))
     });
 }
 
@@ -76,7 +76,7 @@ fn config_findings_of(parsed: &ParsedFile, definition: Node<'_>, findings: &mut 
     extend_findings(named_children(body), findings, |child| {
         is_inner_config(parsed, child).then(|| {
             let message = "deprecated Pydantic v1 inner 'class Config'; use 'model_config = ConfigDict(...)'";
-            finding_at(parsed, child, CHECK_ID, Severity::Error, message)
+            finding_at(parsed, child, CHECK_ID, message)
         })
     });
 }
@@ -93,7 +93,7 @@ pub(super) fn v1_method_findings(parsed: &ParsedFile, findings: &mut Vec<Finding
         let method = attribute_method(parsed, call)?;
         let fix = method_fix(V1_METHODS, method)?;
         let message = format!("deprecated Pydantic v1 method '.{method}()'; {fix}");
-        Some(finding_at(parsed, call, CHECK_ID, Severity::Error, message))
+        Some(finding_at(parsed, call, CHECK_ID, message))
     });
 }
 
@@ -108,14 +108,14 @@ pub(super) fn json_encoders_findings(
         let args = is_config.then(|| call.child_by_field_name("arguments")).flatten()?;
         keyword_values(&parsed.text, &named_children(args))
             .contains_key("json_encoders")
-            .then(|| finding_at(parsed, call, CHECK_ID, Severity::Warning, JSON_ENCODERS_MSG))
+            .then(|| finding_at(parsed, call, CHECK_ID, JSON_ENCODERS_MSG))
     });
 }
 
 pub(super) fn model_construct_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     extend_findings(parsed.nodes_of(&["call"]), findings, |call| {
         (attribute_method(parsed, call)? == "model_construct")
-            .then(|| finding_at(parsed, call, CHECK_ID, Severity::Warning, CONSTRUCT_MSG))
+            .then(|| finding_at(parsed, call, CHECK_ID, CONSTRUCT_MSG))
     });
 }
 

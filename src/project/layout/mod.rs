@@ -69,7 +69,7 @@ fn missing_build_target(project: &Project) -> Vec<Finding> {
         project.shown(&makefile.path),
         1,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("the project produces artifacts ({evidence}) but the Makefile has no 'build' target"),
     )]
 }
@@ -91,7 +91,7 @@ fn component_makefiles(project: &Project) -> Vec<Finding> {
         project.shown(&path),
         1,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     )]
 }
@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(
             findings(&project, check_layout),
             vec![(
-                Severity::Warning,
+                Severity::Error,
                 "component Makefiles found (web/Makefile); keep one Makefile at the repository root".to_string()
             )]
         );
@@ -131,7 +131,7 @@ mod tests {
         project.write("Makefile", CONTRACT);
         project.write("deploy/Dockerfile.api", "FROM python\n");
         assert_eq!(findings(&project, check_layout), vec![(
-            Severity::Warning,
+            Severity::Error,
             "the project produces artifacts (container build file deploy/Dockerfile.api) but the Makefile has no 'build' target"
                 .to_string()
         )]);

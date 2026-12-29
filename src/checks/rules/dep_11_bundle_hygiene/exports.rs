@@ -21,7 +21,7 @@ fn anonymous_default_finding(parsed: &ParsedFile, statement: Node<'_>) -> Option
         parsed.path.clone(),
         line_of(statement),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         "anonymous default-exported React component breaks Vite Fast Refresh; use a named component",
     ))
 }
@@ -124,7 +124,7 @@ fn mixed_export_finding(
         parsed.path.clone(),
         line_of(*first),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("exports non-component value(s) ({names}) alongside React components, breaking Vite Fast Refresh"),
     ))
 }

@@ -10,7 +10,7 @@ use tree_sitter::Node;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::BoundedCall;
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{Language, ParsedFile};
@@ -130,7 +130,6 @@ const fn call_spec(position: Option<usize>, fix: &'static str) -> BoundedCall {
     BoundedCall {
         bound: "tz",
         position,
-        severity: Severity::Error,
         fix,
     }
 }

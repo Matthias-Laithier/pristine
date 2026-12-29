@@ -5,7 +5,7 @@ use crate::checks::boundaries::frontend_a::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, named_children};
 use rules::{ZodSchema, declared_type_shapes, matching_schema, schema_from_declarator};
 use tree_sitter::Node;
@@ -71,7 +71,6 @@ fn drift_finding<'a>(
     Some(check_finding!(
         parsed,
         node,
-        Severity::Error,
         format!(
             "duplicates Zod schema '{}'; derive the type with 'type {name} = z.infer<typeof {}>'",
             schema.name, schema.name

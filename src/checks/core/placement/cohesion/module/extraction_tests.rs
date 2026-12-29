@@ -145,5 +145,5 @@ fn reuses_checked_outcome_py_imports_without_re_parsing() {
     let findings = check_module_cohesion_at(&context(&paths, &outcomes), repo.root());
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].path, "src/shared/mixed.py");
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
 }

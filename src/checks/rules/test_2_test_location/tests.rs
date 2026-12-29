@@ -19,10 +19,10 @@ const RUST_PLACEMENT_CASES: &[(&str, &[(usize, Severity)])] = &[
     ("src/bin/orders_test.rs", &[(1, Severity::Error)]),
     ("src/bin/test_orders.rs", &[(1, Severity::Error)]),
     ("src/bin/tests.rs", &[(1, Severity::Error)]),
-    ("src/__tests__/orders.rs", &[(1, Severity::Warning)]),
+    ("src/__tests__/orders.rs", &[(1, Severity::Error)]),
     (
         "crates/billing/src/payments/__tests__/fixtures.rs",
-        &[(1, Severity::Warning)],
+        &[(1, Severity::Error)],
     ),
     ("orders_test.rs", &[(1, Severity::Error)]),
     ("crates/billing/test_orders.rs", &[(1, Severity::Error)]),
@@ -78,7 +78,7 @@ fn test_file_location_matches_expected_placements() {
         ("frontend/test/InvoiceList.test.jsx", &[]),
         ("backend/integration_tests/test_invoice.py", &[]),
         ("service/src/test/java/invoice.spec.ts", &[]),
-        ("backend/src/payments/tests/test_invoice.py", &[(1, Severity::Warning)]),
+        ("backend/src/payments/tests/test_invoice.py", &[(1, Severity::Error)]),
         ("backend/scripts/test_connection.py", &[]),
     ];
     for (path, expected) in cases {
@@ -86,10 +86,10 @@ fn test_file_location_matches_expected_placements() {
     }
 }
 #[test]
-fn jest_folder_inside_source_is_a_warning() {
+fn jest_folder_inside_source_is_an_error() {
     assert_eq!(
         run(&["frontend/src/components/__tests__/fixtures.ts"]),
-        [(1, Severity::Warning)]
+        [(1, Severity::Error)]
     );
 }
 #[test]
@@ -100,8 +100,8 @@ fn conftest_placement_uses_test_folders_and_root_markers() {
     std::fs::write(marker, "[project]\nname = 'billing'\n").expect("write fixture");
     assert!(run(&[&tree.path("backend/conftest.py")]).is_empty());
     assert!(run(&[&tree.path("backend/tests/conftest.py")]).is_empty());
-    let warning = run(&[&tree.path("backend/src/conftest.py")]);
-    assert_eq!(warning, [(1, Severity::Warning)]);
+    let finding = run(&[&tree.path("backend/src/conftest.py")]);
+    assert_eq!(finding, [(1, Severity::Error)]);
 }
 #[test]
 fn rust_test_placement_respects_cargo_conventions_and_flags_misplaced_files() {

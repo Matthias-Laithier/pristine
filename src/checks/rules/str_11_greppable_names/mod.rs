@@ -55,17 +55,12 @@ fn visitor_kinds(language: Language) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn finding(parsed: &ParsedFile, node: Node<'_>, severity: Severity, message: impl Into<String>) -> Finding {
-    Finding::code(&parsed.path, line_of(node), CHECK_ID, severity, message)
+pub(super) fn finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
+    Finding::code(&parsed.path, line_of(node), CHECK_ID, Severity::Error, message)
 }
 
 pub(super) fn wildcard_finding(parsed: &ParsedFile, node: Node<'_>) -> Finding {
-    finding(
-        parsed,
-        node,
-        Severity::Error,
-        format!("wildcard import; {WILDCARD_FIX}"),
-    )
+    finding(parsed, node, format!("wildcard import; {WILDCARD_FIX}"))
 }
 
 fn is_entry_point(parsed: &ParsedFile) -> bool {
@@ -101,12 +96,8 @@ impl GreppableVisitor {
         if node.parent().is_some_and(|parent| parent.id() == self.root_id)
             && node.child_by_field_name("source").is_some()
         {
-            self.secondary.push(finding(
-                parsed,
-                node,
-                Severity::Warning,
-                format!("re-export; {REEXPORT_FIX}"),
-            ));
+            self.secondary
+                .push(finding(parsed, node, format!("re-export; {REEXPORT_FIX}")));
         }
     }
 

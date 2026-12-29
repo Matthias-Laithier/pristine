@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::common::warning;
+use super::common::error;
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{line_of, owned_nodes};
 use crate::syntax::{ParsedFile, named_children};
@@ -38,7 +38,7 @@ fn unchained_raises(parsed: &ParsedFile, clause: Node<'_>) -> Vec<Finding> {
     owned_nodes(block, EXCEPT_BOUNDARIES)
         .into_iter()
         .filter(|node| new_uncaught(*node))
-        .map(|node| warning(parsed, CHECK_ID, line_of(node), UNCHAINED_MSG))
+        .map(|node| error(parsed, CHECK_ID, line_of(node), UNCHAINED_MSG))
         .collect()
 }
 
@@ -56,7 +56,7 @@ fn redundant_try_finding(parsed: &ParsedFile, try_statement: Node<'_>) -> Option
         .collect();
     let bare_raise =
         statements.len() == 1 && statements[0].kind() == "raise_statement" && statements[0].named_child_count() == 0;
-    bare_raise.then(|| warning(parsed, CHECK_ID, line_of(try_statement), REDUNDANT_TRY_MSG))
+    bare_raise.then(|| error(parsed, CHECK_ID, line_of(try_statement), REDUNDANT_TRY_MSG))
 }
 
 pub(super) fn exception_findings(parsed: &ParsedFile, excepts: &[Node<'_>], tries: &[Node<'_>]) -> Vec<Finding> {

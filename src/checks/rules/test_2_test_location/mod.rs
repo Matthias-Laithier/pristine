@@ -52,8 +52,8 @@ struct Placement {
     in_jest: bool,
     misplaced: Option<String>,
 }
-fn placement_finding(path: &str, severity: Severity, problem: &str) -> Finding {
-    Finding::code(path, 1, CHECK_ID, severity, format!("{problem}; {MOVE_HINT}"))
+fn placement_finding(path: &str, problem: &str) -> Finding {
+    Finding::code(path, 1, CHECK_ID, Severity::Error, format!("{problem}; {MOVE_HINT}"))
 }
 fn sits_in_source_tree(folders: &[&str], test_folder: usize) -> bool {
     let enclosing = &folders[..test_folder];
@@ -106,22 +106,19 @@ fn conftest_finding(path: &str, directory: &str, placement: &Placement) -> Optio
         || PYTEST_ROOT_MARKERS
             .iter()
             .any(|marker| exists(join_path(directory, marker)));
-    (!is_root).then(|| placement_finding(path, Severity::Warning, CONFTEST_MESSAGE))
+    (!is_root).then(|| placement_finding(path, CONFTEST_MESSAGE))
 }
 fn test_folder_finding(path: &str, name: &str, placement: &Placement) -> Option<Finding> {
     if !placement.in_jest && !TEST_FILE_NAME.is_match(name) {
         return None;
     }
     if !placement.has_test_folder {
-        return Some(placement_finding(path, Severity::Error, BESIDE_SOURCE_MESSAGE));
+        return Some(placement_finding(path, BESIDE_SOURCE_MESSAGE));
     }
-    placement.misplaced.as_ref().map(|misplaced| {
-        placement_finding(
-            path,
-            Severity::Warning,
-            &format!("test folder '{misplaced}' sits inside src/"),
-        )
-    })
+    placement
+        .misplaced
+        .as_ref()
+        .map(|misplaced| placement_finding(path, &format!("test folder '{misplaced}' sits inside src/")))
 }
 fn location_finding(path: &str, directories: &mut FxHashMap<String, Option<Placement>>) -> Option<Finding> {
     let slash = path.rfind('/');

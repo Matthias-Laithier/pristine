@@ -27,8 +27,8 @@ pub const CHECK: PathCheck = PathCheck {
     facts: &[Fact::Imports],
     title: "Declared Package Dependencies",
     summary: concat!(
-        "Production JS/TS, Python, and Rust files importing packages listed only as dev dependencies (error) or ",
-        "missing from package.json, pyproject.toml, or the nearest Cargo.toml (warning). Skips stdlib, Node and Rust ",
+        "Production JS/TS, Python, and Rust files importing packages listed only as dev dependencies or ",
+        "missing from package.json, pyproject.toml, or the nearest Cargo.toml. Skips stdlib, Node and Rust ",
         "builtin crates, local Rust items and glob-shadowed names, TYPE_CHECKING and ImportError-guarded optional ",
         "imports, URLs, tsconfig path aliases, configs, scripts, stories, tests, .d.ts, and test-only, example, ",
         "bench, or generated Rust code."

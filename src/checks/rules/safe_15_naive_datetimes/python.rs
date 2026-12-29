@@ -78,7 +78,7 @@ pub(super) fn findings_for_calls(parsed: &ParsedFile, calls: &[Node<'_>]) -> Vec
                 return None;
             }
             let message = format!("'{callee}()' creates a naive datetime for an instant; {}", call.fix);
-            Some(finding(parsed, line_of(node), CHECK_ID, call.severity, message))
+            Some(finding(parsed, line_of(node), CHECK_ID, message))
         })
         .collect()
 }

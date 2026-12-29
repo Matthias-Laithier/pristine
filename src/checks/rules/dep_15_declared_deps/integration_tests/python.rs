@@ -11,7 +11,7 @@ static PYTHON_CASES: &[RepoCase<'static>] = cases![
         ],
         &[
             ("demo/app.py", 4, Severity::Error),
-            ("demo/app.py", 5, Severity::Warning),
+            ("demo/app.py", 5, Severity::Error),
         ],
     ),
     "dep15-python-skips" => (fixtures![
@@ -52,8 +52,8 @@ static PYTHON_CASES: &[RepoCase<'static>] = cases![
             "demo/dynamic.py" => "import importlib\nmod = importlib.import_module(\"dynamic_missing\")\n",
         ],
         &[
-            ("demo/app.py", 1, Severity::Warning),
-            ("demo/from.py", 1, Severity::Warning),
+            ("demo/app.py", 1, Severity::Error),
+            ("demo/from.py", 1, Severity::Error),
         ],
     ),
 ];

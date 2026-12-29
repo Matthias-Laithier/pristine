@@ -38,11 +38,11 @@ fn script(address: &str, source: &str) -> Vec<Finding> {
     check_model_clients_in_tests(&parse(address, Language::TypeScript, source))
 }
 #[test]
-fn tests_calling_real_model_clients_are_warnings() {
+fn tests_calling_real_model_clients_are_errors() {
     let py = python("tests/test_summary.py", PYTHON_SOURCE);
     assert_eq!(py.len(), 1);
     assert_eq!(py[0].line, 5);
-    assert_eq!(py[0].severity, Severity::Warning);
+    assert_eq!(py[0].severity, Severity::Error);
     assert_eq!(
         py[0].message,
         "test calls a real model through mistralai.Mistral with the MISTRAL_API_KEY key from the environment; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"

@@ -12,7 +12,7 @@ use crate::files::paths::markers::GIT_MARKER_BIT;
 use crate::reports::findings::Finding;
 use crate::services::cache_files::{atomic_write, compress_lz4, decompress_lz4, ensure_gitignore};
 
-pub(super) const CACHE_VERSION: u32 = 2;
+pub(super) const CACHE_VERSION: u32 = 3;
 pub(super) const CACHE_LIMIT_IN_BYTES: u64 = 16 * 1024 * 1024;
 const UNCOMPRESSED_CACHE_LIMIT_IN_BYTES: u64 = 128 * 1024 * 1024;
 
