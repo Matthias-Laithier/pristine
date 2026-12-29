@@ -38,7 +38,7 @@ pub(super) fn cast_finding(
         parsed.path.clone(),
         line_of(cast),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

@@ -6,8 +6,14 @@ use super::{CHECK_ID, SCRIPTS_FOLDER, SRC_TEST_FOLDER};
 const RUST_MOVE_HINT: &str = "move it into tests/ or a #[cfg(test)] module under src/";
 const CARGO_NON_TEST_TARGET_FOLDERS: &[&str] = &["benches", "examples"];
 
-fn rust_finding(path: &str, severity: Severity, problem: &str) -> Finding {
-    Finding::code(path, 1, CHECK_ID, severity, format!("{problem}; {RUST_MOVE_HINT}"))
+fn rust_finding(path: &str, problem: &str) -> Finding {
+    Finding::code(
+        path,
+        1,
+        CHECK_ID,
+        Severity::Error,
+        format!("{problem}; {RUST_MOVE_HINT}"),
+    )
 }
 
 fn is_directly_in_src_bin(folders: &[&str]) -> bool {
@@ -42,7 +48,6 @@ pub(super) fn rust_location_finding(path: &str, name: &str, directory: &str) -> 
     if folders.contains(&JEST_TEST_FOLDER) {
         return Some(rust_finding(
             path,
-            Severity::Warning,
             &format!("Rust test file sits inside non-Cargo '{JEST_TEST_FOLDER}' folder"),
         ));
     }
@@ -52,14 +57,12 @@ pub(super) fn rust_location_finding(path: &str, name: &str, directory: &str) -> 
     if is_directly_in_src_bin(&folders) {
         return Some(rust_finding(
             path,
-            Severity::Error,
             "Rust test file sits directly in src/bin/, which Cargo compiles as a binary target",
         ));
     }
     (!is_in_cargo_scope(&folders)).then(|| {
         rust_finding(
             path,
-            Severity::Error,
             "Rust test file sits outside src/ and tests/, so Cargo does not compile it as a module or integration test",
         )
     })

@@ -14,7 +14,7 @@ use crate::project::strictness::linting::shared::{
 use crate::reports::findings::{Finding, Severity};
 
 const ESLINT_FIX: &str = "enable @typescript-eslint/strict-type-checked, no-floating-promises, no-explicit-any, no-misused-promises, and switch-exhaustiveness-check (plus react-hooks and jsx-a11y in React projects)";
-const UNUSED_DISABLE_WARNING: &str = "ESLint explicitly disables \"reportUnusedDisableDirectives\"; remove the override or set it to \"warn\" or \"error\"";
+const UNUSED_DISABLE_MESSAGE: &str = "ESLint explicitly disables \"reportUnusedDisableDirectives\"; remove the override or set it to \"warn\" or \"error\"";
 const STRICT_PRESETS: &[&str] = &[
     "@typescript-eslint/strict-type-checked",
     "plugin:@typescript-eslint/strict-type-checked",
@@ -46,8 +46,8 @@ fn unverified_eslint(project: &Project, path: &str, detail: &str) -> Vec<Finding
         format!("cannot verify that the ESLint rule sets are configured: {detail}"),
     )]
 }
-fn finding(project: &Project, path: &str, severity: Severity, message: impl Into<String>) -> Finding {
-    Finding::code(project.shown(path), 1, CHECK_ID, severity, message)
+fn finding(project: &Project, path: &str, message: impl Into<String>) -> Finding {
+    Finding::code(project.shown(path), 1, CHECK_ID, Severity::Error, message)
 }
 fn is_disabled_directive(value: Option<&Value>) -> bool {
     match value {
@@ -62,7 +62,7 @@ fn unused_disable_findings(project: &Project, path: &str, document: &Settings) -
     let disabled = is_disabled_directive(document.get("reportUnusedDisableDirectives"))
         || is_disabled_directive(linter_options.get("reportUnusedDisableDirectives"));
     disabled
-        .then(|| finding(project, path, Severity::Warning, UNUSED_DISABLE_WARNING))
+        .then(|| finding(project, path, UNUSED_DISABLE_MESSAGE))
         .into_iter()
         .collect()
 }
@@ -77,7 +77,6 @@ fn build_findings(
         let mut result = vec![finding(
             project,
             path,
-            Severity::Error,
             format!(
                 "ESLint does not enable the required rule sets ({}); {ESLINT_FIX}",
                 missing.join(", ")

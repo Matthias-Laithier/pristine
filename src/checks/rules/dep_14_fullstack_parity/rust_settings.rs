@@ -69,7 +69,7 @@ fn rust_setting_finding(path: &str, line: usize, raw: &str, files: &BTreeMap<Str
         path,
         line,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("environment variable '{raw}' is also read in {others}; consolidate env settings"),
     )
 }

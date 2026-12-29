@@ -45,19 +45,19 @@ fn mypy_strictness_configuration() {
     );
 }
 #[test]
-fn unverifiable_typescript_config_is_a_verification_warning() {
+fn unverifiable_typescript_config_is_a_verification_finding() {
     let (_project, report) = inspect(&[
         ("package.json", TYPESCRIPT_PACKAGE),
         ("tsconfig.json", "{\"extends\": \"@tsconfig/strictest\"}"),
     ]);
     let finding = find_finding(&report, "strict mode");
-    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.severity, Severity::Error);
     assert_eq!(finding.kind, FindingKind::Verification);
     assert_eq!(report.verification_failures(), 1);
     assert!(report.verification_failed());
 }
 #[test]
-fn typescript_advisories_and_subflags_are_reported() {
+fn typescript_config_findings_and_subflags_are_reported() {
     let (_project, report) = inspect(&[
         ("package.json", TYPESCRIPT_PACKAGE),
         (
@@ -191,6 +191,6 @@ fn dependency_checks_run_end_to_end() {
         *severity == Severity::Error && message.contains("conflicting JavaScript lockfiles")
     }));
     assert!(messages(&report, "PROJ-1").iter().any(|(severity, message)| {
-        *severity == Severity::Warning && message.contains("produces artifacts (container build file Dockerfile)")
+        *severity == Severity::Error && message.contains("produces artifacts (container build file Dockerfile)")
     }));
 }

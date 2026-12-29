@@ -2,7 +2,7 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use super::closures::{CLOSURE_WRAPPERS, captured_names, lambda_param_names, target_names};
-use super::common::{callee_of, tail, warning};
+use super::common::{callee_of, error, tail};
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::line_of;
 use crate::syntax::python_scopes::{own_nodes, parameters};
@@ -62,7 +62,7 @@ fn lambda_closure_finding(
         return None;
     }
     let message = format!("closure captures loop variable '{name}' by late binding; bind it via a default argument");
-    Some(warning(parsed, CHECK_ID, line_of(lambda), message))
+    Some(error(parsed, CHECK_ID, line_of(lambda), message))
 }
 
 fn function_closure_finding(
@@ -84,7 +84,7 @@ fn function_closure_finding(
     let message = format!(
         "closure '{function_name}' captures loop variable '{captured_name}' by late binding; bind it via a default argument"
     );
-    Some(warning(parsed, CHECK_ID, line_of(function), message))
+    Some(error(parsed, CHECK_ID, line_of(function), message))
 }
 
 fn loop_body_findings(parsed: &ParsedFile, body: Node<'_>, targets: &FxHashSet<String>) -> Vec<Finding> {

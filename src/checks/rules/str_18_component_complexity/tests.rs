@@ -1,5 +1,5 @@
 use super::*;
-use crate::checks::boundaries::frontend_a::common::tests::{E, W, lines, parse};
+use crate::checks::boundaries::frontend_a::common::tests::{E, lines, parse};
 use crate::checks::boundaries::frontend_a::common::{test_cases, test_empty_cases};
 use crate::syntax::Language;
 
@@ -13,24 +13,24 @@ source, findings;
         "import React, { memo, useState } from 'react';\nexport function SmallComponent() {\n  const [a] = useState(1); const [b] = useState(2); const [c] = useState(3); const [d] = useState(4);\n  return <div>{a + b + c + d}</div>;\n}\nexport const MediumFor",
         "m = memo(() => {\n  const [a] = useState<number>(1); const [b] = React.useState(2); const [c] = useState(3);\n  const [d] = useState(4); const [e] = useState(5);\n  return <div>{a + b + c + d + e}</div>;\n});\nexport function useBigWizard() {\n  cons",
         "t [a] = useState(1); const [b] = useState(2); const [c] = useState(3); const [d] = useState(4);\n  const [e] = useState(5); const [f] = useState(6); const [g] = React.useState(7);\n  return [a, b, c, d, e, f, g];\n}\n",
-        ), [(6, W), (11, E)], {
+        ), [(6, E), (11, E)], {
         assert!(findings.iter().all(|finding| finding.check_id == CHECK_ID));
         assert!(findings[0].message.contains("'MediumForm' has 5 useState calls"));
     }),
     flags_nested_jsx_ternaries_and_allows_flat_or_non_jsx_ternaries => (|source: &str| run(source), concat!(
         "export function View({ a, b }: { a: boolean; b: boolean }) {\n  const nested = a ? (b ? <span /> : <div />) : <p />;\n  const chained = a ? <span /> : b ? <div /> : <p />;\n  const fragment = a ? (b ? <></> : null) : <p />;\n  const flat = a ? <span ",
         "className={b ? 'on' : 'off'} /> : <p />;\n  const plain = a ? (b ? 'x' : 'y') : 'z';\n  const callback = a ? <List render={() => (b ? <span /> : <div />)} /> : <p />;\n  return <div>{nested}{chained}{fragment}{flat}{plain}{callback}</div>;\n}\n",
-        ), [(2, W), (3, W), (4, W)]),
+        ), [(2, E), (3, E), (4, E)]),
     checks_default_hoc_and_ignores_callbacks_in_nested_ternaries => (|source: &str| run(source), concat!(
         "import { memo, useState } from 'react';\nexport default memo(({ a, b }: { a: boolean; b: boolean }) => {\n  const [s1] = useState(1); const [s2] = useState(2); const [s3] = useState(3);\n  const [s4] = useState(4); const [s5] = useState(5);\n  const ",
         "fn = a ? (b ? () => <span /> : () => <div />) : null;\n  return <div>{s1 + s2 + s3 + s4 + s5}{fn?.()}</div>;\n});\nexport const useNested = () => useState(useState(useState(useState(useState(0)))));\n",
-        ), [(2, W), (8, W)], {
+        ), [(2, E), (8, E)], {
         assert!(findings[0].message.contains("<default export>"));
     }),
     flags_boolean_prop_explosion_on_props_interfaces_and_types => (|source: &str| run(source), concat!(
         "interface SmallProps { a?: boolean; b?: boolean; c?: boolean; req: boolean; label?: string; }\ninterface FeatureFlags { a?: boolean; b?: boolean; c?: boolean; d?: boolean; e?: boolean; f?: boolean; }\ninterface ButtonProps {\n  primary?: boolean;\n  ",
         "secondary?: boolean | undefined;\n  ghost?: undefined | boolean;\n  danger?: boolean;\n  disabled: boolean;\n}\ntype ModalProps = {\n  a?: boolean; b?: boolean; c?: boolean; d?: boolean; e?: boolean; f?: boolean | undefined;\n};\n",
-        ), [(3, W), (10, E)], {
+        ), [(3, E), (10, E)], {
         assert!(
                     findings
                         .iter()

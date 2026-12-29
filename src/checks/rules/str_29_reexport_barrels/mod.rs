@@ -10,7 +10,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::files::is_non_production_rust_or_test_support_target;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::compact_str;
 use crate::syntax::{COMMENT_KINDS, Language, ParsedFile, is_in_rust_test_scope};
 
@@ -178,7 +178,7 @@ fn check_rust_reexport_barrels(parsed: &ParsedFile) -> Vec<Finding> {
     }
     first_unrestricted_local_reexport(parsed, &items)
         .filter(|item| !is_in_rust_test_scope(parsed, *item))
-        .map(|item| finding(parsed, item, "STR-29", Severity::Error, RUST_BARREL_MESSAGE))
+        .map(|item| finding(parsed, item, "STR-29", RUST_BARREL_MESSAGE))
         .into_iter()
         .collect()
 }
@@ -194,7 +194,7 @@ fn check_reexport_barrels(parsed: &ParsedFile) -> Vec<Finding> {
         return Vec::new();
     };
     first_regular_from_import(parsed, &statements)
-        .map(|node| finding(parsed, node, "STR-29", Severity::Error, BARREL_MESSAGE))
+        .map(|node| finding(parsed, node, "STR-29", BARREL_MESSAGE))
         .into_iter()
         .collect()
 }

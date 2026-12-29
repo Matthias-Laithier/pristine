@@ -24,7 +24,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         check_id: CHECK_ID,
         anchor: FindingScope::Line,
         title: "Value Dispatch",
-        summary: "Dispatch on 3+ constants: if/else-if chain (error), JS/TS switch (warning). In Rust, use match for value dispatch.",
+        summary: "Dispatch on 3+ constants: if/else-if chain or JS/TS switch. In Rust, use match for value dispatch.",
         languages: CheckLanguages::All,
         run: check_dispatch_chains,
     },
@@ -54,7 +54,7 @@ fn switch_finding(parsed: &ParsedFile, switch: tree_sitter::Node<'_>) -> Option<
         &parsed.path,
         line_of(switch),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

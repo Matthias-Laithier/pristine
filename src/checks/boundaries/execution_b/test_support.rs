@@ -2,7 +2,7 @@ use crate::files::is_test_path;
 use crate::reports::findings::{Finding, Severity};
 use crate::syntax::ParsedFile;
 
-pub use crate::reports::findings::Severity::{Error as E, Warning as W};
+pub use crate::reports::findings::Severity::Error as E;
 pub use crate::syntax::Language::{self, Python, Tsx, TypeScript};
 
 macro_rules! case {

@@ -58,10 +58,10 @@ static NESTED_FILES: &[(&str, &str)] = fixtures![
     "packages/web/src/orphan.ts" => "export const dead = 9;\n",
 ];
 static ROOT_CASES: &[RepoCase<'static>] = cases![
-    "dep12-web" => (WEB_FILES, &[("src/orphan.ts", 1, Severity::Warning)]),
-    "dep12-contract" => (CONTRACT_FILES, &[("custom/dead.py", 1, Severity::Warning)]),
-    "dep12-content" => (CONTENT_FILES, &[("pkg/dead.py", 1, Severity::Warning)]),
-    "dep12-nested" => (NESTED_FILES, &[("packages/web/src/orphan.ts", 1, Severity::Warning)]),
+    "dep12-web" => (WEB_FILES, &[("src/orphan.ts", 1, Severity::Error)]),
+    "dep12-contract" => (CONTRACT_FILES, &[("custom/dead.py", 1, Severity::Error)]),
+    "dep12-content" => (CONTENT_FILES, &[("pkg/dead.py", 1, Severity::Error)]),
+    "dep12-nested" => (NESTED_FILES, &[("packages/web/src/orphan.ts", 1, Severity::Error)]),
 ];
 
 fn run(repo: &TempRepo) -> Vec<Finding> {
@@ -81,8 +81,8 @@ fn flags_zero_importer_and_test_only_modules() {
     assert_locations(
         &findings,
         &[
-            ("pkg/dead.py", 1, Severity::Warning),
-            ("pkg/only_tested.py", 1, Severity::Warning),
+            ("pkg/dead.py", 1, Severity::Error),
+            ("pkg/only_tested.py", 1, Severity::Error),
         ],
     );
     assert!(findings[0].message.contains("zero importers"));
@@ -104,8 +104,8 @@ fn requires_an_entrypoint_and_detects_dead_islands() {
     assert_locations(
         &findings,
         &[
-            ("pkg/island_a.py", 1, Severity::Warning),
-            ("pkg/island_b.py", 1, Severity::Warning),
+            ("pkg/island_a.py", 1, Severity::Error),
+            ("pkg/island_b.py", 1, Severity::Error),
         ],
     );
     assert!(
@@ -129,7 +129,7 @@ fn subset_scan_reports_only_checked_files() {
     let paths = repo.code_paths();
     let checked = repo.paths(&["pkg/dead_one.py"]);
     let findings = run_at(&paths, &checked, &repo.current);
-    assert_locations(&findings, &[("pkg/dead_one.py", 1, Severity::Warning)]);
+    assert_locations(&findings, &[("pkg/dead_one.py", 1, Severity::Error)]);
     let checked = repo.paths(&["pkg/used.py"]);
     assert!(run_at(&paths, &checked, &repo.current).is_empty());
 }

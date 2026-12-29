@@ -142,7 +142,7 @@ pub fn checks_in_repo(checks: &[&PathCheck], label: &str, files: &[(&str, &str)]
     })
 }
 
-pub fn warnings<'a>(findings: &'a [Finding], check_id: &str) -> Vec<&'a Finding> {
+pub fn code_findings<'a>(findings: &'a [Finding], check_id: &str) -> Vec<&'a Finding> {
     matching(findings, check_id, FindingKind::Code)
 }
 
@@ -158,7 +158,7 @@ fn matching<'a>(findings: &'a [Finding], check_id: &str, kind: FindingKind) -> V
 }
 
 pub fn only<'a>(findings: &'a [Finding], check_id: &str) -> &'a Finding {
-    let found = warnings(findings, check_id);
+    let found = code_findings(findings, check_id);
     assert_eq!(found.len(), 1, "{findings:?}");
     found[0]
 }

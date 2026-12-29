@@ -1,6 +1,6 @@
 use super::{
     Finding, FxHashSet, LOADING_STATE_NAMES, MUTATION_STATE_MSG, Node, ParsedFile, QUERY_HOOKS, QUERY_LOADING_NAMES,
-    QUERY_STATE_MSG, SCRIPT_FN_KINDS, ScriptContext, Severity, USE_STATE_CALLEES, agent_finding, callee_text,
+    QUERY_STATE_MSG, SCRIPT_FN_KINDS, ScriptContext, USE_STATE_CALLEES, agent_finding, callee_text,
     enclosing_body_function, non_comment_children, scope_role, tail, text, unwrap_parens,
 };
 pub(super) fn is_component<'a>(cx: &ScriptContext<'a>, function: Node<'a>) -> bool {
@@ -91,12 +91,7 @@ fn duplicated_state_finding<'a>(
     } else {
         return None;
     };
-    Some(agent_finding(
-        parsed,
-        declarator,
-        Severity::Warning,
-        format!("'{name}': {message}"),
-    ))
+    Some(agent_finding(parsed, declarator, format!("'{name}': {message}")))
 }
 
 pub(super) fn mutation_state_findings<'a>(cx: &ScriptContext<'a>) -> Vec<Finding> {

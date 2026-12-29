@@ -2,7 +2,6 @@ use crate::imports::paths::splitext;
 
 pub(super) const CHECK_ID: &str = "STR-9";
 pub(super) const TARGET_FILES: usize = 8;
-pub(super) const HARD_LIMIT_FILES: usize = 15;
 pub(super) const SCRIPT_SUFFIXES: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 pub(super) const CODE_SUFFIXES: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi", ".rs",

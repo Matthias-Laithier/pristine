@@ -31,8 +31,8 @@ static MANIFEST_CASES: &[RustCase<'static>] = cases![
             "crates/api/src/lib.rs" => "use axum::Router;\nuse serde::Serialize;\n",
         ],
         &[
-            ("crates/api/src/lib.rs", 2, Severity::Warning),
-            ("src/main.rs", 2, Severity::Warning),
+            ("crates/api/src/lib.rs", 2, Severity::Error),
+            ("src/main.rs", 2, Severity::Error),
         ],
     ),
     "path-deps" => ("[package]\nname = \"demo\"\n\n[dependencies]\nmistralai-vibefs = { path = \"sdk\" }\n",
@@ -41,7 +41,7 @@ static MANIFEST_CASES: &[RustCase<'static>] = cases![
             "sdk/Cargo.toml" => "[package]\nname = \"mistralai-vibefs\"\n\n[lib]\nname = \"vibefs\"\n",
             "sdk/src/lib.rs" => "pub struct VibeFS;\n",
         ],
-        &[("src/lib.rs", 2, Severity::Warning)],
+        &[("src/lib.rs", 2, Severity::Error)],
     ),
 ];
 

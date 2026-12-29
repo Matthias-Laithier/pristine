@@ -7,13 +7,12 @@ use crate::checks::core::placement::cohesion::shared::{
 };
 use crate::checks::core::placement::common::{base_name, dir_of, finding};
 use crate::imports::edges::{ImportEdge, SourceFile};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::reports::outcomes::CohesionFacts;
 
 use super::symbols::{SymbolCache, cohesion_import_names};
 
 const CHECK_ID: &str = "STR-19";
-const ERROR_CLUSTERS: usize = 3;
 
 pub(crate) type Facts<'a> = Cow<'a, CohesionFacts>;
 type Roots<'a> = FxHashMap<&'a str, String>;
@@ -132,16 +131,10 @@ fn cohesion_finding(path: &str, groups: usize) -> Option<Finding> {
     if groups < MIN_CLUSTER_SIZE {
         return None;
     }
-    let severity = if groups >= ERROR_CLUSTERS {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
     Some(finding(
         path,
         1,
         CHECK_ID,
-        severity,
         format!(
             "module '{path}' holds {groups} unrelated symbol groups used by disjoint directories; split into focused modules"
         ),

@@ -132,7 +132,7 @@ fn live_client_finding(parsed: &ParsedFile, line: usize, key: Option<String>, cl
         "test calls a real model through {} with {label} from the environment; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)",
         library_names(clients)
     );
-    Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Warning, message)
+    Finding::code(parsed.path.clone(), line, CHECK_ID, Severity::Error, message)
 }
 fn mentions_clients(parsed: &ParsedFile) -> bool {
     let matcher = if parsed.language == Language::Python {

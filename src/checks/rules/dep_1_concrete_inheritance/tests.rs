@@ -16,7 +16,7 @@ fn reports_python_concrete_override() {
     let found = concrete("storage.py", &format!("{STORAGE}{VARIANT}"), Language::Python);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].line, 10);
-    assert_eq!(found[0].severity, Severity::Warning);
+    assert_eq!(found[0].severity, Severity::Error);
     assert_eq!(
         found[0].message,
         "class 'EncryptedFileStorage' subclasses concrete 'FileStorage' and overrides 'save'; wrap the base in a new class that delegates to it"

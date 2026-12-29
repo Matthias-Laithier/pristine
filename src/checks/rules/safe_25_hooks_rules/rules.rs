@@ -1,8 +1,8 @@
 use super::{
     BRANCH_OR_LOOP_KINDS, BUILTIN_HOOKS, CHECK, CHECK_ID, Cow, FUNCTION_KINDS, FieldIds, FileVisitor, Finding,
     FxHashMap, HOOK_FIX, HooksVisitor, Language, Node, ParsedFile, SCRIPT_FN_KINDS, SCRIPT_LANGUAGES_SET,
-    SHORT_CIRCUIT_OPERATORS, ScriptContext, Severity, callee_text, check_finding, child_by_field_id, field_ids,
-    has_hook_token, is_eligible, is_hook_name, kind_name, named_children,
+    SHORT_CIRCUIT_OPERATORS, ScriptContext, callee_text, check_finding, child_by_field_id, field_ids, has_hook_token,
+    is_eligible, is_hook_name, kind_name, named_children,
 };
 pub(super) type ExitCache = FxHashMap<usize, (usize, Option<usize>)>;
 
@@ -130,12 +130,7 @@ fn hook_reason(
 }
 
 fn hook_finding(parsed: &ParsedFile, call: Node<'_>, hook: &str, reason: &str) -> Finding {
-    check_finding!(
-        parsed,
-        call,
-        Severity::Error,
-        format!("hook '{hook}' called {reason}; {HOOK_FIX}")
-    )
+    check_finding!(parsed, call, format!("hook '{hook}' called {reason}; {HOOK_FIX}"))
 }
 
 pub(super) fn classify_hook_call<'a>(

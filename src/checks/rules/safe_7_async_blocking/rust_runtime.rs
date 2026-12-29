@@ -3,7 +3,7 @@ use tree_sitter::Node;
 use super::CHECK_ID;
 use crate::checks::boundaries::execution_a::common::{self, compact};
 use crate::checks::boundaries::execution_a::rust_imports::{RustResolver, root_call, unwrap_parens};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of, named_children};
 
 pub(super) const TOKIO_RUNTIME_CREATORS: &[&str] = &[
@@ -137,7 +137,6 @@ fn block_on_message(parsed: &ParsedFile, call: Node<'_>) -> Finding {
     common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Error,
         format!(
             "'{callee}' blocks the async executor with block_on; await the future directly or move the work into spawn_blocking"
         ),

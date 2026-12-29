@@ -10,7 +10,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::clients::script_calls::{ScriptScopes, imported_names};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::parsing::subtree_nodes;
 
@@ -119,7 +119,7 @@ fn report_calls(
             continue;
         }
         let message = format!("do not use '{callee}'; {USE_EFFECT_FIX}");
-        found.push(check_finding!(parsed, call, Severity::Error, message));
+        found.push(check_finding!(parsed, call, message));
     }
     found
 }

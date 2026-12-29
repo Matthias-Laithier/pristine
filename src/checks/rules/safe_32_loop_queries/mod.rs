@@ -20,10 +20,10 @@ pub const CHECK: FileCheck = FileCheck {
     title: "Loop N+1 Database and Redis Queries",
     summary: concat!(
         "Database and Redis read queries inside Python for loops referencing loop targets (SQLAlchemy, asyncpg/psycopg, Redis ",
-        "outside pipeline()), plus JS/TS awaited Prisma, Drizzle/SQL, Redis (error), and fetch (warning) N+1 calls inside ",
-        "for/for..of/while loops, Rust SQLx/Diesel/tokio_postgres/rusqlite/Redis (outside redis::pipe()) in for/while loops (error) ",
-        "and reqwest in for loops (warning), uncommitted SQLx write transactions (error), ",
-        "and unbounded prisma.findMany() or Rust SQLx fetch_all()/Diesel load() without filter/limit in route handlers (warning). Tests are exempt."
+        "outside pipeline()), plus JS/TS awaited Prisma, Drizzle/SQL, Redis, and fetch N+1 calls inside ",
+        "for/for..of/while loops, Rust SQLx/Diesel/tokio_postgres/rusqlite/Redis (outside redis::pipe()) in for/while loops ",
+        "and reqwest in for loops, uncommitted SQLx write transactions, ",
+        "and unbounded prisma.findMany() or Rust SQLx fetch_all()/Diesel load() without filter/limit in route handlers. Tests are exempt."
     ),
     languages: CheckLanguages::All,
     run: classify::check_loop_queries,

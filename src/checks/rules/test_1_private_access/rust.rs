@@ -98,7 +98,7 @@ fn finding(parsed: &ParsedFile, access: RustAccess) -> Finding {
         parsed.path.clone(),
         access.1,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         MESSAGE.replace("{}", &access.2),
     )
 }

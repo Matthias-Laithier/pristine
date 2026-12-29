@@ -9,7 +9,7 @@ use crate::checks::boundaries::frontend_a::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::JSX_KINDS;
 use crate::syntax::{FUNCTION_KINDS, Language, ParsedFile, kind_id_for, named_children};
 use jsx_ternaries::nested_jsx_ternary_finding;
@@ -17,10 +17,8 @@ use rules::{StateTracker, boolean_props_finding};
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 const CHECK_ID: &str = "STR-18";
-const STATE_WARNING_THRESHOLD: usize = 5;
-const STATE_ERROR_THRESHOLD: usize = 7;
-const BOOL_PROPS_WARNING_THRESHOLD: usize = 4;
-const BOOL_PROPS_ERROR_THRESHOLD: usize = 6;
+const STATE_THRESHOLD: usize = 5;
+const BOOL_PROPS_THRESHOLD: usize = 4;
 const MIN_NESTED_TERNARIES: usize = 2;
 const STATE_FIX: &str =
     "consolidate related state into useReducer, a single discriminated-union state object, or a form library";
@@ -41,10 +39,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         check_id: CHECK_ID,
         anchor: FindingScope::Line,
         title: "React Component State Soup, Nested JSX Ternaries, and Boolean Prop Explosion",
-        summary: concat!(
-            "PascalCase React components or custom use* hooks with 5+ (warning) or 7+ (error) direct useState / React.useState calls, nested ternary expressions whose branches contain JSX, and *Props interfaces or object type aliases with 4+ (warning) or ",
-            "6+ (error) optional boolean props in JS/TS/JSX/TSX. Tests and .d.ts are exempt.",
-        ),
+        summary: "PascalCase React components or custom use* hooks with 5+ direct useState / React.useState calls, nested ternary expressions whose branches contain JSX, and *Props interfaces or object type aliases with 4+ optional boolean props in JS/TS/JSX/TSX. Tests and .d.ts are exempt.",
         languages: CheckLanguages::ScriptOnly,
         run: check_component_complexity,
     },
@@ -124,18 +119,12 @@ fn visitor_kinds(language: Language) -> &'static [&'static str] {
 
 fn complexity_hints(parsed: &ParsedFile) -> (bool, bool, bool) {
     let text = &parsed.text;
-    let check_state = text
-        .match_indices("useState")
-        .nth(STATE_WARNING_THRESHOLD - 1)
-        .is_some();
+    let check_state = text.match_indices("useState").nth(STATE_THRESHOLD - 1).is_some();
     let check_ternary =
         text.contains('<') && text.contains(':') && text.match_indices('?').nth(MIN_NESTED_TERNARIES - 1).is_some();
     let check_props = TS_LANGUAGES.contains(&parsed.language)
         && text.contains("Props")
-        && text
-            .match_indices("boolean")
-            .nth(BOOL_PROPS_WARNING_THRESHOLD - 1)
-            .is_some();
+        && text.match_indices("boolean").nth(BOOL_PROPS_THRESHOLD - 1).is_some();
     (check_state, check_ternary, check_props)
 }
 

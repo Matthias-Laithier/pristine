@@ -2,7 +2,7 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use super::{BRANCH_DEPTH, CHAIN_DEPTH, TERNARY_MSG, line_finding};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 fn ternary_depth(node: Node<'_>, kind: &str) -> usize {
@@ -52,6 +52,6 @@ pub(super) fn check_nested_ternary(
     let limit = if is_branch { BRANCH_DEPTH } else { CHAIN_DEPTH };
     let line = line_of(node);
     if ternary_depth(node, kind) >= limit && reported.insert(line) {
-        findings.push(line_finding(parsed, line, Severity::Warning, TERNARY_MSG));
+        findings.push(line_finding(parsed, line, TERNARY_MSG));
     }
 }

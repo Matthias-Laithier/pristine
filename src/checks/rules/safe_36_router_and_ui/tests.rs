@@ -1,5 +1,5 @@
 use super::check_router_and_ui;
-use crate::checks::boundaries::frontend_a::common::tests::{E, W, lines, parse};
+use crate::checks::boundaries::frontend_a::common::tests::{E, lines, parse};
 use crate::reports::findings::Finding;
 use crate::syntax::Language;
 
@@ -88,7 +88,7 @@ fn safe36_flags_internal_anchors_only_with_react_router_import() {
 fn safe36_flags_unsplit_data_routers_and_allows_lazy_routes() {
     let unsplit = "import { createBrowserRouter } from 'react-router';\nexport const router = createBrowserRouter([\n  { path: '/', children: [\n    { path: 'a' }, { path: 'b' }, { path: 'c' }, { path: 'd' }, { path: 'e' }\n  ] },\n]);\n";
     let split = "import { createHashRouter } from 'react-router-dom';\nexport const router = createHashRouter([\n  { path: '/1' }, { path: '/2' }, { path: '/3' }, { path: '/4' }, { path: '/5' },\n  { path: '/6', lazy: () => import('./Six') },\n]);\n";
-    assert_eq!(lines(&run(unsplit, "src/router.ts", Language::TypeScript)), [(2, W)]);
+    assert_eq!(lines(&run(unsplit, "src/router.ts", Language::TypeScript)), [(2, E)]);
     assert!(run(split, "src/router.ts", Language::TypeScript).is_empty());
     assert!(run(unsplit, "src/router.d.ts", Language::TypeScript).is_empty());
 }
@@ -100,7 +100,7 @@ fn safe36_flags_unsplit_jsx_routes_and_allows_react_lazy_and_tests() {
         "import { lazy } from 'react';\nimport { Routes, Route } from 'react-router-dom';\nconst Six = lazy(() => import('./Six'));\nexport function AppRoutes() {\n  return (\n    <Routes>\n      <Route path='/1' /><Route path='/2' /><Route path='/3' />\n    ",
         "  <Route path='/4' /><Route path='/5' /><Route path='/6' element={<Six />} />\n    </Routes>\n  );\n}\n",
     );
-    assert_eq!(lines(&tsx(unsplit)), [(4, W)]);
+    assert_eq!(lines(&tsx(unsplit)), [(4, E)]);
     assert!(tsx(lazy).is_empty());
     assert!(run(unsplit, "src/AppRoutes.test.tsx", Language::Tsx).is_empty());
 }

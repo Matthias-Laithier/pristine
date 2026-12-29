@@ -5,7 +5,7 @@ use crate::checks::core::readability_python::contract::{children, finding, unwra
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 use tree_sitter::Node;
 const DUNDER_ALL: &str = "__all__";
@@ -165,6 +165,6 @@ fn check_banned_dunder_all(parsed: &ParsedFile) -> Vec<Finding> {
     }
     matched_nodes(parsed)
         .into_iter()
-        .map(|node| finding(parsed, node, "STR-27", Severity::Error, DUNDER_MESSAGE))
+        .map(|node| finding(parsed, node, "STR-27", DUNDER_MESSAGE))
         .collect()
 }

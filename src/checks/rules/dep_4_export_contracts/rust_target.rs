@@ -78,7 +78,7 @@ pub(super) fn emit_wildcard<'a>(
         parsed.path.clone(),
         line_of(wildcard),
         EXPORTS_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("public wildcard re-export of '{target}'; re-export the public names explicitly"),
     ));
 }

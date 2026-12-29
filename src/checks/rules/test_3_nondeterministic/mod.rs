@@ -141,7 +141,7 @@ fn finding(parsed: &ParsedFile, node: Node<'_>, callee: &str, kind: &str, script
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("{OUTSIDE_WORLD} '{callee}()'; {fix}"),
     )
 }

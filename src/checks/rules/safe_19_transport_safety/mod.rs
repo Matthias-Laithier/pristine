@@ -8,7 +8,7 @@ use crate::checks::boundaries::execution_a::common;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, line_of, named_children};
 
 const CHECK_ID: &str = "SAFE-19";
@@ -96,7 +96,7 @@ impl<'a> FileVisitor<'a> for ScriptTlsVisitor {
         if is_reject && is_false {
             let message = format!("disables TLS certificate verification ('rejectUnauthorized: false'); {TLS_FIX}");
             self.findings
-                .push(common::check_finding!(parsed, line_of(node), Severity::Error, message));
+                .push(common::check_finding!(parsed, line_of(node), message));
         }
     }
 
@@ -148,7 +148,6 @@ fn rust_tls_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     Some(common::check_finding!(
         parsed,
         line,
-        Severity::Error,
         format!("disables TLS verification ('.{method}(true)'); {TLS_FIX}"),
     ))
 }

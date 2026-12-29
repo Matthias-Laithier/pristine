@@ -1,5 +1,6 @@
 use super::*;
 use crate::checks::boundaries::frontend_a::common::tests::{lines, parse};
+use crate::reports::findings::Severity;
 use crate::syntax::Language;
 
 fn run(path: &str, language: Language, source: &str) -> Vec<Finding> {

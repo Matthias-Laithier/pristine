@@ -41,7 +41,7 @@ pub const CHECK: PathCheck = PathCheck {
     facts: &[],
     title: "Directory Layout",
     summary: concat!(
-        "Directories holding more than 8 code files directly (error above 15), folders holding a single code file, ",
+        "Directories holding more than 8 code files directly, folders holding a single code file, ",
         "and vague bucket directories (common/, misc/, helpers/, utils/, util/). Empty __init__.py files, file-based ",
         "routes, migrations, generated, vendored, and test paths are exempt."
     ),

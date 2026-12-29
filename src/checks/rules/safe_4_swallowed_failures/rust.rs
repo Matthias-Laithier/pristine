@@ -6,7 +6,7 @@ use super::{CHECK_ID, rust_fmt};
 use crate::checks::boundaries::execution_a::common;
 use crate::checks::boundaries::execution_a::rust_imports::{RustResolver, call_function_node};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 fn receiver_handles_error(parsed: &ParsedFile, receiver: Option<Node<'_>>) -> bool {
@@ -104,12 +104,8 @@ impl<'a> FileVisitor<'a> for RustSwallowVisitor<'a> {
         if resolver.in_test_scope(node) {
             return;
         }
-        self.findings.push(common::check_finding!(
-            parsed,
-            line_of(node),
-            Severity::Warning,
-            message
-        ));
+        self.findings
+            .push(common::check_finding!(parsed, line_of(node), message));
     }
 
     fn finish(self: Box<Self>, _parsed: &'a ParsedFile, out: &mut Vec<Finding>) {

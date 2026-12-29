@@ -16,7 +16,7 @@ use crate::checks::boundaries::data_flow::common::finding_at;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 
 pub const CHECK_ID: &str = "SAFE-27";
@@ -137,7 +137,6 @@ fn call_finding(
         parsed,
         call,
         CHECK_ID,
-        Severity::Error,
         format!("logs sensitive value '{leaked}'; {LOG_FIX}"),
     ))
 }

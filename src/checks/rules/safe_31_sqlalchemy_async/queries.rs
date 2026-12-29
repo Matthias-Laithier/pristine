@@ -2,7 +2,7 @@ use crate::syntax::parsing::{owned_nodes, subtree_nodes};
 
 use crate::checks::boundaries::backend::common::{
     CALL, DECORATED, FUNCTION, Finding, LazyLock, Names, Node, ParsedFile, SCOPE_BREAK, Targets, attribute_call,
-    callee, children, decorator_expr, line_of, mentions, tail, text, token_set, unwrap_expr, warning,
+    callee, children, decorator_expr, error, line_of, mentions, tail, text, token_set, unwrap_expr,
 };
 
 static ROUTE_METHODS: LazyLock<Targets> =
@@ -110,7 +110,7 @@ fn unbounded_all_finding(
     }
     let query = function.child_by_field_name("object");
     is_unbounded_query_expr(parsed, query, unbounded_vars)
-        .then(|| warning(parsed, line_of(call), check_id, UNBOUNDED_ALL_MESSAGE))
+        .then(|| error(parsed, line_of(call), check_id, UNBOUNDED_ALL_MESSAGE))
 }
 
 pub fn unbounded_route_all_findings(parsed: &ParsedFile, check_id: &str) -> Vec<Finding> {
@@ -157,5 +157,5 @@ fn commit_finding(parsed: &ParsedFile, call: Node<'_>, check_id: &str) -> Option
     let object = text(parsed, function.child_by_field_name("object"));
     SESSION_RECEIVERS
         .contains(tail(object).trim_start_matches('_'))
-        .then(|| warning(parsed, line_of(call), check_id, REPO_COMMIT_MESSAGE))
+        .then(|| error(parsed, line_of(call), check_id, REPO_COMMIT_MESSAGE))
 }

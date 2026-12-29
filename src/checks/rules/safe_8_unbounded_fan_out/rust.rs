@@ -6,7 +6,7 @@ use super::rust_collections::dynamic_collection;
 use super::{CHECK_ID, RUST_BOUNDS, SCRIPT_FIX};
 use crate::checks::boundaries::execution_a::common;
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::python_scopes::ancestors;
 use crate::syntax::{ParsedFile, line_of};
 
@@ -97,7 +97,6 @@ fn build_finding(parsed: &ParsedFile, call: Node<'_>, callee: &str, collection: 
     Some(common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Warning,
         format!("'{callee}' fans out over '{collection}' with no concurrency bound; {SCRIPT_FIX}"),
     ))
 }

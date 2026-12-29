@@ -169,7 +169,7 @@ fn visit_interpolated_log(parsed: &ParsedFile, node: Node<'_>, findings: &mut Ve
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!(
             "log message is built with {builder}; log a constant message and pass the values as arguments \
              or structured fields, keeping personal data out"

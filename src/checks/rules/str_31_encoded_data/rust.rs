@@ -2,7 +2,7 @@ use tree_sitter::Node;
 
 use crate::checks::definitions::FileVisitor;
 use crate::files::is_non_production_rust_or_test_support_target;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, is_in_rust_test_scope, named_children};
 
 use super::MIN_RECORDS;
@@ -45,7 +45,7 @@ fn call_finding(parsed: &ParsedFile, call: Node<'_>, has_json: bool, has_split: 
         }
         let args = call_arguments(call);
         let value = resolve_static_string(parsed, args.first().copied(), 0);
-        return structured_json(value).then(|| finding(parsed, call, "STR-31", Severity::Error, JSON_MSG));
+        return structured_json(value).then(|| finding(parsed, call, "STR-31", JSON_MSG));
     }
     if !has_split || function.kind() != "field_expression" {
         return None;
@@ -66,10 +66,10 @@ fn split_or_lines_finding(parsed: &ParsedFile, call: Node<'_>, function: Node<'_
     if method == "split" {
         let sep = resolve_static_string(parsed, args.first().copied(), 0)?;
         return (SPLIT_SEPARATORS.contains(&sep.as_str()) && packed_split_records(&receiver, &sep))
-            .then(|| finding(parsed, call, "STR-31", Severity::Error, SPLIT_MSG));
+            .then(|| finding(parsed, call, "STR-31", SPLIT_MSG));
     }
     let rows: Vec<&str> = receiver.lines().map(str::trim).filter(|row| !row.is_empty()).collect();
-    repeated_positional_rows(&rows).then(|| finding(parsed, call, "STR-31", Severity::Error, SPLIT_MSG))
+    repeated_positional_rows(&rows).then(|| finding(parsed, call, "STR-31", SPLIT_MSG))
 }
 
 fn is_rust_string_kind(kind: &str) -> bool {
@@ -112,7 +112,7 @@ fn positional_collection_finding(parsed: &ParsedFile, node: Node<'_>, rows: Opti
         return None;
     }
     let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-    repeated_positional_rows(&refs).then(|| finding(parsed, node, "STR-31", Severity::Error, POSITIONAL_MSG))
+    repeated_positional_rows(&refs).then(|| finding(parsed, node, "STR-31", POSITIONAL_MSG))
 }
 
 struct RustEncodedVisitor {

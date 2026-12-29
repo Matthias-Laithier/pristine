@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::finding;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::parsing::{compact_str, subtree_nodes};
 
@@ -56,7 +56,7 @@ pub(super) fn lookup_finding(parsed: &ParsedFile, node: Node<'_>, callee: &str, 
         return None;
     }
     let message = format!("'{callee}' looks up a name built at runtime, which no search can find; {LOOKUP_FIX}");
-    Some(finding(parsed, node, Severity::Warning, message))
+    Some(finding(parsed, node, message))
 }
 
 pub(super) fn call_lookup(parsed: &ParsedFile, node: Node<'_>, callee_kinds: &[&str]) -> Option<Finding> {

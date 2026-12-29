@@ -21,7 +21,7 @@ fn str32_flags_stringly_typed_domain_state_matches() {
 "#;
     let findings = run_rust_check(&CHECK, source);
     assert_eq!(finding_lines(&findings), [2, 8]);
-    assert!(findings.iter().all(|f| f.severity == Severity::Warning));
+    assert!(findings.iter().all(|f| f.severity == Severity::Error));
 }
 
 #[test]

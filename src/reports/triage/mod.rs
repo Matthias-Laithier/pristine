@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
 
-use crate::reports::findings::{Finding, FindingKind, Severity};
+use crate::reports::findings::{Finding, FindingKind};
 
 use self::graph::ModuleGraph;
 
@@ -15,12 +15,11 @@ pub use self::graph::{DependencyEdge, TriageSlice};
 pub struct RankedGroups<'a> {
     pub backing: Cow<'a, [Finding]>,
     pub slices: Vec<TriageSlice>,
-    pub errors: usize,
     pub verification_findings: usize,
     pub counts: FxHashMap<String, usize>,
 }
 
-type ContiguousScan = (Vec<TriageSlice>, usize, usize, FxHashMap<String, usize>);
+type ContiguousScan = (Vec<TriageSlice>, usize, FxHashMap<String, usize>);
 
 fn is_path_sorted(findings: &[Finding]) -> bool {
     findings.windows(2).all(|pair| pair[0].path <= pair[1].path)
@@ -37,15 +36,11 @@ fn bump_count(counts: &mut BTreeMap<String, usize>, check_id: &str) {
 fn chunk_counts<'a>(
     chunk: &'a [Finding],
     counts: &mut FxHashMap<&'a str, usize>,
-) -> (BTreeMap<String, usize>, BTreeMap<String, usize>, usize, usize) {
+) -> (BTreeMap<String, usize>, BTreeMap<String, usize>, usize) {
     let mut fix = BTreeMap::new();
     let mut verify = BTreeMap::new();
-    let mut errors = 0usize;
     let mut ver_findings = 0usize;
     for finding in chunk {
-        if finding.severity == Severity::Error {
-            errors += 1;
-        }
         let check_id = finding.check_id.as_str();
         *counts.entry(check_id).or_insert(0) += 1;
         if finding.kind == FindingKind::Code {
@@ -55,19 +50,17 @@ fn chunk_counts<'a>(
             bump_count(&mut verify, check_id);
         }
     }
-    (fix, verify, errors, ver_findings)
+    (fix, verify, ver_findings)
 }
 
 fn scan_contiguous(findings: &[Finding]) -> ContiguousScan {
     let mut slices = Vec::new();
     let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut total_errors = 0usize;
     let mut total_ver = 0usize;
     let mut start = 0usize;
 
     for chunk in findings.chunk_by(|left, right| left.path == right.path) {
-        let (fix_counts, verify_counts, errors, ver_findings) = chunk_counts(chunk, &mut counts);
-        total_errors += errors;
+        let (fix_counts, verify_counts, ver_findings) = chunk_counts(chunk, &mut counts);
         total_ver += ver_findings;
         let end = start + chunk.len();
         slices.push(TriageSlice {
@@ -76,7 +69,6 @@ fn scan_contiguous(findings: &[Finding]) -> ContiguousScan {
             end,
             fix_counts,
             verify_counts,
-            errors,
         });
         start = end;
     }
@@ -85,7 +77,7 @@ fn scan_contiguous(findings: &[Finding]) -> ContiguousScan {
         .into_iter()
         .map(|(check_id, count)| (check_id.to_string(), count))
         .collect();
-    (slices, total_errors, total_ver, counts)
+    (slices, total_ver, counts)
 }
 
 fn topo_order(slices: Vec<TriageSlice>, edges: &[DependencyEdge]) -> Vec<TriageSlice> {
@@ -107,7 +99,7 @@ pub fn ranked_groups<'a>(findings: &'a [Finding], edges: Option<&[DependencyEdge
     if !is_path_sorted(findings) {
         backing.to_mut().sort_by(|left, right| left.path.cmp(&right.path));
     }
-    let (slices, errors, verification_findings, counts) = scan_contiguous(&backing);
+    let (slices, verification_findings, counts) = scan_contiguous(&backing);
     let slices = match edges.filter(|_| order == "topo") {
         Some(edges) => topo_order(slices, edges),
         None => order_by_density(slices),
@@ -115,7 +107,6 @@ pub fn ranked_groups<'a>(findings: &'a [Finding], edges: Option<&[DependencyEdge
     RankedGroups {
         backing,
         slices,
-        errors,
         verification_findings,
         counts,
     }
@@ -124,6 +115,7 @@ pub fn ranked_groups<'a>(findings: &'a [Finding], edges: Option<&[DependencyEdge
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reports::findings::Severity;
 
     #[test]
     fn ranking_keeps_order_within_paths_and_borrows_sorted_reports() {
@@ -147,7 +139,7 @@ mod tests {
         outcomes.insert(
             "b.rs".into(),
             Outcome::checked(CheckedOutcome::new(vec![
-                Finding::code("b.rs", 9, "STR-2", Severity::Warning, "late"),
+                Finding::code("b.rs", 9, "STR-2", Severity::Error, "late"),
                 Finding::code("b.rs", 1, "STR-1", Severity::Error, "early"),
                 Finding::code("b.rs", 1, "STR-1", Severity::Error, "tie"),
             ])),

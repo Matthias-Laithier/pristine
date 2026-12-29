@@ -3,7 +3,7 @@ use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, kind_id_for};
 
 use super::python_checks::{body_error, check_helper_params, collect_same_line, has_inline_code, literal_line_counts};
@@ -89,7 +89,7 @@ impl PythonVisitor {
     fn visit_block(&mut self, parsed: &ParsedFile, node: Node<'_>) {
         if let Some((line, message)) = body_error(parsed, node, self.has_ellipsis, self.stub_file) {
             self.reported_packed.insert(line);
-            self.packed.push(line_finding(parsed, line, Severity::Error, message));
+            self.packed.push(line_finding(parsed, line, message));
         }
         if self.has_semicolon {
             collect_same_line(parsed, node, &mut self.reported_packed, &mut self.packed);

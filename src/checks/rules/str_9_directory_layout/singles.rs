@@ -5,7 +5,7 @@ use rustc_hash::FxHashSet;
 use crate::checks::core::placement::common::{base_name, dir_of, finding};
 use crate::files::path_roles::RESULT_CACHE_DIRECTORY;
 use crate::imports::paths::splitext;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 
 use super::cache::DirectoryCache;
 use super::status::{CHECK_ID, PRESCRIBED_FOLDERS, ROUTING_FOLDERS, SCRIPT_SUFFIXES};
@@ -148,6 +148,6 @@ pub(super) fn single_file_folders(
     singles
         .into_iter()
         .filter(|(directory, parent, _, name, _)| is_lone_on_disk(base, directory, parent, name, cache))
-        .map(|(_, _, folder, _, path)| finding(path, 1, CHECK_ID, Severity::Warning, LONE_MSG.replace("{}", folder)))
+        .map(|(_, _, folder, _, path)| finding(path, 1, CHECK_ID, LONE_MSG.replace("{}", folder)))
         .collect()
 }

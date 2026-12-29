@@ -1,6 +1,6 @@
 use crate::checks::boundaries::backend::common::{
-    Finding, LOOPS_CHECK_ID, LazyLock, Node, ParsedFile, Severity, Targets, callee, children, line_of, tail, text,
-    token_set, warning,
+    Finding, LOOPS_CHECK_ID, LazyLock, Node, ParsedFile, Targets, callee, children, error, line_of, tail, text,
+    token_set,
 };
 
 static PRISMA_METHODS: LazyLock<Targets> =
@@ -17,29 +17,29 @@ const DRIZZLE_PREFIXES: &[&str] = &["db.select(", "tx.select(", "this.db.select(
 const UNBOUNDED_FIND_MANY_MESSAGE: &str =
     "unbounded prisma.findMany() without 'take' limit in route handler; add a 'take' cap or pagination";
 
-pub fn classify_awaited_call(parsed: &ParsedFile, call: Node<'_>) -> Option<(&'static str, Severity)> {
+pub fn classify_awaited_call(parsed: &ParsedFile, call: Node<'_>) -> Option<&'static str> {
     let raw = callee(parsed, call);
     if FETCH_CALLEES.contains(raw.as_ref()) {
-        return Some(("HTTP fetch() waterfall", Severity::Warning));
+        return Some("HTTP fetch() waterfall");
     }
     if DRIZZLE_PREFIXES.iter().any(|prefix| raw.starts_with(prefix)) {
-        return Some(("Drizzle select query", Severity::Error));
+        return Some("Drizzle select query");
     }
     if prisma_parts(&raw).is_some() {
-        return Some(("Prisma query", Severity::Error));
+        return Some("Prisma query");
     }
     classify_member_call(&raw)
 }
 
-fn classify_member_call(callee: &str) -> Option<(&'static str, Severity)> {
+fn classify_member_call(callee: &str) -> Option<&'static str> {
     let (receiver, method) = callee.rsplit_once('.')?;
     let base = tail(receiver).to_lowercase();
     if method == "query" && SQL_RECEIVERS.contains(base.as_str()) {
-        return Some(("SQL query", Severity::Error));
+        return Some("SQL query");
     }
     let redis_base = base == "redis" || base.ends_with("redis") || base.ends_with("redisclient");
     if REDIS_METHODS.contains(method) && redis_base {
-        return Some(("Redis single-key read", Severity::Error));
+        return Some("Redis single-key read");
     }
     None
 }
@@ -65,7 +65,7 @@ pub fn unbounded_find_many_findings(parsed: &ParsedFile) -> Vec<Finding> {
             continue;
         }
         if lacks_take_limit(parsed, call) {
-            findings.push(warning(
+            findings.push(error(
                 parsed,
                 line_of(call),
                 LOOPS_CHECK_ID,

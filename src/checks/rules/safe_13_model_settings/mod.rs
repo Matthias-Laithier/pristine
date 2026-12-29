@@ -14,7 +14,7 @@ use crate::checks::core::values::finding;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FileVisitor, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, line_of};
 use bindings::{is_script_model, is_script_tuned, literal_value, model_bindings, model_client, script_options};
 
@@ -113,7 +113,7 @@ fn setting_finding<'a>(
         "'{name}={}'{origin} hardcodes a model setting at a call site; {FIX}",
         parsed.node_text(value)
     );
-    finding(parsed, line_of(value), CHECK_ID, Severity::Warning, message)
+    finding(parsed, line_of(value), CHECK_ID, message)
 }
 
 fn visitor_kinds(language: Language) -> &'static [&'static str] {

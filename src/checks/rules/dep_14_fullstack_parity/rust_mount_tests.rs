@@ -46,7 +46,7 @@ fn detects_rocket_mounted_duplicates_and_rust_fetch_label() {
         &[
             ("src/main.rs", 1, Severity::Error),
             ("src/main.rs", 3, Severity::Error),
-            ("web/client.ts", 2, Severity::Warning),
+            ("web/client.ts", 2, Severity::Error),
         ],
     );
     assert!(found[2].message.contains("any backend route") && !found[2].message.contains("FastAPI"));
@@ -164,7 +164,7 @@ fn unrelated_scopes_do_not_disable_fetch_parity() {
             "web/client.ts" => "export const bad = () => fetch(\"/api/missing\");\n",
         ],
     );
-    assert_locations(&run(&app), &[("web/client.ts", 1, Severity::Warning)]);
+    assert_locations(&run(&app), &[("web/client.ts", 1, Severity::Error)]);
 }
 
 #[test]

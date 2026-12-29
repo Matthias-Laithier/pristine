@@ -26,8 +26,8 @@ fn python_match_function() -> String {
 fn function_cases() -> [(usize, Expected); 4] {
     [
         (30, &[]),
-        (31, &[(1, "warning")]),
-        (50, &[(1, "warning")]),
+        (31, &[(1, "error")]),
+        (50, &[(1, "error")]),
         (51, &[(1, "error")]),
     ]
 }
@@ -62,7 +62,7 @@ fn exhaustive_single_clause_match_is_not_exempt() {
 fn rust_impl_methods_and_test_functions_are_measured() {
     let method: String = rust_function(31).lines().map(|line| format!("    {line}\n")).collect();
     let findings = (FUNCTION_CHECK.run)(&rust(&format!("impl Invoice {{\n{method}}}\n")));
-    assert_findings(&findings, FUNCTION_CHECK.check_id, &[(2, "warning")]);
+    assert_findings(&findings, FUNCTION_CHECK.check_id, &[(2, "error")]);
     let message = &findings[0].message;
     assert!(message.contains("function 'compute'"), "{message}");
     assert_check(

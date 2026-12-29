@@ -79,7 +79,6 @@ def parsed_summary(value: object) -> ReportSummary:
     entry = json_object(value)
     return ReportSummary(
         errors=json_integer(entry["errors"]),
-        warnings=json_integer(entry["warnings"]),
         checked_files=json_integer(entry["checked_files"]),
         unchecked_files=json_integer(entry["unchecked_files"]),
         skipped_files=json_integer(entry["skipped_files"]),

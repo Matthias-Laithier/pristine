@@ -9,7 +9,7 @@ use crate::checks::boundaries::execution_a::common::{self, Bindings, compact};
 use crate::checks::definitions::FileVisitor;
 use crate::clients::script_calls::ScriptScopes;
 use crate::clients::syntax::ancestors;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of};
 
 type Candidates<'a> = Vec<(Node<'a>, &'a str, bool)>;
@@ -92,7 +92,6 @@ fn script_finding(
     Some(common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Error,
         format!(
             "'{}' blocks the event loop inside an async function; {fix}",
             compact(parsed, call.child_by_field_name("function"))

@@ -9,7 +9,7 @@ use tree_sitter::{Node, TreeCursor};
 use crate::checks::core::placement::common::{base_name, finding, parent_parts};
 use crate::contract::{contract_relative, load_contract, matches_glob};
 use crate::imports::paths::splitext;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 use crate::syntax::named_children;
 use crate::syntax::parsing::compact_str;
@@ -142,7 +142,6 @@ pub(super) fn path_finding(parsed: &ParsedFile, node: Node<'_>, callee: &str) ->
         &parsed.path,
         crate::syntax::line_of(node),
         CHECK_ID,
-        Severity::Error,
         format!("hardcoded filesystem path in '{callee}(...)'; {MOVE_FIX}"),
     )
 }

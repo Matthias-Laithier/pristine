@@ -31,7 +31,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
             "Demonstrably lossy Rust `as` integer casts (truncation, sign loss, or float-to-int, accounting for 32/64-bit ",
             "`usize`/`isize`) on values extracted from JSON/TOML/parse boundary calls (`as_i64`, `as_u64`, `as_f64`, ",
             "`as_integer`, `as_float`, `parse::<T>`) or lexically resolved typed inputs in external boundary parsers/",
-            "handlers (warning). Widening casts, bit-masked/clamped expressions, shadowed bindings, and test/`#[cfg(test)]` ",
+            "handlers. Widening casts, bit-masked/clamped expressions, shadowed bindings, and test/`#[cfg(test)]` ",
             "scopes are exempt."
         ),
         languages: CheckLanguages::RustOnly,

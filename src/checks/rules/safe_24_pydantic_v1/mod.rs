@@ -14,7 +14,7 @@ use crate::checks::boundaries::data_flow::common::{assignment_statement, finding
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
 use crate::syntax::python_calls::{import_bindings, keyword_values, positional_arguments};
 use crate::syntax::{ParsedFile, named_children};
@@ -179,5 +179,5 @@ pub(super) fn field_none_finding(
     if is_optional_type(parsed, assign.child_by_field_name("type")) {
         return None;
     }
-    Some(finding_at(parsed, right, CHECK_ID, Severity::Error, FIELD_NONE_MSG))
+    Some(finding_at(parsed, right, CHECK_ID, FIELD_NONE_MSG))
 }

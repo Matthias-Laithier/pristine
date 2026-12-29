@@ -5,7 +5,7 @@ use super::python_tls::{has_tls_imports, tls_finding};
 use super::resource_calls::{Kind, ManagedSets, SCOPE_BREAKS, classify_call, fn_sets, in_context_or_return};
 use crate::checks::boundaries::execution_a::common::{self, Bindings, keyword_values, positional_arguments, unwrapped};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::python_calls::import_bindings_in;
 use crate::syntax::python_scopes::ancestors;
 use crate::syntax::{ParsedFile, line_of, named_children};
@@ -167,15 +167,10 @@ fn unmanaged_in_function<'a>(
         .into_iter()
         .filter(|(call, kind, label, receiver)| !is_managed(parsed, *kind, label, receiver, *call, &sets))
         .map(|(call, kind, label, _)| {
-            let (severity, fix) = if kind == Kind::Client {
-                (Severity::Error, CLIENT_FIX)
-            } else {
-                (Severity::Warning, RESOURCE_FIX)
-            };
+            let fix = if kind == Kind::Client { CLIENT_FIX } else { RESOURCE_FIX };
             common::check_finding!(
                 parsed,
                 line_of(call),
-                severity,
                 format!("opens '{label}()' without a context manager or close; {fix}"),
             )
         })

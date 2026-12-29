@@ -2,7 +2,7 @@ use tree_sitter::Node;
 
 use super::{CHECK_ID, TLS_FIX};
 use crate::checks::boundaries::execution_a::common::{self, Bindings, compact, text, unwrapped};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::python_scopes::ancestors;
 use crate::syntax::{ParsedFile, line_of};
 
@@ -49,7 +49,6 @@ pub(super) fn tls_finding(
     Some(common::check_finding!(
         parsed,
         line_of(keyword),
-        Severity::Error,
         format!("disables TLS certificate verification ('{name}=False'); {TLS_FIX}"),
     ))
 }

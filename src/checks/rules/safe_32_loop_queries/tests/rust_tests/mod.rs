@@ -81,7 +81,7 @@ fn rust_loops_flag_database_redis_and_http_chains_once() {
             (8, Severity::Error),
             (9, Severity::Error),
             (10, Severity::Error),
-            (11, Severity::Warning),
+            (11, Severity::Error),
             (14, Severity::Error),
         ]
     );

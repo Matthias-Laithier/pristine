@@ -6,7 +6,7 @@ use tree_sitter::Node;
 
 use super::common::{fast_callee, finding};
 use crate::checks::testing::{RustTestRanges, in_drop_impl};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, is_in_rust_test_scope};
 
 const SETUP_MENTIONS: &[&str] = &["fs::", "File::create", "symlink"];
@@ -130,7 +130,6 @@ pub(super) fn setup_finding_in_scope(parsed: &ParsedFile, node: Node<'_>) -> Opt
     Some(finding(
         parsed,
         node,
-        Severity::Warning,
         format!("ignored fallible test setup '{callee}()'; {SETUP_FIX}"),
     ))
 }

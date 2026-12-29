@@ -1,6 +1,6 @@
 use super::run;
 use crate::checks::core::values::test_support::{expect, expect_sorted_pairs};
-use crate::reports::findings::Severity::{Error, Warning};
+use crate::reports::findings::Severity::Error;
 
 const PYTHON_ESCAPES: &str = "import typing as t
 from typing import Any, TypeVar, cast
@@ -34,13 +34,13 @@ fn type_escapes_sorted_reporting_matrix() {
             "python Any, suppressions, and cast",
             "billing.py",
             PYTHON_ESCAPES,
-            &[(4, Error), (4, Error), (4, Error), (5, Warning), (7, Error), (9, Error)],
+            &[(4, Error), (4, Error), (4, Error), (5, Error), (7, Error), (9, Error)],
         ),
         (
             "script Any, suppressions, and non-null",
             "billing.ts",
             SCRIPT_ESCAPES,
-            &[(1, Error), (2, Error), (2, Error), (3, Error), (4, Error), (6, Warning)],
+            &[(1, Error), (2, Error), (2, Error), (3, Error), (4, Error), (6, Error)],
         ),
     ];
     for &(name, path, source, expected) in cases {
@@ -67,7 +67,7 @@ const fifth = <Invoice>invoice;
         ("deeply parenthesized unknown types", "billing.ts", &deep, &[]),
     ];
     for &(name, path, source, expected) in cases {
-        expect(run, path, source, expected, Warning, name);
+        expect(run, path, source, expected, Error, name);
     }
 }
 
@@ -88,6 +88,6 @@ const eleventh = invoice as unknown as (unknown | Invoice);
 const twelfth = invoice as unknown as (unknown & unknown);
 ";
     for suffix in ["ts", "tsx"] {
-        expect(run, &format!("billing.{suffix}"), source, &[1, 2], Warning, suffix);
+        expect(run, &format!("billing.{suffix}"), source, &[1, 2], Error, suffix);
     }
 }

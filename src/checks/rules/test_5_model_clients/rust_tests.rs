@@ -67,7 +67,7 @@ fn rust(path: &str, source: &str) -> Vec<Finding> {
 fn reports_rust_live_client_constructors_in_test_contexts() {
     let found = rust("src/lib.rs", CONSTRUCTORS);
     assert_eq!(lines(&found), [6, 7, 8, 9, 10, 15]);
-    assert!(found.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(found.iter().all(|finding| finding.severity == Severity::Error));
     assert_eq!(
         found[0].message,
         "test calls a real model through async_openai; replace the model with a fake that returns scripted outputs, and measure model quality with evals (make eval)"

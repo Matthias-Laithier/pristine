@@ -6,7 +6,7 @@ use super::python_bindings::{
 };
 use super::{CHECK_ID, Clients, ScopeReads, read_findings};
 use crate::checks::boundaries::execution_a::common::{self, Bindings, text};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, line_of};
 
 const BODY_MEMBERS: &[&str] = &["json", "text", "content"];
@@ -34,7 +34,6 @@ fn inline_read_finding(
     Some(common::check_finding!(
         parsed,
         line_of(node),
-        Severity::Error,
         format!("reads HTTP response '.{member}' without checking status; {HTTP_FIX}"),
     ))
 }

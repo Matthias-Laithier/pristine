@@ -1,8 +1,8 @@
 use super::props::object_props;
 use super::{
     CALLBACK_FIX, FETCH_CALLEES, FN_VALUE_KINDS, Finding, FxHashMap, INVALIDATE_FIX, Node, ParsedFile, Props,
-    SIGNAL_FIX, Severity, VOID_QUERY_FN_MSG, arguments, callee_text, compact_text, has_unknown_argument,
-    named_children, non_comment_children, owned, query_finding, subtree, text,
+    SIGNAL_FIX, VOID_QUERY_FN_MSG, arguments, callee_text, compact_text, has_unknown_argument, named_children,
+    non_comment_children, owned, query_finding, subtree, text,
 };
 fn is_broad_query_key(parsed: &ParsedFile, props: &Props<'_>) -> bool {
     let Some(key) = props.get("queryKey").copied() else {
@@ -29,13 +29,13 @@ pub(super) fn invalidate_finding<'a>(parsed: &'a ParsedFile, call: Node<'a>) -> 
     let (props, spread) = match args.first() {
         Some(first) if first.kind() == "object" => object_props(parsed, *first),
         Some(_) => (FxHashMap::default(), true),
-        None => return Some(query_finding(parsed, call, Severity::Error, invalidate_message(0))),
+        None => return Some(query_finding(parsed, call, invalidate_message(0))),
     };
     let has_predicate = props
         .get("predicate")
         .is_some_and(|predicate| text(parsed, Some(*predicate)) != "undefined");
     let broad = !spread && !has_predicate && is_broad_query_key(parsed, &props);
-    broad.then(|| query_finding(parsed, call, Severity::Error, invalidate_message(1)))
+    broad.then(|| query_finding(parsed, call, invalidate_message(1)))
 }
 
 fn init_has_signal(parsed: &ParsedFile, init: Node<'_>) -> bool {
@@ -83,7 +83,6 @@ fn query_fetch_findings(parsed: &ParsedFile, function: Node<'_>) -> Vec<Finding>
             findings.push(query_finding(
                 parsed,
                 call,
-                Severity::Warning,
                 format!("fetch() in queryFn omits AbortSignal; {SIGNAL_FIX}"),
             ));
         }
@@ -103,7 +102,7 @@ fn deprecated_callback_findings(parsed: &ParsedFile, props: &Props<'_>) -> Vec<F
         } else {
             format!("'{name}' is removed; {CALLBACK_FIX}")
         };
-        findings.push(query_finding(parsed, target, Severity::Error, message));
+        findings.push(query_finding(parsed, target, message));
     }
     findings
 }
@@ -119,7 +118,7 @@ fn void_query_fn_finding(parsed: &ParsedFile, props: &Props<'_>) -> Option<Findi
     let has_return = owned(body).into_iter().any(|node| {
         node.kind() == "return_statement" && named_children(node).into_iter().any(|child| child.kind() != "comment")
     });
-    (!has_return).then(|| query_finding(parsed, query_fn, Severity::Error, VOID_QUERY_FN_MSG))
+    (!has_return).then(|| query_finding(parsed, query_fn, VOID_QUERY_FN_MSG))
 }
 
 pub(super) fn query_option_findings(parsed: &ParsedFile, props: &Props<'_>, check_fetch: bool) -> Vec<Finding> {

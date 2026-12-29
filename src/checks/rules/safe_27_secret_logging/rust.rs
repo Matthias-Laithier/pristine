@@ -3,7 +3,7 @@ use tree_sitter::Node;
 use super::names::{SAFE_METADATA_ATTRS, SAFE_WRAPPERS, has_safe_prefix, is_secret_identifier};
 use super::{CHECK_ID, LOG_FIX};
 use crate::checks::boundaries::data_flow::common::finding_at;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{ParsedFile, is_in_rust_test_scope, named_children};
 
 const CREDENTIAL_WORDS: &[(&str, &str)] = &[
@@ -120,7 +120,6 @@ pub(super) fn macro_finding(parsed: &ParsedFile, node: Node<'_>) -> Option<Findi
             parsed,
             node,
             CHECK_ID,
-            Severity::Error,
             format!("logs sensitive value '{leaked}'; {LOG_FIX}"),
         )
     })

@@ -20,7 +20,7 @@ fn reports_python_module_level_work_only() {
         [
             (8, Severity::Error),
             (9, Severity::Error),
-            (10, Severity::Warning),
+            (10, Severity::Error),
             (11, Severity::Error),
             (20, Severity::Error),
         ]
@@ -45,7 +45,7 @@ fn reports_script_static_work_and_exempts_public_env() {
             (1, Severity::Error),
             (4, Severity::Error),
             (6, Severity::Error),
-            (7, Severity::Warning),
+            (7, Severity::Error),
         ]
     );
 }

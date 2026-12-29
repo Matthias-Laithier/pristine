@@ -9,7 +9,7 @@ use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 use crate::checks::rules::RustCoverage;
 use crate::clients::tables::{ClientImport, ClientTable, client_table, library_names};
 use crate::contract::{contract_relative, load_contract, matches_glob};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 
 mod rust;
@@ -136,7 +136,7 @@ fn client_finding(parsed: &ParsedFile, clients: Vec<ClientImport>) -> Vec<Findin
         "imports external-system client library {} outside a services/ folder; wrap it in a service under services/ and build it in the composition root",
         library_names(&clients)
     );
-    vec![finding(&parsed.path, line, CHECK_ID, Severity::Warning, message)]
+    vec![finding(&parsed.path, line, CHECK_ID, message)]
 }
 
 fn rust_service_location(parsed: &ParsedFile) -> Vec<Finding> {

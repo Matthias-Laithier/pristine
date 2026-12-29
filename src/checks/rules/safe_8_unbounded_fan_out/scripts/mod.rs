@@ -8,7 +8,7 @@ use super::{CHECK_ID, PROMISE_ALL, SCRIPT_FIX, SIZE_KEYS, WORKFLOW_PREFIXES};
 use crate::checks::boundaries::execution_a::common::{self, Bindings, enclosing_function, text};
 use crate::checks::definitions::FileVisitor;
 use crate::clients::script_calls::{ScriptScopes, qualified_script_call, script_bindings};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::{owned_nodes, subtree_nodes};
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 
@@ -131,7 +131,6 @@ fn script_finding(
     Some(common::check_finding!(
         parsed,
         line_of(call),
-        Severity::Warning,
         format!("'{callee}' fans out over '{name}' with no concurrency bound; {SCRIPT_FIX}"),
     ))
 }

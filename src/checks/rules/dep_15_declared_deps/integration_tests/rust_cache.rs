@@ -39,7 +39,7 @@ static SOURCE_CASES: &[RustCase<'static>] = cases![
     ),
     "aliases" => ("[package]\nname = \"demo\"\n\n[dependencies]\nserde = \"1\"\n",
         fixtures!["src/lib.rs" => "use ::rand::Rng;\nuse rand as rng;\nuse serde::{self, Serialize};\n"],
-        &[("src/lib.rs", 1, Severity::Warning)],
+        &[("src/lib.rs", 1, Severity::Error)],
     ),
     "fixtures" => ("[package]\nname = \"demo\"\n\n[dev-dependencies]\ntower = \"0.5\"\n",
         fixtures!["src/volumes_fixtures.rs" => "use tower::ServiceExt;\n"],
@@ -83,9 +83,9 @@ fn reuses_one_manifest_across_directories() {
     assert_locations(
         &repo.findings(),
         &[
-            ("src/lib.rs", 2, Severity::Warning),
-            ("src/nested/deeper/mod.rs", 2, Severity::Warning),
-            ("src/nested/mod.rs", 1, Severity::Warning),
+            ("src/lib.rs", 2, Severity::Error),
+            ("src/nested/deeper/mod.rs", 2, Severity::Error),
+            ("src/nested/mod.rs", 1, Severity::Error),
         ],
     );
 }

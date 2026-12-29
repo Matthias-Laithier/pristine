@@ -2,7 +2,7 @@ use rustc_hash::FxHashMap;
 
 use crate::checks::core::clones_and_types::EXTRACTION_ADVICE;
 use crate::checks::core::clones_and_types::tests::support::{
-    SETTLE_BODY, SHORT_BODY, check_files, check_in_repo, indented_body, method, module, only, warnings,
+    SETTLE_BODY, SHORT_BODY, check_files, check_in_repo, code_findings, indented_body, method, module, only,
 };
 use crate::checks::definitions::PathCheckContext;
 use crate::reports::findings::Severity;
@@ -36,7 +36,7 @@ fn reports_a_clone_group_once_on_its_first_path() {
     let found = only(&findings, "STR-10");
     assert_eq!(found.path, "billing/invoices.py");
     assert_eq!(found.line, 1);
-    assert_eq!(found.severity, Severity::Warning);
+    assert_eq!(found.severity, Severity::Error);
     assert_eq!(
         found.message,
         format!(
@@ -60,7 +60,7 @@ fn exempts_short_renamed_generated_and_ignored_locations() {
         ];
         let fixtures: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
         let findings = check_files(&CHECK, &format!("str10-{label}"), &fixtures);
-        assert!(warnings(&findings, "STR-10").is_empty(), "{label}: {findings:?}");
+        assert!(code_findings(&findings, "STR-10").is_empty(), "{label}: {findings:?}");
     }
 }
 
@@ -82,7 +82,7 @@ fn exempts_renamed_generated_and_protocol_bodies() {
             "str10-exempt",
             &[("invoices.py", &invoice), ("orders.py", &order)],
         );
-        assert_eq!(warnings(&findings, "STR-10").len(), expected, "{orders}");
+        assert_eq!(code_findings(&findings, "STR-10").len(), expected, "{orders}");
     }
 }
 
@@ -99,7 +99,7 @@ fn counts_nested_statements_from_six_and_compares_with_the_whole_repository() {
                 ("orders.py", &module("finish", &format!("{body}{closing}"))),
             ],
         );
-        assert_eq!(warnings(&findings, "STR-10").len(), expected);
+        assert_eq!(code_findings(&findings, "STR-10").len(), expected);
     }
     let invoice = module("settle_invoice", SETTLE_BODY);
     let orders = module(
@@ -132,5 +132,5 @@ fn rust_functions_clone_but_python_scope_ignores_them() {
     assert!(found.message.contains("finish at orders.rs:1"));
     let python = module("settle_invoice", SETTLE_BODY);
     let scoped = check_files(&CHECK, "str10-rust-scope", &[("invoices.py", &python)]);
-    assert!(warnings(&scoped, "STR-10").is_empty(), "{scoped:?}");
+    assert!(code_findings(&scoped, "STR-10").is_empty(), "{scoped:?}");
 }

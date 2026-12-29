@@ -117,7 +117,7 @@ pub(super) fn fetch_mismatches(
                 path,
                 line,
                 CHECK_ID,
-                Severity::Warning,
+                Severity::Error,
                 format!("frontend fetch('{normalized}') does not match any {target_label}"),
             )
         })

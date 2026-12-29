@@ -25,14 +25,13 @@ pub(crate) fn finding(
     parsed: &ParsedFile,
     node: Node<'_>,
     check_id: &'static str,
-    severity: Severity,
     message: impl Into<String>,
 ) -> Finding {
     Finding::code(
         parsed.path.clone(),
         crate::syntax::line_of(node),
         check_id,
-        severity,
+        Severity::Error,
         message,
     )
 }
@@ -139,7 +138,6 @@ pub(crate) fn placeholder_return(parsed: &ParsedFile, ret: Node<'_>, kinds: &[&s
         parsed,
         ret,
         "STR-24",
-        Severity::Error,
         PLACEHOLDER_RETURN_MSG.replace("{}", raw),
     ))
 }

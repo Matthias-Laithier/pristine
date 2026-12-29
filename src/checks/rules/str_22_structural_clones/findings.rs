@@ -28,7 +28,7 @@ pub(super) fn structural_finding(
         reported.path.clone(),
         reported.line,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("function {} duplicates the logic of {others}; {advice}", reported.name),
     ))
 }

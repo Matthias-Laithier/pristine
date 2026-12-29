@@ -9,7 +9,7 @@ use super::{
 };
 use crate::checks::boundaries::execution_a::common::{self, Bindings, compact};
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::{function_name, is_async};
 use crate::syntax::python_calls::qualified_callee;
 use crate::syntax::python_scopes::ancestors;
@@ -120,10 +120,8 @@ impl<'a> PythonScan<'a> {
             "'{callee}' blocks the event loop inside async function '{}'; await an async API, or offload the call with asyncio.to_thread",
             function_name(&self.parsed.text, scope)
         );
-        self.findings.push((
-            call,
-            common::check_finding!(self.parsed, line_of(call), Severity::Error, message),
-        ));
+        self.findings
+            .push((call, common::check_finding!(self.parsed, line_of(call), message)));
     }
 }
 

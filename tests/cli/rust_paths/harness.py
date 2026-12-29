@@ -24,7 +24,7 @@ def commit_all(root: Path, message: str) -> None:
 
 def run_rust_check(root: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[int, JsonReport]:
     monkeypatch.chdir(root)
-    code, output = run_rust("release", "check", ".", "--json", "--fail-on-warning", "--no-cache", *args)
+    code, output = run_rust("release", "check", ".", "--json", "--no-cache", *args)
     report = parsed_report(output)
     assert report["summary"]["unchecked_files"] == 0
     assert report["summary"]["verification_failures"] == 0

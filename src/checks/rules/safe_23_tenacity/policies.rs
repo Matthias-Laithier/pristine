@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use crate::checks::boundaries::execution_b::common::{
-    Bindings, Keywords, error, keyword_values, positional_arguments, qualified_call, qualified_callee, warning,
+    Bindings, Keywords, error, keyword_values, positional_arguments, qualified_call, qualified_callee,
 };
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{line_of, typed_subtree_nodes};
@@ -82,7 +82,7 @@ fn wait_findings(
     if !is_jitterless_wait(parsed, wait_expr, bindings) {
         return Vec::new();
     }
-    vec![warning(parsed, CHECK_ID, line, JITTER_MSG)]
+    vec![error(parsed, CHECK_ID, line, JITTER_MSG)]
 }
 
 fn called_targets(parsed: &ParsedFile, expression: Node<'_>, bindings: &Bindings) -> Vec<Option<String>> {

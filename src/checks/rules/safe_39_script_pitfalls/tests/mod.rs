@@ -1,6 +1,6 @@
 use super::check_script_pitfalls;
 use crate::checks::boundaries::execution_b::test_support::{
-    E, Python, Tsx, TypeScript, W, assert_messages, case, line_severity, parse, run,
+    E, Python, Tsx, TypeScript, assert_messages, case, line_severity, parse, run,
 };
 
 const ASYNC_CALLBACKS: &str = include_str!("fixtures/async_callbacks.ts.txt");
@@ -22,12 +22,12 @@ fn flags_async_foreach_callback() {
 
 #[test]
 fn safe39_async_callback_and_regex_cases() {
-    case! { check_script_pitfalls, "src/UserList.tsx", Tsx, REACT_MUTATION, [(2, E), (3, W), (4, W), (12, W)], [(0, "pass a comparator"), (1, "React component/hook 'UserList'"), (3, "React component/hook 'useSorted'")] };
+    case! { check_script_pitfalls, "src/UserList.tsx", Tsx, REACT_MUTATION, [(2, E), (3, E), (4, E), (12, E)], [(0, "pass a comparator"), (1, "React component/hook 'UserList'"), (3, "React component/hook 'useSorted'")] };
     case! { check_script_pitfalls, "src/app.ts", TypeScript, REDUCE_SPREAD, [(1, E), (2, E), (3, E)], [] };
-    case! { check_script_pitfalls, "src/app.ts", TypeScript, RUNTIME_TS, [(1, W), (3, W), (6, W), (12, W), (14, E), (15, E)], [(0, "erasableSyntaxOnly"), (2, "object literal")] };
-    case! { check_script_pitfalls, "src/app.ts", TypeScript, CATCHES, [(1, W), (2, W), (3, W)], [(0, "redundant catch clause")] };
+    case! { check_script_pitfalls, "src/app.ts", TypeScript, RUNTIME_TS, [(1, E), (3, E), (6, E), (12, E), (14, E), (15, E)], [(0, "erasableSyntaxOnly"), (2, "object literal")] };
+    case! { check_script_pitfalls, "src/app.ts", TypeScript, CATCHES, [(1, E), (2, E), (3, E)], [(0, "redundant catch clause")] };
     let findings = run(check_script_pitfalls, "src/app.ts", ASYNC_CALLBACKS, TypeScript);
-    let expected = [(1, E), (2, E), (4, E), (5, E), (7, W), (8, W)];
+    let expected = [(1, E), (2, E), (4, E), (5, E), (7, E), (8, E)];
     assert_eq!(line_severity(&findings), expected);
     assert_eq!(
         findings[0].message,

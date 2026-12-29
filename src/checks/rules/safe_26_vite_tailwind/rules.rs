@@ -1,7 +1,7 @@
 use super::{
     CHECK_ID, CLASS_CONTEXT_STOPS, CLASS_HELPER_NAMES, Finding, MIN_PREFIX_LENGTH, Names, Node, PUBLIC_MARKERS,
-    ParsedFile, SCRIPT_LANGUAGES_SET, SECRET_MARKERS, Severity, TAILWIND_FIX, TAILWIND_PREFIXES, VITE_FIX,
-    check_finding, in_class_context, is_eligible, named_children,
+    ParsedFile, SCRIPT_LANGUAGES_SET, SECRET_MARKERS, TAILWIND_FIX, TAILWIND_PREFIXES, VITE_FIX, check_finding,
+    in_class_context, is_eligible, named_children,
 };
 fn is_secret_vite_name(name: &str) -> bool {
     if !name.starts_with("VITE_") {
@@ -51,7 +51,6 @@ fn vite_finding(parsed: &ParsedFile, node: Node<'_>, property: &str) -> Finding 
     check_finding!(
         parsed,
         node,
-        Severity::Error,
         format!("exposes secret-like Vite client env '{property}' to the browser bundle; {VITE_FIX}")
     )
 }
@@ -164,7 +163,6 @@ fn tailwind_findings(parsed: &ParsedFile) -> Vec<Finding> {
             findings.push(check_finding!(
                 parsed,
                 template,
-                Severity::Error,
                 format!(
                     "dynamic Tailwind class fragment in '{}'; {TAILWIND_FIX}",
                     parsed.node_text(template)

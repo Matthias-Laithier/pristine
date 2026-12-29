@@ -1,5 +1,5 @@
 use super::{
-    DOM_EVENT_PROPS, FUNCTION_KINDS, Finding, MUTATE_ASYNC_MSG, Node, ParsedFile, Severity, enclosing_function,
+    DOM_EVENT_PROPS, FUNCTION_KINDS, Finding, MUTATE_ASYNC_MSG, Node, ParsedFile, enclosing_function,
     non_comment_children, outer_nodes, parent_member_call, query_finding, text,
 };
 use crate::syntax::parsing::is_async;
@@ -82,7 +82,7 @@ pub(super) fn unhandled_mutate_async_finding(parsed: &ParsedFile, call: Node<'_>
         holder.kind() == "expression_statement"
             || (awaited && matches!(holder.kind(), "variable_declarator" | "assignment_expression"))
     };
-    unhandled.then(|| query_finding(parsed, call, Severity::Warning, MUTATE_ASYNC_MSG))
+    unhandled.then(|| query_finding(parsed, call, MUTATE_ASYNC_MSG))
 }
 fn is_dom_jsx_handler_fn(parsed: &ParsedFile, function: Node<'_>) -> bool {
     let current = outer_nodes(function, &["parenthesized_expression"]).parent();

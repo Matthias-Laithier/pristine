@@ -174,7 +174,7 @@ fn clone_finding(group: &[FunctionBody], checked: &FxHashSet<&str>) -> Option<Fi
         reported.path.clone(),
         reported.line,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!(
             "function {} has the same body as {others}; {EXTRACTION_ADVICE}",
             reported.name

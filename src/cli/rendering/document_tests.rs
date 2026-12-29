@@ -23,7 +23,6 @@ impl Serialize for OrderedCounts {
 #[derive(Serialize)]
 struct JsonSummary {
     errors: usize,
-    warnings: usize,
     checked_files: usize,
     unchecked_files: usize,
     skipped_files: usize,
@@ -144,8 +143,7 @@ pub(crate) struct JsonDocument<'a> {
 
 fn json_summary(report: &Report, ranked: &RankedGroups<'_>, stop: usize, failures: usize) -> JsonSummary {
     JsonSummary {
-        errors: ranked.errors,
-        warnings: report.findings.len().saturating_sub(ranked.errors),
+        errors: report.findings.len(),
         checked_files: report.checked_files,
         unchecked_files: report.unchecked.len(),
         skipped_files: report.skipped.len(),

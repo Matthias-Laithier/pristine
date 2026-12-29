@@ -178,5 +178,5 @@ pub(super) fn error_at(parsed: &ParsedFile, line: usize, message: impl Into<Stri
     Finding::code(&parsed.path, line, CHECK_ID, Severity::Error, message)
 }
 pub(super) fn error(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
-    finding_at(parsed, node, CHECK_ID, Severity::Error, message)
+    finding_at(parsed, node, CHECK_ID, message)
 }

@@ -81,12 +81,12 @@ fn rust_expectations(names: &[&str], timed: bool) -> String {
 #[test]
 fn flags_unspecced_python_mocks_and_patches() {
     let parsed = parse("tests/test_mocks.py", PYTHON_UNSPECCED, Language::Python);
-    let expected = [5, 7, 8, 9, 10, 11, 12].map(|line| (line, "warning"));
+    let expected = [5, 7, 8, 9, 10, 11, 12].map(|line| (line, "error"));
     assert_eq!(lines(&run(&parsed)), expected);
     let aliased = "from unittest.mock import MagicMock as M, patch as p\ndef test_a():\n    m = M()\n    with p(\"pkg.fetch\"):\n        assert m\n";
     assert_eq!(
         lines(&run(&parse("tests/test_alias.py", aliased, Language::Python))),
-        [(3, "warning"), (4, "warning")]
+        [(3, "error"), (4, "error")]
     );
 }
 
@@ -112,13 +112,7 @@ fn flags_internal_script_mocks_and_allows_external_packages() {
     let findings = run(&parse("tests/orders.test.ts", source, Language::TypeScript));
     assert_eq!(
         lines(&findings),
-        [
-            (3, "warning"),
-            (4, "warning"),
-            (5, "warning"),
-            (6, "warning"),
-            (7, "warning")
-        ]
+        [(3, "error"), (4, "error"), (5, "error"), (6, "error"), (7, "error")]
     );
     assert!(
         findings[0]
@@ -150,7 +144,7 @@ fn flags_four_distinct_rust_expectations_but_not_production_code() {
     let body = rust_expectations(&["load", "save", "delete", "find"], false);
     let source = rust_source("#[test]\nfn heavy()", &body);
     let findings = run(&parse("tests/heavy.rs", &source, Language::Rust));
-    assert_eq!(lines(&findings), [(3, "warning")]);
+    assert_eq!(lines(&findings), [(3, "error")]);
     assert!(findings[0].message.contains("heavy mock setup"));
     let production = source.replace("#[test]\n", "");
     assert!(run(&parse("src/heavy.rs", &production, Language::Rust)).is_empty());
@@ -177,18 +171,18 @@ fn flags_four_rust_mock_constructors() {
     let source = rust_source("#[test]\nfn constructors()", body);
     assert_eq!(
         lines(&run(&parse("tests/constructors.rs", &source, Language::Rust))),
-        [(3, "warning")]
+        [(3, "error")]
     );
 }
 
 #[test]
 fn flags_inline_rust_internal_mocks_and_scripted_call_counts() {
     let findings = run(&parse("src/service.rs", RUST_INLINE, Language::Rust));
-    assert_eq!(lines(&findings), [(4, "warning"), (6, "warning"), (9, "warning")]);
+    assert_eq!(lines(&findings), [(4, "error"), (6, "error"), (9, "error")]);
     assert!(findings[0].message.contains("#[automock]"));
     assert!(findings[1].message.contains("mockall::mock!"));
     assert!(findings[2].message.contains(".times(...)"));
     let attached = "#[cfg(test)]\n#[automock]\ntrait InternalService {}\nuse mockall::automock;\n";
     let attached_findings = run(&parse("src/a.rs", attached, Language::Rust));
-    assert_eq!(lines(&attached_findings), [(2, "warning")]);
+    assert_eq!(lines(&attached_findings), [(2, "error")]);
 }

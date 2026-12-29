@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::imports::paths::dirname;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::reports::outcomes::Outcome;
 pub(crate) use cached::extract_rust_dep_facts;
 use imports::{findings, is_rust_source, needs_deps};
@@ -71,31 +71,38 @@ impl CargoDeps {
         !self.unlisted_workspace.contains(name) && self.runtime.contains(name)
     }
 
-    fn finding_for(&self, name: &str) -> Option<(Severity, String)> {
+    fn registry_has(&self, name: &str, select: fn(&ResolvedRegistryDeps) -> &FxHashSet<String>) -> bool {
+        self.registry_lookup
+            .as_ref()
+            .is_some_and(|lookup| select(lookup.resolve()).contains(name))
+    }
+
+    fn finding_for(&self, name: &str) -> Option<(String, bool)> {
         if self.unlisted_workspace.contains(name) {
-            let message =
-                format!("inherits '{name}' from a workspace that does not list it in [workspace.dependencies]");
-            return Some((Severity::Error, message));
+            return Some((
+                format!("inherits '{name}' from a workspace that does not list it in [workspace.dependencies]"),
+                true,
+            ));
         }
-        if self.runtime.contains(name) {
+        if self.runtime.contains(name) || self.registry_has(name, |deps| &deps.runtime) {
             return None;
         }
-        let extra = self.registry_lookup.as_ref().map(LazyRegistryLookup::resolve);
-        if extra.is_some_and(|resolved| resolved.runtime.contains(name)) {
-            return None;
+        if self.dev.contains(name) || self.registry_has(name, |deps| &deps.dev) {
+            return Some((
+                format!("production code imports dev dependency '{name}'; move it to [dependencies] or remove it"),
+                true,
+            ));
         }
-        if self.dev.contains(name) || extra.is_some_and(|resolved| resolved.dev.contains(name)) {
-            let message =
-                format!("production code imports dev dependency '{name}'; move it to [dependencies] or remove it");
-            return Some((Severity::Error, message));
+        if self.build.contains(name) || self.registry_has(name, |deps| &deps.build) {
+            return Some((
+                format!("production code imports build dependency '{name}'; move it to [dependencies] or remove it"),
+                false,
+            ));
         }
-        if self.build.contains(name) || extra.is_some_and(|resolved| resolved.build.contains(name)) {
-            let message =
-                format!("production code imports build dependency '{name}'; move it to [dependencies] or remove it");
-            return Some((Severity::Warning, message));
-        }
-        let message = format!("imports undeclared Rust crate '{name}' not listed in Cargo.toml");
-        Some((Severity::Warning, message))
+        Some((
+            format!("imports undeclared Rust crate '{name}' not listed in Cargo.toml"),
+            false,
+        ))
     }
 }
 

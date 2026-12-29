@@ -3,8 +3,8 @@ use super::{
     EXEMPT_SCALE_VALUES, Finding, MAGIC_SCALE_PATTERN, MAX_PARTS, MIN_PAIR, MIN_TWO_PART, RAW_COLOR_PATTERN,
     ROUNDED_SIZES, SCALE_PREFIXES, SINGLE_PREFIX_GROUPS, Severity, TWO_PART_GROUPS,
 };
-pub(super) fn warn(path: &str, line: usize, message: String) -> Finding {
-    Finding::code(path.to_string(), line, CHECK_ID, Severity::Warning, message)
+pub(super) fn finding(path: &str, line: usize, message: String) -> Finding {
+    Finding::code(path.to_string(), line, CHECK_ID, Severity::Error, message)
 }
 
 pub(super) fn split_variant(token: &str) -> (&str, &str) {
@@ -97,14 +97,14 @@ pub(super) fn bracket_findings(path: &str, line: usize, token: &str, utility: &s
     if !token.to_lowercase().contains("[var(--")
         && RAW_COLOR_PATTERN.as_ref().is_some_and(|regex| regex.is_match(token))
     {
-        out.push(warn(
+        out.push(finding(
             path,
             line,
             format!("arbitrary raw color '{token}'; use a theme color token or CSS variable"),
         ));
     }
     if is_magic_scale(utility) {
-        out.push(warn(
+        out.push(finding(
             path,
             line,
             format!("magic arbitrary Tailwind value '{token}'; use a design-system scale token"),

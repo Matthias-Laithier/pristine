@@ -4,7 +4,7 @@ use tree_sitter::Node;
 use super::CHECK_ID;
 use super::types::{annotation_model_name, is_model_construction, parameter_name};
 use crate::checks::boundaries::data_flow::common::{extend_findings, finding_at, method_fix};
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::owned_nodes;
 use crate::syntax::{ParsedFile, named_children};
 
@@ -112,7 +112,6 @@ fn receiver_method_finding(
             parsed,
             node,
             CHECK_ID,
-            Severity::Error,
             format!("deprecated Pydantic v1 method '.{method}()'; {fix}"),
         )
     })

@@ -32,12 +32,14 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         check_id: "TEST-7",
         anchor: FindingScope::Function,
         title: "Assertion-Free and Weak Tests",
-        summary: "Python test_* functions and JS/TS/JSX/TSX test/it callbacks with no assertions (error), or whose only \
-                  assertions check bare existence or truthiness ('assert x is not None', 'toBeDefined()'), only verify mock \
-                  calls ('assert_called*', 'toHaveBeenCalled*'), or are all nested inside conditionals or loops (warning). \
-                  Rust #[test]/#[tokio::test]/#[async_std::test]/#[rstest] functions without #[should_panic] or Result return \
-                  are flagged when they have no assertions (error) or only use debug_assert* assertions (warning); Rust test \
-                  scopes also warn on discarded known fallible fs/File setup calls ('let _ = ...' or '.ok();').",
+        summary: concat!(
+            "Python test_* functions and JS/TS/JSX/TSX test/it callbacks with no assertions, or whose only ",
+            "assertions check bare existence or truthiness ('assert x is not None', 'toBeDefined()'), only verify mock ",
+            "calls ('assert_called*', 'toHaveBeenCalled*'), or are all nested inside conditionals or loops. ",
+            "Rust #[test]/#[tokio::test]/#[async_std::test]/#[rstest] functions without #[should_panic] or Result return ",
+            "are flagged when they have no assertions or only use debug_assert* assertions; Rust test ",
+            "scopes also flag discarded known fallible fs/File setup calls ('let _ = ...' or '.ok();')."
+        ),
         languages: CheckLanguages::All,
         run,
     },

@@ -12,7 +12,7 @@ use crate::checks::boundaries::frontend_b::common::{
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::JSX_KINDS;
 use crate::syntax::{FUNCTION_KINDS, ParsedFile, line_of, named_children};
 use maps::{imperative_dom_findings, jsx_map_findings};
@@ -75,8 +75,8 @@ fn jsx_prop_count(node: Node<'_>) -> usize {
         .count()
 }
 
-fn agent_finding(parsed: &ParsedFile, node: Node<'_>, severity: Severity, message: impl Into<String>) -> Finding {
-    check_finding!(parsed, node, severity, message)
+fn agent_finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
+    check_finding!(parsed, node, message)
 }
 
 fn directive_node<'a>(parsed: &'a ParsedFile, container: Node<'a>, target: &str) -> Option<Node<'a>> {

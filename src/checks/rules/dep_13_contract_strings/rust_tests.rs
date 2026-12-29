@@ -90,9 +90,9 @@ fn flags_routes_across_three_rust_files() {
     assert_locations(
         &run(&repo),
         &[
-            ("backend/a.rs", 1, Severity::Warning),
-            ("backend/b.rs", 2, Severity::Warning),
-            ("backend/c.rs", 1, Severity::Warning),
+            ("backend/a.rs", 1, Severity::Error),
+            ("backend/b.rs", 2, Severity::Error),
+            ("backend/c.rs", 1, Severity::Error),
         ],
     );
 }
@@ -109,8 +109,8 @@ fn flags_duplicate_events_across_rust_files() {
     assert_locations(
         &run(&repo),
         &[
-            ("backend/consumer.rs", 1, Severity::Warning),
-            ("backend/producer.rs", 1, Severity::Warning),
+            ("backend/consumer.rs", 1, Severity::Error),
+            ("backend/producer.rs", 1, Severity::Error),
         ],
     );
 }

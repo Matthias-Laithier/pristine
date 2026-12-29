@@ -94,13 +94,13 @@ fn collect_external_findings(
         {
             continue;
         }
-        let Some((severity, message)) = deps.finding_for(&name) else {
+        let Some((message, definite)) = deps.finding_for(&name) else {
             continue;
         };
-        if has_glob && severity != Severity::Error {
+        if has_glob && !definite {
             continue;
         }
-        findings.push(Finding::code(path, line, CHECK_ID, severity, message));
+        findings.push(Finding::code(path, line, CHECK_ID, Severity::Error, message));
     }
     findings
 }

@@ -9,7 +9,7 @@ mod tx_scope;
 use tree_sitter::Node;
 
 use crate::checks::boundaries::backend::common::{
-    Finding, LOOPS_CHECK_ID, Language, ParsedFile, error, line_of, sorted, warning,
+    Finding, LOOPS_CHECK_ID, Language, ParsedFile, error, line_of, sorted,
 };
 use crate::checks::boundaries::backend::rust_support::{callee, chain_parent, in_loop_body, in_test_scope};
 use materialization::route_materialization_findings;
@@ -93,10 +93,5 @@ fn loop_finding(parsed: &ParsedFile, call: Node<'_>, context: &QueryContext<'_>)
     }
     let raw = callee(parsed, call);
     let message = format!("{kind} '{raw}()' runs inside a loop (N+1 query); batch the read or reuse the connection");
-    let finding = if kind == "HTTP request" {
-        warning(parsed, line_of(call), LOOPS_CHECK_ID, message)
-    } else {
-        error(parsed, line_of(call), LOOPS_CHECK_ID, message)
-    };
-    Some(finding)
+    Some(error(parsed, line_of(call), LOOPS_CHECK_ID, message))
 }

@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use super::entries::StatSignature;
 
-pub const STORE_VERSION: u32 = 13;
+pub const STORE_VERSION: u32 = 14;
 pub const STORE_LIMIT_IN_BYTES: u64 = 256 * 1024 * 1024;
 const UNCOMPRESSED_STORE_LIMIT_IN_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMPRESSION_FACTOR: u64 = 16;

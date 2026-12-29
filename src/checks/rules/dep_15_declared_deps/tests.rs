@@ -41,7 +41,7 @@ fn python_nested_pyproject_and_git_boundary_caching() {
         &findings,
         &[
             ("demo/sub2/b.py", 1, Severity::Error),
-            ("demo/sub2/b.py", 2, Severity::Warning),
+            ("demo/sub2/b.py", 2, Severity::Error),
         ],
     );
     assert_cached_parity(&repo, &paths, findings);
@@ -72,7 +72,7 @@ fn workspace_boundaries_and_multi_member_cache_preserve_verification() {
         &findings,
         &[
             ("crates/a/src/sub1/mod.rs", 2, Severity::Error),
-            ("crates/a/src/sub2/mod.rs", 2, Severity::Warning),
+            ("crates/a/src/sub2/mod.rs", 2, Severity::Error),
             ("crates/b/src/nested/mod.rs", 2, Severity::Error),
         ],
     );

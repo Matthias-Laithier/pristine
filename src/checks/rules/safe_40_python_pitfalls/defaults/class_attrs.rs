@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::super::common::{Bindings, base_name, error, expression_head, tail, warning};
+use super::super::common::{Bindings, base_name, error, expression_head, tail};
 use super::is_mutable_value;
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::line_of;
@@ -120,7 +120,7 @@ fn class_statement_finding(
     let message = format!(
         "mutable class attribute '{name}' is shared across instances; initialize in __init__ or annotate with ClassVar"
     );
-    Some(warning(parsed, CHECK_ID, line_of(assignment), message))
+    Some(error(parsed, CHECK_ID, line_of(assignment), message))
 }
 
 fn class_body_findings(

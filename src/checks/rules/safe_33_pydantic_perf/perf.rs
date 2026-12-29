@@ -4,8 +4,8 @@ use crate::syntax::python_scopes::parameters;
 use super::secrets::{dynamic_field_defaults, settings_secret_findings};
 use crate::checks::boundaries::backend::common::{
     Bindings, CALL, FUNCTION, Finding, Heads, Language, LazyLock, Node, PYDANTIC_CHECK_ID, ParsedFile, Targets,
-    arguments_without_comments, call_arg_or_kw, callee, head, heads_for, import_bindings, keyword_values, line_of,
-    positional_arguments, qualified_callee, sorted, tail, token_set, warning,
+    arguments_without_comments, call_arg_or_kw, callee, error, head, heads_for, import_bindings, keyword_values,
+    line_of, positional_arguments, qualified_callee, sorted, tail, token_set,
 };
 use crate::checks::boundaries::backend::decorators::has_cache_decorator;
 
@@ -84,7 +84,7 @@ fn type_adapter_finding(parsed: &ParsedFile, call: Node<'_>, bindings: &Bindings
             .into_iter()
             .any(|node| node.kind() == "identifier" && params.contains(parsed.node_text(node)))
     });
-    (!is_parameter).then(|| warning(parsed, line_of(call), PYDANTIC_CHECK_ID, TYPE_ADAPTER_MESSAGE))
+    (!is_parameter).then(|| error(parsed, line_of(call), PYDANTIC_CHECK_ID, TYPE_ADAPTER_MESSAGE))
 }
 
 fn dump_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
@@ -93,7 +93,7 @@ fn dump_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     }
     let inner = call_arg_or_kw(parsed, call, "obj", false).filter(|inner| inner.kind() == CALL)?;
     has_method(&callee(parsed, inner), "model_dump")
-        .then(|| warning(parsed, line_of(call), PYDANTIC_CHECK_ID, DUMP_JSON_MESSAGE))
+        .then(|| error(parsed, line_of(call), PYDANTIC_CHECK_ID, DUMP_JSON_MESSAGE))
 }
 
 fn has_extra_dump_args(parsed: &ParsedFile, call: Node<'_>) -> bool {
@@ -106,7 +106,7 @@ fn validate_finding(parsed: &ParsedFile, call: Node<'_>, bindings: &Bindings) ->
     let loaded = qualified_callee(&callee(parsed, inner), bindings)?;
     JSON_LOADS
         .contains(loaded.as_str())
-        .then(|| warning(parsed, line_of(call), PYDANTIC_CHECK_ID, VALIDATE_JSON_MESSAGE))
+        .then(|| error(parsed, line_of(call), PYDANTIC_CHECK_ID, VALIDATE_JSON_MESSAGE))
 }
 
 fn has_method(callee: &str, method: &str) -> bool {

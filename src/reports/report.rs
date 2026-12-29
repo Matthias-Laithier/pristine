@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use rayon::prelude::ParallelSliceMut;
 use rustc_hash::FxHashMap;
 
-use crate::reports::findings::{Finding, FindingKind, Severity};
+use crate::reports::findings::{Finding, FindingKind};
 use crate::reports::outcomes::Outcome;
 
 const PARALLEL_SORT_MINIMUM: usize = 4096;
@@ -12,7 +12,6 @@ const PARALLEL_SORT_MINIMUM: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportTotals {
     pub errors: usize,
-    pub warnings: usize,
     pub verification_failures: usize,
     pub by_check: Vec<(String, usize)>,
 }
@@ -39,10 +38,6 @@ impl Report {
         }
     }
 
-    pub fn count(&self, severity: Severity) -> usize {
-        self.findings.iter().filter(|f| f.severity == severity).count()
-    }
-
     pub fn unchecked_failures(&self) -> usize {
         self.unchecked.len().saturating_sub(self.unsupported.len())
     }
@@ -64,13 +59,9 @@ impl Report {
     }
 
     pub fn totals(&self) -> ReportTotals {
-        let mut errors = 0usize;
         let mut verification = self.unchecked_failures();
         let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
         for f in &self.findings {
-            if f.severity == Severity::Error {
-                errors += 1;
-            }
             if f.kind == FindingKind::Verification {
                 verification += 1;
             }
@@ -82,8 +73,7 @@ impl Report {
             .collect();
         by_check.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ReportTotals {
-            errors,
-            warnings: self.findings.len() - errors,
+            errors: self.findings.len(),
             verification_failures: verification,
             by_check,
         }

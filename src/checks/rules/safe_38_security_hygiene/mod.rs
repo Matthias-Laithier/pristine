@@ -15,7 +15,7 @@ use crate::checks::boundaries::data_flow::common::finding_at;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 
 pub(crate) use secret_names::is_secret_env_key;
@@ -42,11 +42,7 @@ pub const RUST_COVERAGE: Option<RustCoverage> = Some(RustCoverage::production(
 ));
 
 pub(super) fn error_finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
-    finding_at(parsed, node, CHECK_ID, Severity::Error, message)
-}
-
-pub(super) fn warning_finding(parsed: &ParsedFile, node: Node<'_>, message: impl Into<String>) -> Finding {
-    finding_at(parsed, node, CHECK_ID, Severity::Warning, message)
+    finding_at(parsed, node, CHECK_ID, message)
 }
 
 pub(super) fn hint_mask(ac: Option<&AhoCorasick>, patterns: &[&str], text: &str) -> u32 {

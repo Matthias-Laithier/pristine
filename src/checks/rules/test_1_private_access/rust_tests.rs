@@ -66,7 +66,7 @@ fn rust(path: &str, source: &str) -> Vec<Finding> {
 fn reports_rust_private_fields_and_methods_only_in_tests() {
     let found = rust("src/lib.rs", RUST_SOURCE);
     assert_eq!(lines(&found), [3, 4, 17, 18, 19]);
-    assert!(found.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(found.iter().all(|finding| finding.severity == Severity::Error));
     assert_eq!(
         found[0].message,
         "test reaches into private attribute 'obj._internal'; assert on the public outcome instead: return values, persisted state, emitted events, or calls to fakes"

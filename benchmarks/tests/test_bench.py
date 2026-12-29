@@ -18,7 +18,7 @@ EXPECTED_CHECKED = 1
 def _report_json(
     checked: int = 1,
     *,
-    warnings: int = 0,
+    errors: int = 0,
     failures: int = 0,
     status: str = "complete",
     finding_path: str | None = None,
@@ -30,8 +30,7 @@ def _report_json(
         "skipped_files": 0,
         "verification_failures": failures,
         "missing_paths": 0,
-        "errors": 0,
-        "warnings": warnings,
+        "errors": errors,
     }
     findings = [{"path": finding_path, "check": "STR-1"}] if finding_path is not None else []
     return json.dumps({"findings": findings, "verification_status": status, "summary": summary})
@@ -117,17 +116,17 @@ class BenchTests(unittest.TestCase):
             root, snap = Path(tmp), Path(tmp) / "py"
             snap.mkdir()
             (snap / "a.py").write_text("x = 1\n", encoding="utf-8")
-            ok, warn, inc = root / "ok", root / "warn", root / "inc"
+            ok, err, inc = root / "ok", root / "err", root / "inc"
             stale, rewrite = root / "stale", root / "rewrite"
             _fake_bin(ok)
-            _fake_bin(warn, report_json=_report_json(warnings=1))
+            _fake_bin(err, report_json=_report_json(errors=1))
             _fake_bin(inc, exit_code=INCOMPLETE, report_json=_report_json(failures=1, status="incomplete"))
             _fake_bin(stale, cache_mode="static")
             _fake_bin(rewrite, cache_mode="rewrite")
             inc_row = compare_mode("py", "cold", inc, inc, snap, 1, 30.0)
             self.assertEqual((inc_row.exit_code, inc_row.status, inc_row.delta), (INCOMPLETE, "incomplete", ""))
-            self.assertNotEqual(compare_mode("py", "warm", ok, warn, snap, 1, 30.0).delta, "")
-            self.assertNotEqual(compare_mode("py", "incremental", ok, warn, snap, 1, 30.0).delta, "")
+            self.assertNotEqual(compare_mode("py", "warm", ok, err, snap, 1, 30.0).delta, "")
+            self.assertNotEqual(compare_mode("py", "incremental", ok, err, snap, 1, 30.0).delta, "")
             self.assertRaises(ValueError, compare_mode, "py", "warm", ok, rewrite, snap, 1, 30.0)
             self.assertRaises(ValueError, compare_mode, "py", "incremental", ok, stale, snap, 1, 30.0)
 

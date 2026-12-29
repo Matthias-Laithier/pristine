@@ -151,19 +151,13 @@ pub fn exception_head(parsed: &ParsedFile, caught: Option<Node<'_>>) -> String {
 }
 
 #[inline]
-pub fn finding(
-    parsed: &ParsedFile,
-    check_id: &'static str,
-    line: usize,
-    severity: Severity,
-    message: impl Into<String>,
-) -> Finding {
-    Finding::code(parsed.path.clone(), line, check_id, severity, message)
+pub fn finding(parsed: &ParsedFile, check_id: &'static str, line: usize, message: impl Into<String>) -> Finding {
+    Finding::code(parsed.path.clone(), line, check_id, Severity::Error, message)
 }
 
 macro_rules! check_finding {
-    ($parsed:expr, $line:expr, $severity:expr, $message:expr $(,)?) => {
-        $crate::checks::boundaries::execution_a::common::finding($parsed, CHECK_ID, $line, $severity, $message)
+    ($parsed:expr, $line:expr, $message:expr $(,)?) => {
+        $crate::checks::boundaries::execution_a::common::finding($parsed, CHECK_ID, $line, $message)
     };
 }
 

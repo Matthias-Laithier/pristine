@@ -9,7 +9,6 @@ use super::jsx::{
 };
 
 pub const E: Severity = Severity::Error;
-pub const W: Severity = Severity::Warning;
 
 pub fn parse(path: &str, language: Language, text: &str) -> ParsedFile {
     ParsedFile::parse(path.to_string(), language, text.to_string(), is_test_path(path)).expect("fixture must parse")

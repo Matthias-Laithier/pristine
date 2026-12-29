@@ -5,7 +5,7 @@ use super::calls::{
 use super::queries::{repository_commit_findings, unbounded_route_all_findings};
 use crate::checks::boundaries::backend::common::{
     Bindings, CALL, Finding, Heads, Keywords, Language, Node, ParsedFile, SQLALCHEMY_CHECK_ID, callee, children, error,
-    head, import_bindings, keyword_values, line_of, mentions, qualified_callee, sorted, warning,
+    head, import_bindings, keyword_values, line_of, mentions, qualified_callee, sorted,
 };
 
 const SESSIONMAKER_MESSAGE: &str = "'{call}()' without 'expire_on_commit=False' causes MissingGreenlet on post-commit attribute access; pass expire_on_commit=False";
@@ -18,7 +18,6 @@ struct SaCtx<'a> {
     parsed: &'a ParsedFile,
     bindings: &'a Bindings,
     heads: &'a Heads,
-    has_asyncio: bool,
 }
 
 pub fn check_sqlalchemy_async(parsed: &ParsedFile) -> Vec<Finding> {
@@ -48,23 +47,12 @@ fn core_findings(parsed: &ParsedFile) -> Vec<Finding> {
         parsed,
         bindings: &bindings,
         heads: &heads,
-        has_asyncio: uses_asyncio_relationship(parsed),
     };
     parsed
         .nodes_of(&[CALL])
         .into_iter()
         .filter_map(|call| ctx.call_finding(call))
         .collect()
-}
-
-fn uses_asyncio_relationship(parsed: &ParsedFile) -> bool {
-    if !parsed.text.contains("relationship") || !parsed.text.contains("sqlalchemy.ext.asyncio") {
-        return false;
-    }
-    let imports = parsed.nodes_of(&["import_statement", "import_from_statement"]);
-    imports
-        .into_iter()
-        .any(|node| parsed.node_text(node).contains("sqlalchemy.ext.asyncio"))
 }
 
 impl SaCtx<'_> {
@@ -95,12 +83,7 @@ impl SaCtx<'_> {
             return None;
         }
         let message = RELATIONSHIP_MESSAGE.replace("{call}", raw);
-        let line = line_of(call);
-        Some(if self.has_asyncio {
-            error(self.parsed, line, SQLALCHEMY_CHECK_ID, message)
-        } else {
-            warning(self.parsed, line, SQLALCHEMY_CHECK_ID, message)
-        })
+        Some(error(self.parsed, line_of(call), SQLALCHEMY_CHECK_ID, message))
     }
 
     fn engine_finding(
@@ -121,7 +104,7 @@ impl SaCtx<'_> {
             .is_some_and(|pre_ping| pre_ping.kind() == "true");
         (!pre_ping).then(|| {
             let message = ENGINE_MESSAGE.replace("{call}", raw);
-            warning(self.parsed, line_of(call), SQLALCHEMY_CHECK_ID, message)
+            error(self.parsed, line_of(call), SQLALCHEMY_CHECK_ID, message)
         })
     }
 

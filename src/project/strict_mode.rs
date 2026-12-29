@@ -13,7 +13,7 @@ use crate::reports::findings::{Finding, Severity};
 const BROAD_EXCLUDES: &str = "* ** **/*.py **/*.rs **/*.ts **/*.tsx **/*.js src src/* src/** app app/* app/**";
 pub fn check_strict_mode(project: &Project) -> Vec<Finding> {
     let mut findings = checks::strict_type_checking(project);
-    findings.extend(checks::typescript_strict_advisories(project));
+    findings.extend(checks::typescript_strict_findings(project));
     findings.extend(contract_exclude_shortfall(project));
     findings.extend(ruff_shortfall(project));
     findings.extend(eslint_shortfall(project));

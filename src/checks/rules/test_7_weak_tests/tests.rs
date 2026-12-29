@@ -109,13 +109,13 @@ fn checked(path: &str, source: &str, language: Language) -> Vec<(usize, &'static
 fn flags_assertion_free_and_existence_only_tests() {
     assert_eq!(
         checked("test_quality.py", PY_QUALITY, Language::Python),
-        [(3, "error"), (5, "warning")]
+        [(3, "error"), (5, "error")]
     );
     let python = run(&parse("test_quality.py", PY_QUALITY, Language::Python));
     assert!(python[0].message.contains("has no assertions"));
     assert_eq!(
         checked("quality.test.ts", TS_QUALITY, Language::TypeScript),
-        [(3, "error"), (6, "warning")]
+        [(3, "error"), (6, "error")]
     );
 }
 
@@ -129,11 +129,11 @@ fn allows_local_assertion_helpers_and_expect_element() {
 fn flags_mock_only_and_guarded_assertions() {
     assert_eq!(
         checked("test_weak_more.py", PY_WEAK, Language::Python),
-        [(2, "warning"), (9, "warning"), (12, "warning")]
+        [(2, "error"), (9, "error"), (12, "error")]
     );
     assert_eq!(
         checked("weak_more.test.ts", TS_WEAK, Language::TypeScript),
-        [(2, "warning"), (6, "warning"), (9, "warning")]
+        [(2, "error"), (6, "error"), (9, "error")]
     );
 }
 

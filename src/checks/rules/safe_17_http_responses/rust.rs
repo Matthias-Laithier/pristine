@@ -6,7 +6,7 @@ use super::rust_clients::{
 };
 use super::{CHECK_ID, Clients, ScopeReads, read_findings};
 use crate::checks::boundaries::execution_a::common;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::is_in_rust_test_scope;
 use crate::syntax::{ParsedFile, line_of};
 
@@ -104,7 +104,6 @@ impl CallScan<'_> {
             self.findings.push(common::check_finding!(
                 self.parsed,
                 line_of(call),
-                Severity::Error,
                 format!("reads HTTP response '.{method}()' without checking status; {RUST_FIX}"),
             ));
         }

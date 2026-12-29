@@ -21,7 +21,7 @@ fn flags_python_stubs_and_placeholder_returns() {
     let findings = run_python_check(&CHECK, "src/app.py", STUBS);
     assert_eq!(finding_lines(&findings), vec![14, 17, 20]);
     assert_eq!(findings[0].severity, Severity::Error);
-    assert_eq!(findings[1].severity, Severity::Warning);
+    assert_eq!(findings[1].severity, Severity::Error);
     assert!(run_python_check(&CHECK, "src/store-fixture.py", "def f():\n    pass\n").is_empty());
 }
 

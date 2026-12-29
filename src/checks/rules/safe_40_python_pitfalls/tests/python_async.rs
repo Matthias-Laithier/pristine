@@ -1,5 +1,5 @@
 use super::super::check_python_pitfalls;
-use crate::checks::boundaries::execution_b::test_support::{E, Python, W, case, run};
+use crate::checks::boundaries::execution_b::test_support::{E, Python, case, run};
 
 const CARGO_CULT: &str = include_str!("fixtures/cargo_cult.py.txt");
 const ASYNCIO_RUNS: &str = include_str!("fixtures/asyncio_runs.py.txt");
@@ -11,9 +11,9 @@ const ALEMBIC: &str = include_str!("fixtures/alembic.py.txt");
 
 #[test]
 fn safe40_async_hygiene_cases() {
-    case! { check_python_pitfalls, "app/service.py", Python, CARGO_CULT, [(3, W), (21, W), (31, W)], [(0, "async function 'bad_sync'")] };
+    case! { check_python_pitfalls, "app/service.py", Python, CARGO_CULT, [(3, E), (21, E), (31, E)], [(0, "async function 'bad_sync'")] };
     assert!(run(check_python_pitfalls, "tests/test_service.py", CARGO_CULT, Python).is_empty());
-    case! { check_python_pitfalls, "app/worker.py", Python, ASYNCIO_RUNS, [(4, E), (5, W), (6, E)], [(0, "inside an async function"), (1, "library module"), (2, "get_running_loop")] };
+    case! { check_python_pitfalls, "app/worker.py", Python, ASYNCIO_RUNS, [(4, E), (5, E), (6, E)], [(0, "inside an async function"), (1, "library module"), (2, "get_running_loop")] };
     for path in ["app/cli/run.py", "migrations/env.py", "alembic/env.py"] {
         case! { check_python_pitfalls, path, Python, ASYNCIO_RUNS, [(4, E), (6, E)], [] };
     }
@@ -22,10 +22,10 @@ fn safe40_async_hygiene_cases() {
 
 #[test]
 fn safe40_runtime_footgun_cases() {
-    case! { check_python_pitfalls, "src/ops.py", Python, SUBPROCESS, [(4, E), (7, W), (9, E), (11, E), (14, W)], [(1, "without check=True"), (2, "can deadlock")] };
+    case! { check_python_pitfalls, "src/ops.py", Python, SUBPROCESS, [(4, E), (7, E), (9, E), (11, E), (14, E)], [(1, "without check=True"), (2, "can deadlock")] };
     assert!(run(check_python_pitfalls, "src/ok.py", DRAINED_PIPE, Python).is_empty());
     assert!(run(check_python_pitfalls, "app/service.py", SUBPROCESS_EXEMPTIONS, Python).is_empty());
-    case! { check_python_pitfalls, "app/service.py", Python, ALEMBIC, [(2, W), (5, W)], [] };
+    case! { check_python_pitfalls, "app/service.py", Python, ALEMBIC, [(2, E), (5, E)], [] };
     let findings = run(check_python_pitfalls, "app/service.py", FINALLY_AND_PRIMITIVES, Python);
     let global: Vec<_> = findings
         .iter()

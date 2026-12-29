@@ -149,7 +149,7 @@ fn missing_lockfile(
         project.shown(manifest),
         1,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!(
             "deployable application (container build file {container}) has no committed lockfile for {manifest}; commit one of {}",
             names.join(", ")
@@ -170,7 +170,7 @@ pub(super) fn uncommitted_lockfiles(project: &Project) -> Vec<Finding> {
             project.shown(manifests[0]),
             1,
             CHECK_ID,
-            Severity::Warning,
+            Severity::Error,
             "cannot verify that the lockfile is committed: 'git ls-files' failed, so this is not a readable git repository",
         )];
     };

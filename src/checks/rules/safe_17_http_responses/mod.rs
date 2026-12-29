@@ -13,7 +13,7 @@ use crate::checks::boundaries::execution_a::common;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile};
 
 const CHECK_ID: &str = "SAFE-17";
@@ -76,7 +76,7 @@ fn read_findings(
     reads
         .into_iter()
         .filter(|(name, _)| !checked.get(&scope).is_some_and(|names| names.contains(name)))
-        .map(|(name, (line, member))| common::check_finding!(parsed, line, Severity::Error, message(&name, &member)))
+        .map(|(name, (line, member))| common::check_finding!(parsed, line, message(&name, &member)))
         .collect()
 }
 

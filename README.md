@@ -69,7 +69,7 @@ For Rust, `pristine checks SAFE --language rust` lists patterns such as discarde
 ## Common flags
 
 - Scope to a diff with `--changed` or `--diff main` (add `--diff-lines` to report only touched lines).
-- Filter or order output with `--only SAFE`, `--only STR-22`, `--triage topo`, `--fail-on-warning`, or `--json`.
+- Filter or order output with `--only SAFE`, `--only STR-22`, `--triage topo`, or `--json`.
 - Inspect repo architecture with `pristine init` (starter `pristine.toml`), `pristine map` (dependency atlas), and `pristine impact --changed --tests-only` (affected tests).
 
 ## Architecture contract (`pristine.toml`)

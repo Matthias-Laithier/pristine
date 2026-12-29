@@ -156,7 +156,7 @@ fn evaluate_with_outcomes(
     };
     untested_paths(paths, &coverage)
         .into_iter()
-        .map(|path| Finding::code(path, 1, CHECK_ID, Severity::Warning, MESSAGE))
+        .map(|path| Finding::code(path, 1, CHECK_ID, Severity::Error, MESSAGE))
         .collect()
 }
 

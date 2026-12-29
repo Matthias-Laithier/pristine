@@ -41,7 +41,7 @@ mod tests {
         let found = findings(&nested, CHECK.run);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].check_id, "PROJ-1");
-        assert_eq!(found[0].severity, Severity::Warning);
+        assert_eq!(found[0].severity, Severity::Error);
         assert!(found[0].message.contains("api/Makefile"));
     }
 }

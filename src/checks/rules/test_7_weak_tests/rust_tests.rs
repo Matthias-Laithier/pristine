@@ -109,7 +109,7 @@ fn flags_assertion_free_wildcard_statements() {
 }
 
 #[test]
-fn warns_on_only_debug_assertions_and_allows_mixed_assertions() {
+fn flags_only_debug_assertions_and_allows_mixed_assertions() {
     let source = concat!(
         "fn debug_helper(v: u8) { debug_assert_eq!(v, 1); }\n",
         "#[test]\n",
@@ -127,9 +127,6 @@ fn warns_on_only_debug_assertions_and_allows_mixed_assertions() {
         "}\n",
     );
     let found = run(&parse("src/lib.rs", source, Language::Rust));
-    assert_eq!(
-        lines(&found),
-        [(3, "warning"), (5, "warning"), (7, "warning"), (9, "warning")]
-    );
+    assert_eq!(lines(&found), [(3, "error"), (5, "error"), (7, "error"), (9, "error")]);
     assert!(found.iter().all(|item| item.message.contains("debug_assert*")));
 }

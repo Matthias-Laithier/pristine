@@ -61,28 +61,22 @@ fn context_for(
     }))
 }
 
-fn issue_entry(specifier: &str, line: usize, context: &ScriptContext) -> Option<(String, (Severity, String, usize))> {
+fn issue_entry(specifier: &str, line: usize, context: &ScriptContext) -> Option<(String, (String, usize))> {
     let package = unresolved_package(specifier, context)?;
     if is_alias(specifier, context.config.as_ref(), &context.local_targets) {
         return None;
     }
     let package_ref: &str = package.as_ref();
-    let (severity, message) = if context.deps.dev.contains(package_ref) {
-        (
-            Severity::Error,
-            format!("production code imports devDependency '{package_ref}'; move it to dependencies or remove it"),
-        )
+    let message = if context.deps.dev.contains(package_ref) {
+        format!("production code imports devDependency '{package_ref}'; move it to dependencies or remove it")
     } else {
-        (
-            Severity::Warning,
-            format!("imports undeclared package '{package_ref}' not listed in package.json"),
-        )
+        format!("imports undeclared package '{package_ref}' not listed in package.json")
     };
-    Some((package.into_owned(), (severity, message, line)))
+    Some((package.into_owned(), (message, line)))
 }
 
 fn file_findings(path: &str, text: &str, context: &ScriptContext) -> Vec<Finding> {
-    let mut issues: FxHashMap<String, (Severity, String, usize)> = FxHashMap::default();
+    let mut issues: FxHashMap<String, (String, usize)> = FxHashMap::default();
     for (specifier, line) in script_external_imports(text, true) {
         if let Some((package, issue)) = issue_entry(&specifier, line, context) {
             issues.entry(package).or_insert(issue);
@@ -90,7 +84,7 @@ fn file_findings(path: &str, text: &str, context: &ScriptContext) -> Vec<Finding
     }
     issues
         .into_values()
-        .map(|(severity, message, line)| Finding::code(path, line, CHECK_ID, severity, message))
+        .map(|(message, line)| Finding::code(path, line, CHECK_ID, Severity::Error, message))
         .collect()
 }
 

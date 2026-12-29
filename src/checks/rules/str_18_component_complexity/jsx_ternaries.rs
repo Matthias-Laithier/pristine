@@ -1,6 +1,6 @@
 use memchr::memchr;
 
-use super::{CHECK_ID, FUNCTION_KINDS, Finding, JSX_KINDS, Node, ParsedFile, Severity, TERNARY_FIX, check_finding};
+use super::{CHECK_ID, FUNCTION_KINDS, Finding, JSX_KINDS, Node, ParsedFile, TERNARY_FIX, check_finding};
 use crate::syntax::fields::{child_by_field_id, field_ids};
 use crate::syntax::{Language, kind_name};
 
@@ -75,12 +75,6 @@ pub(super) fn nested_jsx_ternary_finding(parsed: &ParsedFile, ternary: Node<'_>,
     if !branch_has_jsx(bytes, parsed.language, consequence) && !branch_has_jsx(bytes, parsed.language, alternative) {
         return None;
     }
-    has_ternary_ancestor(ternary, parsed.language, ternary_id).then(|| {
-        check_finding!(
-            parsed,
-            ternary,
-            Severity::Warning,
-            format!("nested JSX ternary expression; {TERNARY_FIX}")
-        )
-    })
+    has_ternary_ancestor(ternary, parsed.language, ternary_id)
+        .then(|| check_finding!(parsed, ternary, format!("nested JSX ternary expression; {TERNARY_FIX}")))
 }

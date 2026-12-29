@@ -5,7 +5,7 @@ use crate::checks::core::readability_python::contract::{children, finding, is_py
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::ParsedFile;
 
 const INIT_MESSAGE: &str = "__init__.py must be empty; move definitions and re-exports to named modules";
@@ -29,6 +29,6 @@ fn check_init_files(parsed: &ParsedFile) -> Vec<Finding> {
     children(parsed.root())
         .into_iter()
         .filter(|node| node.kind() != "comment")
-        .map(|node| finding(parsed, node, "STR-20", Severity::Error, INIT_MESSAGE))
+        .map(|node| finding(parsed, node, "STR-20", INIT_MESSAGE))
         .collect()
 }

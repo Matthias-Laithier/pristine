@@ -3,8 +3,6 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::reports::findings::Severity;
-
 pub(super) const CHECK_ID: &str = "DEP-5";
 pub(super) const PY_KINDS: &[&str] = &["attribute", "call"];
 pub(super) const JS_KINDS: &[&str] = &[
@@ -17,14 +15,14 @@ pub(super) const JS_KINDS: &[&str] = &[
     "import_statement",
 ];
 pub(super) const PREVIEW_LENGTH: usize = 60;
-const ENV: WorkSpec = work("environment read", Severity::Error);
-const FILE_ACCESS: WorkSpec = work("file access", Severity::Error);
-pub(super) const NETWORK: WorkSpec = work("network call or client construction", Severity::Error);
-pub(super) const PROCESS: WorkSpec = work("thread or process start", Severity::Error);
-const SIGNAL: WorkSpec = work("signal handler registration", Severity::Error);
-const OUTPUT: WorkSpec = work("output or logging", Severity::Warning);
-const DOTENV: WorkSpec = work("dotenv loading", Severity::Error);
-const ASYNC_PRIM: WorkSpec = work("asyncio primitive construction", Severity::Error);
+const ENV: WorkSpec = work("environment read");
+const FILE_ACCESS: WorkSpec = work("file access");
+pub(super) const NETWORK: WorkSpec = work("network call or client construction");
+pub(super) const PROCESS: WorkSpec = work("thread or process start");
+const SIGNAL: WorkSpec = work("signal handler registration");
+const OUTPUT: WorkSpec = work("output or logging");
+const DOTENV: WorkSpec = work("dotenv loading");
+const ASYNC_PRIM: WorkSpec = work("asyncio primitive construction");
 const PN: &str = concat!(
     r"(requests|httpx)\.(get|post|put|patch|delete|head|request|Session|(Async)?Client)|boto3\.(client|resource|Session)|(redis\.)?(Strict)?Redis(\.from_url)?|redis\.from_url|(sqlalchemy\.)?create_(async_)?engine|(pymongo\.)?MongoClient|AsyncIOMotorClient|",
     r"(psycopg2?|sqlite3|pymysql|asyncpg)\.connect|(urllib\.request\.)?urlopen|(openai\.)?(Async)?OpenAI|(anthropic\.)?(Async)?Anthropic|(mistralai\.)?Mistral|QdrantClient|socket\.(socket|create_connection)"
@@ -96,7 +94,6 @@ pub(super) static PY_TAILS: LazyLock<HashSet<&'static str>> =
 #[derive(Clone, Copy)]
 pub(super) struct WorkSpec {
     pub(super) kind: &'static str,
-    pub(super) severity: Severity,
 }
 
 pub(super) struct PatternSpec {
@@ -104,8 +101,8 @@ pub(super) struct PatternSpec {
     pub(super) work: WorkSpec,
 }
 
-const fn work(kind: &'static str, severity: Severity) -> WorkSpec {
-    WorkSpec { kind, severity }
+const fn work(kind: &'static str) -> WorkSpec {
+    WorkSpec { kind }
 }
 
 fn compile(specs: &[(&str, WorkSpec)]) -> Vec<PatternSpec> {

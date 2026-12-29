@@ -2,7 +2,7 @@ use super::literals::literal;
 use super::{DECODERS, MAX_DEPTH, MAX_STRING_LENGTH, MIN_ENTRIES, MIN_LENGTH, MIN_RECORDS, Scopes, lookup};
 use crate::checks::core::readability_python::contract::finding;
 use crate::checks::definitions::FileVisitor;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
 use crate::syntax::python_calls::{import_bindings_ref, qualified_callee};
 use crate::syntax::{Language, ParsedFile, named_children};
@@ -143,8 +143,7 @@ impl<'a> FileVisitor<'a> for PythonEncodedVisitor<'a> {
             .map(named_children)
             .unwrap_or_default();
         if let Some(msg) = message(parsed, self.bindings, &mut self.scopes, node, name.as_ref(), &arguments) {
-            self.findings
-                .push(finding(parsed, node, "STR-31", Severity::Error, msg));
+            self.findings.push(finding(parsed, node, "STR-31", msg));
         }
     }
 

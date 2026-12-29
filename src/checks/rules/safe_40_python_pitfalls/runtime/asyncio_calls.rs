@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use super::super::common::{Bindings, error, qualified_call, warning};
+use super::super::common::{Bindings, error, qualified_call};
 use crate::reports::findings::Finding;
 use crate::syntax::parsing::{is_async, line_of};
 use crate::syntax::python_scopes::ancestors;
@@ -62,7 +62,7 @@ fn asyncio_run_finding(parsed: &ParsedFile, call: Node<'_>, entrypoint: bool) ->
     if parsed.is_test || entrypoint || in_main_guard(parsed, call) {
         return None;
     }
-    Some(warning(parsed, CHECK_ID, line_of(call), RUN_IN_LIBRARY))
+    Some(error(parsed, CHECK_ID, line_of(call), RUN_IN_LIBRARY))
 }
 
 pub(in super::super) fn asyncio_call_findings(

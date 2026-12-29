@@ -1,6 +1,6 @@
 use self::coupling::{
-    CHECK_ID, CouplingMap, FAN_OUT_ERROR, FAN_OUT_WARN, HUB_MAX_INSTABILITY, HUB_MIN_CA, HUB_MIN_CE, PYTHON_INIT,
-    candidate_paths, coupling_sets,
+    CHECK_ID, CouplingMap, FAN_OUT_HARD_LIMIT, FAN_OUT_TARGET, HUB_MAX_INSTABILITY, HUB_MIN_CA, HUB_MIN_CE,
+    PYTHON_INIT, candidate_paths, coupling_sets,
 };
 use crate::checks::composition::architecture_a::common::{Sources, TestCache, path_name};
 use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
@@ -22,7 +22,7 @@ pub const CHECK: PathCheck = PathCheck {
     title: "Module Fan-Out and Unstable Hubs",
     summary: concat!(
         "Measures per-module internal efferent coupling (Ce, excluding intra-package helpers in nested feature directories) and afferent coupling (Ca). ",
-        "Warns when Ce > 12, errors when Ce > 20, and warns on unstable hubs (Ca >= 8, Ce >= 5, Ce / (Ca + Ce) > 0.35). Skips tests, pure barrels, and composition roots."
+        "Flags modules with Ce > 12 or unstable hubs (Ca >= 8, Ce >= 5, Ce / (Ca + Ce) > 0.35). Skips tests, pure barrels, and composition roots."
     ),
     run: check_coupling_budgets,
 };
@@ -107,7 +107,7 @@ fn hub_finding(
         path,
         1,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!(
             "unstable hub ({ca} importers, {ce} internal imports); extract stable contracts into a leaf module with minimal dependencies"
         ),
@@ -117,18 +117,13 @@ fn fan_out_findings(path: &str, ce: usize, may_fan_out: bool) -> Vec<Finding> {
     if !may_fan_out {
         return Vec::new();
     }
-    let severity = if ce > FAN_OUT_ERROR {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
     vec![Finding::code(
         path,
         1,
         CHECK_ID,
-        severity,
+        Severity::Error,
         format!(
-            "imports {ce} internal modules (target {FAN_OUT_WARN}, hard limit {FAN_OUT_ERROR}); split orchestration or introduce a facade"
+            "imports {ce} internal modules (target {FAN_OUT_TARGET}, hard limit {FAN_OUT_HARD_LIMIT}); split orchestration or introduce a facade"
         ),
     )]
 }
@@ -144,7 +139,7 @@ pub fn module_findings(
     let ce = efferent.get(path).unwrap_or(&empty).len();
     let base_ca = afferent.get(path).unwrap_or(&empty).len();
     let init_imports = init_afferent.get(path);
-    let may_fan_out = ce > FAN_OUT_WARN;
+    let may_fan_out = ce > FAN_OUT_TARGET;
     let ca_with_init = base_ca + init_imports.map_or(0, |imports| imports.len());
     let may_hub = ce >= HUB_MIN_CE && ca_with_init >= HUB_MIN_CA;
     if (!may_fan_out && !may_hub) || (path_name(path) == PYTHON_INIT && is_py_barrel(path, sources, barrels)) {

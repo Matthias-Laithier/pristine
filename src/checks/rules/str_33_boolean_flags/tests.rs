@@ -13,10 +13,10 @@ fn caller() {
 "#;
     let findings = run_rust_check(&CHECK, source);
     assert_eq!(finding_lines(&findings), [1, 2, 4, 5]);
-    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].severity, Severity::Error);
     assert_eq!(findings[1].severity, Severity::Error);
-    assert_eq!(findings[2].severity, Severity::Warning);
-    assert_eq!(findings[3].severity, Severity::Warning);
+    assert_eq!(findings[2].severity, Severity::Error);
+    assert_eq!(findings[3].severity, Severity::Error);
 }
 
 #[test]

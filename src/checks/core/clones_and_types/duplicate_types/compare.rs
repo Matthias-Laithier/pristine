@@ -175,7 +175,7 @@ fn group_finding(group: &[TypeRecord], checked: &Checked) -> Option<Finding> {
         reported.path.clone(),
         reported.line,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!(
             "type {} duplicates {others}; consolidate into one shared definition",
             reported.name

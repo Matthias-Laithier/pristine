@@ -15,7 +15,7 @@ use crate::checks::core::values::{finding, scopes_of};
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::function_name;
 use crate::syntax::{Language, ParsedFile, named_children, node_text};
 
@@ -87,13 +87,7 @@ fn mutation_finding(parsed: &ParsedFile, mutation: &Mutation<'_>, scope: Node<'_
     let action = mutation.action.describe();
     let owner = function_name(&parsed.text, scope);
     let message = format!("function '{owner}' {action} module-level '{}'; {hint}", mutation.name);
-    finding(
-        parsed,
-        crate::syntax::line_of(mutation.node),
-        CHECK_ID,
-        Severity::Error,
-        message,
-    )
+    finding(parsed, crate::syntax::line_of(mutation.node), CHECK_ID, message)
 }
 
 fn global_finding(parsed: &ParsedFile, statement: Node<'_>) -> Finding {
@@ -108,13 +102,7 @@ fn global_finding(parsed: &ParsedFile, statement: Node<'_>) -> Finding {
         .collect::<Vec<_>>()
         .join(", ");
     let message = format!("{scope_name} rebinds module-level '{names}' through 'global'; {FIX_HINT}");
-    finding(
-        parsed,
-        crate::syntax::line_of(statement),
-        CHECK_ID,
-        Severity::Error,
-        message,
-    )
+    finding(parsed, crate::syntax::line_of(statement), CHECK_ID, message)
 }
 
 fn mutated_globals(parsed: &ParsedFile) -> Globals<'_> {

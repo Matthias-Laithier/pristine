@@ -42,7 +42,7 @@ fn run(parsed: &ParsedFile) -> Vec<Finding> {
                 &parsed.path,
                 line_of(node),
                 CHECK.check_id,
-                Severity::Warning,
+                Severity::Error,
                 "rename placeholder",
             )
         })
@@ -142,7 +142,7 @@ fn run(ctx: &PathCheckContext) -> Vec<Finding> {
     ctx.files
         .iter()
         .filter(|path| Path::new(path).ends_with("placeholder.rs"))
-        .map(|path| Finding::code(path, 1, CHECK.check_id, Severity::Warning, "rename placeholder.rs"))
+        .map(|path| Finding::code(path, 1, CHECK.check_id, Severity::Error, "rename placeholder.rs"))
         .collect()
 }
 
@@ -208,7 +208,7 @@ fn run(project: &Project) -> Vec<Finding> {
         project.shown("Cargo.toml"),
         1,
         CHECK.check_id,
-        Severity::Warning,
+        Severity::Error,
         "add a root Makefile",
     )]
 }

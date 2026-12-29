@@ -21,7 +21,7 @@ use crate::checks::rules::RustCoverage;
 use crate::contract::Contract;
 use crate::imports::edges::{SourceFile, cwd_realpath};
 use crate::imports::repository::graph::build_import_graph_arc_at;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 
 use contract::{in_service_dir, load_optional_contract};
 use graph::{
@@ -150,7 +150,7 @@ fn finalize_candidates<'a>(candidates: Vec<Candidate<'a>>, ctx: &GravityContext<
         })
         .map(|candidate| {
             let message = gravity_message(candidate.path, candidate.consumer_dir, candidate.shared);
-            finding(candidate.path, 1, CHECK_ID, Severity::Warning, message)
+            finding(candidate.path, 1, CHECK_ID, message)
         })
         .collect()
 }

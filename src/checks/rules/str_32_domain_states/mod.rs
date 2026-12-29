@@ -56,7 +56,7 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         title: "Stringly Typed Finite Domain States",
         summary: concat!(
             "Rust match expressions dispatching a finite domain state/status/role/phase/stage/mode/tier/severity/",
-            "priority/outcome string on 3+ domain string literals (warning); model finite states as a Rust enum. ",
+            "priority/outcome string on 3+ domain string literals; model finite states as a Rust enum. ",
             "Parsing boundaries (From, FromStr, TryFrom, Deserialize, parse_*/from_str), matches converting directly ",
             "to one enum type (including Some/Ok wrappers), and test scopes are exempt."
         ),
@@ -121,7 +121,7 @@ fn match_finding(parsed: &ParsedFile, node: Node<'_>) -> Option<Finding> {
         parsed.path.clone(),
         line_of(node),
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         message,
     ))
 }

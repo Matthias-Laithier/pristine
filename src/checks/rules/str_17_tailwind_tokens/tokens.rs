@@ -1,5 +1,5 @@
 use super::styles::visit_style_attribute;
-use super::utilities::{bracket_findings, conflict_group, split_variant, warn};
+use super::utilities::{bracket_findings, conflict_group, finding, split_variant};
 use super::{
     CHECK, CLASS_CONTEXT_STOPS, CLASS_HELPER_NAMES, FileVisitor, Finding, FxHashMap, FxHashSet, Language, MIN_PAIR,
     Node, ParsedFile, SCRIPT_LANGUAGES_SET, in_class_context, is_eligible, is_static_template, line_of,
@@ -17,7 +17,7 @@ fn token_parts(token: &str) -> (&str, &str) {
 fn important_finding(path: &str, line: usize, token: &str, utility: &str) -> Option<Finding> {
     let has_bang = utility.contains('!');
     (has_bang && utility.len() > 1 && (utility.starts_with('!') || utility.ends_with('!'))).then(|| {
-        warn(
+        finding(
             path,
             line,
             format!("Tailwind !important override '{token}'; fix specificity or variants"),
@@ -44,7 +44,7 @@ fn conflict_finding<'a>(
         std::collections::hash_map::Entry::Occupied(entry) => {
             let first = *entry.get();
             reported.insert(key).then(|| {
-                warn(
+                finding(
                     path,
                     line,
                     format!("conflicting Tailwind utilities '{first}' and '{token}' in same literal"),

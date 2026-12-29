@@ -161,7 +161,7 @@ fn findings(parsed: &ParsedFile, accesses: Vec<Node<'_>>) -> Vec<Finding> {
                 parsed.path.clone(),
                 line_of(node),
                 CHECK_ID,
-                Severity::Warning,
+                Severity::Error,
                 MESSAGE.replace("{}", parsed.node_text(node).trim_start_matches('*')),
             )
         })

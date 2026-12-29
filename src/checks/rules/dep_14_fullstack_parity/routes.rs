@@ -22,7 +22,7 @@ fn setting_finding(path: &str, line: usize, raw: &str, files: &SettingsFiles) ->
         path,
         line,
         CHECK_ID,
-        Severity::Warning,
+        Severity::Error,
         format!("BaseSettings field '{raw}' is also declared in {others}; consolidate env settings"),
     )
 }

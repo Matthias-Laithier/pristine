@@ -122,14 +122,14 @@ fn safe_30_flags_scoped_background_dependencies() {
     let findings = py(run, SCOPED_BACKGROUND);
     assert_eq!(
         lines_and_severities(&findings),
-        [(9, Severity::Warning), (12, Severity::Error), (13, Severity::Error)]
+        [(9, Severity::Error), (12, Severity::Error), (13, Severity::Error)]
     );
     assert!(findings[1].message.contains("dependency 'db'"));
     assert!(findings[2].message.contains("dependency 'client'"));
     let default_scoped = py(run, DEFAULT_SCOPED_BACKGROUND);
     assert_eq!(
         lines_and_severities(&default_scoped),
-        [(4, Severity::Warning), (5, Severity::Error)]
+        [(4, Severity::Error), (5, Severity::Error)]
     );
     assert!(py(run, PYDANTIC_CLIENT).is_empty());
 }
@@ -151,7 +151,7 @@ fn safe_30_lifespan_requires_cleanup_unless_context_managed() {
 fn safe_30_upload_guards_chunking_comments_and_unawaited_cleanup() {
     assert_eq!(
         lines_and_severities(&py(run, UPLOAD_GUARDS)),
-        [(7, Severity::Warning), (10, Severity::Warning), (14, Severity::Error),]
+        [(7, Severity::Error), (10, Severity::Error), (14, Severity::Error),]
     );
     assert!(py(run, CHUNKED_UPLOADS).is_empty());
 }

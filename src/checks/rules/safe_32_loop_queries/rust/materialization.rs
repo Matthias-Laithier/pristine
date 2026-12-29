@@ -1,7 +1,7 @@
 use tree_sitter::Node;
 
 use super::sqlx_queries::chain_root_sqlx_query;
-use crate::checks::boundaries::backend::common::{Finding, LOOPS_CHECK_ID, ParsedFile, line_of, warning};
+use crate::checks::boundaries::backend::common::{Finding, LOOPS_CHECK_ID, ParsedFile, error, line_of};
 use crate::checks::boundaries::backend::rust_support::{
     RouteContext, RustBindings, RustScopes, call_arguments, first_string, function_node, in_loop_body, in_test_scope,
     method,
@@ -47,7 +47,7 @@ fn materialization_finding(
     }
     let name = method(parsed, call)?;
     if bindings.has_root(&["sqlx"]) && name == "fetch_all" && is_unbounded_sqlx_select(parsed, call, bindings) {
-        return Some(warning(
+        return Some(error(
             parsed,
             line_of(call),
             LOOPS_CHECK_ID,
@@ -55,7 +55,7 @@ fn materialization_finding(
         ));
     }
     if bindings.has_root(&["diesel", "diesel_async"]) && name == "load" && is_unbounded_diesel_load(parsed, call) {
-        return Some(warning(
+        return Some(error(
             parsed,
             line_of(call),
             LOOPS_CHECK_ID,

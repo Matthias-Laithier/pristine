@@ -58,7 +58,7 @@ mod tests {
             && finding.message.contains("conflicting JavaScript lockfiles")));
         assert!(found.iter().any(|finding| finding.severity == Severity::Error
             && finding.message.contains("'pnpm install' can rewrite the lockfile")));
-        assert!(found.iter().any(|finding| finding.severity == Severity::Warning
+        assert!(found.iter().any(|finding| finding.severity == Severity::Error
             && finding.message.contains("the Node.js version is not pinned")));
     }
 }

@@ -10,7 +10,7 @@ use crate::checks::core::readability_python::contract::finding;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::parsing::compact_str;
 use crate::syntax::{Language, ParsedFile};
 
@@ -186,7 +186,7 @@ fn visit_node(parsed: &ParsedFile, node: Node<'_>, out: &mut Vec<Finding>) {
         bypass(text)
     };
     if let Some(message) = message {
-        out.push(finding(parsed, node, "STR-30", Severity::Error, message));
+        out.push(finding(parsed, node, "STR-30", message));
     }
 }
 

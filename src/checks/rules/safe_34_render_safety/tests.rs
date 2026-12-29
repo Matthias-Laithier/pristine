@@ -1,6 +1,6 @@
 use super::check_render_safety;
 use crate::checks::boundaries::frontend_a::common::test_cases;
-use crate::checks::boundaries::frontend_a::common::tests::{E, W, lines, parse};
+use crate::checks::boundaries::frontend_a::common::tests::{E, lines, parse};
 use crate::reports::findings::Finding;
 use crate::syntax::Language;
 
@@ -88,7 +88,7 @@ fn safe34_allows_async_server_fetch_and_flags_jsx_length_leak() {
     assert!(tsx(server).is_empty());
     let length = "export function Panel({ items }: { items: string[] }) {\n  return <div>{items.length && <ul>{items.map((x) => <li>{x}</li>)}</ul>}</div>;\n}\n";
     let findings = tsx(length);
-    assert_eq!(lines(&findings), [(2, W)]);
+    assert_eq!(lines(&findings), [(2, E)]);
     assert_eq!(
         findings[0].message,
         "JSX 'items.length && ...' renders literal '0' when empty; write 'items.length > 0 && ...' or use a ternary"

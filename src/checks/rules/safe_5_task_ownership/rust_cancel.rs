@@ -6,7 +6,7 @@ use crate::checks::boundaries::execution_a::common::{self, compact};
 use crate::checks::boundaries::execution_a::rust_imports::{
     RustResolver, call_function_node, method_call, nth_argument, resolves_to_let, single_argument, unwrap_parens,
 };
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::splat::advance;
 use crate::syntax::{ParsedFile, line_of};
 
@@ -140,7 +140,7 @@ pub(super) fn drop_handle_finding_resolved(resolver: &RustResolver<'_>, call: No
         return None;
     }
     let message = drop_message(&compact(parsed, Some(call)), name, kind)?;
-    Some(common::check_finding!(parsed, line_of(call), Severity::Error, message))
+    Some(common::check_finding!(parsed, line_of(call), message))
 }
 
 fn timeout_handle_message(callee: &str, kind: SpawnKind) -> Option<String> {
@@ -174,7 +174,7 @@ pub(super) fn timeout_join_handle_finding_resolved(resolver: &RustResolver<'_>, 
     let kind = timeout_target_kind(resolver, target)?;
     let callee = compact(parsed, call.child_by_field_name("function"));
     let message = timeout_handle_message(&callee, kind)?;
-    Some(common::check_finding!(parsed, line_of(call), Severity::Error, message))
+    Some(common::check_finding!(parsed, line_of(call), message))
 }
 
 #[cfg(test)]

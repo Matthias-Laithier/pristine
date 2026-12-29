@@ -70,7 +70,7 @@ def test_cached_clone_facts_respect_test_directory_scope(
     Path("tests").mkdir()
     for name in ("invoice", "order"):
         Path(f"tests/{name}.py").write_text(module(name, SETTLE_BODY))
-    args = ("check", ".", "--only", "STR-10", "--fail-on-warning", "--json")
+    args = ("check", ".", "--only", "STR-10", "--json")
     monkeypatch.chdir(tmp_path / warm_from)
     run_rust("release", "check", ".")
     assert run_rust("release", *args)[0] == int(warm_from == "tests")

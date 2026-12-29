@@ -3,7 +3,7 @@ mod policies;
 use tree_sitter::Node;
 
 use crate::checks::boundaries::execution_b::common::{
-    Bindings, Keywords, call_arguments, error, keyword_values, qualified_call, qualified_callee, warning,
+    Bindings, Keywords, call_arguments, error, keyword_values, qualified_call, qualified_callee,
 };
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
@@ -121,10 +121,10 @@ fn missing_policy_findings(
         }
     }
     if !keywords.contains_key("retry") {
-        findings.push(warning(parsed, CHECK_ID, line, MISSING_RETRY_MSG));
+        findings.push(error(parsed, CHECK_ID, line, MISSING_RETRY_MSG));
     }
     if missing_reraise(parsed, keywords) {
-        findings.push(warning(parsed, CHECK_ID, line, RERAISE_MSG));
+        findings.push(error(parsed, CHECK_ID, line, RERAISE_MSG));
     }
     findings
 }

@@ -7,7 +7,7 @@ use crate::checks::core::readability_python::contract::finding;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, NodeVisitor, VisitorFileCheck};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::{Language, ParsedFile, is_in_rust_test_scope};
 
 pub const CHECK: VisitorFileCheck = VisitorFileCheck {
@@ -62,16 +62,10 @@ fn visit_node(parsed: &ParsedFile, node: Node<'_>, out: &mut Vec<Finding>) {
         {
             let message =
                 format!("Redundant Rust use alias '{source_label} as {alias_raw}' is banned; drop the redundant alias");
-            out.push(finding(parsed, node, "STR-28", Severity::Error, message));
+            out.push(finding(parsed, node, "STR-28", message));
         }
     } else if redundant_alias(parsed, node) {
-        out.push(finding(
-            parsed,
-            node,
-            "STR-28",
-            Severity::Error,
-            alias_message(parsed, node),
-        ));
+        out.push(finding(parsed, node, "STR-28", alias_message(parsed, node)));
     }
 }
 

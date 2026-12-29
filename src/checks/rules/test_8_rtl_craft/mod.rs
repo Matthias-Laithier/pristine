@@ -3,7 +3,7 @@ use tree_sitter::Node;
 use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
-use crate::reports::findings::{Finding, Severity};
+use crate::reports::findings::Finding;
 use crate::syntax::calls::callee_of;
 use crate::syntax::{Language, ParsedFile};
 
@@ -73,7 +73,7 @@ fn dom_call_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
     }
     for call in parsed.nodes_of(&["call_expression"]) {
         if is_fragile_query(parsed, call) {
-            findings.push(finding(parsed, call, Severity::Warning, DOM_QUERY_MESSAGE));
+            findings.push(finding(parsed, call, DOM_QUERY_MESSAGE));
         }
     }
 }
@@ -88,7 +88,7 @@ fn container_property_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>)
             .text_of(member.child_by_field_name("property"))
             .is_some_and(|property| CONTAINER_CHILDREN.contains(&property));
         if container_child && is_container_ref(parsed, member.child_by_field_name("object")) {
-            findings.push(finding(parsed, member, Severity::Warning, DOM_QUERY_MESSAGE));
+            findings.push(finding(parsed, member, DOM_QUERY_MESSAGE));
         }
     }
 }
@@ -140,7 +140,7 @@ fn snapshot_findings(parsed: &ParsedFile, findings: &mut Vec<Finding>) {
             continue;
         };
         if arguments.named_child_count() > 0 && is_whole_dom_target(parsed, arguments.named_child(0)) {
-            findings.push(finding(parsed, call, Severity::Warning, SNAPSHOT_MESSAGE));
+            findings.push(finding(parsed, call, SNAPSHOT_MESSAGE));
         }
     }
 }

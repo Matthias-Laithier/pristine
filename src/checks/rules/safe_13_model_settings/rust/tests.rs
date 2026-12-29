@@ -90,7 +90,7 @@ fn rust_struct_and_builder_settings() {
     let expected = [3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 14, 14];
     assert_eq!(lines("src/client.rs", STRUCT_SETTINGS), expected);
     let findings = run(&parsed("src/client.rs", STRUCT_SETTINGS));
-    assert!(findings.iter().all(|finding| finding.severity == Severity::Warning));
+    assert!(findings.iter().all(|finding| finding.severity == Severity::Error));
     assert!(
         findings
             .iter()

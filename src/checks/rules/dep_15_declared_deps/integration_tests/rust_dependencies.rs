@@ -10,8 +10,8 @@ static DEPENDENCY_CASES: &[RustCase<'static>] = cases![
             "src/other.rs" => "use rand::Rng;\n",
         ],
         &[
-            ("src/other.rs", 1, Severity::Warning),
-            ("src/random.rs", 1, Severity::Warning),
+            ("src/other.rs", 1, Severity::Error),
+            ("src/random.rs", 1, Severity::Error),
         ],
     ),
     "overlap" => (concat!(
@@ -76,7 +76,7 @@ static DEPENDENCY_CASES: &[RustCase<'static>] = cases![
             "src/lib.rs" => "use serde::*;\nuse missing_crate::*;\nuse missing_crate::Thing;\nuse mystery::Other;\n",
             "src/plain.rs" => "use mystery::Other;\n",
         ],
-        &[("src/plain.rs", 1, Severity::Warning)],
+        &[("src/plain.rs", 1, Severity::Error)],
     ),
 ];
 
@@ -107,8 +107,8 @@ fn flags_dev_build_and_undeclared_crates() {
         &repo.findings(),
         &[
             ("src/lib.rs", 3, Severity::Error),
-            ("src/lib.rs", 4, Severity::Warning),
-            ("src/lib.rs", 5, Severity::Warning),
+            ("src/lib.rs", 4, Severity::Error),
+            ("src/lib.rs", 5, Severity::Error),
         ],
     );
     assert_severity_messages(&repo);

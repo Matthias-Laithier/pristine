@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
-    Warning,
 }
 
 impl Severity {
@@ -12,7 +11,6 @@ impl Severity {
     pub const fn as_str(self) -> &'static str {
         match self {
             Severity::Error => "error",
-            Severity::Warning => "warning",
         }
     }
 }
@@ -98,14 +96,8 @@ impl Limit {
     }
 
     #[inline]
-    pub const fn severity_for(self, measured: usize) -> Option<Severity> {
-        if measured > self.hard {
-            Some(Severity::Error)
-        } else if measured > self.target {
-            Some(Severity::Warning)
-        } else {
-            None
-        }
+    pub const fn exceeded(self, measured: usize) -> bool {
+        measured > self.target
     }
 
     pub fn describe(self) -> String {

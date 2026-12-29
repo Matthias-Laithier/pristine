@@ -24,9 +24,9 @@ pub const CHECK: VisitorFileCheck = VisitorFileCheck {
         anchor: FindingScope::Line,
         title: "Boolean API Parameters and Positional Flags",
         summary: concat!(
-            "Rust functions taking 3+ `bool` parameters (warning at 3, error at 4+; trait impls, `extern` functions/blocks, ",
+            "Rust functions taking 3+ `bool` parameters (trait impls, `extern` functions/blocks, ",
             "and `pyfunction`/`pymethods`/`wasm_bindgen`/`no_mangle`/`napi` ABI items exempt) and function/method calls ",
-            "passing 2+ adjacent or 3+ total positional `true`/`false` literals (warning, error at 4+; ",
+            "passing 2+ adjacent or 3+ total positional `true`/`false` literals (",
             "`AtomicBool::compare_exchange*`, tuple-struct/enum constructors, and test scopes exempt)."
         ),
         languages: CheckLanguages::RustOnly,
@@ -92,7 +92,9 @@ fn param_finding(parsed: &ParsedFile, func: Node<'_>) -> Option<Finding> {
                     .is_some_and(|ty| parsed.node_text(ty).trim() == "bool")
         })
         .count();
-    let severity = BOOL_LIMIT.severity_for(count)?;
+    if !BOOL_LIMIT.exceeded(count) {
+        return None;
+    }
     let name = func
         .child_by_field_name("name")
         .map(|node| parsed.node_text(node))
@@ -104,7 +106,7 @@ fn param_finding(parsed: &ParsedFile, func: Node<'_>) -> Option<Finding> {
         parsed.path.clone(),
         line_of(func),
         CHECK_ID,
-        severity,
+        Severity::Error,
         message,
     ))
 }
@@ -117,9 +119,9 @@ fn call_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
     let arguments = call.child_by_field_name("arguments")?;
     let args = named_children(arguments);
     let (total_bools, has_adjacent_bools) = count_bool_literals(&args);
-    let severity = BOOL_LIMIT
-        .severity_for(total_bools)
-        .or_else(|| has_adjacent_bools.then_some(Severity::Warning))?;
+    if !BOOL_LIMIT.exceeded(total_bools) && !has_adjacent_bools {
+        return None;
+    }
     let message = format!(
         "call to '{callee}' passes {total_bools} positional boolean literals; use an enum or named options struct so the call site is self-documenting"
     );
@@ -127,7 +129,7 @@ fn call_finding(parsed: &ParsedFile, call: Node<'_>) -> Option<Finding> {
         parsed.path.clone(),
         line_of(call),
         CHECK_ID,
-        severity,
+        Severity::Error,
         message,
     ))
 }

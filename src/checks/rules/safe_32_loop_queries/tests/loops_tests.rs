@@ -144,7 +144,7 @@ fn safe_32_flags_typescript_awaited_loop_queries() {
             (4, Severity::Error),
             (5, Severity::Error),
             (6, Severity::Error),
-            (7, Severity::Warning),
+            (7, Severity::Error),
             (10, Severity::Error),
             (14, Severity::Error),
         ]
@@ -160,7 +160,7 @@ fn safe_32_flags_only_unbounded_prisma_find_many_in_routes() {
     );
     assert_eq!(
         lines_and_severities(&findings),
-        [(2, Severity::Warning), (3, Severity::Warning)]
+        [(2, Severity::Error), (3, Severity::Error)]
     );
     assert!(
         run_at(

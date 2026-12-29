@@ -1,6 +1,6 @@
 use super::{
     ALT_FIX, CHECK_ID, CLICK_FIX, FORM_BUTTON_TYPE_MSG, Finding, INSPECTED_TAGS, INTERACTIVE_TAGS, JsxAttrs,
-    KEYBOARD_HANDLERS, NON_SEMANTIC_CLICK_TAGS, Node, PLACEHOLDER_HREFS, PRESENTATIONAL_ROLES, ParsedFile, Severity,
+    KEYBOARD_HANDLERS, NON_SEMANTIC_CLICK_TAGS, Node, PLACEHOLDER_HREFS, PRESENTATIONAL_ROLES, ParsedFile,
     check_finding, has_spread_props, jsx_attributes, non_comment_children, tag_name,
 };
 fn string_attribute_value<'a>(parsed: &'a ParsedFile, value: Option<Node<'_>>) -> Option<&'a str> {
@@ -140,7 +140,6 @@ pub(super) fn structural_element_finding(parsed: &ParsedFile, tag: &str, element
         return Some(check_finding!(
             parsed,
             element,
-            Severity::Error,
             format!(
                 "nested interactive '<{tag}>' inside '<{outer}>' breaks accessibility and causes HTML/hydration errors"
             )
@@ -149,7 +148,7 @@ pub(super) fn structural_element_finding(parsed: &ParsedFile, tag: &str, element
     if tag == "button" && !has_spread_props(element) {
         let attrs = jsx_attributes(parsed, element);
         if !attrs.contains_key("type") && ancestor_tag(parsed, element, &["form"]).is_some() {
-            return Some(check_finding!(parsed, element, Severity::Warning, FORM_BUTTON_TYPE_MSG));
+            return Some(check_finding!(parsed, element, FORM_BUTTON_TYPE_MSG));
         }
     }
     None
@@ -165,7 +164,6 @@ pub(super) fn clickable_finding(
         check_finding!(
             parsed,
             element,
-            Severity::Error,
             format!("clickable '<{tag}>' lacks role and keyboard handler; {CLICK_FIX}")
         )
     })
@@ -181,7 +179,6 @@ pub(super) fn image_finding(
         check_finding!(
             parsed,
             element,
-            Severity::Error,
             format!("'<img>' is missing an 'alt' attribute; {ALT_FIX}")
         )
     })

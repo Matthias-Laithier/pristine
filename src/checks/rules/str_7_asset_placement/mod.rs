@@ -103,7 +103,7 @@ fn asset_finding(path: &str, documented: &FxHashSet<String>) -> Option<Finding> 
             path,
             1,
             CHECK_ID,
-            Severity::Warning,
+            Severity::Error,
             format!("loose file at the root of assets/; {MOVE_HINT}"),
         )
     })
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].severity, Severity::Error);
         assert_eq!(findings[1].severity, Severity::Error);
-        assert_eq!(findings[2].severity, Severity::Warning);
+        assert_eq!(findings[2].severity, Severity::Error);
         assert_eq!(findings[2].path, "frontend/assets/acme_logo.png");
     }
 
