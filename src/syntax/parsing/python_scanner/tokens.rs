@@ -12,11 +12,34 @@ pub(super) enum PreviousToken {
 }
 
 pub(super) struct Bracket {
-    pub(super) open: u8,
+    pub(super) close: u8,
     pub(super) holds_undelimited_list: bool,
 }
 
+impl Bracket {
+    pub(super) fn opened_after(previous: PreviousToken, open: u8) -> Self {
+        let close = match open {
+            b'(' => b')',
+            b'[' => b']',
+            _ => b'}',
+        };
+        let is_subscript = open == b'[' && previous == PreviousToken::Operand;
+        Self {
+            close,
+            holds_undelimited_list: is_subscript,
+        }
+    }
+}
+
 impl PreviousToken {
+    pub(super) fn from_symbol(byte: u8) -> Self {
+        match byte {
+            b',' | b'=' | b':' => Self::BeforeListItem,
+            b'0'..=b'9' | 0x80.. => Self::Operand,
+            _ => Self::Other,
+        }
+    }
+
     pub(super) fn from_word(word: &str) -> Self {
         match word {
             "return" | "yield" | "in" => Self::BeforeListItem,
@@ -36,13 +59,5 @@ pub(super) fn undelimited_splat_is_unsupported(bytes: &[u8], after_star: usize) 
             string_prefix || bytes.get(start..end) == Some(b"await")
         }
         _ => false,
-    }
-}
-
-pub(super) fn matching_open(bracket: u8) -> u8 {
-    match bracket {
-        b')' => b'(',
-        b']' => b'[',
-        _ => b'{',
     }
 }

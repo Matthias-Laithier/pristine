@@ -1,4 +1,4 @@
-use self::tokens::{Bracket, PreviousToken, matching_open, undelimited_splat_is_unsupported};
+use self::tokens::{Bracket, PreviousToken, undelimited_splat_is_unsupported};
 use super::bytes::{
     identifier_end, is_identifier_start, lazy_import_keyword, skip_horizontal_space, skip_line, skip_newline,
     skip_string, valid_indentation,
@@ -37,11 +37,12 @@ impl<'a> PythonScan<'a> {
         }
     }
 
-    fn run(&mut self) -> Option<()> {
-        while self.cursor < self.bytes.len() {
-            self.step()?;
+    fn complete(text: &'a str) -> Option<Self> {
+        let mut scan = Self::new(text);
+        while scan.cursor < scan.bytes.len() {
+            scan.step()?;
         }
-        self.brackets.is_empty().then_some(())
+        scan.brackets.is_empty().then_some(scan)
     }
 
     fn step(&mut self) -> Option<()> {
@@ -64,12 +65,10 @@ impl<'a> PythonScan<'a> {
                 self.advance(PreviousToken::BeforeListItem);
                 self.statement_start = true;
             }
-            b',' | b'=' | b':' => self.advance(PreviousToken::BeforeListItem),
             b'*' => self.star(),
             b'\'' | b'"' => self.quoted()?,
             byte if is_identifier_start(byte) => self.identifier(),
-            byte if byte.is_ascii_digit() || !byte.is_ascii() => self.advance(PreviousToken::Operand),
-            _ => self.advance(PreviousToken::Other),
+            byte => self.advance(PreviousToken::from_symbol(byte)),
         }
         Some(())
     }
@@ -93,17 +92,18 @@ impl<'a> PythonScan<'a> {
     }
 
     fn star(&mut self) {
-        let in_undelimited_list = self
-            .brackets
-            .last()
-            .is_none_or(|bracket| bracket.holds_undelimited_list);
-        if in_undelimited_list
-            && self.previous == PreviousToken::BeforeListItem
-            && undelimited_splat_is_unsupported(self.bytes, self.cursor + 1)
-        {
+        if self.at_undelimited_list_item() && undelimited_splat_is_unsupported(self.bytes, self.cursor + 1) {
             self.unsupported_splats.push(self.cursor);
         }
         self.advance(PreviousToken::Other);
+    }
+
+    fn at_undelimited_list_item(&self) -> bool {
+        self.previous == PreviousToken::BeforeListItem
+            && self
+                .brackets
+                .last()
+                .is_none_or(|bracket| bracket.holds_undelimited_list)
     }
 
     fn newline(&mut self) {
@@ -116,18 +116,13 @@ impl<'a> PythonScan<'a> {
         self.line_indent_start = self.cursor;
     }
 
-    fn open(&mut self, bracket: u8) {
-        self.brackets.push(Bracket {
-            open: bracket,
-            holds_undelimited_list: bracket == b'[' && self.previous == PreviousToken::Operand,
-        });
+    fn open(&mut self, open: u8) {
+        self.brackets.push(Bracket::opened_after(self.previous, open));
         self.advance(PreviousToken::BeforeListItem);
     }
 
-    fn close(&mut self, bracket: u8) -> Option<()> {
-        if self.brackets.pop()?.open != matching_open(bracket) {
-            return None;
-        }
+    fn close(&mut self, close: u8) -> Option<()> {
+        self.brackets.pop().filter(|bracket| bracket.close == close)?;
         self.advance(PreviousToken::Operand);
         Some(())
     }
@@ -143,34 +138,31 @@ impl<'a> PythonScan<'a> {
         let start = self.cursor;
         self.cursor = identifier_end(self.bytes, start);
         let word = self.text.get(start..self.cursor).unwrap_or_default();
-        if self.statement_start && word == "lazy" {
-            let next = skip_horizontal_space(self.bytes, self.cursor);
-            if next > self.cursor && lazy_import_keyword(self.text, self.bytes, next).is_some() {
-                self.lazy_keywords.push(start);
-            }
-        }
-        if word == "yield"
-            && let Some(bracket) = self.brackets.last_mut()
-        {
-            bracket.holds_undelimited_list = true;
+        match word {
+            "lazy" if self.statement_start && self.precedes_import() => self.lazy_keywords.push(start),
+            "yield" => self.enter_yielded_list(),
+            _ => {}
         }
         self.previous = PreviousToken::from_word(word);
         self.statement_start = false;
     }
+
+    fn precedes_import(&self) -> bool {
+        let next = skip_horizontal_space(self.bytes, self.cursor);
+        next > self.cursor && lazy_import_keyword(self.text, self.bytes, next).is_some()
+    }
+
+    fn enter_yielded_list(&mut self) {
+        if let Some(bracket) = self.brackets.last_mut() {
+            bracket.holds_undelimited_list = true;
+        }
+    }
 }
 
 pub fn lazy_keyword_positions(text: &str) -> Vec<usize> {
-    let mut scan = PythonScan::new(text);
-    if scan.run().is_none() {
-        return Vec::new();
-    }
-    scan.lazy_keywords
+    PythonScan::complete(text).map_or_else(Vec::new, |scan| scan.lazy_keywords)
 }
 
 pub(super) fn unsupported_splat_positions(text: &str) -> Vec<usize> {
-    let mut scan = PythonScan::new(text);
-    if scan.run().is_none() {
-        return Vec::new();
-    }
-    scan.unsupported_splats
+    PythonScan::complete(text).map_or_else(Vec::new, |scan| scan.unsupported_splats)
 }
