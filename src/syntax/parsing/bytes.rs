@@ -112,18 +112,20 @@ pub(super) fn is_identifier_start(byte: u8) -> bool {
     byte == b'_' || byte.is_ascii_alphabetic()
 }
 
-pub(super) fn is_identifier_continue(byte: u8) -> bool {
+fn is_identifier_continue(byte: u8) -> bool {
     byte == b'_' || byte.is_ascii_alphanumeric()
+}
+
+pub(super) fn identifier_end(bytes: &[u8], start: usize) -> usize {
+    let rest = bytes.get(start..).unwrap_or_default();
+    start + rest.iter().take_while(|&&byte| is_identifier_continue(byte)).count()
 }
 
 pub(super) fn lazy_import_keyword(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
     if !is_identifier_start(*bytes.get(start)?) {
         return None;
     }
-    let mut end = start + 1;
-    while end < bytes.len() && is_identifier_continue(bytes[end]) {
-        end += 1;
-    }
+    let end = identifier_end(bytes, start);
     match text.get(start..end) {
         Some("import" | "from") => Some(end),
         _ => None,

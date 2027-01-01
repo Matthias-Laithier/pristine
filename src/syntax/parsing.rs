@@ -5,13 +5,13 @@ use tree_sitter::Node;
 use super::{COMMENT_KINDS, CommentText, DOCSTRING_CONTAINERS, FunctionSpan, Language, ParsedFile, children_by_field};
 
 mod bytes;
-mod lazy_scanner;
 mod naming;
 mod nodes;
+mod python_bytes;
+mod python_scanner;
 mod script_bytes;
 
 pub use super::{line_of, node_text};
-pub use lazy_scanner::{lazy_keyword_positions, parser_bytes};
 pub use naming::HOC_WRAPPERS;
 pub use naming::{comment_text, function_name, function_span, script_function_name};
 pub use nodes::{
@@ -19,6 +19,9 @@ pub use nodes::{
     module_statements, owned_nodes, returns_jsx, subtree_nodes, top_level_statements, typed_nodes, typed_subtree_nodes,
     unwrapped,
 };
+pub(crate) use python_bytes::normalized_python_splat_bytes;
+pub use python_bytes::parser_bytes;
+pub use python_scanner::lazy_keyword_positions;
 pub use script_bytes::normalized_script_bytes;
 
 pub const MODULE_WRAPPER_FIELDS: &[(&str, &str)] = &[

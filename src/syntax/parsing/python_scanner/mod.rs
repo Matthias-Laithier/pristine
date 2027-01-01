@@ -1,36 +1,33 @@
-use std::borrow::Cow;
-use std::sync::LazyLock;
-
-use regex::Regex;
-
+use self::tokens::{Bracket, PreviousToken, matching_open, undelimited_splat_is_unsupported};
 use super::bytes::{
-    is_identifier_continue, is_identifier_start, lazy_import_keyword, skip_horizontal_space, skip_line, skip_newline,
+    identifier_end, is_identifier_start, lazy_import_keyword, skip_horizontal_space, skip_line, skip_newline,
     skip_string, valid_indentation,
 };
-use crate::syntax::Language;
 
-const LAZY_KEYWORD_WIDTH: usize = 4;
+mod tokens;
 
-static LAZY_IMPORT_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\blazy\s+(?:import|from)\b").ok());
-
-struct LazyScan<'a> {
+struct PythonScan<'a> {
     text: &'a str,
     bytes: &'a [u8],
-    positions: Vec<usize>,
+    lazy_keywords: Vec<usize>,
+    unsupported_splats: Vec<usize>,
+    previous: PreviousToken,
     cursor: usize,
     statement_start: bool,
     line_start: bool,
     line_indent_start: usize,
-    brackets: Vec<u8>,
+    brackets: Vec<Bracket>,
     indents: Vec<(usize, usize)>,
 }
 
-impl<'a> LazyScan<'a> {
+impl<'a> PythonScan<'a> {
     fn new(text: &'a str) -> Self {
         Self {
             text,
             bytes: text.as_bytes(),
-            positions: Vec::new(),
+            lazy_keywords: Vec::new(),
+            unsupported_splats: Vec::new(),
+            previous: PreviousToken::BeforeListItem,
             cursor: 0,
             statement_start: true,
             line_start: true,
@@ -64,15 +61,15 @@ impl<'a> LazyScan<'a> {
             open @ (b'(' | b'[' | b'{') => self.open(open),
             close @ (b')' | b']' | b'}') => self.close(close)?,
             b';' => {
-                self.cursor += 1;
+                self.advance(PreviousToken::BeforeListItem);
                 self.statement_start = true;
             }
+            b',' | b'=' | b':' => self.advance(PreviousToken::BeforeListItem),
+            b'*' => self.star(),
             b'\'' | b'"' => self.quoted()?,
             byte if is_identifier_start(byte) => self.identifier(),
-            _ => {
-                self.cursor += 1;
-                self.statement_start = false;
-            }
+            byte if byte.is_ascii_digit() || !byte.is_ascii() => self.advance(PreviousToken::Operand),
+            _ => self.advance(PreviousToken::Other),
         }
         Some(())
     }
@@ -89,7 +86,30 @@ impl<'a> LazyScan<'a> {
         self.bytes[self.cursor]
     }
 
+    fn advance(&mut self, previous: PreviousToken) {
+        self.cursor += 1;
+        self.previous = previous;
+        self.statement_start = false;
+    }
+
+    fn star(&mut self) {
+        let in_undelimited_list = self
+            .brackets
+            .last()
+            .is_none_or(|bracket| bracket.holds_undelimited_list);
+        if in_undelimited_list
+            && self.previous == PreviousToken::BeforeListItem
+            && undelimited_splat_is_unsupported(self.bytes, self.cursor + 1)
+        {
+            self.unsupported_splats.push(self.cursor);
+        }
+        self.advance(PreviousToken::Other);
+    }
+
     fn newline(&mut self) {
+        if self.brackets.is_empty() {
+            self.previous = PreviousToken::BeforeListItem;
+        }
         self.cursor = skip_newline(self.bytes, self.cursor);
         self.statement_start = true;
         self.line_start = true;
@@ -97,84 +117,60 @@ impl<'a> LazyScan<'a> {
     }
 
     fn open(&mut self, bracket: u8) {
-        self.brackets.push(bracket);
-        self.cursor += 1;
-        self.statement_start = false;
+        self.brackets.push(Bracket {
+            open: bracket,
+            holds_undelimited_list: bracket == b'[' && self.previous == PreviousToken::Operand,
+        });
+        self.advance(PreviousToken::BeforeListItem);
     }
 
     fn close(&mut self, bracket: u8) -> Option<()> {
-        if self.brackets.pop() != Some(matching_open(bracket)) {
+        if self.brackets.pop()?.open != matching_open(bracket) {
             return None;
         }
-        self.cursor += 1;
-        self.statement_start = false;
+        self.advance(PreviousToken::Operand);
         Some(())
     }
 
     fn quoted(&mut self) -> Option<()> {
         self.cursor = skip_string(self.bytes, self.cursor)?;
+        self.previous = PreviousToken::Operand;
         self.statement_start = false;
         Some(())
     }
 
     fn identifier(&mut self) {
         let start = self.cursor;
-        self.cursor += 1;
-        while self.cursor < self.bytes.len() && is_identifier_continue(self.bytes[self.cursor]) {
-            self.cursor += 1;
-        }
-        if self.statement_start && self.text.get(start..self.cursor) == Some("lazy") {
+        self.cursor = identifier_end(self.bytes, start);
+        let word = self.text.get(start..self.cursor).unwrap_or_default();
+        if self.statement_start && word == "lazy" {
             let next = skip_horizontal_space(self.bytes, self.cursor);
             if next > self.cursor && lazy_import_keyword(self.text, self.bytes, next).is_some() {
-                self.positions.push(start);
+                self.lazy_keywords.push(start);
             }
         }
+        if word == "yield"
+            && let Some(bracket) = self.brackets.last_mut()
+        {
+            bracket.holds_undelimited_list = true;
+        }
+        self.previous = PreviousToken::from_word(word);
         self.statement_start = false;
     }
 }
 
 pub fn lazy_keyword_positions(text: &str) -> Vec<usize> {
-    let mut scan = LazyScan::new(text);
+    let mut scan = PythonScan::new(text);
     if scan.run().is_none() {
         return Vec::new();
     }
-    std::mem::take(&mut scan.positions)
+    scan.lazy_keywords
 }
 
-pub fn parser_bytes<'a>(text: &'a str, language: Language, source_bytes: Option<&'a [u8]>) -> Cow<'a, [u8]> {
-    let original = source_bytes.unwrap_or(text.as_bytes());
-    if language != Language::Python || !text.contains("lazy") || !mentions_lazy_import(text) {
-        return Cow::Borrowed(original);
+pub(super) fn unsupported_splat_positions(text: &str) -> Vec<usize> {
+    let mut scan = PythonScan::new(text);
+    if scan.run().is_none() {
+        return Vec::new();
     }
-    let positions = lazy_keyword_positions(text);
-    if positions.is_empty() {
-        return Cow::Borrowed(original);
-    }
-    Cow::Owned(blank_lazy_keywords(text.as_bytes(), &positions))
-}
-
-fn mentions_lazy_import(text: &str) -> bool {
-    LAZY_IMPORT_PATTERN
-        .as_ref()
-        .is_some_and(|pattern| pattern.is_match(text))
-}
-
-fn blank_lazy_keywords(bytes: &[u8], positions: &[usize]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut cursor = 0;
-    for &position in positions {
-        output.extend_from_slice(bytes.get(cursor..position).unwrap_or_default());
-        output.extend_from_slice(b"    ");
-        cursor = position + LAZY_KEYWORD_WIDTH;
-    }
-    output.extend_from_slice(bytes.get(cursor..).unwrap_or_default());
-    output
-}
-
-fn matching_open(bracket: u8) -> u8 {
-    match bracket {
-        b')' => b'(',
-        b']' => b'[',
-        _ => b'{',
-    }
+    scan.unsupported_splats
 }

@@ -4,6 +4,7 @@ use crate::syntax::{Language, ParsedFile};
 
 mod test_calls;
 mod test_lazy_imports;
+mod test_python_splats;
 mod test_rust_test_scope;
 mod test_rust_test_scope_parity;
 mod test_scopes;
