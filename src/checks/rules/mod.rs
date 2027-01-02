@@ -79,7 +79,6 @@ pub struct RustPathCase {
     pub expected_path: &'static str,
     pub files: &'static [(&'static str, &'static str)],
     pub manifest: Option<&'static str>,
-    pub migration: Option<(&'static str, &'static str)>,
 }
 
 #[cfg(test)]
@@ -120,16 +119,6 @@ impl RustCoverage {
             expected_path,
             files,
             manifest: None,
-            migration: None,
-        })
-    }
-
-    pub const fn merged_migration(expected_path: &'static str, original: &'static str, edited: &'static str) -> Self {
-        Self::Path(RustPathCase {
-            expected_path,
-            files: &[],
-            manifest: None,
-            migration: Some((original, edited)),
         })
     }
 
@@ -142,7 +131,6 @@ impl RustCoverage {
             expected_path,
             files,
             manifest: Some(manifest),
-            migration: None,
         })
     }
 }

@@ -2,7 +2,7 @@ use crate::checks::definitions::CheckLanguages;
 use crate::checks::registry::{file_checks, path_checks};
 
 #[test]
-fn exports_all_eight_checks_with_expected_languages() {
+fn exports_all_seven_checks_with_expected_languages() {
     let expected_file = [
         ("DEP-1", CheckLanguages::PythonAndScript),
         ("DEP-2", CheckLanguages::PythonAndScript),
@@ -18,7 +18,7 @@ fn exports_all_eight_checks_with_expected_languages() {
         assert_eq!(check.languages, expected_languages, "{id}");
     }
     let path_ids: Vec<_> = path_checks().iter().map(|check| check.check_id).collect();
-    for id in ["DEP-3", "DEP-6", "SAFE-12"] {
+    for id in ["DEP-3", "DEP-6"] {
         assert!(path_ids.contains(&id), "{id} missing from path_checks");
     }
 }

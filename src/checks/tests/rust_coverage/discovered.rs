@@ -9,8 +9,6 @@ use crate::reports::findings::FindingKind;
 use crate::services::test_support::TestDirectory;
 use crate::syntax::{Language, ParsedFile};
 
-use crate::files::test_support::{commit_all, git, init_repo};
-
 const DEFAULT_CARGO_TOML: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
 
 fn write_fixture(root: &Path, relative: &str, content: &str) -> String {
@@ -148,12 +146,5 @@ fn fixture_files(root: &Path, case: RustPathCase) -> Vec<String> {
         assert!(case.manifest.is_none(), "pass the manifest only once");
     }
     files.extend(case.files.iter().map(|&(rel, text)| write_fixture(root, rel, text)));
-    if let Some((original, edited)) = case.migration {
-        init_repo(root);
-        write_fixture(root, case.expected_path, original);
-        commit_all(root, "initial migration");
-        assert!(git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]));
-        files.push(write_fixture(root, case.expected_path, edited));
-    }
     files
 }

@@ -50,7 +50,7 @@ Before coding, run `pristine guide`. Run `pristine check` on touched directories
 
 ## What it checks
 
-`pristine checks --json` includes `scope` (`file`, `path`, or `project`) and a `languages` array for each check. Use `--language` with `rust`, `python`, `javascript` (including JSX), `typescript` (including TSX), or `sql` (migration paths only). An empty array marks language-independent checks such as asset placement and project tooling. The filter applies to the catalog; `pristine check` selects checks from the files it discovers.
+`pristine checks --json` includes `scope` (`file`, `path`, or `project`) and a `languages` array for each check. Use `--language` with `rust`, `python`, `javascript` (including JSX), or `typescript` (including TSX). An empty array marks language-independent checks such as asset placement and project tooling. The filter applies to the catalog; `pristine check` selects checks from the files it discovers.
 
 Checks cover `.py`, `.pyi`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`, and `.rs`. Run Pristine alongside your formatter, linter, type checker, and test suite.
 

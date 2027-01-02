@@ -161,7 +161,7 @@ pub struct InitArgs {
 #[derive(Args, Debug)]
 pub struct ChecksArgs {
     pub filters: Vec<String>,
-    #[arg(long, value_parser = ["python", "javascript", "typescript", "rust", "sql"], ignore_case = true, help = "Show checks for a language (SQL covers migration paths only)")]
+    #[arg(long, value_parser = ["python", "javascript", "typescript", "rust"], ignore_case = true, help = "Show checks for a language")]
     pub language: Option<String>,
     #[arg(long)]
     pub json: bool,

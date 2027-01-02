@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::files::paths::realpath;
 
-use super::consts::{GIT_ENTRY, GIT_TIMEOUT_SECONDS, UNCHANGED_LINE_COUNTS};
+use super::consts::{GIT_ENTRY, GIT_TIMEOUT_SECONDS};
 
 fn read_all(mut source: impl Read) -> Vec<u8> {
     let mut buffer = Vec::new();
@@ -91,14 +91,6 @@ pub fn repository_root(directory: &Path) -> Option<PathBuf> {
         .ancestors()
         .find(|folder| folder.join(GIT_ENTRY).exists())
         .map(Path::to_path_buf)
-}
-
-pub fn content_edited(entry: &str) -> bool {
-    let mut fields = entry.splitn(3, '\t');
-    match (fields.next(), fields.next()) {
-        (Some(added), Some(deleted)) => (added, deleted) != UNCHANGED_LINE_COUNTS,
-        _ => false,
-    }
 }
 
 pub(crate) fn spawned_ls_files(directory: &Path, options: &[&str], paths: &[String]) -> Option<Vec<String>> {

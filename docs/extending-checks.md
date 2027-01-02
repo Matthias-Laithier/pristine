@@ -110,7 +110,7 @@ small pattern sets.
 
 A `PathCheck` runs once per scan (reused from `PathCheckCache` on unchanged full
 git-root warm scans). Its language list informs the catalog. Use `SOURCE_LANGUAGES`
-or a slice of lowercase names: `python`, `javascript`, `typescript`, `rust`, `sql`.
+or a slice of lowercase names: `python`, `javascript`, `typescript`, `rust`.
 The check itself selects relevant paths from `ctx.files`. Memoize repeated
 filesystem probes across files so monorepos do not trigger per-file `stat` storms.
 Use `&[]` for language-independent checks, as in [asset placement](../src/checks/rules/str_7_asset_placement/mod.rs).

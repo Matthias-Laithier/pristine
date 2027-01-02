@@ -3,107 +3,11 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
 
-use super::consts::{
-    CHANGED_DIFF_OPTIONS, DEFAULT_BRANCH_FALLBACKS, DEFAULT_BRANCH_HEAD, EDITED_DIFF_OPTIONS, GIT_ENTRY,
-    LINE_DIFF_OPTIONS, OCTAL_BASE,
-};
-use super::process::{content_edited, git_output, ls_files, repository_root};
-
-pub fn edited_since_default_branch(root: &Path, paths: &[String]) -> Option<FxHashSet<String>> {
-    if !is_complete_history(root) {
-        return None;
-    }
-    let branch = default_branch(root)?;
-    let mut args = vec!["diff", "--merge-base", &branch];
-    args.extend(EDITED_DIFF_OPTIONS);
-    args.push("--");
-    args.extend(paths.iter().map(String::as_str));
-    let output = git_output(root, &args)?;
-    Some(
-        output
-            .split('\0')
-            .filter(|entry| !entry.is_empty() && content_edited(entry))
-            .filter_map(|entry| entry.splitn(3, '\t').nth(2).map(str::to_string))
-            .collect(),
-    )
-}
+use super::consts::{CHANGED_DIFF_OPTIONS, LINE_DIFF_OPTIONS, OCTAL_BASE};
+use super::process::{git_output, ls_files, repository_root};
 
 pub fn ref_exists(root: &Path, reference: &str) -> bool {
     git_output(root, &["rev-parse", "--verify", "--quiet", reference]).is_some()
-}
-
-fn can_read_refs_directly(git_dir: &Path) -> bool {
-    git_dir.is_dir()
-        && ["GIT_DIR", "GIT_COMMON_DIR"]
-            .iter()
-            .all(|k| std::env::var_os(k).is_none())
-        && !git_dir.join("commondir").exists()
-        && !git_dir.join("reftable").exists()
-        && !git_dir.join("refs/reftable").exists()
-}
-
-fn read_git_file(path: &Path) -> Option<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => Some(Some(contents)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(error) => {
-            eprintln!("pristine: cannot read {}: {error}", path.display());
-            None
-        }
-    }
-}
-
-fn packed_has_ref(packed: Option<&str>, reference: &str) -> bool {
-    let Some(text) = packed else { return false };
-    text.lines()
-        .filter(|l| !l.starts_with(['#', '^']))
-        .filter_map(|l| l.split_once(' '))
-        .any(|(_, name)| name.trim_end_matches('\r') == reference)
-}
-
-fn loose_ref_exists(git_dir: &Path, reference: &str) -> Option<bool> {
-    let Some(contents) = read_git_file(&git_dir.join(reference))? else {
-        return Some(false);
-    };
-    let trimmed = contents.trim();
-    (matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(true)
-}
-
-fn fast_default_branch(git_dir: &Path) -> Option<Option<String>> {
-    if !can_read_refs_directly(git_dir) {
-        return None;
-    }
-    if let Some(head) = read_git_file(&git_dir.join(DEFAULT_BRANCH_HEAD))?
-        && let Some(reference) = head.trim().strip_prefix("ref: ")
-    {
-        return Some(Some(reference.trim().to_string()));
-    }
-    let packed = read_git_file(&git_dir.join("packed-refs"))?;
-    for reference in DEFAULT_BRANCH_FALLBACKS {
-        if loose_ref_exists(git_dir, reference)? || packed_has_ref(packed.as_deref(), reference) {
-            return Some(Some(reference.to_string()));
-        }
-    }
-    Some(None)
-}
-
-pub fn default_branch(root: &Path) -> Option<String> {
-    if let Some(result) = fast_default_branch(&root.join(GIT_ENTRY)) {
-        return result;
-    }
-    if let Some(head) = git_output(root, &["symbolic-ref", "--quiet", DEFAULT_BRANCH_HEAD]) {
-        return Some(head.trim().to_string());
-    }
-    DEFAULT_BRANCH_FALLBACKS
-        .into_iter()
-        .find(|reference| ref_exists(root, reference))
-        .map(str::to_string)
-}
-
-pub fn is_complete_history(root: &Path) -> bool {
-    let git_dir = root.join(GIT_ENTRY);
-    (git_dir.is_dir() && !git_dir.join("shallow").exists())
-        || git_output(root, &["rev-parse", "--is-shallow-repository"]).is_some_and(|out| out.trim() == "false")
 }
 
 pub(super) fn resolve_diff_target(root: &Path, base: Option<&str>) -> Option<Vec<String>> {

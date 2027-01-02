@@ -22,9 +22,9 @@ pub use discovery::{
     walked_files,
 };
 pub use git::{
-    GIT_ENTRY, UNIGNORED_FILES, cache_ls_files, changed_files, changed_line_ranges, default_branch,
-    edited_since_default_branch, git_output, ls_files, ls_files_with_paths, parse_unified_hunks,
-    parse_unified_hunks_map, repository_root, tracked_files, unescape_git_path,
+    GIT_ENTRY, UNIGNORED_FILES, cache_ls_files, changed_files, changed_line_ranges, git_output, ls_files,
+    ls_files_with_paths, parse_unified_hunks, parse_unified_hunks_map, repository_root, tracked_files,
+    unescape_git_path,
 };
 pub use paths::{
     FileStat, PathResolver, abspath, current_dir, discovered_file_stat, discovered_file_stats, discovery_resolver,
