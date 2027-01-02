@@ -17,9 +17,9 @@ def write_crate(root: Path, files: Mapping[str, str], *, manifest: str = CARGO_T
         target.write_text(content, encoding="utf-8")
 
 
-def run_rust_check(root: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[int, JsonReport]:
+def run_rust_check(root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[int, JsonReport]:
     monkeypatch.chdir(root)
-    code, output = run_rust("release", "check", ".", "--json", "--no-cache", *args)
+    code, output = run_rust("release", "check", ".", "--json", "--no-cache")
     report = parsed_report(output)
     assert report["summary"]["unchecked_files"] == 0
     assert report["summary"]["verification_failures"] == 0

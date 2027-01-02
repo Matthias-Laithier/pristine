@@ -38,7 +38,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: crate::checks::definitions::SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::File,
-    facts: &[],
+    uses_graph: false,
     title: "Directory Layout",
     summary: concat!(
         "Directories holding more than 8 code files directly, folders holding a single code file, ",

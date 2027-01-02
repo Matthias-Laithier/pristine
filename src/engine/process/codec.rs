@@ -22,13 +22,7 @@ pub(super) enum Protocol {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct BinaryRequest<'a> {
-    pub(super) config: Option<(Cow<'a, [String]>, bool)>,
-    pub(super) payload: BinaryPayload<'a>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) enum BinaryPayload<'a> {
+pub(super) enum BinaryRequest<'a> {
     Single(Cow<'a, str>),
     Batch(Cow<'a, [String]>),
 }
@@ -47,8 +41,8 @@ fn checked_frame_len(length: usize) -> io::Result<u32> {
 }
 
 #[cfg(test)]
-pub(super) fn encode_json_request(path: &str, only: &[String], edges: bool) -> io::Result<Vec<u8>> {
-    let mut request = serde_json::to_vec(&(path, only, edges))?;
+pub(super) fn encode_json_request(path: &str) -> io::Result<Vec<u8>> {
+    let mut request = serde_json::to_vec(path)?;
     request.push(b'\n');
     Ok(request)
 }
@@ -64,20 +58,19 @@ fn encode_binary_frame<T: Serialize>(frame: &mut Vec<u8>, value: &T) -> io::Resu
     Ok(())
 }
 
-fn encode_request(payload: BinaryPayload<'_>, config: Option<(&[String], bool)>, cap: usize) -> io::Result<Vec<u8>> {
-    let config = config.map(|(only, edges)| (Cow::Borrowed(only), edges));
+fn encode_request(request: &BinaryRequest<'_>, cap: usize) -> io::Result<Vec<u8>> {
     let mut frame = Vec::with_capacity(cap);
-    encode_binary_frame(&mut frame, &BinaryRequest { config, payload })?;
+    encode_binary_frame(&mut frame, request)?;
     Ok(frame)
 }
 
-pub(super) fn encode_binary_request(path: &str, config: Option<(&[String], bool)>) -> io::Result<Vec<u8>> {
-    encode_request(BinaryPayload::Single(Cow::Borrowed(path)), config, 64 + path.len())
+pub(super) fn encode_binary_request(path: &str) -> io::Result<Vec<u8>> {
+    encode_request(&BinaryRequest::Single(Cow::Borrowed(path)), 64 + path.len())
 }
 
-pub(super) fn encode_binary_batch_request(paths: &[String], config: Option<(&[String], bool)>) -> io::Result<Vec<u8>> {
+pub(super) fn encode_binary_batch_request(paths: &[String]) -> io::Result<Vec<u8>> {
     let cap = 64 + paths.iter().map(|p| 8 + p.len()).sum::<usize>();
-    encode_request(BinaryPayload::Batch(Cow::Borrowed(paths)), config, cap)
+    encode_request(&BinaryRequest::Batch(Cow::Borrowed(paths)), cap)
 }
 
 pub(super) fn write_binary_frame<T: Serialize>(

@@ -69,7 +69,7 @@ For Rust, `pristine checks SAFE --language rust` lists patterns such as discarde
 ## Common flags
 
 - Scope to a diff with `--changed` or `--diff main` (add `--diff-lines` to report only touched lines).
-- Filter or order output with `--only SAFE`, `--only STR-22`, `--triage topo`, or `--json`.
+- Order or format output with `--triage topo` or `--json`.
 - Inspect repo architecture with `pristine init` (starter `pristine.toml`), `pristine map` (dependency atlas), and `pristine impact --changed --tests-only` (affected tests).
 
 ## Architecture contract (`pristine.toml`)
@@ -103,7 +103,7 @@ Pristine inspects files in isolated worker processes by default. `--jobs N` limi
 
 For trusted local sources, `pristine check --in-process --jobs 4 .` runs file checks on threads and avoids worker startup and binary IPC transfer. Rust panics that unwind leave the affected file unchecked. Threads share a process: a native crash or stack overflow can terminate the scan, and a blocked read or parser has no per-file timeout. Use the default workers when you need fault isolation.
 
-`--only` reuses complete cached results where available. On a miss it runs just the selected rules and their required analysis, leaving the full file cache untouched. Full scans save small edits in a bounded delta and periodically compact the cache. The import graph reuses resolved edges when the import records and resolution inputs still match, and unchanged full git-root scans reuse cached repository path-check results. Pass `--no-cache` to bypass all caches.
+Every scan runs all checks. Scans save small edits in a bounded delta and periodically compact the cache. The import graph reuses resolved edges when the import records and resolution inputs still match, and unchanged full git-root scans reuse cached repository path-check results. Pass `--no-cache` to bypass all caches.
 
 | Repository | Language | Files | Lines | First run | Repeat run |
 | --- | --- | ---: | ---: | ---: | ---: |

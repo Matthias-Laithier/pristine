@@ -25,7 +25,7 @@ const CHECKS: [PathCheck; 6] = [
 const fn synthetic_check(check_id: &'static str, run: fn(&PathCheckContext<'_>) -> Vec<Finding>) -> PathCheck {
     PathCheck {
         anchor: FindingScope::File,
-        facts: &[],
+        uses_graph: false,
         languages: SOURCE_LANGUAGES,
         check_id,
         title: "Synthetic",

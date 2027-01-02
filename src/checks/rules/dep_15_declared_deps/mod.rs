@@ -8,7 +8,7 @@ mod tests;
 
 use rustc_hash::FxHashMap;
 
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::edges::cwd_realpath;
@@ -24,7 +24,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Imports],
+    uses_graph: false,
     title: "Declared Package Dependencies",
     summary: concat!(
         "Production JS/TS, Python, and Rust files importing packages listed only as dev dependencies or ",

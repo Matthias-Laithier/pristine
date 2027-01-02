@@ -3,7 +3,7 @@ use self::coupling::{
     PYTHON_INIT, candidate_paths, coupling_sets,
 };
 use crate::checks::composition::architecture_a::common::{Sources, TestCache, path_name};
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::barrels::is_pure_barrel_source;
@@ -18,7 +18,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Imports],
+    uses_graph: false,
     title: "Module Fan-Out and Unstable Hubs",
     summary: concat!(
         "Measures per-module internal efferent coupling (Ce, excluding intra-package helpers in nested feature directories) and afferent coupling (Ca). ",

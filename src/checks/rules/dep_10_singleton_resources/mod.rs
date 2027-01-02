@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::checks::composition::architecture_a::singleton_facts::{
     InputLanguages, Outcomes, SCRIPT_SUFFIXES, Sites, collect_sites, is_rust_eligible, is_skipped,
 };
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::repository::graph::repository_import_graph_arc;
@@ -22,7 +22,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Imports, Fact::Singletons],
+    uses_graph: false,
     title: "Duplicate Singleton Resource Construction",
     summary: concat!(
         "Detects heavyweight singleton resources (database engines/pools, Prisma/Redis/Supabase/QueryClient/HTTP client pools, ",

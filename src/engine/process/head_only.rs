@@ -8,7 +8,6 @@ use crate::files::paths::{FileStat, current_dir, with_discovered_file_stats};
 use crate::syntax::Language;
 
 use super::super::inspect::inspect_file_impl;
-use super::super::plan::{FactNeeds, FilePlan};
 use super::worker::Fresh;
 
 const HEAD_ONLY_PAR_THRESHOLD: usize = 32;
@@ -63,7 +62,7 @@ fn run_head_chunk(chunk: &[&String]) -> Vec<Fresh> {
     chunk
         .iter()
         .map(|path| {
-            let (outcome, digest) = inspect_file_impl(path, &mut FilePlan::default(), FactNeeds::all());
+            let (outcome, digest) = inspect_file_impl(path);
             ((*path).clone(), outcome, digest)
         })
         .collect()

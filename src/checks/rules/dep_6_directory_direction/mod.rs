@@ -7,7 +7,7 @@ use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::files::path_roles::{PYTEST_CONFTEST, TEST_FILE_NAME, holds_test_material, is_test_path};
@@ -24,7 +24,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: crate::checks::definitions::SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Graph],
+    uses_graph: true,
     title: "Unidirectional Directory Imports",
     summary: concat!(
         "Mutual or cyclic import dependencies between non-ancestor directories and bidirectional parent-child directory coupling in Python, JS, TS, and Rust (excluding pure barrels and acyclic top-down layered flows). ",

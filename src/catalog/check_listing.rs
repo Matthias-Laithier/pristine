@@ -87,7 +87,7 @@ pub fn check_entries() -> Vec<CheckEntry> {
     entries
 }
 
-pub fn matches_selector(check_id: &str, selector: &str) -> bool {
+fn matches_selector(check_id: &str, selector: &str) -> bool {
     let Some((prefix, rest)) = check_id.split_at_checked(selector.len()) else {
         return false;
     };

@@ -27,7 +27,6 @@ pub(super) struct Worker {
     reader: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     protocol: Protocol,
-    configured: Option<(Vec<String>, bool)>,
     in_flight: usize,
     healthy: bool,
 }
@@ -105,7 +104,6 @@ impl Worker {
             reader: Some(reader),
             #[cfg(test)]
             protocol,
-            configured: None,
             in_flight: 0,
             healthy: true,
         })
@@ -128,20 +126,6 @@ impl Worker {
         true
     }
 
-    fn encode_with_config(
-        &mut self,
-        only: &[String],
-        edges: bool,
-        encode: impl FnOnce(Option<(&[String], bool)>) -> io::Result<Vec<u8>>,
-    ) -> io::Result<Vec<u8>> {
-        let same = self.configured.as_ref().is_some_and(|(o, e)| o == only && *e == edges);
-        let frame = encode((!same).then_some((only, edges)))?;
-        if !same {
-            self.configured = Some((only.to_vec(), edges));
-        }
-        Ok(frame)
-    }
-
     fn write_frame(&mut self, frame: &[u8], is_batch: bool) -> io::Result<()> {
         self.healthy = false;
         let stdin = self.stdin.as_mut().ok_or_else(|| io::Error::other("worker closed"))?;
@@ -159,8 +143,8 @@ impl Worker {
         Ok(replies)
     }
 
-    pub(super) fn submit_batch(&mut self, paths: &[String], only: &[String], edges: bool) -> io::Result<()> {
-        let frame = self.encode_with_config(only, edges, |cfg| encode_binary_batch_request(paths, cfg))?;
+    pub(super) fn submit_batch(&mut self, paths: &[String]) -> io::Result<()> {
+        let frame = encode_binary_batch_request(paths)?;
         self.write_frame(&frame, true)
     }
 
@@ -173,27 +157,27 @@ impl Worker {
         Ok(replies)
     }
 
-    fn encode_single(&mut self, path: &str, only: &[String], edges: bool) -> io::Result<Vec<u8>> {
+    fn encode_single(&self, path: &str) -> io::Result<Vec<u8>> {
         #[cfg(test)]
         if !self.is_binary() {
-            return encode_json_request(path, only, edges);
+            return encode_json_request(path);
         }
-        self.encode_with_config(only, edges, |cfg| encode_binary_request(path, cfg))
+        encode_binary_request(path)
     }
 
-    pub(super) fn request(&mut self, path: &str, only: &[String], edges: bool, timeout: Duration) -> io::Result<Reply> {
-        let frame = self.encode_single(path, only, edges)?;
+    pub(super) fn request(&mut self, path: &str, timeout: Duration) -> io::Result<Reply> {
+        let frame = self.encode_single(path)?;
         self.write_frame(&frame, false)?;
         let mut replies = self.recv_replies(timeout)?;
         replies.pop().ok_or_else(|| io::Error::other("no reply"))
     }
 }
 
-pub(super) fn inspect(worker: &mut Option<Worker>, path: &str, only: &[String], edges: bool) -> Reply {
+pub(super) fn inspect(worker: &mut Option<Worker>, path: &str) -> Reply {
     let Some(active) = worker else {
         return (Outcome::Unchecked(UNSTARTABLE_WORKER_REASON.into()), None);
     };
-    active.request(path, only, edges, DEADLINE).unwrap_or_else(|_| {
+    active.request(path, DEADLINE).unwrap_or_else(|_| {
         *worker = None;
         (Outcome::Unchecked(LOST_FILE_REASON.into()), None)
     })

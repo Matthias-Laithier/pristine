@@ -1,7 +1,7 @@
 use self::layers::layer_findings;
 use self::rules::{boundary_findings, forbidden_import_findings, isolated_findings, ownership_findings};
 use self::shared::{CHECK_ID, RelPaths};
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::contract::{RepoContract, contract_relative, load_contract};
@@ -27,7 +27,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Graph],
+    uses_graph: true,
     title: "Repository Architecture Contract",
     summary: "Enforces optional pristine.toml or [tool.pristine] layers (direct and transitive one-way top-down flow), cross-boundary import restrictions, isolated sibling feature directories, forbidden module imports, and declarative ownership rules.",
     run: check_contract_boundaries,

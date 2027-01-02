@@ -8,7 +8,7 @@ use crate::checks::core::clones_and_types::python::clone;
 use crate::checks::core::clones_and_types::rust;
 use crate::checks::core::clones_and_types::script::clone as script_clone;
 use crate::checks::core::clones_and_types::structural::{FunctionBody, is_reported, other_members};
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::{Finding, Severity};
@@ -27,7 +27,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::Line,
-    facts: &[Fact::Clones],
+    uses_graph: false,
     title: "Identical Function Bodies",
     summary: SUMMARY,
     run: run_function_clones,

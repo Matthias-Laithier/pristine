@@ -7,7 +7,7 @@ use crate::checks::core::clones_and_types::io::{self, is_compared_python, is_com
 use crate::checks::core::clones_and_types::python::structural;
 use crate::checks::core::clones_and_types::script::structural as script_structural;
 use crate::checks::core::clones_and_types::structural::StructuralBody;
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::reports::findings::Finding;
@@ -28,7 +28,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::Line,
-    facts: &[Fact::Structural],
+    uses_graph: false,
     title: "Structural Function Clones",
     summary: SUMMARY,
     run: run_structural_clones,

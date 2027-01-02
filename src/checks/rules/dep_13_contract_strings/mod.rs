@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::checks::composition::architecture_b::contract_strings::{
     CHECK_ID, MIN_DUPLICATE_FILES, extract_contract_hits, is_eligible,
 };
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::edges::{SourceFile, cwd_realpath};
@@ -27,7 +27,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Imports, Fact::Contracts],
+    uses_graph: false,
     title: "Scattered Contract Strings",
     summary: concat!(
         "Hardcoded contract string literals (length >= 4) duplicated across 2+ non-test Python, JS/TS, or Rust files ",

@@ -44,10 +44,6 @@ impl ScriptSource {
         self.tree.root_node()
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        self.text.as_bytes()
-    }
-
     pub fn table(&self) -> &'static ShapeTable {
         table_for(self.language)
     }

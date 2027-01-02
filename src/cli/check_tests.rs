@@ -4,22 +4,17 @@ use crate::services::test_support::TestDirectory;
 use clap::Parser;
 
 #[test]
-fn changed_file_selection_expands_for_graph_rules_and_topological_triage() {
+fn changed_file_selection_expands_to_the_repository_for_graph_rules() {
     let repo = TestDirectory::new("pristine-changed-selection");
     let peer = repo.path().join("peer.rs");
     std::fs::write(&peer, "fn peer() {}\n").unwrap();
-    let cli = Cli::try_parse_from(["pristine", "check", "--changed", "--only", "STR-1"]).unwrap();
+    let cli = Cli::try_parse_from(["pristine", "check", "--changed"]).unwrap();
     let Commands::Check(mut args) = cli.command else {
         panic!("expected check")
     };
     args.paths = vec![repo.path().to_owned()];
     let files = ["changed.rs".into()];
-    assert!(graph_files(&args, &[], &files).is_none());
-    args.triage = "topo".into();
     let expected = vec![peer.canonicalize().unwrap().to_string_lossy().into_owned()];
-    assert_eq!(graph_files(&args, &[], &files), Some(expected.clone()));
-    args.triage = "density".into();
-    args.only = vec!["DEP-3".into()];
     assert_eq!(graph_files(&args, &[], &files), Some(expected));
     assert!(graph_files(&args, &[], &[]).is_none());
 }

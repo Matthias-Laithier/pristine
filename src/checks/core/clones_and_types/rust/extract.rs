@@ -18,18 +18,10 @@ pub fn extract_rust_structural_blocks(parsed: &ParsedFile) -> Vec<StructuralReco
     structural
 }
 
-pub fn extract_rust_blocks(
-    parsed: &ParsedFile,
-    need_clones: bool,
-    need_structural: bool,
-) -> (Vec<CloneRecord>, Vec<StructuralRecord>) {
+pub fn extract_rust_blocks(parsed: &ParsedFile) -> (Vec<CloneRecord>, Vec<StructuralRecord>) {
     let mut clones = Vec::new();
     let mut structural = Vec::new();
-    collect_rust_blocks(
-        parsed,
-        need_clones.then_some(&mut clones),
-        need_structural.then_some(&mut structural),
-    );
+    collect_rust_blocks(parsed, Some(&mut clones), Some(&mut structural));
     (clones, structural)
 }
 

@@ -2,7 +2,7 @@ use self::definition::{CHECK_ID, CheckedDirs, FacadeCache, FacadeDir, PRIVATE_ME
 use self::facades::FacadeContext;
 use self::facades_dir::{DstInfo, dst_info, potential_facades};
 use crate::checks::composition::architecture_a::common::TestCache;
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::files::paths::is_ancestor;
@@ -26,7 +26,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Graph],
+    uses_graph: true,
     title: "Public Facade and Private Internal Boundaries",
     summary: concat!(
         "Cross-directory imports that bypass a directory's public facade (index.{ts,tsx,js,jsx} with exports, Python subpackage __init__.py re-exports in __all__, or Rust mod.rs/lib.rs pub use re-exports of private modules) ",

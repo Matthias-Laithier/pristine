@@ -10,7 +10,7 @@ use crate::checks::core::clones_and_types::duplicate_types::{
     rust::rust_candidates,
 };
 use crate::checks::core::clones_and_types::io::expand_compared_files;
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::files::classification::is_generated;
@@ -36,7 +36,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: &["python", "typescript", "rust"],
     check_id: CHECK_ID,
     anchor: FindingScope::Line,
-    facts: &[Fact::Types],
+    uses_graph: false,
     title: "Duplicate Type and Model Definitions",
     summary: SUMMARY,
     run: run_duplicate_types,

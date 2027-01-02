@@ -50,7 +50,6 @@ impl OutcomeCache {
         &mut self,
         paths: &[String],
         with_facts: bool,
-        keep_if_misses: bool,
     ) -> (FxHashMap<String, Outcome>, Vec<String>) {
         if paths.is_empty() {
             return (FxHashMap::default(), Vec::new());
@@ -62,8 +61,7 @@ impl OutcomeCache {
             self.ensure_facts_loaded();
         }
         let verified = with_discovered_file_stats(|cached_stats| self.verify_batch(paths, cached_stats, with_facts));
-        let any_miss = verified.iter().any(|&ok| !ok);
-        let preserve_entries_for_compaction = keep_if_misses && any_miss;
+        let preserve_entries_for_compaction = verified.iter().any(|&ok| !ok);
         if preserve_entries_for_compaction {
             return self.clone_verified(paths, &verified, with_facts);
         }

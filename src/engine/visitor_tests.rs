@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use super::VisitorPlan;
 use crate::checks::registry::{direct_file_checks_for, file_checks_for, file_visitors_for};
-use crate::engine::plan::FilePlan;
 use crate::reports::findings::Finding;
 use crate::syntax::index::{CsrIndex, build_csr_index};
 use crate::syntax::{Language, NodeRef, ParsedFile};
@@ -60,32 +59,17 @@ fn registry_partitions_direct_and_visitor_checks_without_overlap_or_loss() {
         let visitors: BTreeSet<&str> = file_visitors_for(language).iter().map(|c| c.check_id).collect();
         assert!(direct.is_disjoint(&visitors), "overlap for {language:?}");
         assert_eq!(&direct | &visitors, all, "missing check for {language:?}");
-        assert_eq!(FilePlan::default().plan(language).visitors.len(), visitors.len());
+        assert_eq!(VisitorPlan::for_all(language).len(), visitors.len());
     }
 }
 
 #[test]
-fn requested_kinds_are_deduplicated_and_unselected_rules_incur_no_visitor_plan() {
+fn requested_kinds_are_deduplicated() {
     for language in ALL {
         let kinds = &VisitorPlan::for_all(language).requested_kinds;
         assert_eq!(kinds.len(), kinds.iter().copied().collect::<BTreeSet<_>>().len());
         assert!(!kinds.is_empty(), "expected visitors for {language:?}");
     }
-    let mut plan = FilePlan::default();
-    plan.select(vec!["STR-1".into()], false);
-    assert_eq!(plan.plan(Language::Rust).visitors.len(), 0);
-    assert!(plan.plan(Language::Rust).visitors.requested_kinds.is_empty());
-    plan.select(vec!["STR-26".into()], false);
-    let py = plan.plan(Language::Python);
-    assert!(py.direct.is_empty());
-    assert_eq!(
-        py.visitors.visitors.iter().map(|c| c.check_id).collect::<Vec<_>>(),
-        vec!["STR-26"]
-    );
-    assert_eq!(
-        py.visitors.requested_kinds,
-        &[crate::syntax::kind_id_for(Language::Python, "match_statement")]
-    );
 }
 
 #[test]
@@ -104,14 +88,18 @@ fn script_batched_visitors_match_standalone_runs() {
     assert_visitor_matches_standalone("src/sample.ts", Language::TypeScript, ts);
 }
 
-#[test]
-fn visitor_plan_handles_more_than_64_visitors_without_truncation() {
-    let single = file_visitors_for(Language::Python)
+fn banned_match_plan(copies: usize) -> VisitorPlan {
+    let check = file_visitors_for(Language::Python)
         .iter()
         .copied()
-        .find(|c| c.check_id == "STR-26")
+        .find(|check| check.check_id == "STR-26")
         .unwrap();
-    let plan = VisitorPlan::build(Language::Python, vec![single; 70]);
+    VisitorPlan::build(Language::Python, vec![check; copies])
+}
+
+#[test]
+fn visitor_plan_handles_more_than_64_visitors_without_truncation() {
+    let plan = banned_match_plan(70);
     assert_eq!(plan.len(), 70);
     let parsed = ParsedFile::parse(
         "src/s.py".into(),
@@ -134,10 +122,9 @@ fn visitor_plan_seeds_csr_in_single_walk_and_matches_indexed_path() {
         false,
     )
     .unwrap();
-    let mut plan = FilePlan::default();
-    plan.select(vec!["STR-26".into()], false);
+    let plan = banned_match_plan(1);
     let mut direct_findings = Vec::new();
-    plan.plan(Language::Python).visitors.run(&parsed, &mut direct_findings);
+    plan.run(&parsed, &mut direct_findings);
     assert!(
         parsed.has_csr(),
         "direct visitor walk should seed CsrIndex in the same pass"
@@ -145,7 +132,7 @@ fn visitor_plan_seeds_csr_in_single_walk_and_matches_indexed_path() {
     assert_eq!(direct_findings.len(), 1);
     assert!(parsed.total_named() > 0);
     let mut indexed_findings = Vec::new();
-    plan.plan(Language::Python).visitors.run(&parsed, &mut indexed_findings);
+    plan.run(&parsed, &mut indexed_findings);
     assert_eq!(normalize(direct_findings), normalize(indexed_findings));
 }
 

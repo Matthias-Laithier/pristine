@@ -1,4 +1,4 @@
-use crate::checks::definitions::{CheckLanguages, Fact, FileCheck, FindingScope, PathCheck, PathCheckContext};
+use crate::checks::definitions::{CheckLanguages, FileCheck, FindingScope, PathCheck, PathCheckContext};
 use crate::checks::rules::{DiscoveredRustCoverage, RegisteredCheck, RustCoverage, RustPathCase};
 use crate::reports::findings::{Finding, Severity};
 use crate::reports::outcomes::Outcome;
@@ -26,7 +26,7 @@ static PY_FILE_CHECK: FileCheck = FileCheck {
 
 static RUST_PATH_CHECK: PathCheck = PathCheck {
     anchor: FindingScope::File,
-    facts: &[],
+    uses_graph: false,
     languages: &["rust"],
     check_id: "DEP-901",
     title: "Synthetic Rust Path Check",
@@ -39,9 +39,8 @@ fn noop_file(_: &ParsedFile) -> Vec<Finding> {
 }
 
 #[test]
-fn path_fixture_extracts_the_requested_backend_facts() {
+fn path_fixture_extracts_backend_facts() {
     let check = PathCheck {
-        facts: &[Fact::RustBackend],
         run: |ctx| {
             ctx.outcomes
                 .iter()
@@ -62,17 +61,12 @@ fn path_fixture_extracts_the_requested_backend_facts() {
     let findings = crate::engine::run_path_fixture(&files, &check);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].message, "port");
-    let without = PathCheck { facts: &[], ..check };
-    assert!(crate::engine::run_path_fixture(&files, &without).is_empty());
 }
 
 fn flag_bad_rs(ctx: &PathCheckContext) -> Vec<Finding> {
     ctx.files
         .iter()
-        .filter(|path| {
-            path.ends_with("/src/bad.rs")
-                && matches!(ctx.outcomes.get(*path), Some(Outcome::Checked(result)) if result.rust_backend.is_none())
-        })
+        .filter(|path| path.ends_with("/src/bad.rs") && matches!(ctx.outcomes.get(*path), Some(Outcome::Checked(_))))
         .map(|path| Finding::code(path, 1, "DEP-901", Severity::Error, "synthetic path finding"))
         .collect()
 }

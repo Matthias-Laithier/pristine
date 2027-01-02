@@ -50,7 +50,7 @@ def test_route_facts_survive_cache_and_track_source_edits(
 ) -> None:
     write_crate(tmp_path, {"src/routes.rs": ROUTER_SOURCE})
     monkeypatch.chdir(tmp_path)
-    args = ("release", "check", "src", "--json", "--only", "DEP-14")
+    args = ("release", "check", "src", "--json")
     uncached = run_rust(*args, "--no-cache")
     assert_positive_matrix(parsed_report(uncached[1]), {"DEP-14": "src/routes.rs"})
     run_rust("release", "check", "src")
@@ -58,6 +58,5 @@ def test_route_facts_survive_cache_and_track_source_edits(
     assert run_rust(*args) == uncached
     assert run_rust(*args) == uncached
     (tmp_path / "src/routes.rs").write_text(ROUTER_SOURCE.replace("/items", "/orders", 1), encoding="utf-8")
-    code, output = run_rust(*args)
-    assert code == 0
-    assert parsed_report(output)["findings"] == []
+    _, output = run_rust(*args)
+    assert "DEP-14" not in parsed_report(output)["summary"]["by_check"]

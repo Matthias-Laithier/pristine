@@ -77,19 +77,14 @@ def _fake_bin(
 
 
 class BenchTests(unittest.TestCase):
-    def test_thread_and_selected_comparisons_start_with_empty_caches(self) -> None:
+    def test_thread_comparison_starts_with_empty_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             before, after, source = root / "before", root / "after", root / "a.py"
             source.write_text("x = 1\n", encoding="utf-8")
-            for mode, flags, extra in (
-                ("threads", ("--no-cache",), ("--in-process",)),
-                ("threads-str1", ("--no-cache", "--only", "STR-1"), ("--in-process",)),
-                ("selected-str1", ("--only", "STR-1"), ()),
-            ):
-                _fake_bin(before, expected_flags=flags)
-                _fake_bin(after, expected_flags=flags + extra)
-                self.assertEqual(compare_mode("py", mode, before, after, source, 2, 30.0).delta, "")
+            _fake_bin(before, expected_flags=("--no-cache",))
+            _fake_bin(after, expected_flags=("--no-cache", "--in-process"))
+            self.assertEqual(compare_mode("py", "threads", before, after, source, 2, 30.0).delta, "")
 
     def test_interleaved_incremental_and_readonly_input(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

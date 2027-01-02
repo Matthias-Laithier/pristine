@@ -12,8 +12,6 @@ pub(super) struct WorkQueue<'a, F> {
     pub(super) paths: &'a [String],
     pub(super) single_prefix: usize,
     pub(super) next: AtomicUsize,
-    pub(super) only: &'a [String],
-    pub(super) edges: bool,
     pub(super) start_worker: F,
 }
 
@@ -42,7 +40,7 @@ impl<'a, F: Fn() -> io::Result<Worker> + Sync> Consumer<'_, 'a, F> {
     fn retry(&mut self, batch: &[String]) {
         for path in batch {
             self.ensure();
-            let (outcome, digest) = inspect(&mut self.worker, path, self.q.only, self.q.edges);
+            let (outcome, digest) = inspect(&mut self.worker, path);
             self.out.push((path.clone(), outcome, digest));
         }
     }
@@ -67,10 +65,7 @@ impl<'a, F: Fn() -> io::Result<Worker> + Sync> Consumer<'_, 'a, F> {
     }
 
     fn step(&mut self, batch: &'a [String]) {
-        let ok = self
-            .worker
-            .as_mut()
-            .is_some_and(|w| w.submit_batch(batch, self.q.only, self.q.edges).is_ok());
+        let ok = self.worker.as_mut().is_some_and(|w| w.submit_batch(batch).is_ok());
         if !ok {
             self.worker = None;
             if let Some(prev) = self.pending.take() {

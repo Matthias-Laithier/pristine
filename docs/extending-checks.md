@@ -128,7 +128,7 @@ pub const CHECK: PathCheck = PathCheck {
     summary: "Rust source files named placeholder.rs in any directory.",
     languages: &["rust"],
     anchor: FindingScope::File,
-    facts: &[],
+    uses_graph: false,
     run,
 };
 
@@ -165,13 +165,11 @@ mod tests {
 }
 ```
 
-For cross-file analysis, read `ctx.outcomes` and declare the facts you need.
-`--no-cache --only` extracts just the selected facts, so always test that mode.
-`Fact::Imports` requests import records. `Fact::Graph` also expands changed scans
-to repository targets and restricts code findings to changed paths. Unchanged
-files may have no outcome. Preserve verification failures. Other available facts
-are `Clones`, `Structural`, `Cohesion`, `Contracts`, `Types`, `Singletons` and
-`RustBackend` (routes, mounts and environment keys). See [CheckedOutcome](../src/reports/outcomes.rs).
+For cross-file analysis, read the worker facts in `ctx.outcomes`. Every scan collects
+all of them: see [CheckedOutcome](../src/reports/outcomes.rs). Set `uses_graph: true`
+when the rule needs the repository import graph. Changed scans then expand its targets
+to the whole repository and restrict its code findings to changed paths. Unchanged
+files may have no outcome. Preserve verification failures.
 Adding a grammar or collecting a new kind of worker fact requires engine changes.
 
 ## A rule for project configuration
@@ -252,7 +250,7 @@ Add `#[cfg(test)]` tests for negative cases and each language you support.
 ```sh
 cargo test --locked --lib rust_coverage
 cargo run --locked -- checks STR-99 --language rust --json
-cargo run --locked -- check --no-cache --only STR-99 path/to/fixture.rs
+cargo run --locked -- check --no-cache path/to/fixture.rs
 make check
 ```
 

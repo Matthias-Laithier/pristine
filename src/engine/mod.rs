@@ -9,15 +9,15 @@ use std::path::Path;
 
 use rustc_hash::FxHashMap;
 
-use crate::checks::definitions::PathCheck;
+use crate::checks::registry::path_checks;
 use crate::reports::findings::Finding;
 use crate::reports::outcomes::Outcome;
 use crate::services::outcome_cache::OutcomeCache;
 use crate::services::path_cache::PathCheckCache;
 
 pub use self::inspect::inspect_file;
-pub use self::plan::{default_jobs, needs_repository_graph};
-use self::plan::{has_transient_failure, import_edges, is_deterministic_parse_error, selected_path_checks};
+pub use self::plan::default_jobs;
+use self::plan::{has_transient_failure, import_edges, is_deterministic_parse_error};
 pub use self::process::worker_main;
 use self::scheduling::sort_lpt;
 use self::workers::PathRun;
@@ -37,7 +37,6 @@ pub struct Workers {
 
 struct Execution<'a> {
     files: &'a [String],
-    only: &'a [String],
     need_edges: bool,
     graph_files: Option<&'a [String]>,
     workers: Workers,
@@ -47,14 +46,13 @@ struct Execution<'a> {
 }
 
 type Lookup = (FxHashMap<String, Outcome>, Vec<String>);
-type Checks<'a> = &'a [&'static PathCheck];
 type OpenCaches = (Option<OutcomeCache>, Option<PathCheckCache>);
 
 impl Execution<'_> {
     fn lookup(&mut self, need_facts: bool) -> Lookup {
         self.cache.as_mut().map_or_else(
             || (FxHashMap::default(), self.files.to_vec()),
-            |store| store.take_fast_batch(self.files, need_facts, self.only.is_empty()),
+            |store| store.take_fast_batch(self.files, need_facts),
         )
     }
 
@@ -63,11 +61,10 @@ impl Execution<'_> {
             return;
         }
         sort_lpt(&mut unchecked);
-        let write_cache = self.cache.is_some() && self.only.is_empty();
         let inspected_at_ns = OutcomeCache::now_ns();
         let w = &self.workers;
-        let fresh = process::inspect_files(&unchecked, w.jobs, self.only, self.need_edges, w.in_process);
-        if write_cache && let Some(store) = self.cache.as_mut() {
+        let fresh = process::inspect_files(&unchecked, w.jobs, w.in_process);
+        if let Some(store) = self.cache.as_mut() {
             let batch: Vec<(&str, [u8; 32], &Outcome)> = fresh
                 .iter()
                 .filter_map(|(path, outcome, digest)| Some((path.as_str(), (*digest)?, outcome)))
@@ -81,11 +78,10 @@ impl Execution<'_> {
         }
     }
 
-    fn finish_live(self, selected: Checks<'_>, path_cache: Option<PathCheckCache>) -> ExecutionResult {
-        let _graph_session = workers::needs_graph_seed(selected, self.need_edges)
-            .then(|| workers::seed_graph(&self.outcomes, self.cache_root));
+    fn finish_live(self, path_cache: Option<PathCheckCache>) -> ExecutionResult {
+        let _graph_session = workers::seed_graph(&self.outcomes, self.cache_root);
         let run = PathRun {
-            checks: selected,
+            checks: path_checks(),
             files: self.files,
             graph_files: self.graph_files,
             outcomes: &self.outcomes,
@@ -107,7 +103,7 @@ impl Execution<'_> {
         if pending.len() > MAX_WARM_PARSE_ERROR_RECHECK {
             return None;
         }
-        let fresh = process::inspect_files(pending, self.workers.jobs, self.only, self.need_edges, true);
+        let fresh = process::inspect_files(pending, self.workers.jobs, true);
         fresh
             .iter()
             .all(|(_, outcome, _)| is_deterministic_parse_error(outcome))
@@ -130,30 +126,23 @@ impl Execution<'_> {
         })
     }
 
-    fn run(mut self, selected: Checks<'_>, need_facts: bool, path_cache: Option<PathCheckCache>) -> ExecutionResult {
+    fn run(mut self, path_cache: Option<PathCheckCache>) -> ExecutionResult {
         if let Some(hit) = self.try_warm_path_hit(path_cache.as_ref()) {
             return hit;
         }
-        let (outcomes, unchecked) = self.lookup(need_facts);
+        let (outcomes, unchecked) = self.lookup(true);
         self.outcomes = outcomes;
         self.inspect_pending(unchecked);
-        if selected.is_empty() && !self.need_edges {
-            return ExecutionResult {
-                outcomes: self.outcomes,
-                path_findings: Vec::new(),
-                edges: None,
-            };
-        }
-        self.finish_live(selected, path_cache)
+        self.finish_live(path_cache)
     }
 }
 
-fn open_caches(cache_root: Option<&Path>, files: &[String], selected: Checks<'_>, eligible: bool) -> OpenCaches {
+fn open_caches(cache_root: Option<&Path>, files: &[String], eligible: bool) -> OpenCaches {
     let Some(root) = cache_root else { return (None, None) };
     if !eligible {
         return (Some(OutcomeCache::open(root)), None);
     }
-    let check_ids: Vec<&str> = selected.iter().map(|check| check.check_id).collect();
+    let check_ids: Vec<&str> = path_checks().iter().map(|check| check.check_id).collect();
     std::thread::scope(|scope| {
         let handle = scope.spawn(|| OutcomeCache::open(root));
         let path_cache = PathCheckCache::open(root, files, &check_ids);
@@ -167,17 +156,13 @@ pub fn execute_checks(
     workers: Workers,
     cache_root: Option<&Path>,
     allow_path_cache: bool,
-    only: &[String],
     need_edges: bool,
     graph_files: Option<&[String]>,
 ) -> ExecutionResult {
-    let selected = selected_path_checks(only);
-    let need_facts = need_edges || selected.iter().any(|check| !check.facts.is_empty());
-    let eligible = allow_path_cache && only.is_empty() && graph_files.is_none() && !need_edges && !selected.is_empty();
-    let (cache, path_cache) = open_caches(cache_root, files, &selected, eligible);
+    let eligible = allow_path_cache && graph_files.is_none() && !need_edges;
+    let (cache, path_cache) = open_caches(cache_root, files, eligible);
     let execution = Execution {
         files,
-        only,
         need_edges,
         graph_files,
         workers: Workers {
@@ -188,7 +173,7 @@ pub fn execute_checks(
         cache,
         outcomes: FxHashMap::default(),
     };
-    execution.run(&selected, need_facts, path_cache)
+    execution.run(path_cache)
 }
 
 #[cfg(test)]

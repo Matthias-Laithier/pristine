@@ -4,7 +4,7 @@ Standalone stdlib Python benchmark harness comparing `before` and `after` `prist
 
 ## Modes & Methodology
 
-- Modes: `no-cache` disables caching. `cold` populates an empty results cache, `warm` reuses it and `incremental` changes one source file after populating it. `only-str1`, `jobs-1`, `jobs-2` and `jobs-4` disable caching. All modes leave the OS page cache intact.
+- Modes: `no-cache` disables caching. `cold` populates an empty results cache, `warm` reuses it and `incremental` changes one source file after populating it. `jobs-1`, `jobs-2` and `jobs-4` disable caching. All modes leave the OS page cache intact.
 - **Interleaved execution**: After an untimed warmup for both binaries, measured repeats alternate execution order (`before`/`after`, then `after`/`before`) to reduce thermal and OS page-cache bias.
 - **Isolation & read-only inputs**: Every run uses an ephemeral `PRISTINE_CACHE_DIR`. `incremental` copies the snapshot once into a temporary directory, edits one non-hidden regular source file there, verifies warmup parity, verifies actual cache file creation and post-edit cache rewrite, and never modifies the input snapshot.
 - **Process-group timeout**: Children spawn in their own session/process group (`setsid=True`) and are reaped via a bounded `os.wait4(pid, os.WNOHANG)` loop; timeouts kill the entire process group with `SIGKILL` and reap synchronously without PID-reuse races.
@@ -13,11 +13,11 @@ Standalone stdlib Python benchmark harness comparing `before` and `after` `prist
 
 ## Usage
 
-To compare the two execution modes of a single release, supply the same binary twice. `threads` and `threads-str1` use isolated workers for `--before` and `--in-process` for `--after`, with caching disabled. `selected-str1` compares two versions with empty caches and `--only STR-1`. Each process worker has its own address space, so the RSS column alone cannot establish which mode uses less memory overall.
+To compare the two execution modes of a single release, supply the same binary twice. `threads` uses isolated workers for `--before` and `--in-process` for `--after`, with caching disabled. Each process worker has its own address space, so the RSS column alone cannot establish which mode uses less memory overall.
 
 ```sh
 python3 -m benchmarks --before target/release/pristine --after target/release/pristine \
-  --workload rust=/path/to/snapshot --modes threads threads-str1 --repeats 5
+  --workload rust=/path/to/snapshot --modes threads --repeats 5
 ```
 
 Run from the repository root with the development Python. Use source snapshots with the same Git metadata and relative paths for both builds. For example, `{"workloads": [{"name": "python"}, {"name": "tsx"}]}` selects the `python/` and `tsx/` subdirectories of `--corpora-dir`. A workload can also specify a `path` inside that directory.
