@@ -3,7 +3,7 @@ mod candidates;
 use rustc_hash::FxHashMap;
 
 use crate::checks::core::placement::cohesion::module::input::raw_incoming_edges;
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::edges::cwd_realpath;
@@ -18,7 +18,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Imports, Fact::Cohesion],
+    uses_graph: false,
     title: "Mixed-Concern Modules",
     summary: concat!(
         "Production modules with 4+ public top-level symbols whose intra-file and co-import graph splits into ",

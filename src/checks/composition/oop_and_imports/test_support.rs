@@ -83,13 +83,6 @@ pub fn with_current_dir<R>(directory: &Path, operation: impl FnOnce() -> R) -> R
     outcome
 }
 
-pub fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
 pub fn git(directory: &Path, arguments: &[&str]) -> bool {
     Command::new("git")
         .arg("-C")

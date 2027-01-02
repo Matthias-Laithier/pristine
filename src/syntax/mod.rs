@@ -3,7 +3,7 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use self::{csr::compute_line_starts, splat::normalized_python_splat_bytes};
+use self::csr::compute_line_starts;
 
 pub mod calls;
 pub mod constants;
@@ -166,7 +166,7 @@ fn clean_tree(language: Language, text: &str, content: &[u8]) -> Option<Tree> {
     if !tree.root_node().has_error() {
         return Some(tree);
     }
-    let retried = script_retry(language, text).or_else(|| python_splat_retry(language, content));
+    let retried = script_retry(language, text).or_else(|| python_splat_retry(language, text, content));
     Some(retried.filter(|retry| !retry.root_node().has_error()).unwrap_or(tree))
 }
 
@@ -175,11 +175,11 @@ fn script_retry(language: Language, text: &str) -> Option<Tree> {
     parse_tree(language, &compatibility)
 }
 
-fn python_splat_retry(language: Language, content: &[u8]) -> Option<Tree> {
+fn python_splat_retry(language: Language, text: &str, content: &[u8]) -> Option<Tree> {
     if language != Language::Python {
         return None;
     }
-    let compatibility = normalized_python_splat_bytes(content)?;
+    let compatibility = parsing::normalized_python_splat_bytes(text, content)?;
     parse_tree(language, &compatibility)
 }
 

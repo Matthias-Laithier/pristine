@@ -31,7 +31,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: crate::checks::definitions::SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::Line,
-    facts: &[],
+    uses_graph: false,
     title: "Test Placement",
     summary: "Python, JavaScript/JSX and TypeScript/TSX test files outside a dedicated test folder such as tests/, test/, or spec/. \
 For Rust, flags test files directly inside src/bin/ (compiled as binary targets), inside __tests__/, or outside src/, tests/, benches/, and examples/ while respecting inline tests, src/tests.rs, and Cargo conventions.",

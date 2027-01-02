@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
+use crate::checks::registry::direct_file_checks_for;
 use crate::files::classification::{
     BINARY_SNIFF_BYTES, SKIP_BINARY_FILE, TEXT_ONLY_BINARY_SIGNATURES, is_generated, is_minified, skip_reason,
 };
@@ -10,7 +11,7 @@ use crate::reports::outcomes::{CheckedOutcome, Outcome};
 use crate::syntax::{Language, ParsedFile};
 
 use super::facts::extract_facts;
-use super::plan::{FactNeeds, FilePlan};
+use super::plan::visitor::VisitorPlan;
 
 type Inspection = (Outcome, Option<[u8; 32]>);
 
@@ -82,12 +83,10 @@ fn parse_source(shown_path: &str, language: Language, text: String) -> Result<Pa
     Ok(parsed)
 }
 
-fn checked_file(parsed: &ParsedFile, plan: &mut FilePlan) -> CheckedOutcome {
-    let language_plan = plan.plan(parsed.language);
+fn checked_file(parsed: &ParsedFile) -> CheckedOutcome {
     let mut visitor_findings = Vec::new();
-    language_plan.visitors.run(parsed, &mut visitor_findings);
-    let mut findings: Vec<_> = language_plan
-        .direct
+    VisitorPlan::for_all(parsed.language).run(parsed, &mut visitor_findings);
+    let mut findings: Vec<_> = direct_file_checks_for(parsed.language)
         .iter()
         .flat_map(|check| (check.run)(parsed))
         .collect();
@@ -95,19 +94,13 @@ fn checked_file(parsed: &ParsedFile, plan: &mut FilePlan) -> CheckedOutcome {
     CheckedOutcome::new(findings)
 }
 
-fn finish_inspection(
-    shown_path: &str,
-    parsed: ParsedFile,
-    digest: [u8; 32],
-    plan: &mut FilePlan,
-    needs: FactNeeds,
-) -> Inspection {
-    let mut checked = checked_file(&parsed, plan);
-    extract_facts(shown_path, &parsed, needs, &mut checked);
+fn finish_inspection(shown_path: &str, parsed: ParsedFile, digest: [u8; 32]) -> Inspection {
+    let mut checked = checked_file(&parsed);
+    extract_facts(shown_path, &parsed, &mut checked);
     (Outcome::checked(checked), Some(digest))
 }
 
-pub(super) fn inspect_file_impl(shown_path: &str, plan: &mut FilePlan, needs: FactNeeds) -> Inspection {
+pub(super) fn inspect_file_impl(shown_path: &str) -> Inspection {
     let path = Path::new(shown_path);
     let language = Language::from_path(path);
     if let Some(reason) = skip_reason(path, b"") {
@@ -132,11 +125,11 @@ pub(super) fn inspect_file_impl(shown_path: &str, plan: &mut FilePlan, needs: Fa
         Ok(parsed) => parsed,
         Err(error) => return (Outcome::Unchecked(error), None),
     };
-    finish_inspection(shown_path, parsed, digest, plan, needs)
+    finish_inspection(shown_path, parsed, digest)
 }
 
 pub fn inspect_file(shown_path: &str) -> Outcome {
-    inspect_file_impl(shown_path, &mut FilePlan::default(), FactNeeds::all()).0
+    inspect_file_impl(shown_path).0
 }
 
 #[cfg(test)]

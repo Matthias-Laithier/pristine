@@ -118,6 +118,5 @@ def test_gravity_preserves_qualified_local_rust_references(tmp_path: Path, monke
             ),
         },
     )
-    code, report = run_rust_check(tmp_path, monkeypatch, "--only", "STR-15")
-    assert code == 0
-    assert report["findings"] == []
+    _, report = run_rust_check(tmp_path, monkeypatch)
+    assert "STR-15" not in report["summary"]["by_check"]

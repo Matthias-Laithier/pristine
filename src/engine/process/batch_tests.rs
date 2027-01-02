@@ -8,7 +8,6 @@ use super::codec::{Protocol, encode_binary_batch_request, read_replies, run_bina
 use super::queue::WorkQueue;
 use super::worker::{Fresh, Worker};
 use crate::engine::inspect::inspect_file_impl;
-use crate::engine::plan::{FactNeeds, FilePlan};
 use crate::reports::outcomes::Outcome;
 
 fn sample_paths(count: usize) -> Vec<String> {
@@ -29,8 +28,6 @@ fn test_queue(paths: &[String]) -> WorkQueue<'_, fn() -> io::Result<Worker>> {
         paths,
         single_prefix: 0,
         next: AtomicUsize::new(0),
-        only: &[],
-        edges: false,
         start_worker: echo_worker,
     }
 }
@@ -57,14 +54,11 @@ fn binary_batch_round_trip_matches_individual_inspection() {
     fs::write(&py, "def f():\n    ...\n").unwrap();
     fs::write(&md, "# hi\n").unwrap();
     let paths = [py, md].map(|p| p.to_string_lossy().into_owned());
-    let req = encode_binary_batch_request(&paths, Some((&[], false))).unwrap();
+    let req = encode_binary_batch_request(&paths).unwrap();
     let (mut out, mut buf) = (Vec::new(), Vec::new());
     run_binary_loop(&mut io::Cursor::new(req), &mut out).unwrap();
     let replies = read_replies(Protocol::Binary, true, &mut io::Cursor::new(out), &mut buf).unwrap();
-    let expected: Vec<_> = paths
-        .iter()
-        .map(|p| inspect_file_impl(p, &mut FilePlan::default(), FactNeeds::all()))
-        .collect();
+    let expected: Vec<_> = paths.iter().map(|p| inspect_file_impl(p)).collect();
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(replies, expected);
 }

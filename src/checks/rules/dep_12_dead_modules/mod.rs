@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::edges::{ImportEdge, SourceFile, cwd_realpath};
@@ -28,7 +28,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: "DEP-12",
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Graph],
+    uses_graph: true,
     title: "Unreachable Production Modules",
     summary: "Production modules unreachable from discovered entrypoints (pyproject scripts/entry-points, \
               package.json main/module/bin/exports, index.html scripts, standard entrypoint filenames/folders, \

@@ -23,21 +23,9 @@ use crate::syntax::ParsedFile;
 use emitter::{PyEmitter, python_symbols};
 use qualify::{collect_statements, qualifies_complexity, walkable};
 
-pub fn extract_python_blocks(
-    parsed: &ParsedFile,
-    need_clones: bool,
-    need_structural: bool,
-) -> (Vec<CloneBlockRecord>, Vec<CloneBlockRecord>) {
-    if !need_clones && !need_structural {
-        return (Vec::new(), Vec::new());
-    }
-    if !need_structural || parsed.root().has_error() {
-        let py_blocks = if need_clones {
-            super::clone::extract_python_clone_blocks_with_tree(parsed)
-        } else {
-            Vec::new()
-        };
-        return (py_blocks, Vec::new());
+pub fn extract_python_blocks(parsed: &ParsedFile) -> (Vec<CloneBlockRecord>, Vec<CloneBlockRecord>) {
+    if parsed.root().has_error() {
+        return (super::clone::extract_python_clone_blocks_with_tree(parsed), Vec::new());
     }
     let functions = walkable_functions(parsed);
     if functions.is_empty() {
@@ -45,7 +33,7 @@ pub fn extract_python_blocks(
     }
     let text = &parsed.text;
     let symbols = python_symbols(parsed.root());
-    let mut state = BlockState::new(text, symbols, need_clones, need_structural);
+    let mut state = BlockState::new(text, symbols);
     for (definition, wrapper) in functions {
         state.visit(definition, wrapper);
     }
@@ -73,8 +61,7 @@ fn walkable_functions(parsed: &ParsedFile) -> Vec<(Node<'_>, Option<Node<'_>>)> 
 struct BlockState<'a> {
     text: &'a str,
     symbols: emitter::Symbols,
-    need_clones: bool,
-    emitter: Option<PyEmitter<'a>>,
+    emitter: PyEmitter<'a>,
     statements: Vec<Node<'a>>,
     dump_buf: String,
     py_blocks: Vec<CloneBlockRecord>,
@@ -82,12 +69,11 @@ struct BlockState<'a> {
 }
 
 impl<'a> BlockState<'a> {
-    fn new(text: &'a str, symbols: emitter::Symbols, need_clones: bool, need_structural: bool) -> Self {
+    fn new(text: &'a str, symbols: emitter::Symbols) -> Self {
         Self {
             text,
             symbols,
-            need_clones,
-            emitter: need_structural.then(|| PyEmitter::new(text, symbols)),
+            emitter: PyEmitter::new(text, symbols),
             statements: Vec::new(),
             dump_buf: String::new(),
             py_blocks: Vec::new(),
@@ -111,7 +97,7 @@ impl<'a> BlockState<'a> {
     }
 
     fn record_clone(&mut self, name: &str, line: usize) -> Option<String> {
-        if !self.need_clones || !is_long_python_body(&self.statements, MINIMUM_STATEMENTS) {
+        if !is_long_python_body(&self.statements, MINIMUM_STATEMENTS) {
             return None;
         }
         self.dump_buf.clear();
@@ -122,13 +108,10 @@ impl<'a> BlockState<'a> {
     }
 
     fn record_structural(&mut self, definition: Node<'a>, name: &str, line: usize, exact_hash: Option<&str>) {
-        let Some(emitter) = self.emitter.as_mut() else {
-            return;
-        };
         if !qualifies_complexity(&self.statements) {
             return;
         }
-        self.structural_blocks.push(emitter.record_prepared(
+        self.structural_blocks.push(self.emitter.record_prepared(
             definition,
             name,
             line,

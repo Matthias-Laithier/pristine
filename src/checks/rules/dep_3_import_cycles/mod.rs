@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use rustc_hash::FxHashSet;
 
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::cycles::{DependencyGraph, ImportCycle, cyclic_components, dependency_graph, shortest_cycle};
@@ -20,7 +20,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CYCLES_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Graph],
+    uses_graph: true,
     title: "Import Cycles",
     summary: concat!(
         "Import cycles between files. Python imports (including lazy, dynamic with literal names, and TYPE_CHECKING ones), ",

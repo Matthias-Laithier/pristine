@@ -1,10 +1,7 @@
 use super::kinds::named_id_for_ts;
 use tree_sitter::{Language as TsLanguage, Node, TreeCursor};
 
-mod python;
 pub(crate) mod resolve;
-
-pub(crate) use python::normalized_python_splat_bytes;
 
 const BITSET_WORDS: usize = 8;
 const BITSET_LIMIT: usize = BITSET_WORDS * 64;

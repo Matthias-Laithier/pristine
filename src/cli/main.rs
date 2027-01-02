@@ -13,7 +13,7 @@ use crate::cli::architecture::{
 };
 use crate::cli::args::{AuditArgs, ChecksArgs, Cli, Commands, ImpactArgs, InitArgs, MapArgs, ProjectArgs};
 use crate::cli::check::run_check;
-use crate::cli::output::{RenderOptions, emit_cli_output, print_rendered, print_report, validate_selectors};
+use crate::cli::output::{RenderOptions, emit_cli_output, print_rendered, print_report};
 use crate::files::discovery::{discover_changed_files, discover_files};
 use crate::imports::repository::graph::build_import_graph;
 use crate::project::inspect_project;
@@ -43,15 +43,11 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 pub fn run_project(args: ProjectArgs) -> i32 {
-    if !validate_selectors(&args.only) {
-        return EXIT_USAGE;
-    }
     if !args.path.is_dir() {
         eprintln!("pristine: not a directory: {}", args.path.display());
         return EXIT_USAGE;
     }
     let options = RenderOptions {
-        only: &args.only,
         json: args.json,
         max: args.max,
         context: false,
@@ -179,6 +175,6 @@ mod tests {
         );
         assert_eq!(invoke(&["pristine", "checks", "unknown"]), EXIT_USAGE);
         assert_eq!(invoke(&["pristine", "check", "--diff-lines", "src"]), EXIT_USAGE);
-        assert_eq!(invoke(&["pristine", "check", "--only", "unknown", "src"]), EXIT_USAGE);
+        assert_eq!(invoke(&["pristine", "check", "--only", "STR-1", "src"]), EXIT_USAGE);
     }
 }

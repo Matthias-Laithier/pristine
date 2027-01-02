@@ -59,14 +59,14 @@ fn missing_or_corrupt_facts_sidecar_turns_checked_entries_into_misses() {
     fs::remove_file(&sidecar).unwrap();
     let mut missing = opened(root, "toolchain-a");
     assert_eq!(missing.lookup("app.py"), None);
-    let (hits, misses) = missing.take_fast_batch(&["app.py".to_string()], true, false);
+    let (hits, misses) = missing.take_fast_batch(&["app.py".to_string()], true);
     assert!(hits.is_empty());
     assert_eq!(misses, vec!["app.py".to_string()]);
 
     fs::write(&sidecar, b"not valid facts bincode").unwrap();
     let mut corrupt = opened(root, "toolchain-a");
     assert_eq!(corrupt.lookup_fast("app.py"), None);
-    let (hits, misses) = corrupt.take_fast_batch(&["app.py".to_string()], true, false);
+    let (hits, misses) = corrupt.take_fast_batch(&["app.py".to_string()], true);
     assert!(hits.is_empty());
     assert_eq!(misses, vec!["app.py".to_string()]);
 }
@@ -81,7 +81,7 @@ fn mismatched_sidecar_generation_turns_checked_entries_into_misses() {
 
     let mut reopened = opened(directory.path(), "toolchain-a");
     assert_eq!(reopened.lookup("app.py"), None);
-    let (hits, misses) = reopened.take_fast_batch(&["app.py".to_string()], true, false);
+    let (hits, misses) = reopened.take_fast_batch(&["app.py".to_string()], true);
     assert!(hits.is_empty());
     assert_eq!(misses, vec!["app.py".to_string()]);
 }

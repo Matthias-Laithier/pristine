@@ -2,11 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cli::args::CheckArgs;
-use crate::cli::output::{
-    EXIT_USAGE, LineRanges, RenderOptions, filter_by_diff_lines, print_report, validate_selectors,
-};
+use crate::cli::output::{EXIT_USAGE, LineRanges, RenderOptions, filter_by_diff_lines, print_report};
 use crate::contract::{Contract, cwd_exclude_patterns, load_contract};
-use crate::engine::{Workers, default_jobs, execute_checks, needs_repository_graph};
+use crate::engine::{Workers, default_jobs, execute_checks};
 use crate::files::discovery::{discover_changed_files, discover_changed_lines, discover_files, missing_paths};
 use crate::reports::report::{Report, build_report_owned};
 use crate::services::outcome_cache::target_root_for_paths;
@@ -32,12 +30,11 @@ fn usage_code(args: &CheckArgs) -> Option<i32> {
         eprintln!("pristine: provide at least one path, or pass --changed or --diff REF");
         return Some(EXIT_USAGE);
     }
-    (!validate_selectors(&args.only)).then_some(EXIT_USAGE)
+    None
 }
 
 fn render_options(args: &CheckArgs) -> RenderOptions<'_> {
     RenderOptions {
-        only: &args.only,
         json: args.json,
         max: args.max,
         context: args.context,
@@ -82,9 +79,6 @@ fn discover_scope(args: &CheckArgs, excludes: &[String]) -> Option<Vec<String>> 
 
 fn graph_files(args: &CheckArgs, excludes: &[String], files: &[String]) -> Option<Vec<String>> {
     if !(args.changed || args.diff.is_some()) || files.is_empty() {
-        return None;
-    }
-    if args.triage != "topo" && !needs_repository_graph(&args.only) {
         return None;
     }
     let targets = if args.paths.is_empty() {
@@ -148,7 +142,6 @@ fn print_checked(
         file_workers(args),
         cache_root.as_deref(),
         allow,
-        &args.only,
         args.triage == "topo",
         graph_files.as_deref(),
     );

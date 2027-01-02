@@ -37,7 +37,7 @@ pub(in crate::engine) struct VisitorPlan {
 }
 
 impl VisitorPlan {
-    pub(super) fn for_all(language: Language) -> &'static Self {
+    pub(in crate::engine) fn for_all(language: Language) -> &'static Self {
         &PLANS_BY_LANG[language as usize]
     }
 

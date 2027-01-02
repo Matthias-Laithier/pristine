@@ -156,7 +156,7 @@ fn take_fast_batch_consumes_full_hits_and_preserves_partial_hits_when_saving() {
 
     let paths = vec!["a.py".to_string(), "b.py".to_string()];
     let mut full = opened(root);
-    let (hits, misses) = full.take_fast_batch(&paths, true, true);
+    let (hits, misses) = full.take_fast_batch(&paths, true);
     assert!(misses.is_empty());
     assert_eq!(hits.get("a.py"), Some(&a));
     assert_eq!(hits.get("b.py"), Some(&b));
@@ -164,13 +164,8 @@ fn take_fast_batch_consumes_full_hits_and_preserves_partial_hits_when_saving() {
 
     fs::write(root.join("b.py"), "VALUE = 22\n").unwrap();
     let mut partial = opened(root);
-    let (hits, misses) = partial.take_fast_batch(&paths, true, true);
+    let (hits, misses) = partial.take_fast_batch(&paths, true);
     assert_eq!(hits.get("a.py"), Some(&a));
     assert_eq!(misses, vec!["b.py".to_string()]);
     assert!(partial.entries.contains_key("a.py") && partial.facts.contains_key("a.py"));
-
-    let mut filtered = opened(root);
-    let (hits, misses) = filtered.take_fast_batch(&paths, false, false);
-    assert_eq!(misses, vec!["b.py".to_string()]);
-    assert!(hits.contains_key("a.py") && !filtered.entries.contains_key("a.py"));
 }

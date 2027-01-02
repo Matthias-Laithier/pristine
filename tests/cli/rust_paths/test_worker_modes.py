@@ -22,7 +22,7 @@ def mixed_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("mixed_repo")
-@pytest.mark.parametrize("extra", [(), ("--only", "SAFE-4"), ("--triage", "topo"), ("--only", "DEP-3")])
+@pytest.mark.parametrize("extra", [(), ("--triage", "topo")])
 def test_threads_preserve_worker_report_and_parse_gaps(extra: tuple[str, ...]) -> None:
     Path("broken.py").write_text("def broken(:\n", encoding="utf-8")
     args = ("check", ".", "--json", "--no-cache", *extra)

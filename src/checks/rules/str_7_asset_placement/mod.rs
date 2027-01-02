@@ -26,7 +26,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: &[],
     check_id: CHECK_ID,
     anchor: FindingScope::File,
-    facts: &[],
+    uses_graph: false,
     title: "Asset Placement",
     summary: concat!(
         "Images, icons, fonts, audio, and video outside an assets/ folder, or loose at the root of assets/. ",

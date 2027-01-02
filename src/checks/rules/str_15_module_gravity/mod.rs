@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checks::core::placement::common::{base_name, directory_of, finding};
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::contract::Contract;
@@ -39,7 +39,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: crate::checks::definitions::SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Imports],
+    uses_graph: false,
     title: "Module Ownership and Gravity",
     summary: concat!(
         "Production modules in shared folders or with zero local directory affinity whose only production ",

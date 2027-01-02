@@ -1,10 +1,8 @@
 use std::io::{BufWriter, Write as _};
 
-use crate::catalog::check_listing::{matches_selector, select_entries};
 use crate::cli::architecture::CliOutput;
 pub use crate::cli::diff_filter::{LineRanges, filter_by_diff_lines};
 use crate::cli::rendering::{write_json, write_text};
-use crate::reports::findings::FindingKind;
 use crate::reports::report::Report;
 use crate::reports::triage::DependencyEdge;
 
@@ -16,7 +14,6 @@ const STDOUT_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct RenderOptions<'a> {
-    pub only: &'a [String],
     pub json: bool,
     pub max: Option<usize>,
     pub context: bool,
@@ -32,18 +29,6 @@ pub fn exit_code(verification_failed: bool, has_errors: bool) -> i32 {
     } else {
         EXIT_CLEAN
     }
-}
-
-pub fn validate_selectors(selectors: &[String]) -> bool {
-    let unknown = if selectors.is_empty() {
-        Vec::new()
-    } else {
-        select_entries(selectors).1
-    };
-    if !unknown.is_empty() {
-        eprintln!("pristine: unknown check selector: {}", unknown.join(", "));
-    }
-    unknown.is_empty()
 }
 
 pub fn print_rendered(rendered: &str) {
@@ -63,12 +48,11 @@ pub fn emit_cli_output(out: CliOutput) -> i32 {
 }
 
 pub fn print_report(report: Report, options: RenderOptions<'_>) -> i32 {
-    let filtered = filter_by_selectors(report, options.only);
     let mut output = BufWriter::with_capacity(STDOUT_BUFFER_BYTES, std::io::stdout().lock());
     let _ = if options.json {
         write_json(
             &mut output,
-            &filtered,
+            &report,
             options.max,
             options.context,
             options.triage,
@@ -77,7 +61,7 @@ pub fn print_report(report: Report, options: RenderOptions<'_>) -> i32 {
     } else {
         write_text(
             &mut output,
-            &filtered,
+            &report,
             options.max,
             options.context,
             options.triage,
@@ -86,25 +70,11 @@ pub fn print_report(report: Report, options: RenderOptions<'_>) -> i32 {
     };
     let _ = writeln!(output);
     let _ = output.flush();
-    report_exit_code(&filtered)
+    report_exit_code(&report)
 }
 
 fn report_exit_code(report: &Report) -> i32 {
     let ver = report.verification_failed();
     let err = !report.findings.is_empty();
     exit_code(ver, err)
-}
-
-fn filter_by_selectors(report: Report, selectors: &[String]) -> Report {
-    if selectors.is_empty() {
-        return report;
-    }
-    let mut filtered = report;
-    filtered.findings.retain(|finding| {
-        finding.kind == FindingKind::Verification
-            || selectors
-                .iter()
-                .any(|selector| matches_selector(&finding.check_id, selector))
-    });
-    filtered
 }

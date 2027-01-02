@@ -12,7 +12,7 @@ mod tests;
 
 use crate::checks::composition::architecture_b::common::absolute_path;
 use crate::checks::composition::architecture_b::rust_backend::rust_route_findings;
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext, SOURCE_LANGUAGES};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::edges::cwd_realpath;
@@ -29,7 +29,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::FileWithLine,
-    facts: &[Fact::Graph, Fact::RustBackend],
+    uses_graph: true,
     title: "Full-Stack API and Settings Parity",
     summary: concat!(
         "Unregistered FastAPI APIRouters, duplicate FastAPI routes, duplicate Rust routes proven on the same router (Axum/Actix/Rocket), ",

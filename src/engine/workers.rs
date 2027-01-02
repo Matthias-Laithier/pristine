@@ -5,7 +5,7 @@ use std::thread;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::checks::definitions::{Fact, PathCheck, PathCheckContext};
+use crate::checks::definitions::{PathCheck, PathCheckContext};
 use crate::checks::registry::path_checks;
 use crate::files::git::{SharedLsFilesCache, attach_ls_files_cache, current_ls_files_cache};
 use crate::files::paths::{SharedFileStats, attach_fresh_stats, current_fresh_stats};
@@ -63,13 +63,6 @@ fn collect_seeds(outcomes: &FxHashMap<String, Outcome>) -> ImportSeeds {
     seeds
 }
 
-pub(super) fn needs_graph_seed(checks: &[&PathCheck], need_edges: bool) -> bool {
-    need_edges
-        || checks
-            .iter()
-            .any(|check| check.facts.contains(&Fact::Graph) || check.facts.contains(&Fact::Imports))
-}
-
 pub(super) fn seed_graph(outcomes: &FxHashMap<String, Outcome>, cache_root: Option<&Path>) -> SharedGraphSession {
     let session = enter_shared_graph_session();
     cache_root.into_iter().for_each(seed_graph_cache_root);
@@ -96,9 +89,7 @@ fn run_path_check(
     graph_files: Option<&[String]>,
     outcomes: &FxHashMap<String, Outcome>,
 ) -> Vec<Finding> {
-    let targets = graph_files
-        .filter(|_| check.facts.contains(&Fact::Graph))
-        .unwrap_or(files);
+    let targets = graph_files.filter(|_| check.uses_graph).unwrap_or(files);
     let ctx = PathCheckContext {
         files: targets,
         outcomes,
@@ -109,10 +100,10 @@ fn run_path_check(
 }
 
 fn check_order(checks: &[&PathCheck]) -> Vec<usize> {
-    let first = checks.iter().position(|c| c.facts.contains(&Fact::Graph));
+    let first = checks.iter().position(|c| c.uses_graph);
     let mut order: Vec<usize> = (0..checks.len()).collect();
     order.sort_by_key(|&i| {
-        let is_graph = checks[i].facts.contains(&Fact::Graph);
+        let is_graph = checks[i].uses_graph;
         let tier = if Some(i) == first { 0 } else { 1 + usize::from(is_graph) };
         let rank = HEAVY_CHECK_IDS.iter().position(|&id| id == checks[i].check_id);
         (tier, rank.unwrap_or(HEAVY_CHECK_IDS.len()), i)
@@ -182,7 +173,7 @@ pub(super) fn filter_graph_findings(files: &[String], graph_files: Option<&[Stri
     }
     let graph_ids: FxHashSet<_> = path_checks()
         .iter()
-        .filter(|c| c.facts.contains(&Fact::Graph))
+        .filter(|c| c.uses_graph)
         .map(|c| c.check_id)
         .collect();
     let changed: FxHashSet<&str> = files.iter().map(String::as_str).collect();

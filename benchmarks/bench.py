@@ -19,18 +19,15 @@ from benchmarks.process import (
     select_checked_source,
 )
 
-MODES = ("no-cache", "cold", "warm", "incremental", "only-str1", "jobs-1", "jobs-2", "jobs-4")
-COMPARISONS = ("threads", "threads-str1", "selected-str1")
+MODES = ("no-cache", "cold", "warm", "incremental", "jobs-1", "jobs-2", "jobs-4")
+COMPARISONS = ("threads",)
 STATIC_FLAGS: dict[str, tuple[str, ...]] = {
     "no-cache": ("--no-cache",),
     "cold": (),
-    "only-str1": ("--only", "STR-1", "--no-cache"),
     "jobs-1": ("--no-cache", "--jobs", "1"),
     "jobs-2": ("--no-cache", "--jobs", "2"),
     "jobs-4": ("--no-cache", "--jobs", "4"),
     "threads": ("--no-cache",),
-    "threads-str1": ("--no-cache", "--only", "STR-1"),
-    "selected-str1": ("--only", "STR-1"),
 }
 
 
@@ -85,7 +82,7 @@ def _measure_static(
     before: Path, after: Path, mode: str, target: Path, repeats: int, timeout_s: float, label: str
 ) -> tuple[list[Sample], list[Sample], str]:
     flags = STATIC_FLAGS[mode]
-    after_flags = (*flags, "--in-process") if mode in {"threads", "threads-str1"} else flags
+    after_flags = (*flags, "--in-process") if mode == "threads" else flags
     parse_report(_run_isolated(before, flags, target, timeout_s), f"{label}/before-warmup")
     parse_report(_run_isolated(after, after_flags, target, timeout_s), f"{label}/after-warmup")
     b_list, a_list = _run_interleaved(

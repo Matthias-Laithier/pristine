@@ -66,7 +66,7 @@ def run_once(binary: Path, flags: tuple[str, ...], target: Path, cache_dir: Path
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         actions = [(os.POSIX_SPAWN_DUP2, out_f.fileno(), 1), (os.POSIX_SPAWN_DUP2, err_f.fileno(), 2)]
         start = time.perf_counter()
-        pid = os.posix_spawn(str(binary), argv, env, file_actions=actions, setsid=True)
+        pid = os.posix_spawn(str(binary), argv, env, file_actions=actions, setpgroup=0)
         status, max_rss = _wait_process_group(pid, timeout_s)
         elapsed_s = time.perf_counter() - start
         out_f.seek(0)

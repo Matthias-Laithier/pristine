@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::checks::core::placement::common::{base_name, finding};
-use crate::checks::definitions::{Fact, FindingScope, PathCheck, PathCheckContext};
+use crate::checks::definitions::{FindingScope, PathCheck, PathCheckContext};
 #[cfg(test)]
 use crate::checks::rules::RustCoverage;
 use crate::imports::barrels::{PACKAGE_INIT, SCRIPT_INDEX_NAMES, is_pure_barrel_source};
@@ -30,7 +30,7 @@ pub const CHECK: PathCheck = PathCheck {
     languages: crate::checks::definitions::SOURCE_LANGUAGES,
     check_id: CHECK_ID,
     anchor: FindingScope::File,
-    facts: &[Fact::Imports],
+    uses_graph: false,
     title: "Mixed Features in Directory",
     summary: concat!(
         "Non-exempt directories holding two or more disconnected multi-file import clusters (excluding pure ",

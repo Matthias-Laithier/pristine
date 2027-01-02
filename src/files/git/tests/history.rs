@@ -3,11 +3,10 @@ use std::path::{Path, PathBuf};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::files::git::{
-    UNIGNORED_FILES, cache_ls_files, changed_files, changed_line_ranges, content_edited, default_branch,
-    edited_since_default_branch, is_complete_history, ls_files, ls_files_with_paths, parse_unified_hunks,
-    parse_unified_hunks_map, ref_exists, repository_root, tracked_files, unescape_git_path,
+    UNIGNORED_FILES, cache_ls_files, changed_files, changed_line_ranges, ls_files, ls_files_with_paths,
+    parse_unified_hunks, parse_unified_hunks_map, ref_exists, repository_root, tracked_files, unescape_git_path,
 };
-use crate::files::test_support::{TempDir, commit_all, git};
+use crate::files::test_support::{TempDir, commit_all};
 
 fn range_of(ranges: &[(PathBuf, Option<FxHashSet<u32>>)], path: &Path) -> Option<FxHashSet<u32>> {
     ranges
@@ -54,7 +53,6 @@ fn repository_queries_use_git_when_available() {
     temp.write("pkg/mod.py", "value = 2\n");
     commit_all(temp.path(), "initial");
     assert_repository_roots(&temp);
-    assert!(is_complete_history(temp.path()));
     let tracked = tracked_files(temp.path()).expect("tracked files");
     assert!(tracked.contains("app.py"));
     assert!(tracked.contains("pkg/mod.py"));
@@ -67,14 +65,12 @@ fn repository_queries_use_git_when_available() {
 }
 
 #[test]
-fn changed_lines_and_edited_files_track_working_tree_changes() {
+fn changed_lines_track_working_tree_changes() {
     let Some(temp) = TempDir::repository("git-diff") else {
         return;
     };
     temp.write("app.py", "one\ntwo\nthree\n");
     commit_all(temp.path(), "initial");
-    assert!(git(temp.path(), &["update-ref", "refs/remotes/origin/main", "HEAD"]));
-    assert_eq!(default_branch(temp.path()).as_deref(), Some("refs/remotes/origin/main"));
 
     temp.write("app.py", "one\nchanged\nthree\n");
     temp.write("untracked.py", "new = 1\n");
@@ -85,9 +81,6 @@ fn changed_lines_and_edited_files_track_working_tree_changes() {
     );
     assert_eq!(range_of(&ranges, &temp.path().join("untracked.py")), None);
 
-    let edited = edited_since_default_branch(temp.path(), &[]).expect("edited");
-    assert!(edited.contains("app.py"));
-    assert!(!edited.contains("untracked.py"));
     assert!(changed_line_ranges(temp.path(), Some("refs/heads/missing")).is_none());
 }
 
@@ -131,15 +124,11 @@ fn unified_hunks_track_deletions_and_multiple_files() {
 }
 
 #[test]
-fn unescape_and_numstat_helpers_match_git_output() {
+fn unescaped_paths_match_git_output() {
     assert_eq!(unescape_git_path(r"dir/\303\251.py"), "dir/é.py");
     assert_eq!(unescape_git_path(r"a\tb"), "a\tb");
     assert_eq!(unescape_git_path(r"a\\b"), "a\\b");
     assert_eq!(unescape_git_path(r"a\qb"), r"a\qb");
-    assert!(content_edited("1\t0\tapp.py"));
-    assert!(content_edited("0\t2\tapp.py"));
-    assert!(!content_edited("0\t0\tapp.py"));
-    assert!(!content_edited("malformed"));
 }
 
 #[test]

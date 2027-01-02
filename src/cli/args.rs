@@ -85,13 +85,6 @@ pub struct CheckArgs {
         help = "Triage ordering: 'density' or 'topo'"
     )]
     pub triage: String,
-    #[arg(
-        long,
-        value_name = "ID",
-        action = ArgAction::Append,
-        help = "Report only findings matching this check ID or group prefix"
-    )]
-    pub only: Vec<String>,
     #[arg(long, help = "Print a JSON report instead of text lines")]
     pub json: bool,
     #[arg(
@@ -107,8 +100,6 @@ pub struct CheckArgs {
 pub struct ProjectArgs {
     #[arg(default_value = ".", help = "Repository root, default '.'")]
     pub path: PathBuf,
-    #[arg(long, value_name = "ID", action = ArgAction::Append)]
-    pub only: Vec<String>,
     #[arg(long)]
     pub json: bool,
     #[arg(long, value_name = "N", value_parser = parse_positive_usize)]
@@ -161,7 +152,7 @@ pub struct InitArgs {
 #[derive(Args, Debug)]
 pub struct ChecksArgs {
     pub filters: Vec<String>,
-    #[arg(long, value_parser = ["python", "javascript", "typescript", "rust", "sql"], ignore_case = true, help = "Show checks for a language (SQL covers migration paths only)")]
+    #[arg(long, value_parser = ["python", "javascript", "typescript", "rust"], ignore_case = true, help = "Show checks for a language")]
     pub language: Option<String>,
     #[arg(long)]
     pub json: bool,

@@ -69,20 +69,6 @@ pub enum FindingScope {
     FileWithLine,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u64)]
-pub enum Fact {
-    Imports = 1,
-    Graph = 1 << 1,
-    Clones = 1 << 2,
-    Structural = 1 << 3,
-    Cohesion = 1 << 4,
-    Contracts = 1 << 5,
-    Types = 1 << 6,
-    Singletons = 1 << 7,
-    RustBackend = 1 << 8,
-}
-
 pub struct FileCheck {
     pub anchor: FindingScope,
     pub check_id: &'static str,
@@ -164,7 +150,7 @@ pub struct PathCheckContext<'a> {
 
 pub struct PathCheck {
     pub anchor: FindingScope,
-    pub facts: &'static [Fact],
+    pub uses_graph: bool,
     pub languages: &'static [&'static str],
     pub check_id: &'static str,
     pub title: &'static str,

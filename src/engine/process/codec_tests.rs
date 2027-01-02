@@ -14,13 +14,12 @@ fn binary_worker_round_trip_matches_json_worker() {
         file_a.to_string_lossy().into_owned(),
         file_b.to_string_lossy().into_owned(),
     );
-    let only = vec!["STR-25".to_string()];
-    let mut json_in = encode_json_request(&path_a, &only, false).unwrap();
-    json_in.extend(encode_json_request(&path_b, &only, false).unwrap());
+    let mut json_in = encode_json_request(&path_a).unwrap();
+    json_in.extend(encode_json_request(&path_b).unwrap());
     let mut json_out = Vec::new();
     run_json_loop(&mut Cursor::new(json_in), &mut json_out).unwrap();
-    let mut bin_in = encode_binary_request(&path_a, Some((&only, false))).unwrap();
-    bin_in.extend(encode_binary_request(&path_b, None).unwrap());
+    let mut bin_in = encode_binary_request(&path_a).unwrap();
+    bin_in.extend(encode_binary_request(&path_b).unwrap());
     let mut bin_out = Vec::new();
     run_binary_loop(&mut Cursor::new(bin_in), &mut bin_out).unwrap();
     let (mut jr, mut br) = (Cursor::new(json_out), Cursor::new(bin_out));
